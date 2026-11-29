@@ -1743,6 +1743,32 @@ describe('CommunitiesService', () => {
       expect(result.items[0]!.myRole).toBe(RosterRole.Member);
     });
 
+    it("filter='not_joined' left-joins the viewer's membership and keeps only public-facing rows without one", async () => {
+      const qb = qbStub();
+      communities.createQueryBuilder.mockReturnValue(qb);
+
+      await service.list('u1', { filter: 'not_joined' });
+
+      expect(qb.leftJoin).toHaveBeenCalledWith(
+        CommunityMember,
+        'm',
+        'm.community_id = c.id AND m.user_id = :viewerId',
+        { viewerId: 'u1' },
+      );
+      expect(qb.innerJoin).not.toHaveBeenCalled();
+      expect(qb.andWhere).toHaveBeenCalledWith('m.user_id IS NULL');
+      expect(qb.andWhere).toHaveBeenCalledWith(
+        'c.access_tier != :privateTier',
+        {
+          privateTier: AccessTier.Private,
+        },
+      );
+      expect(qb.andWhere).not.toHaveBeenCalledWith(
+        '(c.access_tier != :privateTier OR m.user_id = :viewerId)',
+        expect.anything(),
+      );
+    });
+
     it("default filter='discover' left-joins membership and excludes private for non-members", async () => {
       const qb = qbStub();
       communities.createQueryBuilder.mockReturnValue(qb);

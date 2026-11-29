@@ -32,7 +32,7 @@ function toOptionalQueryBoolean(value: unknown): boolean | undefined {
 
 export class ListCommunitiesQuery {
   @IsOptional()
-  @IsIn(['discover', 'mine'])
+  @IsIn(['discover', 'mine', 'not_joined'])
   filter?: CommunityListFilter;
 
   @IsOptional()

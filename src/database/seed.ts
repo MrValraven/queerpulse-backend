@@ -3727,7 +3727,7 @@ const LISTING_REVIEWS: Record<string, ListingReviewSeed[]> = {
       name: 'Rita Sousa',
       byline: 'she/her · client',
       stars: 5,
-      text: 'First-record sliding scale meant I could afford to make the thing properly, patient with a total beginner',
+      text: 'First-record sliding scale meant I could afford to make the thing properly, patient with someone who just wanted to learn',
       helpful: 8,
     },
   ],

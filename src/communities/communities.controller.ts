@@ -77,7 +77,8 @@ export class CommunitiesController {
   @Get()
   @ApiOperation({
     summary:
-      'List communities (discover or mine), paginated, filterable by type, ' +
+      'List communities (filter=discover, mine or not_joined), paginated, ' +
+      'filterable by type, ' +
       'access tier, tags, city, language, online and busy, and sortable by ' +
       'newest/name/active.',
     description:

@@ -285,7 +285,10 @@ export type UpdateCommunityInput = Partial<
   Omit<CreateCommunityInput, 'handle' | 'stewards' | 'invites'>
 > & { setupChecklistDismissed?: true };
 
-export type CommunityListFilter = 'discover' | 'mine';
+// 'discover' lists every community the viewer may see (their own included),
+// 'mine' lists only the ones they are on the roster of, and 'not_joined' lists
+// the discover pool minus every community they are on the roster of.
+export type CommunityListFilter = 'discover' | 'mine' | 'not_joined';
 
 // 'active' used to be left out because ranking by liveliness meant an
 // aggregate join/subquery across `community_posts` evaluated for the WHOLE
@@ -784,6 +787,23 @@ export class CommunitiesService {
         'm.community_id = c.id AND m.user_id = :viewerId',
         { viewerId },
       );
+    } else if (filter === 'not_joined') {
+      // 'not_joined' is the discover pool minus the viewer's own roster rows.
+      // The same LEFT JOIN as discover keeps the `m.community_id = c.id AND
+      // m.user_id = :viewerId` condition the membership indexes serve, and
+      // `m.user_id IS NULL` keeps only the communities with no match. A
+      // non-member never sees a private community, so the tier gate is plain.
+      communitiesQuery
+        .leftJoin(
+          CommunityMember,
+          'm',
+          'm.community_id = c.id AND m.user_id = :viewerId',
+          { viewerId },
+        )
+        .andWhere('m.user_id IS NULL')
+        .andWhere('c.access_tier != :privateTier', {
+          privateTier: AccessTier.Private,
+        });
     } else {
       // 'discover' — a LEFT JOIN so a non-member row still surfaces (as long
       // as it isn't private); a member always sees their own communities
@@ -876,13 +896,13 @@ export class CommunitiesService {
         }
       }
     }
-    // An archived community leaves every listing (discover AND mine) — it has
-    // been taken down by its owner, so it should stop surfacing anywhere a card
+    // An archived community leaves every listing (discover, mine AND not_joined).
+    // Its owner took it down, so it should stop surfacing anywhere a card
     // is rendered, exactly like the moderated-away exclusion just below.
     communitiesQuery.andWhere('c.archived_at IS NULL');
     this.excludeModeratedCommunities(communitiesQuery);
     // Spaces never surface in a top-level listing: `list()`'s own grid, its
-    // facet counters and 'mine' all render top-level communities only. A
+    // facet counters, 'mine' and 'not_joined' all render top-level communities only. A
     // space is reached through its parent's own subcommunities listing.
     topLevelOnly(communitiesQuery, 'c');
 
