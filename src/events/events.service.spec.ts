@@ -39,6 +39,7 @@ import { EventInvite } from './entities/event-invite.entity';
 import { EventRsvp, RsvpStatus } from './entities/event-rsvp.entity';
 import { EventAnnouncement } from './entities/event-announcement.entity';
 import { EventSeries } from './entities/event-series.entity';
+import { EventSlugHistory } from './entities/event-slug-history.entity';
 import { EVENT_CANCELLED, EVENT_DELETING } from './event.events';
 import { PREVIEW_STAND_IN_VIEWER_ID } from './event-preview';
 import {
@@ -131,6 +132,11 @@ describe('EventsService', () => {
   // `applyUpdate` deletes a guest row through the update transaction's
   // manager when the lead moves onto that community.
   let transactionDelete: jest.Mock;
+  // A rename's slug bookkeeping (history row, bookmarks, flash days) runs as
+  // raw SQL on the update transaction's manager.
+  let transactionQuery: jest.Mock;
+  // Old links of renamed events. Empty by default: no slug is an old link.
+  let slugHistory: { findOne: jest.Mock; exists: jest.Mock };
   let bookmarks: {
     isBookmarked: jest.Mock;
     bookmarkedEventIds: jest.Mock;
@@ -264,6 +270,7 @@ describe('EventsService', () => {
   const editableEvent = () => ({
     id: 'e1',
     slug: 'x',
+    title: 'X',
     hostId: 'u1',
     status: EventStatus.Published,
     cost: null,
@@ -280,6 +287,11 @@ describe('EventsService', () => {
 
   beforeEach(async () => {
     transactionDelete = jest.fn().mockResolvedValue({ affected: 0 });
+    transactionQuery = jest.fn().mockResolvedValue([]);
+    slugHistory = {
+      findOne: jest.fn().mockResolvedValue(null),
+      exists: jest.fn().mockResolvedValue(false),
+    };
     eventCommunities = { find: jest.fn().mockResolvedValue([]) };
     events = {
       findOne: jest.fn(),
@@ -311,13 +323,21 @@ describe('EventsService', () => {
       // path uses, so assertions on `events.save` still hold.
       manager: {
         transaction: jest.fn(
-          async (runInTransaction: (manager: unknown) => Promise<unknown>) =>
-            runInTransaction({
+          async (runInTransaction: (manager: unknown) => Promise<unknown>) => {
+            const transactionManager: Record<string, unknown> = {
               save: (_entity: unknown, entityLike: Event) =>
                 events.save(entityLike),
               getRepository: () => events,
               delete: transactionDelete,
-            }),
+              query: transactionQuery,
+            };
+            // A rename saves under a savepoint: a nested `transaction` on the
+            // same manager.
+            transactionManager.transaction = (
+              runInSavepoint: (manager: unknown) => Promise<unknown>,
+            ) => runInSavepoint(transactionManager);
+            return runInTransaction(transactionManager);
+          },
         ),
         // The Notification repository `withoutAlreadyNotifiedMentions` reads.
         getRepository: jest.fn(() => {
@@ -456,6 +476,10 @@ describe('EventsService', () => {
           useValue: eventCommunities,
         },
         { provide: getRepositoryToken(Profile), useValue: profiles },
+        {
+          provide: getRepositoryToken(EventSlugHistory),
+          useValue: slugHistory,
+        },
         { provide: UsersService, useValue: usersService },
         { provide: RsvpService, useValue: rsvpService },
         { provide: NotificationsService, useValue: notifications },
@@ -4697,6 +4721,108 @@ describe('EventsService', () => {
     });
   });
 
+  describe('renaming moves the link', () => {
+    const historyWrites = () =>
+      (transactionQuery.mock.calls as Array<[string, unknown[]]>).filter(
+        ([sql]) => sql.includes('"event_slug_history"'),
+      );
+
+    it('gives a renamed event a slug built from its new title and keeps the old one', async () => {
+      events.findOne.mockResolvedValue({
+        ...editableEvent(),
+        slug: 'queerpulse-live',
+        title: 'QueerPulse Live',
+      });
+
+      const detail = await service.update('queerpulse-live', 'u1', {
+        title: 'QueerPulse GameNight',
+      });
+
+      expect(detail.slug).toBe('queerpulse-gamenight');
+      const [insertHistory] = historyWrites();
+      expect(insertHistory?.[0]).toContain('INSERT INTO "event_slug_history"');
+      expect(insertHistory?.[1]).toEqual(['queerpulse-live', 'e1']);
+      expect(transactionQuery).toHaveBeenCalledWith(
+        expect.stringContaining('UPDATE "saved_item"'),
+        ['queerpulse-live', 'queerpulse-gamenight'],
+      );
+    });
+
+    it('keeps the link when the new title builds the same slug', async () => {
+      events.findOne.mockResolvedValue({
+        ...editableEvent(),
+        slug: 'queerpulse-live',
+        title: 'QueerPulse Live',
+      });
+
+      const detail = await service.update('queerpulse-live', 'u1', {
+        title: 'QueerPulse: LIVE!',
+      });
+
+      expect(detail.slug).toBe('queerpulse-live');
+      expect(historyWrites()).toHaveLength(0);
+    });
+
+    it('moves the link of an event renamed before links followed the title', async () => {
+      events.findOne.mockResolvedValue({
+        ...editableEvent(),
+        slug: 'queerpulse-live',
+        title: 'QueerPulse GameNight',
+      });
+
+      const detail = await service.update('queerpulse-live', 'u1', {
+        title: 'QueerPulse GameNight',
+      });
+
+      expect(detail.slug).toBe('queerpulse-gamenight');
+      const [insertHistory] = historyWrites();
+      expect(insertHistory?.[1]).toEqual(['queerpulse-live', 'e1']);
+    });
+
+    it('never hands out a slug another event answers to as an old link', async () => {
+      events.findOne.mockResolvedValue({
+        ...editableEvent(),
+        slug: 'queerpulse-live',
+        title: 'QueerPulse Live',
+      });
+      // The transaction manager reads history through the events mock.
+      events.exists.mockImplementation(
+        (findOptions?: { where?: { slug?: string; eventId?: unknown } }) =>
+          Promise.resolve(
+            findOptions?.where?.eventId !== undefined &&
+              findOptions.where.slug === 'game-night',
+          ),
+      );
+
+      const detail = await service.update('queerpulse-live', 'u1', {
+        title: 'Game Night',
+      });
+
+      expect(detail.slug).toMatch(/^game-night-[0-9a-f]{6}$/);
+    });
+
+    it('resolves an old link to the event under its current slug', async () => {
+      events.findOne.mockImplementation(
+        (findOptions?: { where?: { slug?: string; id?: string } }) =>
+          Promise.resolve(
+            findOptions?.where?.id === 'e1'
+              ? { ...editableEvent(), slug: 'queerpulse-gamenight' }
+              : null,
+          ),
+      );
+      slugHistory.findOne.mockResolvedValue({
+        slug: 'queerpulse-live',
+        eventId: 'e1',
+      });
+
+      const detail = await service.update('queerpulse-live', 'u1', {
+        description: 'Bring a friend',
+      });
+
+      expect(detail.slug).toBe('queerpulse-gamenight');
+    });
+  });
+
   describe('Pulse Live rules', () => {
     let manager: {
       query: jest.Mock;
@@ -5718,6 +5844,10 @@ describe('EventsService.addCohostByUserId', () => {
         assertCanRunGatherings: jest.fn(),
         resolveForDisplay: jest.fn().mockResolvedValue(new Map()),
       } as unknown as ListingRunByService,
+      // `loadEventOr404` asks for an old link when no event holds the slug.
+      {
+        findOne: jest.fn().mockResolvedValue(null),
+      } as unknown as Repository<EventSlugHistory>,
     );
   });
 

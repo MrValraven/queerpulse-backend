@@ -36,6 +36,7 @@ import { EventLineupEntry } from './entities/event-lineup-entry.entity';
 import { EventPhoto } from './entities/event-photo.entity';
 import { EventRsvp } from './entities/event-rsvp.entity';
 import { EventSeries } from './entities/event-series.entity';
+import { EventSlugHistory } from './entities/event-slug-history.entity';
 import { Event } from './entities/event.entity';
 import { MemberEventReminderPreferences } from './entities/member-event-reminder-preferences.entity';
 import { EventAnnouncementsService } from './event-announcements.service';
@@ -82,6 +83,9 @@ import { RsvpService } from './rsvp.service';
       EventBookmark,
       MemberEventReminderPreferences,
       EventSeries,
+      // Every slug a renamed event answered to before, so old links resolve
+      // (`EventsService.loadEventOr404`) and are never handed to a new event.
+      EventSlugHistory,
       // Host announcements (LOC-06) and the host's own door (LOC-08).
       EventAnnouncement,
       EventBan,

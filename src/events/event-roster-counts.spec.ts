@@ -21,6 +21,7 @@ import { EventCommunity } from './entities/event-community.entity';
 import { EventInvite } from './entities/event-invite.entity';
 import { EventRsvp } from './entities/event-rsvp.entity';
 import { EventSeries } from './entities/event-series.entity';
+import { EventSlugHistory } from './entities/event-slug-history.entity';
 import { Event } from './entities/event.entity';
 
 /**
@@ -116,6 +117,7 @@ describe('EventsService.rosterCounts', () => {
         assertCanRunGatherings: jest.fn(),
         resolveForDisplay: jest.fn().mockResolvedValue(new Map()),
       } as unknown as ListingRunByService,
+      {} as unknown as Repository<EventSlugHistory>,
     );
   });
 

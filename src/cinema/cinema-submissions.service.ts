@@ -15,6 +15,7 @@ import {
   CINEMA_AUDIT_ACTIONS,
   CINEMA_LIMITS,
   CINEMA_SUBMISSION_OPEN_STATUSES,
+  CINEMA_SUBMISSION_PERSONA_KINDS,
   CINEMA_TERMS_VERSION_CURRENT,
   cinemaError,
 } from './cinema.constants';
@@ -29,8 +30,9 @@ export interface CinemaTerms {
   effectiveFrom: string;
 }
 
-/** `$1` the caller. Persona co-ownership is a `subprofile_members` row. */
-export const CINEMA_PERSONA_OWNER_SQL = `SELECT 1 FROM "subprofile_members" WHERE "subprofile_id" = $1 AND "user_id" = $2 LIMIT 1`;
+/** `$1` the persona, `$2` the caller. Persona co-ownership is a
+ *  `subprofile_members` row; the persona's kind decides if a film can credit it. */
+export const CINEMA_PERSONA_OWNER_SQL = `SELECT "subprofiles"."kind"::text AS "kind" FROM "subprofile_members" JOIN "subprofiles" ON "subprofiles"."id" = "subprofile_members"."subprofile_id" WHERE "subprofile_members"."subprofile_id" = $1 AND "subprofile_members"."user_id" = $2 LIMIT 1`;
 
 /** `$1` the caller. Serialises one member's concurrent submissions, so the
  *  open-submission count below cannot be raced past its cap. */
@@ -234,12 +236,16 @@ export class CinemaSubmissionsService {
     personaId: string,
     userId: string,
   ): Promise<void> {
-    const rows: unknown[] = await this.dataSource.query(
+    const rows: { kind: string }[] = await this.dataSource.query(
       CINEMA_PERSONA_OWNER_SQL,
       [personaId, userId],
     );
-    if (rows.length === 0) {
+    const [persona] = rows;
+    if (!persona) {
       throw cinemaError('cinema_not_persona_owner');
+    }
+    if (!CINEMA_SUBMISSION_PERSONA_KINDS.includes(persona.kind)) {
+      throw cinemaError('cinema_submission_persona_kind');
     }
   }
 

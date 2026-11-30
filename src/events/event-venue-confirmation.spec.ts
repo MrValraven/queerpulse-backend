@@ -27,6 +27,7 @@ import { EventInvite } from './entities/event-invite.entity';
 import { EventLineupEntry } from './entities/event-lineup-entry.entity';
 import { EventRsvp } from './entities/event-rsvp.entity';
 import { EventSeries } from './entities/event-series.entity';
+import { EventSlugHistory } from './entities/event-slug-history.entity';
 import {
   Event,
   EventStatus,
@@ -241,6 +242,14 @@ describe('EventsService venue confirmation (LOC-16)', () => {
         {
           provide: getRepositoryToken(Profile),
           useValue: { find: jest.fn().mockResolvedValue([]) },
+        },
+        // No slug is an old link of a renamed event here.
+        {
+          provide: getRepositoryToken(EventSlugHistory),
+          useValue: {
+            findOne: jest.fn().mockResolvedValue(null),
+            exists: jest.fn().mockResolvedValue(false),
+          },
         },
         { provide: UsersService, useValue: { findById: jest.fn() } },
         {

@@ -118,6 +118,16 @@ export const CINEMA_ADMIN_TITLE_FILTERS = [
 export const CINEMA_TERMS_VERSION_CURRENT = 'cinema-screening-2026-11';
 export const CINEMA_FILMMAKER_PERSONA_KIND = 'filmmaker';
 export const CINEMA_CURATOR_PERSONA_KIND = 'curator';
+/** Persona kinds a member can credit on a film they submit: the people who
+ *  make films and videos. Mirrored in the frontend's cinema.types.ts. */
+export const CINEMA_SUBMISSION_PERSONA_KINDS: readonly string[] = [
+  'filmmaker',
+  'videomaker',
+  'video_creator',
+  'short_form_creator',
+  'screenwriter',
+  'animator',
+];
 export const CINEMA_HUB_TIMEZONE = 'Europe/Lisbon';
 
 export type CinemaTitleKind = (typeof CINEMA_TITLE_KINDS)[number];
@@ -443,6 +453,11 @@ export const CINEMA_ERRORS = {
   cinema_not_persona_owner: {
     status: HttpStatus.FORBIDDEN,
     message: 'You can submit as a persona you own or co-own.',
+  },
+  cinema_submission_persona_kind: {
+    status: HttpStatus.UNPROCESSABLE_ENTITY,
+    message:
+      'A film can credit a filmmaker, videomaker, video creator, short-form creator, screenwriter or animator persona.',
   },
   cinema_submission_not_open: {
     status: HttpStatus.CONFLICT,

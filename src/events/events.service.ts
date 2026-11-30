@@ -31,6 +31,7 @@ import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
 import { actorFromLookup, presentActorIds } from '../common/nullable-actor';
 import { normalizePage, paginate } from '../common/pagination';
 import { randomBytes } from 'node:crypto';
+import { slugify } from '../common/slug.util';
 import {
   EntityManager,
   In,
@@ -179,6 +180,8 @@ import {
   EventSeriesCadence,
   EventSeriesEndType,
 } from './entities/event-series.entity';
+import { EventSlugHistory } from './entities/event-slug-history.entity';
+import { eventSlugError } from './event-slug-errors';
 import {
   Event,
   EventStatus,
@@ -513,6 +516,10 @@ export class EventsService {
     // every summary and detail carries. From `ListingLookupModule`, which
     // this module already imports.
     private readonly runByListings: ListingRunByService,
+    // Every slug a renamed event answered to before: `loadEventOr404` falls
+    // back to it, and `generateUniqueSlug` never hands one of them out again.
+    @InjectRepository(EventSlugHistory)
+    private readonly slugHistory: Repository<EventSlugHistory>,
   ) {}
 
   private readonly logger = new Logger(EventsService.name);
@@ -1242,6 +1249,9 @@ export class EventsService {
     this.assertScheduleValid(nextStartAt, nextEndAt, { rejectPast: false });
 
     const wasAdultsOnly = event.formatDetails?.isAdultsOnly === true;
+    // Read before the patch lands: a rename gives the event a new slug, and
+    // the one it answers to now is kept as an old link (see the save below).
+    const oldSlug = event.slug;
 
     Object.assign(event, {
       ...(dto.title !== undefined ? { title: dto.title } : {}),
@@ -1426,9 +1436,32 @@ export class EventsService {
       event.reminderSentAt = null;
     }
 
-    const saved = manager
-      ? await manager.save(Event, event)
-      : await this.events.save(event);
+    // A rename moves the link: the event takes a slug built from its new
+    // title and keeps answering to the old one through `event_slug_history`.
+    // The link moves whenever a save sends a title the current slug was not
+    // built from. An edit that only touches case or punctuation builds the
+    // same base and keeps the link. An event renamed before this rule existed
+    // (title already changed, slug still the old words) moves on its next
+    // save that sends the title. Under `scope: 'future'` every occurrence
+    // runs this on its own, so each one gets its own unique slug, exactly as
+    // `create()` gives a new series one per occurrence.
+    const nextSlugBase = EventsService.slugBaseFor(event.title);
+    const shouldGiveNewSlug =
+      dto.title !== undefined &&
+      !EventsService.isSlugBuiltFrom(oldSlug, nextSlugBase);
+
+    let saved: Event;
+    if (shouldGiveNewSlug) {
+      saved = manager
+        ? await this.saveRenamedEventWithNewSlug(event, oldSlug, manager)
+        : await this.events.manager.transaction((renameManager) =>
+            this.saveRenamedEventWithNewSlug(event, oldSlug, renameManager),
+          );
+    } else {
+      saved = manager
+        ? await manager.save(Event, event)
+        : await this.events.save(event);
+    }
 
     if (leadCommunityIdMovingIn !== null) {
       await (manager ?? this.events.manager).delete(EventCommunity, {
@@ -3357,12 +3390,23 @@ export class EventsService {
     return listing;
   }
 
+  /**
+   * The event a slug names. A slug no event holds any more may be one a
+   * renamed event used before, kept in `event_slug_history`: that resolves to
+   * the event as it is now, so the detail carries its CURRENT slug and the
+   * frontend redirects the old link to it.
+   */
   private async loadEventOr404(slug: string): Promise<Event> {
     const event = await this.events.findOne({ where: { slug } });
-    if (!event) {
+    if (event) return event;
+    const retiredSlug = await this.slugHistory.findOne({ where: { slug } });
+    const renamedEvent = retiredSlug
+      ? await this.events.findOne({ where: { id: retiredSlug.eventId } })
+      : null;
+    if (!renamedEvent) {
       throw new NotFoundException('Event not found');
     }
-    return event;
+    return renamedEvent;
   }
 
   /**
@@ -4242,9 +4286,8 @@ export class EventsService {
   ): Promise<Event> {
     const MAX_ATTEMPTS = 5;
     if (transactionManager) {
-      const transactionEvents = transactionManager.getRepository(Event);
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        event.slug = await this.generateUniqueSlug(title, transactionEvents);
+        event.slug = await this.generateUniqueSlug(title, transactionManager);
         try {
           return await transactionManager.transaction((attemptManager) =>
             attemptManager.getRepository(Event).save(event),
@@ -4274,20 +4317,167 @@ export class EventsService {
     throw new ConflictException('Could not allocate a unique event slug');
   }
 
+  /**
+   * Saves a renamed event under a new slug built from its new title, keeps
+   * the slug it answered to as an old link, and repoints what stores the
+   * event by slug, all inside `transactionManager` (the update's transaction),
+   * so the event, its history and every reference move together or not at
+   * all.
+   *
+   * Race-safe the way `saveWithUniqueSlug`'s batch path is: each attempt runs
+   * under its own savepoint, because a unique violation aborts a Postgres
+   * transaction and a plain retry would fail with "current transaction is
+   * aborted". Only a lost race on `UQ_events_slug` is retried; anything else
+   * is a real failure and propagates.
+   */
+  private async saveRenamedEventWithNewSlug(
+    event: Event,
+    previousSlug: string,
+    transactionManager: EntityManager,
+  ): Promise<Event> {
+    const MAX_ATTEMPTS = 5;
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      event.slug = await this.generateUniqueSlug(
+        event.title,
+        transactionManager,
+        event.id,
+      );
+      try {
+        return await transactionManager.transaction(async (attemptManager) => {
+          const saved = await attemptManager.save(Event, event);
+          await this.retireSlugAndRepointReferences(
+            attemptManager,
+            saved.id,
+            previousSlug,
+            saved.slug,
+          );
+          return saved;
+        });
+      } catch (error) {
+        if (!isUniqueViolation(error, 'UQ_events_slug')) throw error;
+        // Lost the slug race; the savepoint rolled back, so retry with a new
+        // candidate until the attempts run out.
+      }
+    }
+    event.slug = previousSlug;
+    throw eventSlugError('event_slug_unavailable');
+  }
+
+  /**
+   * The bookkeeping a slug move needs, run inside the rename's savepoint:
+   *
+   * 1. `previousSlug` becomes an old link of this event. It was live on this
+   *    event until this save, so any history row naming another event for it
+   *    could never have been reached (`loadEventOr404` reads `events` first)
+   *    and is taken over.
+   * 2. `nextSlug` is live again if this event used it before (a rename back to
+   *    an earlier title), so its history row goes.
+   * 3. Bookmarks (`saved_item`, keyed by kind and slug) follow the event. A
+   *    member who also holds a bookmark under `nextSlug` holds one of a
+   *    vanished event that once had it (no live event or old link names it,
+   *    `generateUniqueSlug` checked), so that stale row goes first to keep
+   *    `UQ_saved_item_subject` intact. The stored `href` follows when it ends
+   *    in the old slug.
+   * 4. A persona's flash day linked to this event
+   *    (`subprofile_items.structured.flashDay.eventSlug`) follows too: the
+   *    persona reads resolve it with an exact slug match, so it would
+   *    otherwise drop its link.
+   */
+  private async retireSlugAndRepointReferences(
+    transactionManager: EntityManager,
+    eventId: string,
+    previousSlug: string,
+    nextSlug: string,
+  ): Promise<void> {
+    await transactionManager.query(
+      `INSERT INTO "event_slug_history" ("slug", "event_id")
+       VALUES ($1, $2)
+       ON CONFLICT ("slug") DO UPDATE
+         SET "event_id" = EXCLUDED."event_id", "created_at" = now()`,
+      [previousSlug, eventId],
+    );
+    await transactionManager.query(
+      `DELETE FROM "event_slug_history" WHERE "slug" = $1 AND "event_id" = $2`,
+      [nextSlug, eventId],
+    );
+    await transactionManager.query(
+      `DELETE FROM "saved_item" "stale"
+       WHERE "stale"."subject_type" = 'event'
+         AND "stale"."subject_id" = $2
+         AND EXISTS (
+           SELECT 1 FROM "saved_item" "current"
+           WHERE "current"."user_id" = "stale"."user_id"
+             AND "current"."subject_type" = 'event'
+             AND "current"."subject_id" = $1
+         )`,
+      [previousSlug, nextSlug],
+    );
+    await transactionManager.query(
+      `UPDATE "saved_item"
+       SET "subject_id" = $2::text,
+           "href" = CASE
+             WHEN "href" LIKE '%/' || $1::text
+               THEN left("href", length("href") - length($1::text)) || $2::text
+             ELSE "href"
+           END
+       WHERE "subject_type" = 'event' AND "subject_id" = $1::text`,
+      [previousSlug, nextSlug],
+    );
+    await transactionManager.query(
+      `UPDATE "subprofile_items"
+       SET "structured" = jsonb_set(
+         "structured", '{flashDay,eventSlug}', to_jsonb($2::text)
+       )
+       WHERE "structured" -> 'flashDay' ->> 'eventSlug' = $1`,
+      [previousSlug, nextSlug],
+    );
+  }
+
+  /** The slug a title builds before any uniqueness suffix. */
+  private static slugBaseFor(title: string): string {
+    return slugify(title, 'event');
+  }
+
+  /** Whether `slug` is `base` itself or `base` with the six hex characters
+   *  `generateUniqueSlug` appends when the plain base is taken. */
+  private static isSlugBuiltFrom(slug: string, base: string): boolean {
+    return slug === base || new RegExp(`^${base}-[0-9a-f]{6}$`).test(slug);
+  }
+
+  /**
+   * A slug no event holds and no event answers to as an old link
+   * (`event_slug_history`), so a new event can never take over another
+   * event's old link. `transactionManager` reads both tables inside the
+   * caller's transaction, where rows it already wrote are visible.
+   * `renamingEventId` is the event being renamed: its own current slug and
+   * its own old links do not count as taken, so a rename back to an earlier
+   * title gets that slug back.
+   */
   private async generateUniqueSlug(
     title: string,
-    eventRepository: Repository<Event> = this.events,
+    transactionManager?: EntityManager,
+    renamingEventId?: string,
   ): Promise<string> {
-    const base =
-      title
-        .normalize('NFKD')
-        .replace(/[̀-ͯ]/g, '')
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 80) || 'event';
+    const eventRepository = transactionManager
+      ? transactionManager.getRepository(Event)
+      : this.events;
+    const historyRepository = transactionManager
+      ? transactionManager.getRepository(EventSlugHistory)
+      : this.slugHistory;
+    const base = EventsService.slugBaseFor(title);
+    const isSlugTaken = async (candidate: string): Promise<boolean> =>
+      (await eventRepository.exists({
+        where: renamingEventId
+          ? { slug: candidate, id: Not(renamingEventId) }
+          : { slug: candidate },
+      })) ||
+      (await historyRepository.exists({
+        where: renamingEventId
+          ? { slug: candidate, eventId: Not(renamingEventId) }
+          : { slug: candidate },
+      }));
     let slug = base;
-    while (await eventRepository.exists({ where: { slug } })) {
+    while (await isSlugTaken(slug)) {
       slug = `${base}-${randomBytes(3).toString('hex')}`;
     }
     return slug;

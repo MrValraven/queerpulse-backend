@@ -113,8 +113,10 @@ describe('CinemaSubmissionsService', () => {
   let modAudit: { writeAuditLog: jest.Mock };
   let service: CinemaSubmissionsService;
   let isPersonaOwner: boolean;
+  let personaKind: string;
 
   beforeEach(() => {
+    personaKind = 'filmmaker';
     stamp.mockReset();
     stamp.mockResolvedValue('stamped');
     isPersonaOwner = true;
@@ -140,7 +142,7 @@ describe('CinemaSubmissionsService', () => {
       ),
       query: jest.fn((sql: string, parameters?: unknown[]) => {
         if (sql === CINEMA_PERSONA_OWNER_SQL) {
-          return Promise.resolve(isPersonaOwner ? [{ '?column?': 1 }] : []);
+          return Promise.resolve(isPersonaOwner ? [{ kind: personaKind }] : []);
         }
         if (sql === SUBMISSION_JOIN_SQL) {
           const ids = (parameters?.[0] ?? []) as string[];
@@ -245,6 +247,15 @@ describe('CinemaSubmissionsService', () => {
       PERSONA_ID,
       'member-1',
     ]);
+  });
+
+  it('answers 422 cinema_submission_persona_kind for a persona that makes no films or videos', async () => {
+    personaKind = 'poet';
+    await expect(
+      service.create('member-1', { ...validBody, personaId: PERSONA_ID }, NOW),
+    ).rejects.toMatchObject({
+      response: { code: 'cinema_submission_persona_kind', statusCode: 422 },
+    });
   });
 
   it('answers 409 cinema_open_call_closed after the deadline and 404 for a draft call', async () => {
