@@ -46,6 +46,7 @@ import { MediaCropService } from '../media-crops/media-crops.service';
 import { MessagingService } from '../messaging/messaging.service';
 import { StorageService } from '../storage/storage.service';
 import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ReportsService } from '../reports/reports.service';
@@ -1213,6 +1214,9 @@ export class ListingsService {
     // `@ValidateIf` to express (item #2): `hours` (≥1 open day) and the hero
     // photo are required on the `claim` path, optional on `suggest`.
     this.assertPathRequirements(dto);
+    // Nothing is stored yet, so a photo the listing references could not
+    // serve is refused before the ref is drawn.
+    this.assertPublicListingPhotoKeys(dto, null);
     const isSuggestion = dto.path === 'suggest';
     // The 18+ terms are the business's own promise, so only a claimant (who
     // runs the business) can accept them. A suggester cannot make it for a
@@ -1283,6 +1287,8 @@ export class ListingsService {
   ): Promise<ListingDTO> {
     assertSingleListingKind(dto);
     this.assertPathRequirements(dto);
+    // Same photo rule as `create`: nothing is stored yet.
+    this.assertPublicListingPhotoKeys(dto, null);
     // Staff cannot accept the 18+ terms for a business (the admin body has no
     // such field), so a staff-authored listing in that category is refused.
     const kindFields = this.resolveCreateKindFields(dto, false);
@@ -2012,6 +2018,10 @@ export class ListingsService {
     // listing whose row predates the backfill still recognises its own photos,
     // and a key moved between the cover and the gallery is still its own.
     this.assertNoForeignListingPhotoIntroduced(listing, userId, dto);
+    // The gallery, cover and shop item photos are served by public photo
+    // reference, which 404s any key outside `isPublicPhotoKey`, so a new
+    // value of another kind is refused here with its reason code.
+    this.assertPublicListingPhotoKeys(dto, listing);
 
     // The attribute rules run inside `applyListingEdit`, on the row as this
     // PATCH leaves it; an attribute the listing already carries stays
@@ -2082,6 +2092,8 @@ export class ListingsService {
         // `SHARED_UPLOAD_HANDLERS` for that, so this keeps the owner's rule:
         // a stored photo passes, a new upload from anybody else is refused.
         this.assertNoForeignListingPhotoIntroduced(listing, staffUserId, dto);
+        // Same public photo rule as the team's `update`.
+        this.assertPublicListingPhotoKeys(dto, listing);
         return this.applyListingEdit(
           listing,
           staffUserId,
@@ -2148,6 +2160,52 @@ export class ListingsService {
           alreadyStoredPhotoKeys,
         );
       }
+    }
+  }
+
+  /**
+   * Refuses a listing photo its public photo reference could never serve:
+   * gallery entries (`photoGallery`, or the legacy `photos` slots it is
+   * built from), the cover and each shop item photo. Each slot is compared
+   * with what that slot stores now (`storedListing`, `null` for a create),
+   * so an edit that resends a stored photo, even one that already fails to
+   * show, still saves. The menu file is left out: it has its own rule and
+   * accepts PDFs.
+   */
+  private assertPublicListingPhotoKeys(
+    dto: Pick<
+      ListingCreateInput,
+      'photoGallery' | 'photos' | 'coverPhoto' | 'shopItems'
+    >,
+    storedListing: Listing | null,
+  ): void {
+    const storedGalleryKeys = storedListing
+      ? [
+          ...galleryImageReferences(storedListing.photoGallery),
+          storedListing.photos?.wide,
+          storedListing.photos?.d1,
+          storedListing.photos?.d2,
+          storedListing.photos?.vibe,
+        ]
+      : [];
+    const incomingGalleryKeys = [
+      ...(dto.photoGallery ?? []).map((photo) => photo.image),
+      ...(dto.photos
+        ? [dto.photos.wide, dto.photos.d1, dto.photos.d2, dto.photos.vibe]
+        : []),
+    ];
+    for (const incomingGalleryKey of incomingGalleryKeys) {
+      assertPublicPhotoKey(incomingGalleryKey, storedGalleryKeys);
+    }
+    assertPublicPhotoKey(
+      dto.coverPhoto?.image,
+      storedListing ? coverImageReferences(storedListing.coverPhoto) : [],
+    );
+    const storedShopItemKeys = storedListing
+      ? shopItemImageReferences(storedListing.shopItems)
+      : [];
+    for (const shopItem of dto.shopItems ?? []) {
+      assertPublicPhotoKey(shopItem.photo?.image, storedShopItemKeys);
     }
   }
 

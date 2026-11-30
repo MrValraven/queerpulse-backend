@@ -8,6 +8,7 @@ import {
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from './entities/community.entity';
 import type { MemberRef } from '../common/member-ref';
@@ -15,6 +16,7 @@ import type { CommunityNameMarks } from '../community-badges/community-badge-res
 import {
   CommunityStats,
   ReactionAggregate,
+  toCommunityCard,
   toCommunityDetail,
   toCommunityPost,
   toCommunityReply,
@@ -32,6 +34,7 @@ function makeCommunity(overrides: Partial<Community> = {}): Community {
     id: 'community-1',
     slug: 'community',
     name: 'Community',
+    kind: CommunityKind.Community,
     purpose: 'purpose',
     type: CommunityType.Social,
     whoFor: 'who this is for',
@@ -271,6 +274,17 @@ describe('toCommunityPost / toCommunityReply permission flags', () => {
     const byMod = toCommunityReply(makeReply(), null, 'mod-1', RosterRole.Mod);
     expect(byMod.canEdit).toBe(false);
     expect(byMod.canDelete).toBe(true);
+  });
+});
+
+describe('community kind on the card and the detail', () => {
+  it('carries the kind on the card and the detail', () => {
+    const bookClub = makeCommunity({ kind: CommunityKind.BookClub });
+
+    expect(toCommunityCard(bookClub, EMPTY_STATS, null).kind).toBe('book_club');
+    expect(
+      toCommunityDetail(bookClub, EMPTY_STATS, null, null, null).kind,
+    ).toBe('book_club');
   });
 });
 

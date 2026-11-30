@@ -3,7 +3,11 @@ import { eventCoverPhotoReference } from '../storage/public-media-reference';
 import { MemberRef } from '../common/member-ref';
 import { toPlainTextExcerpt } from '../communities/community-plain-text';
 import { CommunityPost } from '../communities/entities/community-post.entity';
-import { Community } from '../communities/entities/community.entity';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
+import { communityPostPathFor } from '../communities/community-paths';
 import { Event } from '../events/entities/event.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import { matchNeighbourhood } from '../profiles/neighbourhoods';
@@ -120,6 +124,10 @@ export interface FeedItem extends FeedItemSignals {
   title: string;
   summary: string;
   link: string;
+  /** `community_post` cards only: the kind of the community the post sits
+   *  in (`community` or `book_club`), so the card can label it. Null for a
+   *  flat post with no community, and undefined on every other item type. */
+  communityKind?: CommunityKind | null;
   actor: AuthorSummary | null;
   // `new_member` (People tab) enrichment the member card renders — omitted
   // (undefined) for every other item type. `neighbourhood` HONOURS the
@@ -263,9 +271,11 @@ function truncate(text: string, max = SUMMARY_MAX): string {
  * `title`/`link` for a community post: if it's scoped to a community, the
  * title names it (the community is the meaningful "context" a feed card
  * shows, mirroring the old feed mock's `context` field) and the link is the
- * post's own PERMALINK, `/community/:slug/post/:id` (SOC-02). It used to be
- * the community page, which dropped the reader at the top of a timeline with
- * the post they clicked somewhere below.
+ * post's own PERMALINK, `/community/:slug/post/:id` (SOC-02), or
+ * `/book-club/:slug/post/:id` when the community is a book club
+ * (`communityPostPathFor`). It used to be the community page, which dropped
+ * the reader at the top of a timeline with the post they clicked somewhere
+ * below.
  *
  * A flat/global post (see `CommunityPost.communityId`, nullable since Task
  * 3.2) has no community to link into, so it carries an empty title and
@@ -309,7 +319,10 @@ export function communityPostToFeedItem(
     // frontend supplies its own translated label.
     title: community ? community.name : '',
     summary: truncate(visibleBody),
-    link: community ? `/community/${community.slug}/post/${post.id}` : '/feed',
+    link: community
+      ? communityPostPathFor(community.kind, community.slug, post.id)
+      : '/feed',
+    communityKind: community ? community.kind : null,
     actor: toAuthorSummary(author),
     studioLink: studioMatch ? studioMatch.link.path : null,
   };

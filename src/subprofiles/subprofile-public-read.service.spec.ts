@@ -5,6 +5,7 @@ import { FindOperator, In } from 'typeorm';
 import {
   AccessTier,
   Community,
+  CommunityKind,
 } from '../communities/entities/community.entity';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import {
@@ -2703,6 +2704,7 @@ describe('SubprofilePublicReadService', () => {
             id: 'community-1',
             slug: 'book-club',
             name: 'Queer Book Club',
+            kind: CommunityKind.Community,
             accessTier: AccessTier.Public,
             ownerId: null,
           },
@@ -2710,6 +2712,7 @@ describe('SubprofilePublicReadService', () => {
             id: 'community-2',
             slug: 'former-club',
             name: 'Former Club',
+            kind: CommunityKind.Community,
             accessTier: AccessTier.Public,
             ownerId: null,
           },
@@ -2751,6 +2754,7 @@ describe('SubprofilePublicReadService', () => {
           role: 'member',
           name: 'Queer Book Club',
           imageUrl: null,
+          kind: 'community',
         },
         {
           targetType: 'event',
@@ -2795,6 +2799,7 @@ describe('SubprofilePublicReadService', () => {
             id: 'community-1',
             slug: 'book-club',
             name: 'Queer Book Club',
+            kind: CommunityKind.Community,
             accessTier: AccessTier.Public,
             ownerId: null,
             archivedAt: null,
@@ -2803,6 +2808,7 @@ describe('SubprofilePublicReadService', () => {
             id: 'community-2',
             slug: 'former-club',
             name: 'Former Club',
+            kind: CommunityKind.Community,
             accessTier: AccessTier.Public,
             ownerId: null,
             archivedAt: new Date('2026-09-01T00:00:00Z'),
@@ -2825,6 +2831,7 @@ describe('SubprofilePublicReadService', () => {
           role: 'member',
           name: 'Queer Book Club',
           imageUrl: null,
+          kind: 'community',
         },
       ]);
       expect(affiliationEligibility.eligibleTargetKeys).toHaveBeenCalledWith(
@@ -2832,6 +2839,63 @@ describe('SubprofilePublicReadService', () => {
         [],
         ['community-1'],
       );
+    });
+
+    it('carries the kind on a community affiliation', async () => {
+      module
+        .get<{ find: jest.Mock }>(getRepositoryToken(Community))
+        .find.mockResolvedValue([
+          {
+            id: 'community-1',
+            slug: 'book-club',
+            name: 'Queer Book Club',
+            kind: CommunityKind.BookClub,
+            accessTier: AccessTier.Public,
+            ownerId: null,
+            archivedAt: null,
+          },
+          {
+            id: 'community-2',
+            slug: 'former-club',
+            name: 'Former Club',
+            kind: CommunityKind.Community,
+            accessTier: AccessTier.Public,
+            ownerId: null,
+            archivedAt: null,
+          },
+        ]);
+      affiliationEligibility.eligibleTargetKeys.mockResolvedValue(
+        new Set([
+          eligibilityKey('community', 'community-1', 'user-1'),
+          eligibilityKey('community', 'community-2', 'user-1'),
+        ]),
+      );
+
+      const result = await service.resolveAffiliationsFor('viewer-1', ['sp-1']);
+      const views = result.get('sp-1') ?? [];
+      const bookClubView = views.find(
+        (view) => view.targetSlug === 'book-club',
+      );
+      const communityView = views.find(
+        (view) => view.targetSlug === 'former-club',
+      );
+
+      expect(bookClubView?.kind).toBe('book_club');
+      expect(communityView?.kind).toBe('community');
+    });
+
+    it('carries no kind on an event affiliation', async () => {
+      affiliationEligibility.eligibleTargetKeys.mockResolvedValue(
+        new Set([eligibilityKey('event', 'event-1', 'user-1')]),
+      );
+
+      const result = await service.resolveAffiliationsFor('viewer-1', ['sp-1']);
+      const eventView = (result.get('sp-1') ?? []).find(
+        (view) => view.targetType === 'event',
+      );
+
+      expect(eventView).toBeDefined();
+      expect(eventView).not.toHaveProperty('kind');
     });
 
     it('drops every link when no owner qualifies for any target', async () => {

@@ -13,8 +13,10 @@ import { isUniqueViolation } from '../common/db-errors';
 import { allocateUniqueSlug, slugify } from '../common/slug.util';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
 import { CommunitiesService } from './communities.service';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
+import { bookClubNoSpacesError, isBookClub } from './community-kind';
 import { CommunityMembershipService } from './community-membership.service';
 import { visibleMemberSql } from './community-visible-member';
 import {
@@ -102,6 +104,8 @@ export class SubcommunitiesService {
     if (!parent) {
       throw new NotFoundException('Community not found');
     }
+    // Names the real cause ahead of the generic "does not host spaces".
+    if (isBookClub(parent)) throw bookClubNoSpacesError();
     if (parent.parentId !== null || !parent.allowsSubcommunities) {
       throw new ConflictException({
         message: 'This community does not host spaces',
@@ -137,6 +141,10 @@ export class SubcommunitiesService {
     // new foreign reference.
     assertNoForeignUploadIntroduced(actorId, dto.coverImageUrl, []);
     assertNoForeignUploadIntroduced(actorId, dto.avatarImageUrl, []);
+    // A space's cover and avatar are served by public photo reference like
+    // any community's, so a key outside `isPublicPhotoKey` is refused too.
+    assertPublicPhotoKey(dto.coverImageUrl, []);
+    assertPublicPhotoKey(dto.avatarImageUrl, []);
 
     const space = await this.insertWithUniqueSlug(parent, actorId, dto);
 

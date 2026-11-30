@@ -14,7 +14,11 @@ import {
   CommunityMember,
   CommunityNotificationLevel,
 } from '../communities/entities/community-member.entity';
-import { Community } from '../communities/entities/community.entity';
+import { CommunityKindLookupService } from '../communities/community-kind-lookup.service';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import { BlockFilterService } from '../social/block-filter.service';
 import { Mute } from '../social/entities/mute.entity';
 import { Profile } from '../users/entities/profile.entity';
@@ -39,6 +43,7 @@ import {
 import {
   NotificationResponse,
   actorIdOf,
+  communitySlugOf,
   toNotificationResponse,
 } from './notification-response';
 import { PAGE_SIZE, Paginated, normalizePage } from '../common/pagination';
@@ -119,6 +124,7 @@ export class NotificationsService {
     private readonly eventEmitter: EventEmitter2,
     private readonly blockFilter: BlockFilterService,
     private readonly notificationPreferences: NotificationPreferencesService,
+    private readonly communityKinds: CommunityKindLookupService,
   ) {}
 
   /**
@@ -426,17 +432,33 @@ export class NotificationsService {
     const actorIds = [
       ...new Set(rows.map(actorIdOf).filter((id): id is string => id !== null)),
     ];
-    const profiles = actorIds.length
-      ? await this.profiles.find({ where: { userId: In(actorIds) } })
-      : [];
+    // Every community slug on the page resolves to its kind in one lookup;
+    // a page that names no community makes no lookup call at all.
+    const communitySlugs = [
+      ...new Set(
+        rows
+          .map(communitySlugOf)
+          .filter((slug): slug is string => slug !== null),
+      ),
+    ];
+    const [profiles, kindsBySlug] = await Promise.all([
+      actorIds.length
+        ? this.profiles.find({ where: { userId: In(actorIds) } })
+        : Promise.resolve([] as Profile[]),
+      communitySlugs.length
+        ? this.communityKinds.kindsForSlugs(communitySlugs)
+        : Promise.resolve(new Map<string, CommunityKind>()),
+    ]);
     const byUserId = new Map(
       profiles.map((profile) => [profile.userId, profile]),
     );
     return rows.map((row) => {
       const actorId = actorIdOf(row);
+      const communitySlug = communitySlugOf(row);
       return toNotificationResponse(
         row,
         actorId ? byUserId.get(actorId) : undefined,
+        communitySlug ? kindsBySlug.get(communitySlug) : undefined,
       );
     });
   }

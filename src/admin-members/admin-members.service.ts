@@ -90,7 +90,10 @@ import {
   VouchGraphNodeDTO,
 } from './admin-members-response';
 import { SIGN_IN_EMAIL_VIEWED_ACTION } from './admin-identity-response';
-import { ListAdminMembersQuery } from './dto/list-admin-members.query';
+import {
+  AdminMembersSort,
+  ListAdminMembersQuery,
+} from './dto/list-admin-members.query';
 import { staffRoleAuditNote } from './dto/staff-role-reason';
 
 /** One page of the admin members list, everywhere this feature paginates. */
@@ -140,6 +143,26 @@ const ADMIN_MEMBERS_SEARCH_HAYSTACK = foldedHaystack('profile', [
   'slug',
   'pronouns',
 ]);
+
+/** The ORDER BY columns for each roster sort. `list()` appends
+ *  `profile.userId` after these as a unique tiebreaker, so two members with
+ *  the same name or join date keep a stable order and paging with skip/take
+ *  never shows one twice or drops one. */
+const ADMIN_MEMBERS_SORT_COLUMNS: Record<
+  AdminMembersSort,
+  readonly (readonly [column: string, direction: 'ASC' | 'DESC'])[]
+> = {
+  name: [
+    ['profile.firstName', 'ASC'],
+    ['profile.lastName', 'ASC'],
+  ],
+  name_desc: [
+    ['profile.firstName', 'DESC'],
+    ['profile.lastName', 'DESC'],
+  ],
+  newest: [['profile.joinedAt', 'DESC']],
+  oldest: [['profile.joinedAt', 'ASC']],
+};
 
 /** How many of a member's most recent vouchers are shown as avatars on the
  *  list card. */
@@ -284,8 +307,16 @@ export class AdminMembersService {
       );
     }
 
+    const sortColumns = ADMIN_MEMBERS_SORT_COLUMNS[query.sort ?? 'name'];
+    sortColumns.forEach(([column, direction], columnIndex) => {
+      if (columnIndex === 0) {
+        profileQueryBuilder.orderBy(column, direction);
+      } else {
+        profileQueryBuilder.addOrderBy(column, direction);
+      }
+    });
     profileQueryBuilder
-      .orderBy('profile.firstName', 'ASC')
+      .addOrderBy('profile.userId', 'ASC')
       .skip((page - 1) * ADMIN_MEMBERS_PAGE_SIZE)
       .take(ADMIN_MEMBERS_PAGE_SIZE);
 

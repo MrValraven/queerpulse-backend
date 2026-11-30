@@ -123,7 +123,6 @@ export const COMMUNITY_TAG_SENSITIVITY: Record<
   'local-city-based': null,
   'peer-support': ContentSensitivity.MentalHealth,
   'discussion-group': null,
-  'book-club': null,
   'study-group': null,
   'game-night': null,
   'sober-substance-free': null,

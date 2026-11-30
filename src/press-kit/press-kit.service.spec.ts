@@ -2,7 +2,10 @@ import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, IsNull } from 'typeorm';
-import { Community } from '../communities/entities/community.entity';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import { Event } from '../events/entities/event.entity';
 import { MagazineIssue } from '../magazine/entities/magazine-issue.entity';
 import { SafeSpaceNomination } from '../safe-space-nominations/entities/safe-space-nomination.entity';
@@ -170,6 +173,17 @@ describe('PressKitService', () => {
       });
       expect(safeSpaceNominations.count).toHaveBeenCalledWith({
         where: { status: 'approved' },
+      });
+    });
+
+    it('counts public top-level communities and leaves book clubs out', async () => {
+      await service.getPressKit();
+
+      expect(communities.count).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          kind: CommunityKind.Community,
+          parentId: IsNull(),
+        }) as Partial<Community>,
       });
     });
 

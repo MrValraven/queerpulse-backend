@@ -32,6 +32,7 @@ import { ForumPostVote } from './entities/forum-post-vote.entity';
 import { ForumPost } from './entities/forum-post.entity';
 import { ForumThread } from './entities/forum-thread.entity';
 import {
+  assertPublicPostPhotoKeys,
   assertSinglePhotoSpelling,
   insertPostPhotos,
   normalizePostPhotos,
@@ -886,6 +887,9 @@ export class ForumPostsService {
 
     assertSinglePhotoSpelling(image, photos);
     const normalizedPhotos = normalizePostPhotos(photos);
+    // A new reply stores nothing yet, so any photo the forum photo reference
+    // could not serve is refused before the insert.
+    assertPublicPostPhotoKeys(image, normalizedPhotos, []);
 
     const parentPost = parentPostId
       ? await this.loadReplyParentOr400(parentPostId, thread.id)
@@ -1272,6 +1276,19 @@ export class ForumPostsService {
       if (thread?.kind === 'ask') {
         this.funding.assertAskTextAllowed('ask', '', body);
       }
+    }
+    // A new photo the forum photo reference could not serve is refused
+    // before anything is written. Whatever the post stores now (its rows and
+    // the legacy column) passes as it is, so resending a photo still saves.
+    if (image !== undefined || photos !== undefined) {
+      const storedPhotoRows =
+        (await photoRowsByPost(this.posts.manager, [post.id])).get(post.id) ??
+        [];
+      assertPublicPostPhotoKeys(
+        image,
+        photos ? normalizePostPhotos(photos) : [],
+        [post.image, ...storedPhotoRows.map((row) => row.storageKey)],
+      );
     }
 
     // Snapshot the pre-edit body and persist the new one atomically: a partial

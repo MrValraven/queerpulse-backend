@@ -1,6 +1,7 @@
 import { IsNull, ObjectLiteral, SelectQueryBuilder } from 'typeorm';
-import { AccessTier } from './entities/community.entity';
+import { AccessTier, CommunityKind } from './entities/community.entity';
 import { RosterRole } from './entities/community-member.entity';
+import type { CommunityKindFilter } from './community-kind';
 
 /**
  * Subcommunities ("spaces" in the UI) are one level deep: a `Community` row
@@ -85,13 +86,35 @@ export const TOP_LEVEL_WHERE = { parentId: IsNull() } as const;
 /**
  * Appends `<alias>.parent_id IS NULL`. Every query that lists or counts
  * communities to a person uses this, so `grep -L topLevelOnly` over the
- * listing files is the audit.
+ * listing files is the audit, and every listing a person browses applies
+ * `ofKind`, so `grep -L ofKind` over the same files is the kind audit.
  */
 export function topLevelOnly<Entity extends ObjectLiteral>(
   queryBuilder: SelectQueryBuilder<Entity>,
   alias: string,
 ): SelectQueryBuilder<Entity> {
   return queryBuilder.andWhere(`${alias}.parent_id IS NULL`);
+}
+
+/** `where` fragment for `find`/`count` calls that must skip book clubs. */
+export const COMMUNITIES_ONLY_WHERE = {
+  kind: CommunityKind.Community,
+} as const;
+
+/**
+ * Narrows a listing to one kind by appending `<alias>.kind = :communityKindFilter`.
+ * The filter value `'any'` returns the builder unchanged, so both kinds stay
+ * in the listing.
+ */
+export function ofKind<Entity extends ObjectLiteral>(
+  queryBuilder: SelectQueryBuilder<Entity>,
+  alias: string,
+  kind: CommunityKindFilter,
+): SelectQueryBuilder<Entity> {
+  if (kind === 'any') return queryBuilder;
+  return queryBuilder.andWhere(`${alias}.kind = :communityKindFilter`, {
+    communityKindFilter: kind,
+  });
 }
 
 /**

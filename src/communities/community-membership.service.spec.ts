@@ -14,6 +14,7 @@ import { CommunityPost } from './entities/community-post.entity';
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from './entities/community.entity';
 
@@ -56,6 +57,7 @@ describe('CommunityMembershipService', () => {
     allowsSubcommunities: false,
     archivedWithParent: false,
     givingIntro: null,
+    kind: CommunityKind.Community,
     setupChecklistDismissedAt: null,
     rulesVersion: 1,
     welcomeMessage: null,

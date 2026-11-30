@@ -19,6 +19,9 @@ describe('content sensitivity classification (PRD-10)', () => {
     expect(classified).toEqual([...COMMUNITY_TAGS].sort());
   });
 
+  it('retires the book-club tag from the vocabulary', () =>
+    expect(COMMUNITY_TAGS).not.toContain('book-club'));
+
   it('only ever assigns one of the three sensitivities, or none', () => {
     const allowed = new Set<ContentSensitivity | null>([
       ContentSensitivity.Dating,

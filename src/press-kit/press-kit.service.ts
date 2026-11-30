@@ -22,7 +22,10 @@ import { Event, EventStatus } from '../events/entities/event.entity';
 import { MagazineIssue } from '../magazine/entities/magazine-issue.entity';
 import { magazineIssueVisibleThroughDate } from '../magazine/magazine-clock';
 import { SafeSpaceNomination } from '../safe-space-nominations/entities/safe-space-nomination.entity';
-import { TOP_LEVEL_WHERE } from '../communities/subcommunity-rules';
+import {
+  COMMUNITIES_ONLY_WHERE,
+  TOP_LEVEL_WHERE,
+} from '../communities/subcommunity-rules';
 import { UsersService } from '../users/users.service';
 import { CreatePressContactDto } from './dto/create-press-contact.dto';
 import { CreatePressCoverageDto } from './dto/create-press-coverage.dto';
@@ -107,12 +110,14 @@ export class PressKitService {
       this.usersService.countActiveMembers(),
       // Public, non-archived, top-level communities: the ones a visitor can
       // actually see (same rule as landing eligibility). This fact counts
-      // top-level communities only; a space counts as part of its parent.
+      // top-level communities only; a space counts as part of its parent and
+      // a book club has its own type, so `COMMUNITIES_ONLY_WHERE` leaves it out.
       this.communities.count({
         where: {
           accessTier: AccessTier.Public,
           archivedAt: IsNull(),
           ...TOP_LEVEL_WHERE,
+          ...COMMUNITIES_ONLY_WHERE,
         },
       }),
       // Published gatherings that have already started: drafts, cancelled

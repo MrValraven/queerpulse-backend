@@ -19,9 +19,10 @@ import { toVisibleAvatarUrl } from '../common/member-ref';
 import {
   AccessTier,
   Community,
+  CommunityKind,
 } from '../communities/entities/community.entity';
 import { CommunityMember } from '../communities/entities/community-member.entity';
-import { topLevelOnly } from '../communities/subcommunity-rules';
+import { ofKind, topLevelOnly } from '../communities/subcommunity-rules';
 import {
   Changemaker,
   ChangemakerStatus,
@@ -121,13 +122,15 @@ function isMemberEligible(profile: Profile): boolean {
   );
 }
 
-/** JS form of the community eligibility rule. Keep in sync with
+/** JS form of the community eligibility rule (Public accessTier, not
+ *  archived, not a space, and of kind community). Keep in sync with
  *  `communityEligibilityQuery`'s SQL. */
 function isCommunityEligible(community: Community): boolean {
   return (
     community.accessTier === AccessTier.Public &&
     community.archivedAt === null &&
-    community.parentId === null
+    community.parentId === null &&
+    community.kind === CommunityKind.Community
   );
 }
 
@@ -169,6 +172,7 @@ function memberHiddenReason(profile: Profile): LandingHiddenReason {
 function communityHiddenReason(community: Community): LandingHiddenReason {
   if (community.accessTier !== AccessTier.Public) return 'not_public';
   if (community.archivedAt !== null) return 'not_public';
+  if (community.kind !== CommunityKind.Community) return 'not_public';
   return null;
 }
 
@@ -752,16 +756,20 @@ export class LandingService {
   }
 
   /** SQL form of `isCommunityEligible` (Public accessTier + not archived + not
-   *  a space). Keep in sync with `isCommunityEligible`. */
+   *  a space + kind community). Keep in sync with `isCommunityEligible`. */
   private communityEligibilityQuery(): SelectQueryBuilder<Community> {
-    return topLevelOnly(
-      this.communities
-        .createQueryBuilder('community')
-        .where('community.accessTier = :accessTier', {
-          accessTier: AccessTier.Public,
-        })
-        .andWhere('community.archivedAt IS NULL'),
+    return ofKind(
+      topLevelOnly(
+        this.communities
+          .createQueryBuilder('community')
+          .where('community.accessTier = :accessTier', {
+            accessTier: AccessTier.Public,
+          })
+          .andWhere('community.archivedAt IS NULL'),
+        'community',
+      ),
       'community',
+      CommunityKind.Community,
     );
   }
 

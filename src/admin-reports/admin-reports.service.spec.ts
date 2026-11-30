@@ -1,6 +1,8 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { AdminCommunityCardDTO } from '../admin-communities/admin-communities-response';
 import { AdminCommunitiesService } from '../admin-communities/admin-communities.service';
+import { CommunityKind } from '../communities/entities/community.entity';
 import { GovernanceFinanceService } from '../governance/governance-finance.service';
 import { Report } from '../reports/entities/report.entity';
 import { Profile } from '../users/entities/profile.entity';
@@ -28,6 +30,7 @@ function makeMockRepo(): MockRepo {
 
 describe('AdminReportsService', () => {
   let service: AdminReportsService;
+  let moduleRef: TestingModule;
   let profiles: MockRepo;
   let reports: MockRepo;
 
@@ -37,7 +40,7 @@ describe('AdminReportsService', () => {
     profiles = makeMockRepo();
     reports = makeMockRepo();
 
-    const module: TestingModule = await Test.createTestingModule({
+    moduleRef = await Test.createTestingModule({
       providers: [
         AdminReportsService,
         { provide: getRepositoryToken(Profile), useValue: profiles },
@@ -53,7 +56,7 @@ describe('AdminReportsService', () => {
       ],
     }).compile();
 
-    service = module.get(AdminReportsService);
+    service = moduleRef.get(AdminReportsService);
   });
 
   afterEach(() => {
@@ -106,6 +109,49 @@ describe('AdminReportsService', () => {
         expect(point.joined).toBe(0);
         expect(point.total).toBe(0);
       }
+    });
+  });
+
+  describe('getCommunityHealth', () => {
+    it('counts community health over communities only', async () => {
+      const adminCommunities = jest.mocked(
+        moduleRef.get(AdminCommunitiesService),
+      );
+      const makeCard = (
+        slug: string,
+        kind: CommunityKind,
+        needsSupport: boolean,
+        healthScore: number,
+      ): AdminCommunityCardDTO =>
+        ({
+          slug,
+          name: slug,
+          kind,
+          healthScore,
+          activityLabel: 'Quiet',
+          memberCount: 10,
+          openReportCount: 0,
+          needsSupport,
+        }) as unknown as AdminCommunityCardDTO;
+      adminCommunities.listCommunities.mockResolvedValue({
+        items: [
+          makeCard('queer-devs', CommunityKind.Community, true, 40),
+          makeCard('poetry-circle', CommunityKind.Community, false, 80),
+          makeCard('page-turners', CommunityKind.BookClub, true, 10),
+        ],
+        truncated: false,
+      });
+
+      const health = await service.getCommunityHealth();
+
+      expect(health.needingSupportCount).toBe(1);
+      expect(health.averageScore).toBe(60);
+      expect(health.communities).toHaveLength(3);
+      expect(health.communities.map((row) => row.kind)).toEqual([
+        CommunityKind.Community,
+        CommunityKind.Community,
+        CommunityKind.BookClub,
+      ]);
     });
   });
 

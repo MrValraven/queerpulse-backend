@@ -1,7 +1,10 @@
 import { NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { Community } from '../communities/entities/community.entity';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import {
   FeedSourceKind,
@@ -144,7 +147,12 @@ describe('FeedMuteService', () => {
       }),
     ]);
     communities.find.mockResolvedValue([
-      { id: 'community-1', name: 'Trans & NB Network', slug: 'trans-nb' },
+      {
+        id: 'community-1',
+        name: 'Trans & NB Network',
+        slug: 'trans-nb',
+        kind: CommunityKind.Community,
+      },
     ]);
     forumThreads.find.mockResolvedValue([
       { id: 'thread-1', title: 'Best rooftop?', slug: 'best-rooftop' },
@@ -168,6 +176,23 @@ describe('FeedMuteService', () => {
         mutedAt: '2026-08-10T00:00:00.000Z',
       },
     ]);
+  });
+
+  it('links a muted book club to its book club page', async () => {
+    mutes.find.mockResolvedValue([muteRow({ sourceId: 'club-1' })]);
+    communities.find.mockResolvedValue([
+      {
+        id: 'club-1',
+        name: 'Page Turners',
+        slug: 'club',
+        kind: CommunityKind.BookClub,
+      },
+    ]);
+
+    const list = await service.list('viewer-1');
+
+    expect(list).toHaveLength(1);
+    expect(list[0]?.link).toBe('/book-club/club');
   });
 
   it('drops a row whose subject no longer exists rather than showing a dead entry', async () => {

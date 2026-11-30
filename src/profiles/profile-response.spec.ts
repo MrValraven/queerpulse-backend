@@ -3,7 +3,10 @@ import {
   resetImageUrlBaseForTesting,
   setImageUrlBase,
 } from '../common/image-url';
-import { CommunityType } from '../communities/entities/community.entity';
+import {
+  CommunityKind,
+  CommunityType,
+} from '../communities/entities/community.entity';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import { DIRECTORY_BLURB_MAX_CHARS, truncateAtWord } from './directory-blurb';
@@ -530,6 +533,7 @@ describe('profile-response mappers', () => {
         {
           slug: 'queer-devs',
           name: 'Queer Devs',
+          kind: CommunityKind.Community,
           tagline: 'Ship together',
           type: CommunityType.Professional,
           typeLabel: 'Professional',

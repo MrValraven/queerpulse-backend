@@ -17,7 +17,11 @@ import {
   CommunityMember,
   RosterRole,
 } from './entities/community-member.entity';
-import { AccessTier, Community } from './entities/community.entity';
+import {
+  AccessTier,
+  Community,
+  CommunityKind,
+} from './entities/community.entity';
 
 // Whether an invitation is still spendable (pending, unexpired, from somebody
 // still on staff, no block between the two people) is the shared liveness
@@ -471,9 +475,12 @@ describe('CommunityPublicService', () => {
           'city',
           'coverImageUrl',
           'isOnline',
+          // Whether the card opens a community or a book club, so the client
+          // picks the right link prefix and copy.
+          'kind',
           'languages',
           'memberCount',
-          // The one addition over the teaser: the CALLER'S own applicant
+          // The other addition over the teaser: the CALLER'S own applicant
           // state, a fact about them alone.
           'myJoinRequestStatus',
           'name',
@@ -485,6 +492,19 @@ describe('CommunityPublicService', () => {
           'type',
         ].sort(),
       );
+    });
+
+    it('getGateCard carries the community kind', async () => {
+      communities.findOne.mockResolvedValue({
+        ...GATED_COMMUNITY,
+        accessTier: AccessTier.Request,
+        kind: CommunityKind.BookClub,
+      });
+      members.findOne.mockResolvedValue(null);
+
+      const card = await service.getGateCard('queer-devs', 'stranger');
+
+      expect(card.kind).toBe(CommunityKind.BookClub);
     });
 
     it("getGateCard carries the caller's pending join request status", async () => {

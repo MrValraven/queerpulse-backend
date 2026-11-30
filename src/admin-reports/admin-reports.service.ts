@@ -4,6 +4,7 @@ import { LessThanOrEqual, MoreThanOrEqual, Repository } from 'typeorm';
 import { AdminCommunitiesService } from '../admin-communities/admin-communities.service';
 import { reasonCodeToCategoryIndex } from '../admin-overview/admin-overview-response';
 import { toCsvRow } from '../common/csv';
+import { CommunityKind } from '../communities/entities/community.entity';
 import {
   buildEmptyWeeklyBuckets,
   weekBucketIndex,
@@ -136,12 +137,18 @@ export class AdminReportsService {
 
   async getCommunityHealth(): Promise<AdminReportsCommunityHealthDTO> {
     const { items } = await this.adminCommunities.listCommunities();
-    const needingSupportCount = items.filter(
-      (item) => item.needsSupport,
+    const communityItems = items.filter(
+      (item) => item.kind === CommunityKind.Community,
+    );
+    const needingSupportCount = communityItems.filter(
+      (communityItem) => communityItem.needsSupport,
     ).length;
-    const averageScore = items.length
+    const averageScore = communityItems.length
       ? Math.round(
-          items.reduce((sum, item) => sum + item.healthScore, 0) / items.length,
+          communityItems.reduce(
+            (sum, communityItem) => sum + communityItem.healthScore,
+            0,
+          ) / communityItems.length,
         )
       : null;
     return {

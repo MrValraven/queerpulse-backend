@@ -100,10 +100,18 @@ export class ListCommunitiesQuery {
   @IsBoolean()
   busy?: boolean;
 
-  // Comma-separated curated tag ids, e.g. ?tags=trans-nonbinary,book-club.
+  // Comma-separated curated tag ids, e.g. ?tags=trans-nonbinary,game-night.
   // Filters `communities.tags`; see `CommunitiesService.list` and
   // `src/communities/community-tags.ts` for the accepted vocabulary.
   @IsOptional()
   @IsString()
   tags?: string;
+
+  // `community`, `book_club` or `any`; absent lists communities only. Kept a
+  // plain string here on purpose: the validation pipe carries no reason codes,
+  // so `CommunitiesController.list` parses it with `parseCommunityKindFilter`,
+  // which throws the 400 that carries `community_kind_invalid`.
+  @IsOptional()
+  @IsString()
+  kind?: string;
 }

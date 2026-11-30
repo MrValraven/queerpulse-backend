@@ -108,6 +108,10 @@ export interface StudioPlaylistCard {
   isOwner: boolean;
   /** The owner's own view only; null for everyone else. */
   visibility: StudioPlaylistVisibility | null;
+  /** True when the playlist is public and its persona credit, if it has
+   *  one, still stands. Sent to every viewer; the other visibilities stay
+   *  with the owner. */
+  isPublic: boolean;
   /** The viewer's role on this playlist; null for everyone else.
    *  `isOwner` stays and equals `role === 'owner'`. */
   role: StudioPlaylistRole | null;
@@ -276,6 +280,10 @@ export function toStudioPlaylistCard(
     ? 'owner'
     : (source.editorRole ?? null);
   const canSeeEditors = role === 'owner' || role === 'editor';
+  const effectiveVisibility = effectivePlaylistVisibility(
+    playlist.visibility,
+    isCreditBroken,
+  );
   return {
     id: playlist.id,
     name: playlist.name,
@@ -290,9 +298,8 @@ export function toStudioPlaylistCard(
     totalDurationSeconds: stats.totalDurationSeconds,
     updatedAt: playlist.updatedAt.toISOString(),
     isOwner,
-    visibility: isOwner
-      ? effectivePlaylistVisibility(playlist.visibility, isCreditBroken)
-      : null,
+    visibility: isOwner ? effectiveVisibility : null,
+    isPublic: effectiveVisibility === StudioPlaylistVisibility.Public,
     role,
     editorCount: canSeeEditors ? (source.activeEditorCount ?? 0) : null,
   };

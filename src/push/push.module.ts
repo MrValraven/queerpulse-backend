@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ChatModule } from '../chat/chat.module';
+import { CommunityMembershipModule } from '../communities/community-membership.module';
 import { ConnectionsModule } from '../connections/connections.module';
 import { IdentitiesModule } from '../identities/identities.module';
 import { Conversation } from '../messaging/entities/conversation.entity';
@@ -52,6 +53,11 @@ import { PushSubscription } from './entities/push-subscription.entity';
     // member's "New message" category switch. One-way edge: NotificationsModule
     // imports only SocialModule + TypeOrm, so it never reaches back to PushModule.
     NotificationsModule,
+    // Provides CommunityKindLookupService: a push about a community builds its
+    // link (`/community/` or `/book-club/`) from the community's kind. No
+    // cycle: `NotificationsModule` (imported above) already reaches
+    // `CommunityMembershipModule`, which does not import this module.
+    CommunityMembershipModule,
   ],
   controllers: [PushController],
   providers: [

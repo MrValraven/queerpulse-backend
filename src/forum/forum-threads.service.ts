@@ -107,6 +107,7 @@ import {
 } from './forum-poll';
 import {
   PostPhotoInput,
+  assertPublicPostPhotoKeys,
   assertSinglePhotoSpelling,
   insertPostPhotos,
   normalizePostPhotos,
@@ -1498,6 +1499,9 @@ export class ForumThreadsService {
     // the two dates above.
     assertSinglePhotoSpelling(input.image, input.photos);
     const photos = normalizePostPhotos(input.photos);
+    // The opening post stores nothing yet, so a photo the forum photo
+    // reference could not serve is refused with the rest.
+    assertPublicPostPhotoKeys(input.image, photos, []);
     const resolvedPoll = this.resolvePoll(input.poll, publishedAt);
     const resolved: ResolvedThreadFields = {
       isOfficial,

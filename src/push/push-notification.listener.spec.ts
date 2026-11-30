@@ -2,6 +2,7 @@ import {
   Notification,
   NotificationType,
 } from '../notifications/entities/notification.entity';
+import { CommunityKind } from '../communities/entities/community.entity';
 import { NotificationBatchCreatedEvent } from '../notifications/notification.events';
 import { NotificationPushThrottleService } from '../notifications/notification-push-throttle.service';
 import {
@@ -67,6 +68,9 @@ function build(opts: {
   // PRD-512: the push fatigue throttle. Absent passes every recipient, so
   // the tests that emit one subject twice measure only their own rule.
   pushThrottle?: NotificationPushThrottleService;
+  // Book clubs: the kind `CommunityKindLookupService.kindForSlug` resolves for
+  // any slug (absent = null, a slug no community has any more).
+  communityKind?: CommunityKind | null;
 }) {
   const profilesRepo = {
     findOne: jest.fn().mockResolvedValue(opts.actorProfile ?? null),
@@ -140,6 +144,9 @@ function build(opts: {
         Promise.resolve(parameters[0].map((user_id) => ({ user_id }))),
       ),
   };
+  const communityKinds = {
+    kindForSlug: jest.fn().mockResolvedValue(opts.communityKind ?? null),
+  };
   const listener = new PushNotificationListener(
     profilesRepo as never,
     push as never,
@@ -149,9 +156,11 @@ function build(opts: {
     conversationsRepo as never,
     notificationRows as never,
     opts.pushThrottle ?? passThroughThrottle(),
+    communityKinds as never,
   );
   return {
     listener,
+    communityKinds,
     notificationRows,
     push,
     notificationPreferences,
@@ -373,6 +382,160 @@ describe('PushNotificationListener', () => {
       PushPayload,
     ];
     expect(payload.data.url).toBe('/community/trans-joy');
+  });
+
+  // Book clubs: a push about a community holds only its slug, so the link
+  // prefix and `l10n.communityKind` come from the kind lookup.
+  describe('book club links and copy variant', () => {
+    const sentPayload = (push: { sendToUsers: jest.Mock }): PushPayload => {
+      const [, payload] = push.sendToUsers.mock.calls[0] as [
+        string[],
+        PushPayload,
+      ];
+      return payload;
+    };
+
+    it('opens a book club post from a mention push at its book club permalink', async () => {
+      const { listener, push, communityKinds } = build({
+        actorProfile: ACTOR,
+        communityKind: CommunityKind.BookClub,
+      });
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.Mention, {
+            actorId: 'actor-1',
+            source: 'community',
+            communitySlug: 'club',
+            postId: 'post-7',
+          }),
+        ),
+      );
+      expect(communityKinds.kindForSlug).toHaveBeenCalledWith('club');
+      expect(sentPayload(push).data.url).toBe('/book-club/club/post/post-7');
+    });
+
+    it('falls back to the community path when the slug no longer resolves', async () => {
+      const { listener, push, communityKinds } = build({
+        actorProfile: ACTOR,
+        communityKind: null,
+      });
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.Mention, {
+            actorId: 'actor-1',
+            source: 'community',
+            communitySlug: 'trans-joy',
+            postId: 'post-7',
+          }),
+        ),
+      );
+      expect(communityKinds.kindForSlug).toHaveBeenCalledWith('trans-joy');
+      expect(sentPayload(push).data.url).toBe(
+        '/community/trans-joy/post/post-7',
+      );
+    });
+
+    it('sends a support offer for a book club to its book club mod tools', async () => {
+      const { listener, push } = build({
+        communityKind: CommunityKind.BookClub,
+      });
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.CommunitySupportOffered, {
+            communityName: 'Night Readers',
+            communitySlug: 'club',
+          }),
+        ),
+      );
+      expect(sentPayload(push).data.url).toBe(
+        '/book-club/club?tab=modtools&mod=support',
+      );
+    });
+
+    it('opens an approved reading group proposal at its book club', async () => {
+      const { listener, push } = build({
+        communityKind: CommunityKind.BookClub,
+      });
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.ReadingGroupProposalDecided, {
+            decision: 'approved',
+            book: 'Maurice',
+            communitySlug: 'new-club',
+          }),
+        ),
+      );
+      expect(sentPayload(push).data.url).toBe('/book-club/new-club');
+    });
+
+    it('opens an ownership offer for a book club at the book club', async () => {
+      const { listener, push } = build({
+        actorProfile: ACTOR,
+        communityKind: CommunityKind.BookClub,
+      });
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.CommunityOwnershipOffered, {
+            actorId: 'actor-1',
+            communityName: 'Night Readers',
+            communitySlug: 'club',
+          }),
+        ),
+      );
+      expect(sentPayload(push).data.url).toBe('/book-club/club');
+    });
+
+    it('looks no kind up for a push with no community slug', async () => {
+      const { listener, push, communityKinds } = build({
+        actorProfile: ACTOR,
+        communityKind: CommunityKind.BookClub,
+      });
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.CommunityOwnershipOffered, {
+            actorId: 'actor-1',
+            communityName: 'Night Readers',
+          }),
+        ),
+      );
+      expect(communityKinds.kindForSlug).not.toHaveBeenCalled();
+      expect(sentPayload(push).data.url).toBe('/communities');
+      expect(sentPayload(push).l10n?.communityKind).toBeUndefined();
+    });
+
+    it('tags a book club push with its kind so the service worker can pick book club copy', async () => {
+      const { listener, push } = build({
+        communityKind: CommunityKind.BookClub,
+      });
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.CommunitySupportOffered, {
+            communityName: 'Night Readers',
+            communitySlug: 'club',
+          }),
+        ),
+      );
+      const payload = sentPayload(push);
+      expect(payload.l10n?.communityKind).toBe(CommunityKind.BookClub);
+      expect(payload.l10n?.titleKey).toBe(
+        'push:community.supportOffered.title',
+      );
+    });
+
+    it('leaves communityKind off when the slug no longer resolves', async () => {
+      const { listener, push } = build({ communityKind: null });
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.CommunitySupportOffered, {
+            communityName: 'Night Readers',
+            communitySlug: 'gone',
+          }),
+        ),
+      );
+      const payload = sentPayload(push);
+      expect(payload.data.url).toBe('/community/gone?tab=modtools&mod=support');
+      expect(payload.l10n).not.toHaveProperty('communityKind');
+    });
   });
 
   it('deep-links a message Mention to the conversation and the message', async () => {

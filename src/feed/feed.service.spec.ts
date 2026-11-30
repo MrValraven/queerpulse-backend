@@ -13,6 +13,7 @@ import {
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from '../communities/entities/community.entity';
 import {
@@ -315,6 +316,7 @@ const communityDefaults: Community = {
   allowsSubcommunities: false,
   archivedWithParent: false,
   givingIntro: null,
+  kind: CommunityKind.Community,
   setupChecklistDismissedAt: null,
 };
 

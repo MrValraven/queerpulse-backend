@@ -1,4 +1,5 @@
 import { AdminCommunityCardDTO } from '../admin-communities/admin-communities-response';
+import { CommunityKind } from '../communities/entities/community.entity';
 
 /**
  * Shapes the consolidated `/admin/reports` page renders (ADM-17 real
@@ -49,6 +50,8 @@ export interface AdminReportsByTypeDTO {
 export interface AdminReportsCommunityHealthRow {
   slug: string;
   name: string;
+  /** Whether the row is a community or a book club, so the table can label it. */
+  kind: CommunityKind;
   healthScore: number;
   activityLabel: AdminCommunityCardDTO['activityLabel'];
   memberCount: number;
@@ -78,6 +81,7 @@ export function communityHealthRow(
   return {
     slug: card.slug,
     name: card.name,
+    kind: card.kind,
     healthScore: card.healthScore,
     activityLabel: card.activityLabel,
     memberCount: card.memberCount,

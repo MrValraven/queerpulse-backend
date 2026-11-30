@@ -1,4 +1,8 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
@@ -6,7 +10,7 @@ import { AdminQueueNotificationsService } from '../admin-queue-notifications/adm
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Profile } from '../users/entities/profile.entity';
 import { CommunityMembershipService } from './community-membership.service';
-import { Community } from './entities/community.entity';
+import { Community, CommunityKind } from './entities/community.entity';
 import { RosterRole } from './entities/community-member.entity';
 import {
   CommunitySpaceRequest,
@@ -150,6 +154,25 @@ describe('SpaceRequestsService', () => {
       ).rejects.toMatchObject({
         response: { code: SUBCOMMUNITIES_NOT_ALLOWED_CODE },
       });
+    });
+
+    it('refuses a space request from a book club with book_club_no_spaces', async () => {
+      communities.findOne.mockResolvedValue({
+        ...COMMUNITY,
+        kind: CommunityKind.BookClub,
+      });
+
+      const thrown = await service
+        .create(COMMUNITY.slug, ACTOR_ID, {})
+        .catch((error: unknown) => error);
+
+      expect(thrown).toBeInstanceOf(ConflictException);
+      expect((thrown as ConflictException).getResponse()).toEqual({
+        message: "Book clubs can't have spaces",
+        code: 'book_club_no_spaces',
+      });
+      expect(requests.save).not.toHaveBeenCalled();
+      expect(adminQueueNotifications.announce).not.toHaveBeenCalled();
     });
 
     it('refuses when spaces are already on', async () => {

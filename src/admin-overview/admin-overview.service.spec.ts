@@ -155,9 +155,9 @@ describe('AdminOverviewService', () => {
     it('rolls up communityHealth from AdminCommunitiesService.listCommunities() rather than recomputing the score', async () => {
       adminCommunitiesService.listCommunities.mockResolvedValue({
         items: [
-          { healthScore: 90, needsSupport: false },
-          { healthScore: 60, needsSupport: true },
-          { healthScore: 30, needsSupport: true },
+          { kind: 'community', healthScore: 90, needsSupport: false },
+          { kind: 'community', healthScore: 60, needsSupport: true },
+          { kind: 'community', healthScore: 30, needsSupport: true },
         ],
         truncated: false,
       });
@@ -167,6 +167,24 @@ describe('AdminOverviewService', () => {
       expect(adminCommunitiesService.listCommunities).toHaveBeenCalledTimes(1);
       expect(result.stats.communityHealth.averageScore).toBe(60);
       expect(result.stats.communityHealth.needingSupportCount).toBe(2);
+    });
+
+    it('scores community health over communities only and counts book clubs apart', async () => {
+      adminCommunitiesService.listCommunities.mockResolvedValue({
+        items: [
+          { kind: 'community', healthScore: 80, needsSupport: false },
+          { kind: 'book_club', healthScore: 20, needsSupport: true },
+        ],
+        truncated: false,
+      });
+
+      const overview = await service.getOverview();
+
+      expect(overview.stats.communityHealth).toEqual({
+        averageScore: 80,
+        needingSupportCount: 0,
+        bookClubCount: 1,
+      });
     });
 
     it('never fabricates churn — every member-growth point reports it as null', async () => {

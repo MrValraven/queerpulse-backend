@@ -259,6 +259,7 @@ export class CommunityPublicService {
     ]);
     return {
       ...this.toPublicCard(community, memberCount, nextGathering),
+      kind: community.kind,
       myJoinRequestStatus: latestRequest?.status ?? null,
     };
   }

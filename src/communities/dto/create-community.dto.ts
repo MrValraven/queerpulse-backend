@@ -12,7 +12,11 @@ import {
 import { IsImageReference } from '../../common/validators/is-image-reference.decorator';
 import { LANGUAGE_CODES } from '../../profiles/languages';
 import { COMMUNITY_TAGS } from '../community-tags';
-import { AccessTier, CommunityType } from '../entities/community.entity';
+import {
+  AccessTier,
+  CommunityKind,
+  CommunityType,
+} from '../entities/community.entity';
 
 /**
  * The only values a community's `features` array may contain (spec: Phase A
@@ -90,9 +94,15 @@ export class CreateCommunityDto {
   @IsOptional() @IsString() @MaxLength(120) area?: string | null;
   @IsOptional() @IsBoolean() isOnline?: boolean;
 
-  // The book a reading group is reading now (see `Community.nowReading`).
-  // Plain text, sanitized on write like `city`; `''`/`null` clears it.
+  // The book a book club is reading now (see `Community.nowReading`).
+  // Plain text, sanitized on write like `city`; `''`/`null` clears it on a
+  // community. A book club must keep a book, which the service enforces with
+  // the `book_club_now_reading_required` reason code.
   @IsOptional() @IsString() @MaxLength(200) nowReading?: string | null;
+
+  // What this row is: a `community` (the default) or a `book_club`. Fixed at
+  // creation, so `UpdateCommunityDto` omits it and a patch naming it is a 400.
+  @IsOptional() @IsEnum(CommunityKind) kind?: CommunityKind;
 
   // Languages the community runs in, picked from the SAME fixed vocabulary
   // `profiles.languages` uses (`src/profiles/languages.ts`) so a member's own

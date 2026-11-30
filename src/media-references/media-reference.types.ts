@@ -1,3 +1,5 @@
+import type { CommunityKind } from '../communities/entities/community.entity';
+
 // Shared contract for "where is this uploaded image referenced?" — the single
 // source of truth consumed by both the my-media (self-scoped) and admin-media
 // (cross-user) surfaces via `MediaReferenceResolver`. The backend deliberately
@@ -53,4 +55,9 @@ export interface MediaReference {
   label: string;
   /** Slug where the entity has one, for building the frontend link. */
   slug?: string;
+  /** Community-cover, community-avatar and community-issued card rows: what
+   *  kind of community row the image belongs to, so the frontend links
+   *  `/book-club/<slug>` or `/community/<slug>`. Absent on every other type
+   *  and on a collective-issued card. */
+  communityKind?: CommunityKind;
 }

@@ -9,7 +9,10 @@ import { visibleThroughActorBlocks } from '../notifications/notification-actor-b
 import { NOTIFICATION_STATE_CHANGED } from '../notifications/notification.events';
 import { CommunityPost } from '../communities/entities/community-post.entity';
 import { CommunityPostReply } from '../communities/entities/community-post-reply.entity';
-import { Community } from '../communities/entities/community.entity';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import { ContentModeration } from '../content-moderation/entities/content-moderation.entity';
 import { ForumPost } from '../forum/entities/forum-post.entity';
 import { Message } from '../messaging/entities/message.entity';
@@ -263,6 +266,48 @@ describe('MentionsInboxService', () => {
       expect(communityPosts.find).not.toHaveBeenCalled();
       expect(communityReplies.find).not.toHaveBeenCalled();
       expect(messages.find).not.toHaveBeenCalled();
+    });
+
+    it('labels a mention from a book club with its kind', async () => {
+      const { service, notifications, communities } = build();
+      notifications.find.mockResolvedValue([
+        mentionRow('n-club', {
+          source: 'community',
+          communitySlug: 'queer-reads',
+        }),
+        mentionRow('n-community', {
+          source: 'community',
+          communitySlug: 'pride',
+        }),
+      ]);
+      communities.find.mockResolvedValue([
+        {
+          slug: 'queer-reads',
+          name: 'Queer Reads',
+          kind: CommunityKind.BookClub,
+        },
+        { slug: 'pride', name: 'Pride', kind: CommunityKind.Community },
+      ]);
+
+      const result = await service.list('me', {});
+
+      // One batched read carries both the names and the kinds.
+      expect(communities.find).toHaveBeenCalledTimes(1);
+      expect(result.items[0]!.communityKind).toBe(CommunityKind.BookClub);
+      expect(result.items[0]!.sourceLabel).toBe('Queer Reads');
+      expect(result.items[1]!.communityKind).toBe(CommunityKind.Community);
+    });
+
+    it('runs no kind lookup for a page with no community', async () => {
+      const { service, notifications, communities } = build();
+      notifications.find.mockResolvedValue([
+        mentionRow('n-forum', { source: 'forum', threadSlug: 'welcome' }),
+      ]);
+
+      const result = await service.list('me', {});
+
+      expect(communities.find).not.toHaveBeenCalled();
+      expect(result.items[0]!.communityKind).toBeUndefined();
     });
 
     it('serves the actor avatar only while the actor shows their photo (ENG-412)', async () => {

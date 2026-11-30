@@ -1,7 +1,10 @@
 import { DataSource, FindOperator, Repository } from 'typeorm';
 import { CommunityPostReply } from '../communities/entities/community-post-reply.entity';
 import { CommunityPost } from '../communities/entities/community-post.entity';
-import { Community } from '../communities/entities/community.entity';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import { ContentModeration } from '../content-moderation/entities/content-moderation.entity';
 import { ForumPost } from '../forum/entities/forum-post.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
@@ -18,6 +21,7 @@ import {
   NotificationType,
 } from '../notifications/entities/notification.entity';
 import {
+  CommunitiesExportContributor,
   EXPORT_KEPT_ACTOR_TYPES,
   EXPORT_WITHHELD_TEXT_KEYS,
   GoTogetherExportContributor,
@@ -101,6 +105,51 @@ describe('ListingsExportContributor', () => {
 
     expect(result).toEqual([
       expect.objectContaining({ relationship: 'owner' }),
+    ]);
+  });
+});
+
+describe('CommunitiesExportContributor', () => {
+  it('exports each owned community with its kind', async () => {
+    const community = {
+      id: 'community-1',
+      ref: 'QPC-2026-0001',
+      slug: 'pride-club',
+      kind: CommunityKind.Community,
+      name: 'Pride Club',
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      archivedAt: null,
+    } as unknown as Community;
+    const bookClub = {
+      id: 'book-club-1',
+      ref: 'QPC-2026-0002',
+      slug: 'poetry-reading',
+      kind: CommunityKind.BookClub,
+      name: 'Poetry Reading',
+      createdAt: new Date('2026-01-02T00:00:00.000Z'),
+      archivedAt: null,
+    } as unknown as Community;
+    const communities = {
+      find: jest.fn().mockResolvedValue([community, bookClub]),
+    } as unknown as Repository<Community>;
+    const emptyRepository = {
+      find: jest.fn().mockResolvedValue([]),
+    } as unknown as Repository<CommunityPost>;
+    const contributor = new CommunitiesExportContributor(
+      communities,
+      emptyRepository,
+      emptyRepository as unknown as Repository<CommunityPostReply>,
+    );
+
+    const exported = (await contributor.buildContribution('user-1')) as Array<{
+      type: string;
+      id: string;
+      kind: string;
+    }>;
+
+    expect(exported.filter((row) => row.type === 'ownedCommunity')).toEqual([
+      expect.objectContaining({ id: 'community-1', kind: 'community' }),
+      expect.objectContaining({ id: 'book-club-1', kind: 'book_club' }),
     ]);
   });
 });

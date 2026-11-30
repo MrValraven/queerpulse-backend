@@ -454,6 +454,43 @@ describe('AdminMembersService', () => {
       expect(profileQueryBuilder.andWhere).not.toHaveBeenCalled();
     });
 
+    it('orders by first then last name with a userId tiebreaker by default', async () => {
+      const profileQueryBuilder = makeQueryBuilderStub({
+        getManyAndCount: [[], 0],
+      });
+      profiles.createQueryBuilder.mockReturnValue(profileQueryBuilder);
+
+      await service.list({});
+
+      expect(profileQueryBuilder.orderBy).toHaveBeenCalledTimes(1);
+      expect(profileQueryBuilder.orderBy).toHaveBeenCalledWith(
+        'profile.firstName',
+        'ASC',
+      );
+      expect(profileQueryBuilder.addOrderBy?.mock.calls).toEqual([
+        ['profile.lastName', 'ASC'],
+        ['profile.userId', 'ASC'],
+      ]);
+    });
+
+    it('orders by join date, newest first, for sort newest', async () => {
+      const profileQueryBuilder = makeQueryBuilderStub({
+        getManyAndCount: [[], 0],
+      });
+      profiles.createQueryBuilder.mockReturnValue(profileQueryBuilder);
+
+      await service.list({ sort: 'newest' });
+
+      expect(profileQueryBuilder.orderBy).toHaveBeenCalledTimes(1);
+      expect(profileQueryBuilder.orderBy).toHaveBeenCalledWith(
+        'profile.joinedAt',
+        'DESC',
+      );
+      expect(profileQueryBuilder.addOrderBy?.mock.calls).toEqual([
+        ['profile.userId', 'ASC'],
+      ]);
+    });
+
     it('defaults to page 1 and returns an empty envelope with no members', async () => {
       profiles.createQueryBuilder.mockReturnValue(
         makeQueryBuilderStub({ getManyAndCount: [[], 0] }),

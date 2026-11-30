@@ -1,6 +1,7 @@
 import type { MemberCard } from '../profiles/profile-response';
 import type { BusinessSearchRow } from '../listings/directory.service';
 import type { CommunityCardDTO } from '../communities/community-response';
+import type { CommunityKind } from '../communities/entities/community.entity';
 import type { EventSummary } from '../events/event-response';
 import type { ForumThreadResponse } from '../forum/forum-response';
 import type { ForumPostSearchRow } from '../forum/forum-posts.service';
@@ -25,6 +26,8 @@ export interface SearchResultDTO {
    * English "N posts" for clients that predate this field.
    */
   postCount?: number;
+  /** `community` or `book_club`, so the client links to the right path. Community rows only. */
+  kind?: CommunityKind;
 }
 
 /**
@@ -78,6 +81,7 @@ export function communityToResult(card: CommunityCardDTO): SearchResultDTO {
     slug: card.slug,
     name: card.name,
     sub: joinSub(card.type, `${card.memberCount} members`),
+    kind: card.kind,
   };
 }
 

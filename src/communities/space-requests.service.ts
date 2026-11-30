@@ -12,6 +12,7 @@ import { isUniqueViolation } from '../common/db-errors';
 import { MemberLookup } from '../common/member-ref';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Profile } from '../users/entities/profile.entity';
+import { bookClubNoSpacesError, isBookClub } from './community-kind';
 import { CommunityMembershipService } from './community-membership.service';
 import { toStoredPlainTextOrNull } from './community-plain-text';
 import { CreateSpaceRequestDto } from './dto/create-space-request.dto';
@@ -83,6 +84,8 @@ export class SpaceRequestsService {
         code: SUBCOMMUNITIES_NOT_ALLOWED_CODE,
       });
     }
+    // Names the real cause ahead of "already hosts spaces".
+    if (isBookClub(community)) throw bookClubNoSpacesError();
     if (community.allowsSubcommunities) {
       throw new ConflictException({
         message: 'This community already hosts spaces',

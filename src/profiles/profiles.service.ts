@@ -38,6 +38,7 @@ import { VouchService } from '../vouch/vouch.service';
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from '../communities/entities/community.entity';
 import {
@@ -820,6 +821,7 @@ export class ProfilesService {
       .addSelect('c.name', 'name')
       .addSelect('c.tagline', 'tagline')
       .addSelect('c.type', 'type')
+      .addSelect('c.kind', 'kind')
       .addSelect('cm.role', 'role')
       // The display fields the shared community card renders alongside the
       // name: its tag pills, its letterhead cover, and this week's activity.
@@ -839,6 +841,7 @@ export class ProfilesService {
         name: string;
         tagline: string;
         type: CommunityType;
+        kind: CommunityKind;
         role: RosterRole;
         tags: string[] | null;
         coverImageUrl: string | null;
@@ -872,6 +875,7 @@ export class ProfilesService {
         name: r.name,
         tagline: r.tagline,
         type: r.type,
+        kind: r.kind,
         typeLabel: communityTypeLabel(r.type),
         countLabel: `${memberCount} members`,
         role: r.role,

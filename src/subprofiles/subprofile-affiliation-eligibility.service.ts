@@ -7,6 +7,7 @@ import { CommunityMember } from '../communities/entities/community-member.entity
 import {
   AccessTier,
   Community,
+  CommunityKind,
 } from '../communities/entities/community.entity';
 import { EventCohost } from '../events/entities/event-cohost.entity';
 import {
@@ -52,6 +53,9 @@ export interface AffiliationOption {
   imageUrl: string | null;
   // ISO string of `event.startAt`; null for communities.
   startsAt: string | null;
+  // Set on a `community` option only: whether it is a community or a book
+  // club, so the picker can label a book club. Events carry none.
+  kind?: CommunityKind;
 }
 
 // How many options of each target type the picker is offered.
@@ -318,6 +322,7 @@ export class SubprofileAffiliationEligibilityService {
         name: community.name,
         imageUrl: null,
         startsAt: null,
+        kind: community.kind,
       }),
     );
     const eventOptions = eventRows.map((event): AffiliationOption => ({

@@ -5,6 +5,7 @@ import { DataSource } from 'typeorm';
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from '../communities/entities/community.entity';
 import { CommunityMember } from '../communities/entities/community-member.entity';
@@ -86,6 +87,8 @@ function makeCommunity(overrides: Partial<Community>): Community {
     frozenAt: null,
     // Top-level by default; a test that wants a space passes `parentId`.
     parentId: null,
+    // A community by default; a test that wants a book club passes `kind`.
+    kind: CommunityKind.Community,
     // The card renders a category badge, a "since ‹year›" line and the
     // "what you get" chips, so a fixture missing these blows up right here in
     // the mapper, early and clearly.
@@ -896,6 +899,27 @@ describe('LandingService', () => {
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
+    it('rejects a book club target with BadRequestException', async () => {
+      communities.findOne.mockResolvedValue(
+        makeCommunity({
+          id: 'c-book-club',
+          accessTier: AccessTier.Public,
+          archivedAt: null,
+          parentId: null,
+          kind: CommunityKind.BookClub,
+        }),
+      );
+
+      await expect(
+        service.createFeature('admin-1', {
+          section: LandingSection.Community,
+          targetId: 'c-book-club',
+          copy: {},
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
     it('rejects a duplicate (section, target) as a ConflictException', async () => {
       profiles.findOne.mockResolvedValue(makeProfile({ userId: 'p-1' }));
       const uniqueViolation = Object.assign(new Error('duplicate key'), {
@@ -1084,6 +1108,18 @@ describe('LandingService', () => {
       expect(roster.map((row) => [row.eligible, row.hiddenReason])).toEqual([
         [false, 'not_public'],
       ]);
+    });
+
+    it('offers no book club in the homepage community picker', async () => {
+      const communityQuery = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communityQuery);
+
+      await service.listEligible(LandingSection.Community);
+
+      expect(communityQuery.andWhere).toHaveBeenCalledWith(
+        'community.kind = :communityKindFilter',
+        { communityKindFilter: 'community' },
+      );
     });
 
     it('keeps translations out of the story picker query', async () => {

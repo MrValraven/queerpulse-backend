@@ -24,6 +24,7 @@ import {
   MESSAGE_READ,
   type MessageReadEvent,
 } from '../messaging/messaging.events';
+import type { CommunityKind } from '../communities/entities/community.entity';
 import { PushSubscription } from './entities/push-subscription.entity';
 
 /**
@@ -88,6 +89,10 @@ export interface PushPayload {
     titleKey?: string;
     bodyKey?: string;
     params?: Record<string, string>;
+    // Set on a push about a community or book club when its kind resolved.
+    // The service worker tries the `.bookClub.title` / `.bookClub.body` key
+    // variant when this is `book_club`, and falls back to the base key.
+    communityKind?: CommunityKind;
   };
   // Optional epoch-ms event time (message `createdAt` / event start /
   // notification `createdAt`) — NOT delivery time. The service worker passes

@@ -1,4 +1,7 @@
-import { CommunityType } from '../communities/entities/community.entity';
+import {
+  CommunityKind,
+  CommunityType,
+} from '../communities/entities/community.entity';
 import { RosterRole } from '../communities/entities/community-member.entity';
 
 /**
@@ -19,6 +22,9 @@ export interface FeaturedCommunityRefView {
   name: string;
   tagline: string;
   type: CommunityType;
+  /** `community` or `book_club`; the frontend builds the `/community/` or
+   *  `/book-club/` link from it. Read live from `communities.kind`. */
+  kind: CommunityKind;
   /** Short human label for the type — matches the frontend's `TYPE_SHORT`. */
   typeLabel: string;
   /** e.g. `"128 members"` — the community's live roster size. */

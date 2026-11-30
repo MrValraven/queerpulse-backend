@@ -10,6 +10,7 @@ import {
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from '../communities/entities/community.entity';
 import { ReportSeverity } from '../reports/entities/report.entity';
@@ -55,6 +56,7 @@ export interface HealthBreakdown {
 
 export interface AdminCommunityCardDTO {
   slug: string;
+  kind: CommunityKind;
   name: string;
   initials: string;
   tone: BadgeTone;
@@ -356,6 +358,7 @@ export function toAdminCommunityCard(
 
   return {
     slug: community.slug,
+    kind: community.kind,
     name: community.name,
     initials: initialsFor(community.name),
     tone: toneFor(community.slug),

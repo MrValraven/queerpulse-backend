@@ -22,6 +22,7 @@ import {
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { toImageUrl } from '../common/image-url';
 import { StorageService } from '../storage/storage.service';
+import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
 import { isUniqueViolation } from '../common/db-errors';
 import { escapeLikeTerm } from '../common/like-escape';
 import {
@@ -1525,6 +1526,10 @@ export class DirectoryService {
     if (listing.ownerId === userId) {
       throw new BadRequestException('You cannot review your own listing');
     }
+    // The review photo is served by public photo reference, which 404s any
+    // key outside `isPublicPhotoKey`. Nothing is stored yet, so such a key is
+    // refused with its reason code before the insert.
+    assertPublicPhotoKey(dto.photo, []);
     const profile = await this.profiles.findOne({ where: { userId } });
     const reviewerName = profile
       ? `${profile.firstName} ${profile.lastName}`.trim()
@@ -1655,6 +1660,9 @@ export class DirectoryService {
     }
     const photo = dto.photo ?? '';
     const previousPhoto = review.photo;
+    // Same rule as `addReview`; the stored photo passes as it is, so a review
+    // whose photo already fails to show can still be edited.
+    assertPublicPhotoKey(photo, [previousPhoto]);
     const isChanged =
       review.stars !== dto.stars ||
       review.text !== text ||

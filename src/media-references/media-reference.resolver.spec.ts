@@ -5,7 +5,10 @@ import { Profile } from '../users/entities/profile.entity';
 import { WorkItem } from '../profiles/entities/work-item.entity';
 import { Listing } from '../listings/entities/listing.entity';
 import { Company } from '../companies/entities/company.entity';
-import { Community } from '../communities/entities/community.entity';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import {
   CardIssuerType,
   CommunityCard,
@@ -440,6 +443,7 @@ describe('MediaReferenceResolver', () => {
               id: 'community-1',
               name: 'Coletivo Gula',
               slug: 'coletivo-gula',
+              kind: CommunityKind.Community,
             },
           ],
         }),
@@ -457,8 +461,68 @@ describe('MediaReferenceResolver', () => {
         entityId: 'community-1',
         label: 'Coletivo Gula',
         slug: 'coletivo-gula',
+        communityKind: 'community',
       },
     ]);
+  });
+
+  it('carries the kind of a book club cover reference', async () => {
+    const bareKey = 'community-covers/book-club-cover.png';
+    const dataSource = createMockDataSource([
+      [
+        Community,
+        makeMockRepository({
+          findRows: [
+            {
+              id: 'book-club-1',
+              name: 'Pages and Pride',
+              slug: 'pages-and-pride',
+              kind: CommunityKind.BookClub,
+              coverImageUrl: bareKey,
+            },
+          ],
+        }),
+      ],
+    ]);
+    const resolver = new MediaReferenceResolver(dataSource);
+
+    const { references } = await resolver.resolve([bareKey]);
+
+    expect(references.get(bareKey)).toEqual([
+      {
+        type: 'community-cover',
+        entityId: 'book-club-1',
+        label: 'Pages and Pride',
+        slug: 'pages-and-pride',
+        communityKind: 'book_club',
+      },
+    ]);
+  });
+
+  it('carries no communityKind for a collective-issued card background', async () => {
+    const bareKey = 'community-covers/collective-ground.png';
+    const dataSource = createMockDataSource([
+      [
+        CommunityCard,
+        makeMockRepository({
+          findRows: [
+            {
+              id: 'card-program-3',
+              backgroundMediaKey: bareKey,
+              issuerType: CardIssuerType.Collective,
+              issuerId: 'collective-2',
+            },
+          ],
+        }),
+      ],
+    ]);
+    const resolver = new MediaReferenceResolver(dataSource);
+
+    const { references } = await resolver.resolve([bareKey]);
+
+    const [reference] = references.get(bareKey) ?? [];
+    expect(reference).toBeDefined();
+    expect(reference).not.toHaveProperty('communityKind');
   });
 
   it('resolves a /files/<key> card background even for a collective issuer', async () => {

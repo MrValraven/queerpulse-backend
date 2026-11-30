@@ -1,6 +1,7 @@
 import { CommunityNotificationLevel } from './entities/community-member.entity';
 import { PostKind } from './entities/community-post.entity';
 import { RosterRole } from './entities/community-member.entity';
+import type { CommunityKind } from './entities/community.entity';
 
 /** How many days one digest looks back. */
 export const DIGEST_WINDOW_DAYS = 7;
@@ -29,6 +30,9 @@ export interface CommunityDigestExcerpt {
 export interface CommunityDigestEntry {
   slug: string;
   name: string;
+  /** `community` or `book_club`. The digest keeps both kinds; the client
+   *  splits book clubs out of the community digest band. */
+  kind: CommunityKind;
   /** The parent community's name when this entry is a space, or null for a
    *  top-level community. A space's digest card names its parent alongside
    *  itself, so "Photography" reads in the context of the community it

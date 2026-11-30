@@ -612,6 +612,7 @@ export class CommunitiesExportContributor implements DataExportContribution {
         id: community.id,
         ref: community.ref,
         slug: community.slug,
+        kind: community.kind,
         name: community.name,
         tagline: community.tagline,
         nowReading: community.nowReading,

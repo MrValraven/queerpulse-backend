@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
 import { extractMentions } from '../common/mentions';
 import type {
   CreateEventBatchDto,
@@ -175,6 +176,21 @@ export class EventBatchService {
       !isVenueTheRunByListing(venueListing.id, runByListingId) &&
       visibilityReachesVenuePage;
     const venueOwnerNotifiedAt = shouldAskVenueOwner ? now : null;
+    // Each event's cover is served by public photo reference, which 404s any
+    // key outside `isPublicPhotoKey`, so a shared or row cover of another
+    // kind is refused before the transaction opens. The starting event's
+    // stored cover is copied as it is.
+    for (const { row, schedule } of plannedRows) {
+      const plannedInput = composeBatchEventInput(
+        resolved.templateFields,
+        dto.shared,
+        row,
+        schedule,
+      );
+      assertPublicPhotoKey(plannedInput.coverImageUrl, [
+        resolved.templateFields.coverImageUrl,
+      ]);
+    }
 
     const savedEvents = await this.dataSource.transaction(
       async (transactionManager) => {

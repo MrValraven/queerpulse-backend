@@ -179,6 +179,7 @@ export class MentionsInboxService {
               select: {
                 slug: true,
                 name: true,
+                kind: true,
                 archivedAt: true,
                 parentId: true,
               },
@@ -213,6 +214,11 @@ export class MentionsInboxService {
       ),
       communityNameBySlug: new Map(
         communityRows.map((community) => [community.slug, community.name]),
+      ),
+      // The kind rides on the same batched community read that resolves the
+      // names, so a page with no community runs no kind lookup at all.
+      communityKindBySlug: new Map(
+        communityRows.map((community) => [community.slug, community.kind]),
       ),
       eventTitleBySlug: new Map(
         readableEvents

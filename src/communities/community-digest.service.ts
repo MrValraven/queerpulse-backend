@@ -146,6 +146,7 @@ export class CommunityDigestService {
         id: true,
         slug: true,
         name: true,
+        kind: true,
         parentId: true,
         avatarImageUrl: true,
       },
@@ -240,6 +241,7 @@ export class CommunityDigestService {
       entries.push({
         slug: community.slug,
         name: community.name,
+        kind: community.kind,
         parentName: community.parentId
           ? (parentNameById.get(community.parentId) ?? null)
           : null,

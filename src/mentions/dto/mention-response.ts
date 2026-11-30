@@ -1,4 +1,5 @@
 import { toImageUrl } from '../../common/image-url';
+import { CommunityKind } from '../../communities/entities/community.entity';
 import { Notification } from '../../notifications/entities/notification.entity';
 import { Profile } from '../../users/entities/profile.entity';
 
@@ -52,6 +53,10 @@ export interface MentionResponse {
   excerpt: string;
   threadSlug: string | null;
   communitySlug: string | null;
+  /** Whether the row's `communitySlug` names a community or a book club, so
+   *  the client links straight to `/community/` or `/book-club/`. Absent when
+   *  the row names no community or the community no longer resolves. */
+  communityKind?: CommunityKind;
   postId: string | null;
   /** The gathering whose description carried the mention, for an `'event'`
    *  source; `null` for every other source. */
@@ -75,6 +80,9 @@ export interface MentionResolvers {
   profileByUserId: Map<string, Profile>;
   threadTitleBySlug: Map<string, string>;
   communityNameBySlug: Map<string, string>;
+  /** Kinds of the page's communities, by slug. Absent when the page names
+   *  none. */
+  communityKindBySlug?: Map<string, CommunityKind>;
   /** Titles of the published gatherings on the page the reader can open, by
    *  slug. Absent when the page names none. */
   eventTitleBySlug?: Map<string, string>;
@@ -111,6 +119,10 @@ export function toMentionResponse(
           ? (resolvers.eventTitleBySlug?.get(eventSlug) ?? null)
           : null;
 
+  const communityKind = communitySlug
+    ? resolvers.communityKindBySlug?.get(communitySlug)
+    : undefined;
+
   return {
     id: notification.id,
     createdAt: notification.createdAt,
@@ -139,6 +151,7 @@ export function toMentionResponse(
       : (stringOrNull(payload, 'excerpt') ?? ''),
     threadSlug,
     communitySlug,
+    ...(communityKind ? { communityKind } : {}),
     postId: stringOrNull(payload, 'postId'),
     eventSlug,
     sourceLabel,

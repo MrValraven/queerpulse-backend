@@ -1,5 +1,9 @@
 import { JoinRequestStatus } from './entities/community-join-request.entity';
-import { AccessTier, CommunityType } from './entities/community.entity';
+import {
+  AccessTier,
+  CommunityKind,
+  CommunityType,
+} from './entities/community.entity';
 
 /**
  * The next PUBLIC gathering a listed community has coming up, or absent when
@@ -97,6 +101,10 @@ export interface PublicCommunityResponse {
  * request is with the moderators" and offer the withdraw button.
  */
 export interface CommunityGateCardResponse extends PublicCommunityResponse {
+  /** `community` or `book_club`, so the gate card picks the right copy and
+   *  link prefix. Signed in callers only; the anonymous
+   *  `PublicCommunityResponse` does not carry it. */
+  kind: CommunityKind;
   /** The CALLER'S own newest join request to this community, any status, or
    *  null. Same value `CommunityDetailDTO.myJoinRequestStatus` carries. */
   myJoinRequestStatus: JoinRequestStatus | null;

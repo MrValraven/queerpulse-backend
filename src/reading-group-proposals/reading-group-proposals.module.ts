@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { AdminQueueNotificationsModule } from '../admin-queue-notifications/admin-queue-notifications.module';
 import { CommunitiesModule } from '../communities/communities.module';
+import { CommunityMembershipModule } from '../communities/community-membership.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { Profile } from '../users/entities/profile.entity';
 import { AdminReadingGroupProposalsController } from './admin-reading-group-proposals.controller';
@@ -31,6 +32,11 @@ import { ReadingGroupProposalsService } from './reading-group-proposals.service'
     // the owner's roster row. No cycle: `CommunitiesModule` does not import
     // this module, directly or transitively.
     CommunitiesModule,
+    // `CommunityKindLookupService`: the admin list and decisions resolve the
+    // kind of each created community, so the console links a book club under
+    // its own path. No cycle: `CommunityMembershipModule` imports nothing from
+    // this module, directly or transitively.
+    CommunityMembershipModule,
     // `NotificationsService` — the proposer is told the outcome of their own
     // submission, in-app and on their phone. Same no-cycle argument.
     NotificationsModule,

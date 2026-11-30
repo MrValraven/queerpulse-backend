@@ -19,6 +19,15 @@ export enum CommunityType {
   Professional = 'professional',
 }
 
+// What a row on the shared `communities` table is. A book club shares the
+// roster, privacy and moderation machinery of a community, but it never shows
+// in a community listing, it refuses spaces and its links start with
+// `/book-club/`. Paired migration `1841000000000-AddCommunityKind`.
+export enum CommunityKind {
+  Community = 'community',
+  BookClub = 'book_club',
+}
+
 // Why a community is currently frozen. Set alongside `frozenAt` by every
 // freeze path (manual owner/mod freeze, or `CommunityAutoFreezeService`'s two
 // automatic triggers) and cleared with it. Drives who may LIFT the freeze —
@@ -70,6 +79,14 @@ export class Community {
     enumName: 'communities_type_enum',
   })
   type!: CommunityType;
+
+  @Column({
+    type: 'enum',
+    enum: CommunityKind,
+    enumName: 'communities_kind_enum',
+    default: CommunityKind.Community,
+  })
+  kind!: CommunityKind;
 
   @Column({ type: 'text' })
   whoFor!: string;
@@ -273,8 +290,8 @@ export class Community {
   @Column({ type: 'text', array: true, default: () => "'{}'" })
   languages!: string[];
 
-  // The book a reading group (a community tagged `book-club`) is reading now.
-  // A reading group carries its own name and moves from book to book, so the
+  // The book a book club is reading now.
+  // A book club carries its own name and moves from book to book, so the
   // current book lives here beside the name. Approving a reading-group
   // proposal sets it to the proposed first book, and the owner changes it from
   // the edit form after that. Plain text, stripped by `toStoredPlainTextOrNull`

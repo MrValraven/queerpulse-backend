@@ -27,6 +27,7 @@ import {
   PROFILE_NAME_SEARCH_COLUMNS,
 } from '../search/search-text';
 import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
 import { actorFromLookup, presentActorIds } from '../common/nullable-actor';
 import { normalizePage, paginate } from '../common/pagination';
 import { randomBytes } from 'node:crypto';
@@ -541,6 +542,10 @@ export class EventsService {
     const startAt = new Date(dto.startAt);
     const endAt = dto.endAt ? new Date(dto.endAt) : null;
     this.assertScheduleValid(startAt, endAt, { rejectPast: true });
+    // The cover is served by public photo reference, which 404s any key
+    // outside `isPublicPhotoKey`. Nothing is stored yet, so such a key is
+    // refused with its reason code before anything is written.
+    assertPublicPhotoKey(dto.coverImageUrl, []);
 
     // Hosting a gathering with a community puts the community's name on it
     // ("with Queer Runners Lisboa"), whatever its `visibility`, so it takes
@@ -1078,6 +1083,11 @@ export class EventsService {
     assertNoForeignUploadIntroduced(uploaderUserId, dto.coverImageUrl, [
       event.coverImageUrl,
     ]);
+    // The cover is served by public photo reference, which 404s any key
+    // outside `isPublicPhotoKey`, so a new value of another kind is refused
+    // here with its reason code. This occurrence's stored cover passes as it
+    // is, so an event already holding such a cover can still save.
+    assertPublicPhotoKey(dto.coverImageUrl, [event.coverImageUrl]);
 
     // Resolve the EFFECTIVE community for this patch. `communitySlug`
     // (fix round 2 — was create()-only before) mirrors `create()`'s handling

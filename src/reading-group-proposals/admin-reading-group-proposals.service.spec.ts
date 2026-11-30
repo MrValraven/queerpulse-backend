@@ -4,12 +4,14 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { In, IsNull } from 'typeorm';
 import {
   AccessTier,
+  CommunityKind,
   CommunityType,
 } from '../communities/entities/community.entity';
 import {
   CommunitiesService,
   CreateCommunityInput,
 } from '../communities/communities.service';
+import { CommunityKindLookupService } from '../communities/community-kind-lookup.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Profile } from '../users/entities/profile.entity';
 import {
@@ -46,6 +48,7 @@ describe('AdminReadingGroupProposalsService', () => {
   let profiles: { find: jest.Mock };
   let communities: { create: jest.Mock };
   let notifications: { create: jest.Mock };
+  let communityKinds: { kindsForSlugs: jest.Mock; kindForSlug: jest.Mock };
 
   beforeEach(async () => {
     proposals = {
@@ -60,6 +63,10 @@ describe('AdminReadingGroupProposalsService', () => {
       ),
     };
     notifications = { create: jest.fn().mockResolvedValue(undefined) };
+    communityKinds = {
+      kindsForSlugs: jest.fn().mockResolvedValue(new Map()),
+      kindForSlug: jest.fn().mockResolvedValue(null),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -71,6 +78,7 @@ describe('AdminReadingGroupProposalsService', () => {
         { provide: getRepositoryToken(Profile), useValue: profiles },
         { provide: CommunitiesService, useValue: communities },
         { provide: NotificationsService, useValue: notifications },
+        { provide: CommunityKindLookupService, useValue: communityKinds },
       ],
     }).compile();
     service = module.get(AdminReadingGroupProposalsService);
@@ -169,10 +177,27 @@ describe('AdminReadingGroupProposalsService', () => {
         }),
       );
 
-      expect(input.tags).toEqual(['book-club', 'virtual-online']);
+      expect(input.tags).toEqual(['virtual-online']);
       expect(input.isOnline).toBe(true);
       expect(input.city).toBeNull();
       expect(input.whoFor).toContain('up to 4');
+    });
+
+    it('approves a proposal into a book club with no book-club tag', async () => {
+      const inPersonInput = await approveAndCaptureInput(
+        makeProposal({ format: ReadingGroupProposalFormat.InPerson }),
+      );
+
+      expect(inPersonInput.kind).toBe(CommunityKind.BookClub);
+      expect(inPersonInput.tags).toEqual(['in-person-meetups']);
+
+      communities.create.mockClear();
+      const eitherInput = await approveAndCaptureInput(
+        makeProposal({ format: ReadingGroupProposalFormat.Either }),
+      );
+
+      expect(eitherInput.kind).toBe(CommunityKind.BookClub);
+      expect(eitherInput.tags).toEqual(['in-person-meetups', 'virtual-online']);
     });
 
     it('stamps the proposal with the created slug and tells the proposer', async () => {
@@ -203,6 +228,51 @@ describe('AdminReadingGroupProposalsService', () => {
       expect(communities.create).not.toHaveBeenCalled();
       expect(proposals.save).not.toHaveBeenCalled();
       expect(notifications.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('list', () => {
+    /** A query builder stub whose chain methods return itself. */
+    function stubProposalQueryBuilder(rows: ReadingGroupProposal[]): void {
+      const queryBuilder = {
+        orderBy: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        take: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        getManyAndCount: jest.fn().mockResolvedValue([rows, rows.length]),
+      };
+      Object.assign(proposals, {
+        createQueryBuilder: jest.fn().mockReturnValue(queryBuilder),
+      });
+    }
+
+    it('lists each created community kind in one lookup', async () => {
+      stubProposalQueryBuilder([
+        makeProposal({ id: 'proposal-a', createdCommunitySlug: 'club-a' }),
+        makeProposal({ id: 'proposal-b', createdCommunitySlug: null }),
+      ]);
+      communityKinds.kindsForSlugs.mockResolvedValue(
+        new Map([['club-a', CommunityKind.BookClub]]),
+      );
+
+      const page = await service.list({});
+
+      expect(communityKinds.kindsForSlugs).toHaveBeenCalledTimes(1);
+      expect(communityKinds.kindsForSlugs).toHaveBeenCalledWith(['club-a']);
+      expect(page.items[0]?.createdCommunityKind).toBe('book_club');
+      expect(page.items[1]?.createdCommunityKind).toBeNull();
+    });
+
+    it('answers a null createdCommunityKind when the created community is gone', async () => {
+      stubProposalQueryBuilder([
+        makeProposal({ id: 'proposal-a', createdCommunitySlug: 'gone-club' }),
+      ]);
+      communityKinds.kindsForSlugs.mockResolvedValue(new Map());
+
+      const page = await service.list({});
+
+      expect(page.items[0]?.createdCommunitySlug).toBe('gone-club');
+      expect(page.items[0]?.createdCommunityKind).toBeNull();
     });
   });
 

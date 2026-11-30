@@ -11,8 +11,13 @@ import {
   CommunityPostCreatedEvent,
 } from '../communities/community.events';
 import {
+  communityPathFor,
+  communityPostPathFor,
+} from '../communities/community-paths';
+import {
   AccessTier,
   Community,
+  CommunityKind,
 } from '../communities/entities/community.entity';
 import { EVENT_RSVPED, EventRsvpedEvent } from '../events/event.events';
 import { EventVisibility } from '../events/entities/event.entity';
@@ -44,8 +49,6 @@ import {
   THREAD_TITLE_PREFIX,
 } from './activity-describe';
 import {
-  communityPath,
-  communityPostPath,
   gatheringPath,
   nestedPersonaPath,
   personaPath,
@@ -172,7 +175,7 @@ export class ActivityListener {
     // slug falls through unchanged, matching this handler's prior behaviour.
     const community = await this.communities.findOne({
       where: { slug: event.communitySlug },
-      select: { parentId: true },
+      select: { parentId: true, kind: true },
     });
     if (community?.parentId) {
       return;
@@ -182,7 +185,11 @@ export class ActivityListener {
       kind: ActivityKind.Post,
       title: `${COMMUNITY_POST_TITLE_PREFIX}${event.communityName}`,
       sub: event.excerpt || null,
-      toLink: communityPostPath(event.communitySlug, event.postId),
+      toLink: communityPostPathFor(
+        community?.kind ?? CommunityKind.Community,
+        event.communitySlug,
+        event.postId,
+      ),
       // The COMMUNITY is the subject to re-check: the post's readability is
       // entirely a function of the community's access tier, and a community
       // turning private must take every post row with it.
@@ -224,7 +231,7 @@ export class ActivityListener {
       kind: ActivityKind.Community,
       title: `${JOIN_TITLE_PREFIX}${community.name}`,
       sub: null,
-      toLink: communityPath(community.slug),
+      toLink: communityPathFor(community.kind, community.slug),
       subjectKind: ActivitySubjectKind.Community,
       subjectId: community.slug,
     });

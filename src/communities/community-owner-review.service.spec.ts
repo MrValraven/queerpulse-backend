@@ -14,6 +14,7 @@ import {
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from './entities/community.entity';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
@@ -60,6 +61,7 @@ describe('CommunityOwnerReviewService', () => {
     allowsSubcommunities: false,
     archivedWithParent: false,
     givingIntro: null,
+    kind: CommunityKind.Community,
     setupChecklistDismissedAt: null,
     rulesVersion: 1,
     welcomeMessage: null,

@@ -19,6 +19,12 @@ import {
   displayNameFor,
   memberNameOptionsFor,
 } from '../messaging/message-response';
+import { CommunityKindLookupService } from '../communities/community-kind-lookup.service';
+import {
+  communityPathFor,
+  communityPostPathFor,
+} from '../communities/community-paths';
+import { CommunityKind } from '../communities/entities/community.entity';
 import { GATHERINGS_BOARD_PATH, gatheringPath } from '../events/event-paths';
 import { HOST_SWITCHED_OFF_REASON } from '../go-together/go-together-notice-reasons';
 import { isStorageKey } from '../storage/storage-key';
@@ -26,6 +32,7 @@ import { Profile } from '../users/entities/profile.entity';
 import { GENERIC_PUSH_COPY } from './generic-push-copy';
 import { PushMessageListener } from './push.listener';
 import { PushPreviewPrivacyService } from './push-preview-privacy.service';
+import type { PushPayload } from './push.service';
 
 /** The Go together meet-again page for one group. Mirrors
  *  `routes.goTogetherFeedback` in the frontend's `routeMap.ts`, the same
@@ -119,6 +126,10 @@ export class PushNotificationListener {
     private readonly notificationRows: Repository<Notification>,
     // PRD-512: the per-member push fatigue cap, see `PUSH_FATIGUE_WINDOW_MS`.
     private readonly pushThrottle: NotificationPushThrottleService,
+    // Book clubs: a push about a community holds only its slug, so the kind
+    // (`community` or `book_club`) is read here to build the right link and
+    // to tag `l10n.communityKind` for the service worker's copy variant.
+    private readonly communityKinds: CommunityKindLookupService,
   ) {}
 
   @OnEvent(NOTIFICATION_BATCH_CREATED)
@@ -478,23 +489,27 @@ export class PushNotificationListener {
     if (recipientUserIdsAfterMessagePushFold.length === 0) return;
     const actor = await this.resolveActor(notification);
     const name = await this.mentionActorName(notification, actor);
+    const { url, communityKind } = await this.threadTarget(notification);
     await this.previewPrivacy.sendSplitByPreviewPreference(
       recipientUserIdsAfterMessagePushFold,
       {
         title: 'You were mentioned',
         body: `${name} mentioned you.`,
         tag: `notification:${notification.id}`,
-        data: { url: this.threadUrl(notification) },
+        data: { url },
         // PRD-423: a Go together chat mention carries no icon, since the
         // stored avatar URL names the member's account.
         ...(notification.payload?.isGoTogetherChat === true
           ? {}
           : this.iconOf(actor)),
-        l10n: {
-          titleKey: 'push:mention.title',
-          bodyKey: 'push:mention.body',
-          params: { name },
-        },
+        l10n: this.withCommunityKind(
+          {
+            titleKey: 'push:mention.title',
+            bodyKey: 'push:mention.body',
+            params: { name },
+          },
+          communityKind,
+        ),
         timestamp: notification.createdAt.getTime(),
       },
     );
@@ -569,17 +584,21 @@ export class PushNotificationListener {
     if (recipientUserIds.length === 0) return;
     const actor = await this.resolveActor(notification);
     const name = this.displayName(actor);
+    const { url, communityKind } = await this.threadTarget(notification);
     await this.previewPrivacy.sendSplitByPreviewPreference(recipientUserIds, {
       title: 'New reply',
       body: `${name} replied to you.`,
       tag: `notification:${notification.id}`,
-      data: { url: this.threadUrl(notification) },
+      data: { url },
       ...this.iconOf(actor),
-      l10n: {
-        titleKey: 'push:forumReply.title',
-        bodyKey: 'push:forumReply.body',
-        params: { name },
-      },
+      l10n: this.withCommunityKind(
+        {
+          titleKey: 'push:forumReply.title',
+          bodyKey: 'push:forumReply.body',
+          params: { name },
+        },
+        communityKind,
+      ),
       timestamp: notification.createdAt.getTime(),
     });
   }
@@ -835,19 +854,23 @@ export class PushNotificationListener {
     const communityName =
       this.payloadString(notification, 'communityName') ?? 'Your community';
     const communitySlug = this.payloadString(notification, 'communitySlug');
+    const resolvedKind = await this.resolvedCommunityKindOf(communitySlug);
     const url = communitySlug
-      ? `/community/${communitySlug}?tab=modtools&mod=support`
+      ? `${communityPathFor(resolvedKind ?? CommunityKind.Community, communitySlug)}?tab=modtools&mod=support`
       : '/communities';
     await this.previewPrivacy.sendSplitByPreviewPreference(userIds, {
       title: 'An offer of support',
       body: `Someone from QueerPulse has offered ${communityName} a hand. Tap to read it.`,
       tag: `notification:${notification.id}`,
       data: { url },
-      l10n: {
-        titleKey: 'push:community.supportOffered.title',
-        bodyKey: 'push:community.supportOffered.body',
-        params: { communityName },
-      },
+      l10n: this.withCommunityKind(
+        {
+          titleKey: 'push:community.supportOffered.title',
+          bodyKey: 'push:community.supportOffered.body',
+          params: { communityName },
+        },
+        resolvedKind,
+      ),
       timestamp: notification.createdAt.getTime(),
     });
   }
@@ -893,17 +916,21 @@ export class PushNotificationListener {
     const actor = await this.resolveActor(notification);
     const name = this.displayName(actor);
     const topic = this.payloadString(notification, 'topicLabel') ?? 'a topic';
+    const { url, communityKind } = await this.threadTarget(notification);
     await this.previewPrivacy.sendSplitByPreviewPreference(userIds, {
       title: 'New post in a topic you follow',
       body: `${name} posted in #${topic}.`,
       tag: `notification:${notification.id}`,
-      data: { url: this.threadUrl(notification) },
+      data: { url },
       ...this.iconOf(actor),
-      l10n: {
-        titleKey: 'push:topic.newPost.title',
-        bodyKey: 'push:topic.newPost.body',
-        params: { name, topic },
-      },
+      l10n: this.withCommunityKind(
+        {
+          titleKey: 'push:topic.newPost.title',
+          bodyKey: 'push:topic.newPost.body',
+          params: { name, topic },
+        },
+        communityKind,
+      ),
       timestamp: notification.createdAt.getTime(),
     });
   }
@@ -1667,28 +1694,38 @@ export class PushNotificationListener {
       this.payloadString(notification, 'decision') === 'approved';
     const book = this.payloadString(notification, 'book') ?? 'your book';
     const communitySlug = this.payloadString(notification, 'communitySlug');
+    // A declined proposal names no community page, so it looks no kind up.
+    const resolvedKind = isApproved
+      ? await this.resolvedCommunityKindOf(communitySlug)
+      : null;
     const url =
       isApproved && communitySlug
-        ? `/community/${communitySlug}`
+        ? communityPathFor(
+            resolvedKind ?? CommunityKind.Community,
+            communitySlug,
+          )
         : '/notifications';
     await this.previewPrivacy.sendSplitByPreviewPreference(userIds, {
       title: isApproved
-        ? 'Your reading group is live'
-        : 'About your reading group proposal',
+        ? 'Your book club is live'
+        : 'About your book club proposal',
       body: isApproved
         ? `${book} has its own space now, and you own it.`
         : `We could not take ${book} forward. Tap to read why.`,
       tag: `notification:${notification.id}`,
       data: { url },
-      l10n: {
-        titleKey: isApproved
-          ? 'push:readingGroupProposal.approved.title'
-          : 'push:readingGroupProposal.declined.title',
-        bodyKey: isApproved
-          ? 'push:readingGroupProposal.approved.body'
-          : 'push:readingGroupProposal.declined.body',
-        params: { book },
-      },
+      l10n: this.withCommunityKind(
+        {
+          titleKey: isApproved
+            ? 'push:readingGroupProposal.approved.title'
+            : 'push:readingGroupProposal.declined.title',
+          bodyKey: isApproved
+            ? 'push:readingGroupProposal.approved.body'
+            : 'push:readingGroupProposal.declined.body',
+          params: { book },
+        },
+        resolvedKind,
+      ),
       timestamp: notification.createdAt.getTime(),
     });
   }
@@ -1773,7 +1810,9 @@ export class PushNotificationListener {
     const title = this.payloadString(notification, 'title') ?? 'Your thread';
     // `threadUrl` builds the same `/thread/:slug` deep link every other forum
     // push uses, off the `source: 'forum'` + `threadSlug` pair in the payload.
-    const url = isApproved ? this.threadUrl(notification) : '/notifications';
+    const url = isApproved
+      ? await this.threadUrl(notification)
+      : '/notifications';
     await this.previewPrivacy.sendSplitByPreviewPreference(userIds, {
       title: isApproved ? 'Your thread is live' : 'About your thread',
       body: isApproved
@@ -1957,19 +1996,23 @@ export class PushNotificationListener {
     const name = this.displayName(actor);
     const communityName =
       this.payloadString(notification, 'communityName') ?? 'a community';
+    const { url, communityKind } = await this.communityTarget(notification);
     await this.previewPrivacy.sendSplitByPreviewPreference(
       userIds,
       {
         title: 'Ownership offer',
         body: `${name} has offered you ownership of ${communityName}.`,
         tag: `notification:${notification.id}`,
-        data: { url: this.communityUrl(notification) },
+        data: { url },
         ...this.iconOf(actor),
-        l10n: {
-          titleKey: 'push:communityOwnershipOffered.title',
-          bodyKey: 'push:communityOwnershipOffered.body',
-          params: { name, communityName },
-        },
+        l10n: this.withCommunityKind(
+          {
+            titleKey: 'push:communityOwnershipOffered.title',
+            bodyKey: 'push:communityOwnershipOffered.body',
+            params: { name, communityName },
+          },
+          communityKind,
+        ),
         timestamp: notification.createdAt.getTime(),
       },
       GENERIC_PUSH_COPY.notification,
@@ -1986,30 +2029,78 @@ export class PushNotificationListener {
     const name = this.displayName(actor);
     const communityName =
       this.payloadString(notification, 'communityName') ?? 'a community';
+    const { url, communityKind } = await this.communityTarget(notification);
     await this.previewPrivacy.sendSplitByPreviewPreference(
       userIds,
       {
         title: 'Offer declined',
         body: `${name} declined your offer of ${communityName}.`,
         tag: `notification:${notification.id}`,
-        data: { url: this.communityUrl(notification) },
+        data: { url },
         ...this.iconOf(actor),
-        l10n: {
-          titleKey: 'push:communityOwnershipOfferDeclined.title',
-          bodyKey: 'push:communityOwnershipOfferDeclined.body',
-          params: { name, communityName },
-        },
+        l10n: this.withCommunityKind(
+          {
+            titleKey: 'push:communityOwnershipOfferDeclined.title',
+            bodyKey: 'push:communityOwnershipOfferDeclined.body',
+            params: { name, communityName },
+          },
+          communityKind,
+        ),
         timestamp: notification.createdAt.getTime(),
       },
       GENERIC_PUSH_COPY.notification,
     );
   }
 
-  /** The community a PRD-514 ownership push opens, or the directory when
-   *  the payload names no slug. */
-  private communityUrl(notification: Notification): string {
+  /** The community a PRD-514 ownership push opens (its page by kind), or the
+   *  directory when the payload names no slug. `communityKind` is set only
+   *  when the lookup resolved, and no query runs without a slug. */
+  private async communityTarget(
+    notification: Notification,
+  ): Promise<{ url: string; communityKind: CommunityKind | null }> {
     const communitySlug = this.payloadString(notification, 'communitySlug');
-    return communitySlug ? `/community/${communitySlug}` : '/communities';
+    if (!communitySlug) return { url: '/communities', communityKind: null };
+    const communityKind = await this.resolvedCommunityKindOf(communitySlug);
+    return {
+      url: communityPathFor(
+        communityKind ?? CommunityKind.Community,
+        communitySlug,
+      ),
+      communityKind,
+    };
+  }
+
+  /**
+   * The kind of the community a slug names, or null when no slug was given
+   * or no community has it any more. A failed lookup also reads as null: the
+   * push still goes out with the community link, because a kind read must
+   * never cost a member the push.
+   */
+  private async resolvedCommunityKindOf(
+    communitySlug: string | undefined,
+  ): Promise<CommunityKind | null> {
+    if (!communitySlug) return null;
+    try {
+      return await this.communityKinds.kindForSlug(communitySlug);
+    } catch (error) {
+      this.logger.warn(
+        `Community kind lookup failed for slug ${communitySlug}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Adds `communityKind` to a push's `l10n` when the lookup resolved, so the
+   * service worker can pick the book club copy variant. Left off otherwise.
+   */
+  private withCommunityKind(
+    l10n: NonNullable<PushPayload['l10n']>,
+    communityKind: CommunityKind | null,
+  ): NonNullable<PushPayload['l10n']> {
+    return communityKind === null ? l10n : { ...l10n, communityKind };
   }
 
   /** "The landlord you suggested was decided on" (LOC-19). */
@@ -2501,24 +2592,55 @@ export class PushNotificationListener {
    * whose slug or id is missing has no page to open, and the notifications
    * centre is the one destination that always reads.
    */
-  private threadUrl(notification: Notification): string {
+  private async threadUrl(notification: Notification): Promise<string> {
+    return (await this.threadTarget(notification)).url;
+  }
+
+  /**
+   * `threadUrl` plus the community kind the link was built from. The kind is
+   * set only for a community-sourced push whose slug resolved, so the caller
+   * can tag `l10n.communityKind`. A source other than `community`, or a
+   * payload with no community slug, runs no kind query.
+   */
+  private async threadTarget(
+    notification: Notification,
+  ): Promise<{ url: string; communityKind: CommunityKind | null }> {
     const source = this.payloadString(notification, 'source');
     if (source === 'forum') {
       const threadSlug = this.payloadString(notification, 'threadSlug');
-      if (threadSlug) return `/thread/${threadSlug}`;
+      if (threadSlug) {
+        return { url: `/thread/${threadSlug}`, communityKind: null };
+      }
     }
     if (source === 'community') {
       // The POST's own permalink, mirroring SOC-02 on the bell row: a
       // community with no `postId` (a notification about the community itself)
-      // falls back to the community page rather than to the list.
+      // falls back to the community page rather than to the list. The prefix
+      // follows the community's kind, and a slug that no longer resolves
+      // keeps `/community/`.
       const communitySlug = this.payloadString(notification, 'communitySlug');
       if (communitySlug) {
+        const communityKind = await this.resolvedCommunityKindOf(communitySlug);
+        const linkKind = communityKind ?? CommunityKind.Community;
         const postId = this.payloadString(notification, 'postId');
-        return postId
-          ? `/community/${communitySlug}/post/${postId}`
-          : `/community/${communitySlug}`;
+        return {
+          url: postId
+            ? communityPostPathFor(linkKind, communitySlug, postId)
+            : communityPathFor(linkKind, communitySlug),
+          communityKind,
+        };
       }
     }
+    return {
+      url: this.nonCommunityThreadUrl(notification),
+      communityKind: null,
+    };
+  }
+
+  /** The `message` and `event` destinations of `threadTarget`, or the
+   *  notifications centre as the last resort. */
+  private nonCommunityThreadUrl(notification: Notification): string {
+    const source = this.payloadString(notification, 'source');
     if (source === 'message') {
       // `/messages?c=<conversationId>&m=<messageId>` is the deep-link contract
       // `useMessageDeepLinks` already honours (open that thread, then scroll to

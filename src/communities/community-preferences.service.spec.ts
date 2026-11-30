@@ -11,6 +11,7 @@ import {
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from './entities/community.entity';
 
@@ -58,6 +59,7 @@ describe('CommunityPreferencesService community existence gate', () => {
     allowsSubcommunities: false,
     archivedWithParent: false,
     givingIntro: null,
+    kind: CommunityKind.Community,
     setupChecklistDismissedAt: null,
     rulesVersion: 1,
     welcomeMessage: null,

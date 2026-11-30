@@ -23,6 +23,7 @@ import { CommunityPost } from './entities/community-post.entity';
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from './entities/community.entity';
 import { SubcommunitiesService } from './subcommunities.service';
@@ -258,6 +259,25 @@ describe('SubcommunitiesService', () => {
         service.create(PARENT.slug, ACTOR_ID, DTO),
       ).rejects.toMatchObject({
         response: { code: SUBCOMMUNITIES_NOT_ALLOWED_CODE },
+      });
+      expect(spaceRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses a space under a book club with book_club_no_spaces', async () => {
+      communities.findOne.mockResolvedValue({
+        ...PARENT,
+        kind: CommunityKind.BookClub,
+        allowsSubcommunities: false,
+      });
+
+      const thrown = await service
+        .create(PARENT.slug, ACTOR_ID, DTO)
+        .catch((error: unknown) => error);
+
+      expect(thrown).toBeInstanceOf(ConflictException);
+      expect((thrown as ConflictException).getResponse()).toEqual({
+        message: "Book clubs can't have spaces",
+        code: 'book_club_no_spaces',
       });
       expect(spaceRepository.save).not.toHaveBeenCalled();
     });

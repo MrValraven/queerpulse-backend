@@ -41,7 +41,6 @@ export const COMMUNITY_TAGS = [
   'local-city-based',
   'peer-support',
   'discussion-group',
-  'book-club',
   'study-group',
   'game-night',
   'sober-substance-free',

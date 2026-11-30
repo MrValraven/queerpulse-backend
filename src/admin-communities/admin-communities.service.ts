@@ -22,6 +22,11 @@ import {
   CommunityGovernanceLogService,
 } from '../communities/community-governance-log.service';
 import {
+  bookClubCannotBeFeaturedError,
+  bookClubNoSpacesError,
+  isBookClub,
+} from '../communities/community-kind';
+import {
   COMMUNITY_MEMBER_LEFT,
   CommunityMemberLeftEvent,
 } from '../communities/community.events';
@@ -495,6 +500,17 @@ export class AdminCommunitiesService {
         message: 'A space cannot be featured or host spaces of its own',
         code: SUBCOMMUNITIES_NOT_ALLOWED_CODE,
       });
+    }
+    // A book club never hosts spaces and is never featured. The hub hero lists
+    // communities only, so featuring a book club would clear the real featured
+    // row and leave Discover without its hero. This one door also covers the
+    // space-request Approve button, which runs through this method. Turning
+    // either switch off stays allowed.
+    if (isBookClub(community) && dto.allowsSubcommunities === true) {
+      throw bookClubNoSpacesError();
+    }
+    if (isBookClub(community) && dto.isFeatured === true) {
+      throw bookClubCannotBeFeaturedError();
     }
     const changes: Record<string, { from: boolean; to: boolean }> = {};
     if (

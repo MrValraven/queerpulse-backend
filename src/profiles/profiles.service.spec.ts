@@ -23,7 +23,10 @@ import { mediaReferenceVersion } from '../storage/media-reference-version';
 import { StorageService } from '../storage/storage.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
-import { Community } from '../communities/entities/community.entity';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import { VouchService } from '../vouch/vouch.service';
@@ -577,6 +580,49 @@ describe('ProfilesService.getBySlug visibility', () => {
       );
       expect(pin?.coverImageUrl).not.toContain(UPLOADER_ID);
       expect(pin?.avatarImageUrl).not.toContain(UPLOADER_ID);
+    });
+  });
+
+  describe('featured community kind', () => {
+    it('carries each pinned community kind', async () => {
+      profiles.findOne.mockResolvedValue(
+        profile({ visibility: ProfileVisibility.Open }),
+      );
+      const pinQueryBuilder = qbStub();
+      const pinnedRow = (
+        communityId: string,
+        slug: string,
+        kind: CommunityKind,
+      ) => ({
+        communityId,
+        slug,
+        name: slug,
+        tagline: 'A tagline',
+        type: 'interest',
+        kind,
+        role: 'member',
+        tags: [],
+        coverImageUrl: null,
+        avatarImageUrl: null,
+        activeThisWeek: 0,
+      });
+      pinQueryBuilder.getRawMany.mockResolvedValue([
+        pinnedRow('community-1', 'zine-club', CommunityKind.Community),
+        pinnedRow('community-2', 'page-turners', CommunityKind.BookClub),
+      ]);
+      featuredCommunities.createQueryBuilder.mockReturnValue(pinQueryBuilder);
+
+      const res = await service.getBySlug('jo', 'viewer-1');
+      if (res.limited) {
+        throw new Error('expected the full profile for an open member');
+      }
+
+      expect(pinQueryBuilder.addSelect).toHaveBeenCalledWith('c.kind', 'kind');
+      expect(res.featuredCommunities.map((pin) => pin.kind)).toEqual([
+        'community',
+        'book_club',
+      ]);
+      expect(res.featuredCommunities[1]?.kind).toBe('book_club');
     });
   });
 

@@ -28,6 +28,7 @@ import {
   PROFILE_NAME_SEARCH_COLUMNS,
 } from '../search/search-text';
 import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
 import { seedCommunityBadgeStarters } from '../community-badges/community-badge-starters';
 import { CommunityNameMarksService } from '../community-badges/community-name-marks.service';
 import { nameMarksFor } from '../community-badges/community-badge-response';
@@ -139,6 +140,11 @@ import { CommunityMembershipService } from './community-membership.service';
 import { CommunityBanEvasionService } from '../ban-evasion/community-ban-evasion.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { findLivePendingInvite } from './community-invite-liveness';
+import {
+  bookClubNowReadingRequiredError,
+  CommunityKindFilter,
+  isBookClub,
+} from './community-kind';
 import { assertCommunityInteriorReadable } from './community-read-gate';
 import { SubcommunityCascadeService } from './subcommunity-cascade.service';
 import {
@@ -146,6 +152,7 @@ import {
   isTierAtLeastAsStrict,
   PARENT_MEMBERSHIP_REQUIRED_CODE,
   SUBCOMMUNITY_TIER_TOO_OPEN_CODE,
+  ofKind,
   TIER_STRICTNESS,
   topLevelOnly,
 } from './subcommunity-rules';
@@ -165,6 +172,7 @@ import {
   AccessTier,
   Community,
   CommunityFrozenReason,
+  CommunityKind,
   CommunityType,
 } from './entities/community.entity';
 import {
@@ -260,7 +268,8 @@ export interface CreateCommunityInput {
   area?: string | null; // plain text, sanitized on write
   isOnline?: boolean; // defaults to false when omitted
   languages?: string[]; // codes from LANGUAGE_CODES; defaults to [] when omitted
-  nowReading?: string | null; // reading group's current book, sanitized on write
+  nowReading?: string | null; // a book club's current book, sanitized on write
+  kind?: CommunityKind; // defaults to community
   // Owner-level opt-in to a signed-out teaser. Only ever true while
   // `accessTier` is `public` or `request`; see `assertPublicListingAllowed`.
   isPubliclyListed?: boolean;
@@ -276,13 +285,14 @@ export interface CreateCommunityInput {
 
 // `handle` only ever applies at creation time (spec: "handle ignored on
 // patch"). `stewards`/`invites` are creation-time invitations with no
-// PATCH-time re-send semantics either. All three are omitted from the input
-// type AND from `UpdateCommunityDto`, so sending one is a 400 that names the
-// field rather than a silent drop the client reads as success (BE-COM-22).
+// PATCH-time re-send semantics either. `kind` is fixed at creation too. All
+// four are omitted from the input type AND from `UpdateCommunityDto`, so
+// sending one is a 400 that names the field rather than a silent drop the
+// client reads as success (BE-COM-22).
 // `setupChecklistDismissed` is staff state handled outside the settings diff:
 // it writes through `MARK_SETUP_CHECKLIST_DISMISSED_SQL` and logs nothing.
 export type UpdateCommunityInput = Partial<
-  Omit<CreateCommunityInput, 'handle' | 'stewards' | 'invites'>
+  Omit<CreateCommunityInput, 'handle' | 'stewards' | 'invites' | 'kind'>
 > & { setupChecklistDismissed?: true };
 
 // 'discover' lists every community the viewer may see (their own included),
@@ -303,6 +313,9 @@ export type CommunityListSort = 'newest' | 'name' | 'active';
 
 export interface CommunityListQuery {
   filter?: CommunityListFilter;
+  // Which kind the listing returns. Absent lists communities only, so book
+  // clubs stay out of every community grid; `any` keeps both kinds.
+  kind?: CommunityKindFilter;
   type?: CommunityType;
   access?: AccessTier;
   page?: number;
@@ -314,7 +327,7 @@ export interface CommunityListQuery {
   // Defaults to 'newest' (the pre-existing, unparametrized behavior) when
   // omitted — see `list()`'s `ORDER BY`.
   sort?: CommunityListSort;
-  // Comma-separated curated tag ids, e.g. ?tags=trans-nonbinary,book-club.
+  // Comma-separated curated tag ids, e.g. ?tags=trans-nonbinary,game-night.
   // Filters `communities.tags` via array overlap (`&&`), same shape as
   // `ProfilesService.searchMembers`'s `?tags=` filter over `profiles.tags`.
   // Unknown ids are dropped before the query runs; see COMMUNITY_TAGS.
@@ -590,6 +603,20 @@ export class CommunitiesService {
     if (dto.isPubliclyListed) {
       CommunitiesService.assertPublicListingAllowed(dto.accessTier);
     }
+    // The cover and avatar are served by public photo reference, which 404s
+    // any key outside `isPublicPhotoKey`. Nothing is stored yet, so every
+    // such key is refused with its reason code before anything is written.
+    assertPublicPhotoKey(dto.coverImageUrl, []);
+    assertPublicPhotoKey(dto.avatarImageUrl, []);
+
+    // A book club exists for its book, so one saved with no book (or only
+    // markup) is refused with its reason code before anything is written.
+    if (
+      (dto.kind ?? CommunityKind.Community) === CommunityKind.BookClub &&
+      toStoredPlainTextOrNull(dto.nowReading) === null
+    ) {
+      throw bookClubNowReadingRequiredError();
+    }
 
     // Resolved BEFORE the create transaction opens: neither list writes
     // anything any more (see `resolveInvitees`), so there is no reason to
@@ -709,6 +736,11 @@ export class CommunitiesService {
               isOnline: dto.isOnline ?? false,
               languages: dto.languages ?? [],
               nowReading: toStoredPlainTextOrNull(dto.nowReading),
+              kind: dto.kind ?? CommunityKind.Community,
+              // A book club never hosts spaces, so every create stores the
+              // switch off and the admin space-request queue has nothing to
+              // approve for one.
+              allowsSubcommunities: false,
               // Guarded against the tier above (see
               // `assertPublicListingAllowed`), and off unless the creator
               // deliberately asked for it.
@@ -905,6 +937,9 @@ export class CommunitiesService {
     // facet counters, 'mine' and 'not_joined' all render top-level communities only. A
     // space is reached through its parent's own subcommunities listing.
     topLevelOnly(communitiesQuery, 'c');
+    // Kind rides on the base, so the page and all three facet counters list
+    // the same kind. A request that names none lists communities only.
+    ofKind(communitiesQuery, 'c', query.kind ?? CommunityKind.Community);
 
     return communitiesQuery;
   }
@@ -1005,6 +1040,8 @@ export class CommunitiesService {
     // A space is never featured on the Discover hero: `is_featured` is a
     // top-level-only setting (`AdminCommunitiesService.updateSettings`).
     topLevelOnly(featuredCommunityQuery, 'c');
+    // The hero lists communities only: a featured book club would blank it.
+    ofKind(featuredCommunityQuery, 'c', CommunityKind.Community);
 
     const community = await featuredCommunityQuery.getOne();
     if (!community) return null;
@@ -1051,6 +1088,7 @@ export class CommunitiesService {
     // Global search never surfaces a space directly: it is reached through
     // its parent, same as every other top-level-only listing here.
     topLevelOnly(matchingCommunitiesQuery, 'c');
+    // Global search lists both kinds; each card carries `kind`.
     const rows = await matchingCommunitiesQuery
       .orderBy('c.name', 'ASC')
       .take(limit)
@@ -1118,6 +1156,8 @@ export class CommunitiesService {
     // Tag-overlap suggestions stay top-level only, same posture as the rest
     // of this file's card-producing listings.
     topLevelOnly(relatedCommunitiesQuery, 'c');
+    // A book club relates to other book clubs, a community to communities.
+    ofKind(relatedCommunitiesQuery, 'c', community.kind);
 
     relatedCommunitiesQuery
       .addSelect(
@@ -1213,6 +1253,7 @@ export class CommunitiesService {
     // Social-graph suggestions stay top-level only, same posture as the rest
     // of this file's card-producing listings.
     topLevelOnly(suggestedCommunitiesQuery, 'c');
+    ofKind(suggestedCommunitiesQuery, 'c', CommunityKind.Community);
 
     // The alias MUST be lower-case and the `orderBy` criteria MUST be the bare
     // alias with no quotes of its own, exactly as `relatedCommunities` does
@@ -1398,6 +1439,16 @@ export class CommunitiesService {
       dto.setupChecklistDismissed === true &&
       community.setupChecklistDismissedAt == null;
 
+    // A book club always names its book, so a patch that blanks it (or sends
+    // only markup) is refused with its reason code before anything is written.
+    if (
+      isBookClub(community) &&
+      dto.nowReading !== undefined &&
+      toStoredPlainTextOrNull(dto.nowReading) === null
+    ) {
+      throw bookClubNowReadingRequiredError();
+    }
+
     // Shared-upload backstop (see `assertNoForeignUploadIntroduced`): this
     // community is edited by every owner/moderator, so the interceptor exempts
     // it and lets a co-editor re-save the currently stored cover whoever
@@ -1411,6 +1462,12 @@ export class CommunitiesService {
     assertNoForeignUploadIntroduced(userId, dto.avatarImageUrl, [
       community.avatarImageUrl,
     ]);
+    // Both slots are served by public photo reference, which 404s any key
+    // outside `isPublicPhotoKey`, so a new value of another kind is refused
+    // here with its reason code. The stored value passes as it is, so a
+    // community already holding such a photo can still save its other fields.
+    assertPublicPhotoKey(dto.coverImageUrl, [community.coverImageUrl]);
+    assertPublicPhotoKey(dto.avatarImageUrl, [community.avatarImageUrl]);
 
     // Tier 2 of the permission model (see `isStaffRole`): `accessTier` and
     // `rosterVisible` are the community's privacy promise, so a plain mod
@@ -4288,6 +4345,8 @@ export class CommunitiesService {
       )
       .select('c.slug', 'slug')
       .addSelect('c.name', 'name')
+      // `community` or `book_club`, so the client links the right path prefix.
+      .addSelect('c.kind', 'kind')
       .addSelect('m.role', 'role')
       .addSelect('m.joined_at', 'joinedAt')
       // The id rather than a boolean expression: every driver agrees on
@@ -4310,6 +4369,7 @@ export class CommunitiesService {
       .getRawMany<{
         slug: string;
         name: string;
+        kind: CommunityKind;
         role: RosterRole;
         joinedAt: Date;
         cardProgramId: string | null;
@@ -4333,6 +4393,7 @@ export class CommunitiesService {
     return rows.map((row) => ({
       slug: row.slug,
       name: row.name,
+      kind: row.kind,
       role: row.role,
       joinedAt: new Date(row.joinedAt).toISOString(),
       hasCardProgram: row.cardProgramId !== null,

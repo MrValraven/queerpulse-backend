@@ -25,10 +25,13 @@ export interface AdminOverviewDTO {
      * section) — reused here rather than re-derived, so this and the
      * per-community score can never drift apart. `averageScore` is `null`
      * only when the platform has no communities yet (nothing to average).
+     * Book clubs are left out of both figures and counted apart in
+     * `bookClubCount`.
      */
     communityHealth: {
       averageScore: number | null;
       needingSupportCount: number;
+      bookClubCount: number;
     };
     verifiedMembers: number;
   };

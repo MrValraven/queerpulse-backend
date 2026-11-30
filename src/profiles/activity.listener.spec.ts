@@ -3,6 +3,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import {
   AccessTier,
   Community,
+  CommunityKind,
 } from '../communities/entities/community.entity';
 import { EventVisibility } from '../events/entities/event.entity';
 import {
@@ -146,6 +147,26 @@ describe('ActivityListener write gate: communities', () => {
     });
   });
 
+  it('links a public book club post to its book club permalink', async () => {
+    const { listener, record, communities } = await buildListener();
+    communities.findOne.mockResolvedValue({
+      parentId: null,
+      kind: CommunityKind.BookClub,
+    });
+
+    await listener.onCommunityPostCreated(post(AccessTier.Public));
+
+    expect(communities.findOne).toHaveBeenCalledWith({
+      where: { slug: 'trans-joy' },
+      select: { parentId: true, kind: true },
+    });
+    expect(recorded(record)).toMatchObject({
+      toLink: '/book-club/trans-joy/post/post-9',
+      subjectKind: ActivitySubjectKind.Community,
+      subjectId: 'trans-joy',
+    });
+  });
+
   it('records nothing for a post in a public space', async () => {
     const { listener, record, communities } = await buildListener();
     communities.findOne.mockResolvedValue({
@@ -192,6 +213,31 @@ describe('ActivityListener write gate: communities', () => {
       kind: ActivityKind.Community,
       title: 'Joined Trans Joy',
       toLink: '/community/trans-joy',
+      subjectKind: ActivitySubjectKind.Community,
+      subjectId: 'trans-joy',
+    });
+  });
+
+  it('links a public book club join to the book club page', async () => {
+    const { listener, record, communities } = await buildListener();
+    communities.findOne.mockResolvedValue({
+      id: 'club-1',
+      slug: 'trans-joy',
+      name: 'Trans Joy',
+      kind: CommunityKind.BookClub,
+      accessTier: AccessTier.Public,
+      archivedAt: null,
+      parentId: null,
+      rosterVisible: true,
+    });
+
+    await listener.onCommunityMemberJoined({
+      communityId: 'club-1',
+      userId: 'member-1',
+    });
+
+    expect(recorded(record)).toMatchObject({
+      toLink: '/book-club/trans-joy',
       subjectKind: ActivitySubjectKind.Community,
       subjectId: 'trans-joy',
     });

@@ -24,7 +24,10 @@ import { SubprofileFeed } from '../subprofiles/entities/subprofile-feed.entity';
 import { CommunityPost } from '../communities/entities/community-post.entity';
 import { ForumPost } from '../forum/entities/forum-post.entity';
 import { ForumPostPhoto } from '../forum/entities/forum-post-photo.entity';
-import { Community } from '../communities/entities/community.entity';
+import {
+  Community,
+  type CommunityKind,
+} from '../communities/entities/community.entity';
 import {
   CardIssuerType,
   CommunityCard,
@@ -79,6 +82,7 @@ function plainSource(config: {
   idColumn: string; // property name of the row id, e.g. 'id' | 'userId'
   labelColumns: string[]; // property names concatenated (space-joined, trimmed) for label
   slugColumn?: string; // optional property name for slug
+  kindColumn?: string; // optional property name holding the community kind
 }): MediaReferenceSource {
   return {
     type: config.type,
@@ -91,6 +95,7 @@ function plainSource(config: {
         config.column,
         ...config.labelColumns,
         ...(config.slugColumn ? [config.slugColumn] : []),
+        ...(config.kindColumn ? [config.kindColumn] : []),
       ];
       const rows = await repository.find({
         where: { [config.column]: In(candidateStoredForms) },
@@ -108,6 +113,9 @@ function plainSource(config: {
           label,
           ...(config.slugColumn
             ? { slug: String(row[config.slugColumn] ?? '') }
+            : {}),
+          ...(config.kindColumn
+            ? { communityKind: row[config.kindColumn] as CommunityKind }
             : {}),
         };
         return [bareKey, reference] as [string, MediaReference];
@@ -242,6 +250,7 @@ export const PLAIN_MEDIA_REFERENCE_SOURCES: MediaReferenceSource[] = [
     idColumn: 'id',
     labelColumns: ['name'],
     slugColumn: 'slug',
+    kindColumn: 'kind',
   }),
   plainSource({
     // The community's small square identity mark, a separate column from the
@@ -257,6 +266,7 @@ export const PLAIN_MEDIA_REFERENCE_SOURCES: MediaReferenceSource[] = [
     idColumn: 'id',
     labelColumns: ['name'],
     slugColumn: 'slug',
+    kindColumn: 'kind',
   }),
   plainSource({
     type: 'cinema-cover',
@@ -610,7 +620,7 @@ const PERSONA_FEED_SOURCE: MediaReferenceSource = {
 // identity is the ISSUING community, reached through `issuerId`. So this
 // resolves matching cards first, then looks up those communities (there is no
 // ORM relation between the two entities) and returns the COMMUNITY's id and
-// slug so the reference links to `/community/<slug>`, mirroring how
+// slug so the reference links to the community page for its kind, mirroring how
 // `PERSONA_ITEM_SOURCE` links an item to its parent persona.
 //
 // A `collective`-issued programme has no `communities` row to resolve, so it
@@ -645,7 +655,7 @@ function cardProgramSource(config: {
         communityIssuerIds.length > 0
           ? await communityRepository.find({
               where: { id: In(communityIssuerIds) },
-              select: ['id', 'name', 'slug'],
+              select: ['id', 'name', 'slug', 'kind'],
             })
           : [];
       const communityById = new Map(
@@ -662,6 +672,9 @@ function cardProgramSource(config: {
           entityId: issuingCommunity?.id ?? card.id,
           label: issuingCommunity?.name ?? '',
           slug: issuingCommunity?.slug ?? '',
+          // Only a resolved community issuer carries a kind; a collective
+          // issuer (or a community row that is gone) gets no key.
+          ...(issuingCommunity ? { communityKind: issuingCommunity.kind } : {}),
         };
         return [bareKey, reference] as [string, MediaReference];
       });

@@ -11,12 +11,14 @@ import { MemberLookup } from '../common/member-ref';
 import { slugify } from '../common/slug.util';
 import {
   AccessTier,
+  CommunityKind,
   CommunityType,
 } from '../communities/entities/community.entity';
 import {
   CommunitiesService,
   CreateCommunityInput,
 } from '../communities/communities.service';
+import { CommunityKindLookupService } from '../communities/community-kind-lookup.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -87,6 +89,9 @@ export class AdminReadingGroupProposalsService {
     // all live there and must not be duplicated here.
     private readonly communities: CommunitiesService,
     private readonly notifications: NotificationsService,
+    // Resolves the kind of each created community in one batched read, so the
+    // console links a book club under its own path.
+    private readonly communityKinds: CommunityKindLookupService,
   ) {}
 
   async list(
@@ -124,10 +129,20 @@ export class AdminReadingGroupProposalsService {
       inactive: 'include',
     });
 
+    const createdCommunitySlugs = rows.flatMap((row) =>
+      row.createdCommunitySlug ? [row.createdCommunitySlug] : [],
+    );
+    const kindsBySlug = await this.communityKinds.kindsForSlugs(
+      createdCommunitySlugs,
+    );
+
     const items: AdminReadingGroupProposalDTO[] = rows.map((proposal) =>
       toAdminReadingGroupProposalDTO(
         proposal,
         refsByUserId.get(proposal.memberId) ?? null,
+        proposal.createdCommunitySlug
+          ? (kindsBySlug.get(proposal.createdCommunitySlug) ?? null)
+          : null,
       ),
     );
 
@@ -289,9 +304,13 @@ export class AdminReadingGroupProposalsService {
     const refsByUserId = await memberLookup.byUserIds([proposal.memberId], {
       inactive: 'include',
     });
+    const createdCommunityKind = proposal.createdCommunitySlug
+      ? await this.communityKinds.kindForSlug(proposal.createdCommunitySlug)
+      : null;
     return toAdminReadingGroupProposalDTO(
       proposal,
       refsByUserId.get(proposal.memberId) ?? null,
+      createdCommunityKind,
     );
   }
 
@@ -323,11 +342,14 @@ export class AdminReadingGroupProposalsService {
     const isOnline = proposal.format !== ReadingGroupProposalFormat.InPerson;
     const meetsInPerson = proposal.format !== ReadingGroupProposalFormat.Online;
 
-    const tags = ['book-club'];
+    // The club's kind is `book_club`, so no `book-club` tag is added; the tags
+    // start empty and gain the format tags only.
+    const tags: string[] = [];
     if (meetsInPerson) tags.push('in-person-meetups');
     if (isOnline) tags.push('virtual-online');
 
     return {
+      kind: CommunityKind.BookClub,
       // `clubName` and `book` are both capped at 200 by the create DTO and the
       // columns, the same cap `CreateCommunityDto.name` carries, so either
       // transfers whole.

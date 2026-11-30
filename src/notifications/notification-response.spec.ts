@@ -1,6 +1,8 @@
+import { CommunityKind } from '../communities/entities/community.entity';
 import { Notification, NotificationType } from './entities/notification.entity';
 import {
   actorIdOf,
+  communitySlugOf,
   toClientPayload,
   toNotificationResponse,
 } from './notification-response';
@@ -492,5 +494,59 @@ describe('toClientPayload (guest communities)', () => {
         }),
       ),
     ).toBe('mod-3');
+  });
+});
+
+describe('toNotificationResponse (community kind)', () => {
+  const rowWith = (payload: Record<string, unknown>): Notification =>
+    notificationRow(NotificationType.Mention, payload);
+
+  it('adds communityKind beside the community slug when it is known', () => {
+    const response = toNotificationResponse(
+      rowWith({ communitySlug: 'club' }),
+      undefined,
+      CommunityKind.BookClub,
+    );
+    expect(response.payload).toMatchObject({
+      communitySlug: 'club',
+      communityKind: 'book_club',
+    });
+  });
+
+  it('leaves communityKind off when the kind is unknown', () => {
+    const response = toNotificationResponse(
+      rowWith({ communitySlug: 'club' }),
+      undefined,
+    );
+    expect(response.payload).toHaveProperty('communitySlug', 'club');
+    expect(response.payload).not.toHaveProperty('communityKind');
+  });
+
+  it('never forwards a stored communityKind key', () => {
+    const response = toNotificationResponse(
+      rowWith({ communitySlug: 'c', communityKind: 'book_club' }),
+      undefined,
+    );
+    expect(response.payload).not.toHaveProperty('communityKind');
+  });
+
+  it('leaves communityKind off a payload that has no community slug', () => {
+    const response = toNotificationResponse(
+      rowWith({ postId: 'post-1' }),
+      undefined,
+      CommunityKind.BookClub,
+    );
+    expect(response.payload).not.toHaveProperty('communityKind');
+  });
+
+  it.each([undefined, '', 42])(
+    'communitySlugOf answers null for %p',
+    (value) => {
+      expect(communitySlugOf(rowWith({ communitySlug: value }))).toBeNull();
+    },
+  );
+
+  it('communitySlugOf answers the slug of a payload that names a community', () => {
+    expect(communitySlugOf(rowWith({ communitySlug: 'club' }))).toBe('club');
   });
 });

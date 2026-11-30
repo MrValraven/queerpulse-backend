@@ -92,6 +92,57 @@ describe('Studio playlist mappers', () => {
     expect(card.updatedAt).toBe('2026-10-11T09:00:00.000Z');
   });
 
+  it('tells a non-owner that a public playlist is public', () => {
+    const card = toStudioPlaylistCard(source());
+    expect(card.isOwner).toBe(false);
+    expect(card.isPublic).toBe(true);
+  });
+
+  it('tells a non-owner that connections and private playlists are not public', () => {
+    const connectionsCard = toStudioPlaylistCard(
+      source({
+        playlist: playlist({
+          visibility: StudioPlaylistVisibility.Connections,
+        }),
+      }),
+    );
+    const privateCard = toStudioPlaylistCard(
+      source({
+        playlist: playlist({ visibility: StudioPlaylistVisibility.Private }),
+      }),
+    );
+    expect(connectionsCard.isPublic).toBe(false);
+    expect(connectionsCard.visibility).toBeNull();
+    expect(privateCard.isPublic).toBe(false);
+    expect(privateCard.visibility).toBeNull();
+  });
+
+  it('reads a public playlist with a broken persona credit as not public', () => {
+    const card = toStudioPlaylistCard(
+      source({
+        viewerId: OWNER_ID,
+        playlist: playlist({
+          visibility: StudioPlaylistVisibility.Public,
+          creditSubprofileId: PERSONA_ID,
+          isCreditedToPersona: true,
+        }),
+        isCreditBroken: true,
+      }),
+    );
+    expect(card.isPublic).toBe(false);
+  });
+
+  it('carries isPublic onto the full playlist response', () => {
+    const publicPlaylist = playlist();
+    const response = toStudioPlaylistResponse(
+      toStudioPlaylistCard(source({ playlist: publicPlaylist })),
+      publicPlaylist,
+      [],
+      false,
+    );
+    expect(response.isPublic).toBe(true);
+  });
+
   it('never names the owner of a persona-credited playlist', () => {
     const card = toStudioPlaylistCard(
       source({

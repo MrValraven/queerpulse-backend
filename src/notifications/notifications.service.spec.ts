@@ -5,7 +5,11 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { FindOperator } from 'typeorm';
 import { BlockFilterService } from '../social/block-filter.service';
 import { CommunityMember } from '../communities/entities/community-member.entity';
-import { Community } from '../communities/entities/community.entity';
+import { CommunityKindLookupService } from '../communities/community-kind-lookup.service';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import { Mute } from '../social/entities/mute.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { User } from '../users/entities/user.entity';
@@ -42,6 +46,7 @@ describe('NotificationsService', () => {
   let userRepo: { find: jest.Mock };
   let communityRepo: { findOne: jest.Mock };
   let communityMemberRepo: { find: jest.Mock };
+  let communityKinds: { kindsForSlugs: jest.Mock };
   let notificationPreferences: {
     isInAppEnabled: jest.Mock;
     recipientsInAppEnabled: jest.Mock;
@@ -69,6 +74,12 @@ describe('NotificationsService', () => {
     // behaviour.
     communityRepo = { findOne: jest.fn().mockResolvedValue(null) };
     communityMemberRepo = { find: jest.fn().mockResolvedValue([]) };
+    // Default: no slug resolves to a kind, so no row gains a communityKind.
+    communityKinds = {
+      kindsForSlugs: jest
+        .fn()
+        .mockResolvedValue(new Map<string, CommunityKind>()),
+    };
     emit = jest.fn();
     blockFilter = {
       isBlockedEitherWay: jest.fn().mockResolvedValue(false),
@@ -102,6 +113,7 @@ describe('NotificationsService', () => {
           provide: NotificationPreferencesService,
           useValue: notificationPreferences,
         },
+        { provide: CommunityKindLookupService, useValue: communityKinds },
       ],
     }).compile();
     service = module.get(NotificationsService);
@@ -588,6 +600,51 @@ describe('NotificationsService', () => {
 
     expect(page.items[0]!.actor).toBeNull();
     expect(profileRepo.find).not.toHaveBeenCalled();
+  });
+
+  it('resolves every community kind of a page in one lookup', async () => {
+    const buildRow = (id: string, communitySlug: string) => ({
+      id,
+      userId: 'u1',
+      type: NotificationType.WaitlistPromoted,
+      payload: { communitySlug },
+      read: false,
+      createdAt: new Date('2026-07-20T00:00:00.000Z'),
+    });
+    repo.find.mockResolvedValue([
+      buildRow('n1', 'a'),
+      buildRow('n2', 'b'),
+      buildRow('n3', 'a'),
+    ]);
+    communityKinds.kindsForSlugs.mockResolvedValue(
+      new Map([['a', CommunityKind.BookClub]]),
+    );
+
+    const page = await service.list('u1');
+
+    expect(communityKinds.kindsForSlugs).toHaveBeenCalledTimes(1);
+    expect(communityKinds.kindsForSlugs).toHaveBeenCalledWith(['a', 'b']);
+    expect(page.items[0]!.payload.communityKind).toBe('book_club');
+    expect(page.items[2]!.payload.communityKind).toBe('book_club');
+    expect(page.items[1]!.payload).not.toHaveProperty('communityKind');
+  });
+
+  it('skips the kind lookup for a page with no community slug', async () => {
+    repo.find.mockResolvedValue([
+      {
+        id: 'n1',
+        userId: 'u1',
+        type: NotificationType.WaitlistPromoted,
+        payload: { eventId: 'e1' },
+        read: false,
+        createdAt: new Date('2026-07-20T00:00:00.000Z'),
+      },
+    ]);
+
+    const page = await service.list('u1');
+
+    expect(communityKinds.kindsForSlugs).not.toHaveBeenCalled();
+    expect(page.items[0]!.payload).not.toHaveProperty('communityKind');
   });
 
   it('keeps pushed_at when a later event is absorbed into an unread bundle row', async () => {

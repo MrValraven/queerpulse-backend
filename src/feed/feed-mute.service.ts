@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { communityPathFor } from '../communities/community-paths';
 import { Community } from '../communities/entities/community.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import {
@@ -150,7 +151,7 @@ export class FeedMuteService {
           sourceKind: FeedSourceKind.Community,
           sourceId: row.sourceId,
           name: community.name,
-          link: `/community/${community.slug}`,
+          link: communityPathFor(community.kind, community.slug),
           mutedAt: row.createdAt.toISOString(),
         });
         continue;

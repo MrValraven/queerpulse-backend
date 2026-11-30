@@ -38,7 +38,8 @@ import {
   storageKeyOwnerId,
 } from './storage-key';
 import { PersonaImageKeysService } from './persona-image-keys.service';
-import { UPLOAD_KIND_SPECS, UploadKind } from './upload-kinds';
+import { UPLOAD_KIND_SPECS } from './upload-kinds';
+import { isPublicPhotoKey } from './public-photo-key';
 import { parseMessageAttachmentReference } from './message-attachment-reference';
 import {
   PublicMediaReference,
@@ -102,24 +103,6 @@ const FORUM_REFERENCE_MAX_AGE_SECONDS = 60;
 // that exact photo, so it may be kept for a day; any other URL gets the
 // short public window, since the slot may hold a newer photo.
 const VERSIONED_REFERENCE_MAX_AGE_SECONDS = 24 * 60 * 60;
-
-// The member photo kinds a photo reference may resolve to. A slot can hold a
-// past upload reused from "Your photos", so each slot accepts the member's
-// own photo kinds alone. Session-gated kinds (message attachments, event
-// photos), platform artwork (stickers, VJ, Studio) and menu files are left
-// out. The forum composer uploads as `work-image`.
-const MEMBER_PHOTO_KINDS: ReadonlySet<UploadKind> = new Set<UploadKind>([
-  'avatar',
-  'work-image',
-  'story-cover',
-  'persona-cover',
-  'listing-photo',
-  'listing-cover',
-  'community-cover',
-  'community-avatar',
-  'event-cover',
-  'forum-photo',
-]);
 
 // Railway Buckets are private and expose no public URL, so every uploaded image
 // is reached through here. This route does NOT proxy bytes: it authorizes, then
@@ -769,11 +752,16 @@ export class FilesController {
 
   // Whether `storageKey` is a key the slot `reference` names may serve: a
   // member key (it names an uploader, the case references exist for) of a
-  // kind public on the key route, of a type the slot renders.
+  // kind public on the key route, of a type the slot renders. A photo slot
+  // follows `isPublicPhotoKey` (`public-photo-key.ts`), the rule the write
+  // paths that fill such a slot share; the menu slot keeps its own below.
   private static isExpectedReferenceKey(
     reference: PublicMediaReference,
     storageKey: string,
   ): boolean {
+    if (reference.kind !== 'listing-menu-file') {
+      return isPublicPhotoKey(storageKey);
+    }
     const kindSpec = parseStorageKey(storageKey);
     if (
       !kindSpec ||
@@ -783,17 +771,11 @@ export class FilesController {
       return false;
     }
     const contentType = contentTypeForStorageKey(storageKey);
-    if (reference.kind === 'listing-menu-file') {
-      return (
-        kindSpec === UPLOAD_KIND_SPECS['listing-menu'] &&
-        (contentType === 'application/pdf' ||
-          (contentType?.startsWith('image/') ?? false))
-      );
-    }
-    const isMemberPhotoKind = [...MEMBER_PHOTO_KINDS].some(
-      (kind) => UPLOAD_KIND_SPECS[kind] === kindSpec,
+    return (
+      kindSpec === UPLOAD_KIND_SPECS['listing-menu'] &&
+      (contentType === 'application/pdf' ||
+        (contentType?.startsWith('image/') ?? false))
     );
-    return isMemberPhotoKind && (contentType?.startsWith('image/') ?? false);
   }
 
   // The key behind a forum photo reference, when `user` may see it. The forum

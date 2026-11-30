@@ -1,6 +1,7 @@
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from '../communities/entities/community.entity';
 import {
@@ -41,6 +42,7 @@ function makeCommunity(overrides: Partial<Community> = {}): Community {
   return {
     id: 'community-1',
     slug: 'circle-of-care',
+    kind: CommunityKind.Community,
     name: 'Circle of Care',
     purpose: 'A place to land softly.',
     type: CommunityType.Support,
@@ -222,6 +224,22 @@ describe('toneFor', () => {
     for (const slug of ['a', 'bb', 'ccc', 'trans-friends', 'lisbon-queers']) {
       expect(tones).toContain(toneFor(slug));
     }
+  });
+});
+
+describe('toAdminCommunityCard kind', () => {
+  it('carries the kind on the admin card', () => {
+    const communityCard = toAdminCommunityCard(
+      makeCommunity({ kind: CommunityKind.Community }),
+      makeAggregates(),
+    );
+    const bookClubCard = toAdminCommunityCard(
+      makeCommunity({ kind: CommunityKind.BookClub }),
+      makeAggregates(),
+    );
+
+    expect(communityCard.kind).toBe('community');
+    expect(bookClubCard.kind).toBe('book_club');
   });
 });
 

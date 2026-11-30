@@ -5,7 +5,9 @@ import { CreateCommunityDto } from './create-community.dto';
 /**
  * `PATCH /communities/:slug` body.
  *
- * A partial of the create DTO MINUS the three creation-only fields.
+ * A partial of the create DTO MINUS the four creation-only fields.
+ * `kind` is the fourth: a community or a book club stays what it was created
+ * as, so a patch naming it is a 400 that names the field.
  * `handle`, `stewards` and `invites` used to be inherited (optional) so a
  * stray value wouldn't trip `forbidNonWhitelisted` — but the service reads
  * none of them, so the whitelist pipe silently accepted and dropped them and
@@ -22,7 +24,12 @@ import { CreateCommunityDto } from './create-community.dto';
  * diff.
  */
 export class UpdateCommunityDto extends PartialType(
-  OmitType(CreateCommunityDto, ['handle', 'stewards', 'invites'] as const),
+  OmitType(CreateCommunityDto, [
+    'handle',
+    'stewards',
+    'invites',
+    'kind',
+  ] as const),
 ) {
   // Staff only. Stamps the community's setup checklist dismissed once; handled
   // outside the settings diff by `CommunitiesService.update`.

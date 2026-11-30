@@ -14,7 +14,7 @@ import {
   RosterRole,
 } from './entities/community-member.entity';
 import { CommunityJoinRequest } from './entities/community-join-request.entity';
-import { Community } from './entities/community.entity';
+import { Community, CommunityKind } from './entities/community.entity';
 import { CommunityPost } from './entities/community-post.entity';
 
 const GRINNING_FACE = '\u{1F600}';
@@ -144,6 +144,51 @@ describe('CommunityDigestService', () => {
       // No space in the caller's roster means no parent ids to resolve, so
       // the batched parent-name lookup never runs a second query.
       expect(communities.find).toHaveBeenCalledTimes(1);
+    });
+
+    it('carries each digest entry kind so the client can split book clubs out', async () => {
+      members.find.mockResolvedValue([
+        {
+          communityId: 'community-1',
+          role: RosterRole.Member,
+          notificationLevel: CommunityNotificationLevel.All,
+        },
+        {
+          communityId: 'book-club-1',
+          role: RosterRole.Member,
+          notificationLevel: CommunityNotificationLevel.All,
+        },
+      ]);
+      communities.find.mockResolvedValueOnce([
+        {
+          id: 'community-1',
+          slug: 'drag-club',
+          name: 'Drag Club',
+          kind: CommunityKind.Community,
+          parentId: null,
+          avatarImageUrl: null,
+        },
+        {
+          id: 'book-club-1',
+          slug: 'page-turners',
+          name: 'Page Turners',
+          kind: CommunityKind.BookClub,
+          parentId: null,
+          avatarImageUrl: null,
+        },
+      ]);
+
+      const result = await service.getDigest('user-1');
+
+      const selectWithKind: unknown = expect.objectContaining({ kind: true });
+      expect(communities.find).toHaveBeenCalledWith(
+        expect.objectContaining({ select: selectWithKind }),
+      );
+      const kindBySlug = new Map(
+        result.communities.map((entry) => [entry.slug, entry.kind]),
+      );
+      expect(kindBySlug.get('page-turners')).toBe('book_club');
+      expect(kindBySlug.get('drag-club')).toBe('community');
     });
 
     it('keeps an emoji at the excerpt boundary whole', async () => {

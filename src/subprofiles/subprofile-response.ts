@@ -3,6 +3,7 @@
 // drift. No DB access, no side effects — safe to unit-test directly.
 
 import { toImageUrl } from '../common/image-url';
+import type { CommunityKind } from '../communities/entities/community.entity';
 import type { CropRect } from '../media-crops/crop-rect';
 import { cropFor } from '../media-crops/crop-response';
 import {
@@ -117,6 +118,9 @@ export interface AffiliationView {
   role: string;
   name: string;
   imageUrl: string | null;
+  // Community targets only: `community` or `book_club`, so the client links to
+  // `/community/` or `/book-club/`. Absent on event targets.
+  kind?: CommunityKind;
 }
 
 // Owner-facing (full) view — GET /subprofiles/mine, GET /subprofiles/:id, and

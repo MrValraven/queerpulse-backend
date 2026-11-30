@@ -15,6 +15,10 @@ import {
 } from '../communities/community-governance-log.service';
 import { CommunityBan } from '../communities/entities/community-ban.entity';
 import { GovernanceLogAction } from '../communities/entities/community-governance-log.entity';
+import {
+  BOOK_CLUB_CANNOT_BE_FEATURED_CODE,
+  BOOK_CLUB_NO_SPACES_CODE,
+} from '../communities/community-kind';
 import { SubcommunityCascadeService } from '../communities/subcommunity-cascade.service';
 import { SUBCOMMUNITIES_NOT_ALLOWED_CODE } from '../communities/subcommunity-rules';
 import { COMMUNITY_MEMBER_LEFT } from '../communities/community.events';
@@ -33,6 +37,7 @@ import { ReportSubjectResolverService } from '../moderation/report-subject-resol
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from '../communities/entities/community.entity';
 import {
@@ -72,6 +77,7 @@ function makeCommunity(overrides: Partial<Community> = {}): Community {
   return {
     id: 'community-1',
     slug: 'circle-of-care',
+    kind: CommunityKind.Community,
     name: 'Circle of Care',
     purpose: 'A place to land softly.',
     type: CommunityType.Support,
@@ -1523,6 +1529,69 @@ describe('AdminCommunitiesService', () => {
         ),
       ).resolves.toBeDefined();
       expect(governanceLog.log).not.toHaveBeenCalled();
+    });
+
+    it('refuses allowsSubcommunities on a book club with book_club_no_spaces', async () => {
+      communities.findOne.mockResolvedValue(
+        makeCommunity({
+          kind: CommunityKind.BookClub,
+          allowsSubcommunities: false,
+        }),
+      );
+
+      const failure = service.updateSettings(
+        'circle-of-care',
+        { allowsSubcommunities: true },
+        'user-admin',
+        true,
+      );
+
+      await expect(failure).rejects.toBeInstanceOf(ConflictException);
+      await expect(failure).rejects.toMatchObject({
+        response: { code: BOOK_CLUB_NO_SPACES_CODE },
+      });
+      expect(communities.save).not.toHaveBeenCalled();
+      expect(spaceRequestApprovals.closeOpenAsApproved).not.toHaveBeenCalled();
+    });
+
+    it('refuses featuring a book club with book_club_cannot_be_featured', async () => {
+      communities.findOne.mockResolvedValue(
+        makeCommunity({ kind: CommunityKind.BookClub, isFeatured: false }),
+      );
+
+      const failure = service.updateSettings(
+        'circle-of-care',
+        { isFeatured: true },
+        'user-admin',
+        true,
+      );
+
+      await expect(failure).rejects.toBeInstanceOf(ConflictException);
+      await expect(failure).rejects.toMatchObject({
+        response: { code: BOOK_CLUB_CANNOT_BE_FEATURED_CODE },
+      });
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(communities.save).not.toHaveBeenCalled();
+      expect(governanceLog.log).not.toHaveBeenCalled();
+    });
+
+    it('lets an admin switch spaces off on a book club', async () => {
+      communities.findOne.mockResolvedValue(
+        makeCommunity({
+          kind: CommunityKind.BookClub,
+          allowsSubcommunities: true,
+        }),
+      );
+
+      await expect(
+        service.updateSettings(
+          'circle-of-care',
+          { allowsSubcommunities: false },
+          'user-admin',
+          true,
+        ),
+      ).resolves.toBeDefined();
+      expect(communities.save).toHaveBeenCalled();
     });
 
     it('closes an open space request when spaces are switched on', async () => {

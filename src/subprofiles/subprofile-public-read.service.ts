@@ -15,6 +15,7 @@ import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import {
   AccessTier,
   Community,
+  CommunityKind,
 } from '../communities/entities/community.entity';
 import {
   Event,
@@ -1940,6 +1941,8 @@ export class SubprofilePublicReadService {
       // erased, pending mod-promotion/reassignment) — there's no owner user
       // left to block-check against, so the target just passes through.
       ownerId: string | null;
+      // Set for community targets, null for events.
+      communityKind: CommunityKind | null;
     };
     const eventBySlug = new Map<string, ResolvedTarget>(
       eventRows
@@ -1960,6 +1963,7 @@ export class SubprofilePublicReadService {
               eventCoverPhotoReference(event.id),
             ),
             ownerId: event.hostId,
+            communityKind: null,
           },
         ]),
     );
@@ -1995,6 +1999,7 @@ export class SubprofilePublicReadService {
             name: community.name,
             imageUrl: null,
             ownerId: community.ownerId,
+            communityKind: community.kind,
           },
         ]),
     );
@@ -2052,6 +2057,7 @@ export class SubprofilePublicReadService {
         role: row.role,
         name: target.name,
         imageUrl: target.imageUrl,
+        ...(target.communityKind ? { kind: target.communityKind } : {}),
       };
       const bucket = affiliationsBySubprofileId.get(row.subprofileId);
       if (bucket) {

@@ -8,6 +8,7 @@ import {
 import {
   AccessTier,
   Community,
+  CommunityKind,
   CommunityType,
 } from './entities/community.entity';
 import {
@@ -53,6 +54,7 @@ describe('community-staff-access', () => {
     allowsSubcommunities: false,
     archivedWithParent: false,
     givingIntro: null,
+    kind: CommunityKind.Community,
     setupChecklistDismissedAt: null,
     rulesVersion: 1,
     welcomeMessage: null,

@@ -1,7 +1,10 @@
-import { AccessTier } from './entities/community.entity';
+import { SelectQueryBuilder } from 'typeorm';
+import { AccessTier, CommunityKind } from './entities/community.entity';
 import { RosterRole } from './entities/community-member.entity';
 import {
+  COMMUNITIES_ONLY_WHERE,
   isTierAtLeastAsStrict,
+  ofKind,
   resolveEffectiveRole,
 } from './subcommunity-rules';
 
@@ -87,5 +90,36 @@ describe('resolveEffectiveRole', () => {
         parentRole: RosterRole.Member,
       }),
     ).toBe(RosterRole.Member);
+  });
+});
+
+describe('ofKind', () => {
+  function buildQueryBuilder() {
+    const andWhere = jest.fn();
+    const queryBuilder = { andWhere } as unknown as SelectQueryBuilder<never>;
+    andWhere.mockReturnValue(queryBuilder);
+    return { queryBuilder, andWhere };
+  }
+
+  it('ofKind narrows a listing to one kind', () => {
+    const { queryBuilder, andWhere } = buildQueryBuilder();
+    const narrowedBuilder = ofKind(queryBuilder, 'c', CommunityKind.BookClub);
+    expect(andWhere).toHaveBeenCalledWith('c.kind = :communityKindFilter', {
+      communityKindFilter: 'book_club',
+    });
+    expect(narrowedBuilder).toBe(queryBuilder);
+  });
+
+  it('ofKind leaves the listing alone for any', () => {
+    const { queryBuilder, andWhere } = buildQueryBuilder();
+    const unchangedBuilder = ofKind(queryBuilder, 'c', 'any');
+    expect(andWhere).not.toHaveBeenCalled();
+    expect(unchangedBuilder).toBe(queryBuilder);
+  });
+});
+
+describe('COMMUNITIES_ONLY_WHERE', () => {
+  it('COMMUNITIES_ONLY_WHERE pins the community kind', () => {
+    expect(COMMUNITIES_ONLY_WHERE).toEqual({ kind: CommunityKind.Community });
   });
 });

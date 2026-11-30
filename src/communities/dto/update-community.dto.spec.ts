@@ -58,4 +58,11 @@ describe('UpdateCommunityDto', () => {
     });
     expect(errors.map((error) => error.property)).toEqual(['handle']);
   });
+
+  it('refuses kind on a patch', async () => {
+    const { errors } = await validated(UpdateCommunityDto, {
+      kind: 'book_club',
+    });
+    expect(errors.map((error) => error.property)).toEqual(['kind']);
+  });
 });

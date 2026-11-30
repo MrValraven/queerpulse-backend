@@ -1,5 +1,9 @@
 import { MemberRef } from '../common/member-ref';
 import { CommunityPost } from '../communities/entities/community-post.entity';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import {
   communityPostToFeedItem,
@@ -134,6 +138,34 @@ describe('feed-response mappers', () => {
       expect(item.title).toBe('');
       expect(item.link).toBe('/feed');
       expect(item.studioLink).toBeNull();
+    });
+
+    it('links a book club post to its book club permalink and labels its kind', () => {
+      const item = communityPostToFeedItem(
+        basePost({ communityId: 'club-1' }),
+        {
+          id: 'club-1',
+          name: 'Page Turners',
+          slug: 'club',
+          kind: CommunityKind.BookClub,
+        } as Community,
+        author,
+        STUDIO_ORIGINS,
+      );
+
+      expect(item.link).toBe('/book-club/club/post/post-1');
+      expect(item.communityKind).toBe('book_club');
+    });
+
+    it('a flat post carries a null communityKind', () => {
+      const item = communityPostToFeedItem(
+        basePost(),
+        null,
+        author,
+        STUDIO_ORIGINS,
+      );
+
+      expect(item.communityKind).toBeNull();
     });
   });
 

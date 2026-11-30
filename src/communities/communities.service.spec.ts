@@ -85,6 +85,7 @@ import {
   AccessTier,
   Community,
   CommunityFrozenReason,
+  CommunityKind,
   CommunityType,
 } from './entities/community.entity';
 
@@ -165,6 +166,14 @@ const qbStub = () => {
   qb.getOne = jest.fn().mockResolvedValue(null);
   return qb;
 };
+
+// The predicate `ofKind` appends. A listing that applies it once per query
+// leaves one call per query builder it ran.
+const KIND_FILTER_SQL = 'c.kind = :communityKindFilter';
+const kindCalls = (andWhere: jest.Mock): unknown[][] =>
+  (andWhere.mock.calls as unknown[][]).filter(
+    (call) => call[0] === KIND_FILTER_SQL,
+  );
 
 // The `.insert().into().values().orIgnore().execute()` chain used by
 // `join`'s public-tier instant-add and `triageJoinRequest`'s approve-upsert
@@ -690,6 +699,85 @@ describe('CommunitiesService', () => {
             archivedAt: expect.anything() as unknown,
           },
         }),
+      );
+    });
+
+    describe('kind', () => {
+      const validInput = {
+        name: 'Page Turners',
+        handle: 'page-turners',
+        type: CommunityType.Social,
+        accessTier: AccessTier.Public,
+        rosterVisible: true,
+        features: [],
+        rules: [],
+        purpose: 'x',
+        whoFor: 'y',
+        tagline: 'z',
+      } as CreateCommunityInput;
+
+      beforeEach(() => {
+        communities.save.mockImplementation(
+          (communityInput: Partial<Community>) => ({
+            ...communityInput,
+            id: 'c1',
+            createdAt: new Date('2026-01-01T00:00:00.000Z'),
+          }),
+        );
+        members.save.mockImplementation(
+          (memberInput: Partial<CommunityMember>) => memberInput,
+        );
+      });
+
+      it('creates a book club with its kind and spaces switched off', async () => {
+        await service.create('u1', {
+          ...validInput,
+          kind: CommunityKind.BookClub,
+          nowReading: 'Stone Butch Blues',
+        });
+
+        expect(communities.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            kind: 'book_club',
+            allowsSubcommunities: false,
+            nowReading: 'Stone Butch Blues',
+          }),
+        );
+      });
+
+      it('creates a community by default', async () => {
+        await service.create('u1', validInput);
+
+        expect(communities.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            kind: 'community',
+            allowsSubcommunities: false,
+          }),
+        );
+      });
+
+      it.each([undefined, null, '', '   ', '<b></b>'])(
+        'refuses a book club with nowReading %p before writing anything',
+        async (nowReading) => {
+          const thrown = await service
+            .create('u1', {
+              ...validInput,
+              kind: CommunityKind.BookClub,
+              nowReading,
+            })
+            .catch((error: unknown) => error);
+
+          expect(thrown).toBeInstanceOf(BadRequestException);
+          expect((thrown as BadRequestException).getResponse()).toEqual({
+            message: 'Add the book your club is reading',
+            code: 'book_club_now_reading_required',
+          });
+          // The create transaction allocates the ref through `manager.query`
+          // before saving, so neither running means nothing was written.
+          expect(manager.query).not.toHaveBeenCalled();
+          expect(communities.save).not.toHaveBeenCalled();
+          expect(members.save).not.toHaveBeenCalled();
+        },
       );
     });
 
@@ -1661,6 +1749,44 @@ describe('CommunitiesService', () => {
 
       expect(qb.andWhere).toHaveBeenCalledWith('c.parent_id IS NULL');
     });
+
+    it('relates a book club to other book clubs only', async () => {
+      communities.findOne.mockResolvedValue({
+        id: 'c1',
+        slug: 'page-turners',
+        kind: CommunityKind.BookClub,
+        accessTier: AccessTier.Public,
+        tags: ['virtual-online'],
+      });
+      members.findOne.mockResolvedValue(null);
+      const communitiesQueryBuilder = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communitiesQueryBuilder);
+
+      await service.relatedCommunities('page-turners', 'stranger');
+
+      expect(kindCalls(communitiesQueryBuilder.andWhere as jest.Mock)).toEqual([
+        [KIND_FILTER_SQL, { communityKindFilter: 'book_club' }],
+      ]);
+    });
+
+    it('relates a community to communities only', async () => {
+      communities.findOne.mockResolvedValue({
+        id: 'c1',
+        slug: 'trans-joy',
+        kind: CommunityKind.Community,
+        accessTier: AccessTier.Public,
+        tags: ['trans-nonbinary'],
+      });
+      members.findOne.mockResolvedValue(null);
+      const communitiesQueryBuilder = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communitiesQueryBuilder);
+
+      await service.relatedCommunities('trans-joy', 'stranger');
+
+      expect(kindCalls(communitiesQueryBuilder.andWhere as jest.Mock)).toEqual([
+        [KIND_FILTER_SQL, { communityKindFilter: 'community' }],
+      ]);
+    });
   });
 
   describe('getFeatured', () => {
@@ -1671,6 +1797,20 @@ describe('CommunitiesService', () => {
       await service.getFeatured('u1');
 
       expect(qb.andWhere).toHaveBeenCalledWith('c.parent_id IS NULL');
+    });
+
+    it('never features a book club on the hub hero', async () => {
+      const communitiesQueryBuilder = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communitiesQueryBuilder);
+
+      await service.getFeatured('u1');
+
+      expect(communitiesQueryBuilder.andWhere).toHaveBeenCalledWith(
+        KIND_FILTER_SQL,
+        {
+          communityKindFilter: 'community',
+        },
+      );
     });
 
     it('returns null when no community is currently featured', async () => {
@@ -1690,6 +1830,17 @@ describe('CommunitiesService', () => {
 
       expect(qb.andWhere).toHaveBeenCalledWith('c.parent_id IS NULL');
     });
+
+    it('searches both kinds so a book club is findable by name', async () => {
+      const communitiesQueryBuilder = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communitiesQueryBuilder);
+
+      await service.searchByText('u1', 'book club', 10);
+
+      expect(
+        kindCalls(communitiesQueryBuilder.andWhere as jest.Mock),
+      ).toHaveLength(0);
+    });
   });
 
   describe('suggestedCommunities', () => {
@@ -1701,6 +1852,18 @@ describe('CommunitiesService', () => {
       await service.suggestedCommunities('u1');
 
       expect(qb.andWhere).toHaveBeenCalledWith('c.parent_id IS NULL');
+    });
+
+    it('suggests communities only', async () => {
+      connections.allAcceptedConnectionUserIds.mockResolvedValue(['friend-1']);
+      const communitiesQueryBuilder = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communitiesQueryBuilder);
+
+      await service.suggestedCommunities('u1');
+
+      expect(kindCalls(communitiesQueryBuilder.andWhere as jest.Mock)).toEqual([
+        [KIND_FILTER_SQL, { communityKindFilter: 'community' }],
+      ]);
     });
 
     it('returns nothing when the viewer has no accepted connections', async () => {
@@ -1846,6 +2009,41 @@ describe('CommunitiesService', () => {
         ),
       ).toHaveLength(4);
     });
+
+    // A book club has its own listing, so a request that names no kind
+    // lists communities only, on the page and in all three facet counts.
+    it('lists communities only by default, on the page and every facet query', async () => {
+      const communitiesQueryBuilder = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communitiesQueryBuilder);
+
+      await service.list('u1', {});
+
+      expect(kindCalls(communitiesQueryBuilder.andWhere as jest.Mock)).toEqual(
+        Array(4).fill([KIND_FILTER_SQL, { communityKindFilter: 'community' }]),
+      );
+    });
+
+    it('lists book clubs for kind book_club', async () => {
+      const communitiesQueryBuilder = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communitiesQueryBuilder);
+
+      await service.list('u1', { kind: CommunityKind.BookClub });
+
+      expect(kindCalls(communitiesQueryBuilder.andWhere as jest.Mock)).toEqual(
+        Array(4).fill([KIND_FILTER_SQL, { communityKindFilter: 'book_club' }]),
+      );
+    });
+
+    it('lists both kinds for kind any', async () => {
+      const communitiesQueryBuilder = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communitiesQueryBuilder);
+
+      await service.list('u1', { kind: 'any' });
+
+      expect(
+        kindCalls(communitiesQueryBuilder.andWhere as jest.Mock),
+      ).toHaveLength(0);
+    });
   });
 
   describe('update', () => {
@@ -1921,6 +2119,87 @@ describe('CommunitiesService', () => {
       expect(communities.save).toHaveBeenCalledWith(
         expect.objectContaining({ name: 'New name' }),
       );
+    });
+
+    describe('nowReading by kind', () => {
+      const storedKindRow = (kind: CommunityKind) => ({
+        id: 'c1',
+        slug: 'x',
+        ownerId: 'u1',
+        kind,
+        name: 'Old',
+        purpose: 'p',
+        type: CommunityType.Social,
+        whoFor: 'w',
+        tagline: 't',
+        accessTier: AccessTier.Public,
+        rosterVisible: true,
+        features: [],
+        rules: [],
+        nowReading: 'Stone Butch Blues',
+        ref: 'QP-C-0001',
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      });
+
+      beforeEach(() => {
+        members.findOne.mockResolvedValue({ role: RosterRole.Owner });
+      });
+
+      it.each(['  ', '<b></b>', '', null])(
+        'refuses blanking nowReading on a book club with %p',
+        async (nowReading) => {
+          communities.findOne.mockResolvedValue(
+            storedKindRow(CommunityKind.BookClub),
+          );
+
+          const thrown = await service
+            .update('x', 'u1', { nowReading })
+            .catch((error: unknown) => error);
+
+          expect(thrown).toBeInstanceOf(BadRequestException);
+          expect((thrown as BadRequestException).getResponse()).toEqual({
+            message: 'Add the book your club is reading',
+            code: 'book_club_now_reading_required',
+          });
+          expect(communities.save).not.toHaveBeenCalled();
+        },
+      );
+
+      it('lets a community clear nowReading', async () => {
+        communities.findOne.mockResolvedValue(
+          storedKindRow(CommunityKind.Community),
+        );
+
+        await service.update('x', 'u1', { nowReading: '  ' });
+
+        expect(communities.save).toHaveBeenCalledWith(
+          expect.objectContaining({ nowReading: null }),
+        );
+      });
+
+      it('edits nowReading on a book club', async () => {
+        communities.findOne.mockResolvedValue(
+          storedKindRow(CommunityKind.BookClub),
+        );
+
+        await service.update('x', 'u1', { nowReading: "Giovanni's Room" });
+
+        expect(communities.save).toHaveBeenCalledWith(
+          expect.objectContaining({ nowReading: "Giovanni's Room" }),
+        );
+      });
+
+      it('leaves the book alone when a book club patch does not name it', async () => {
+        communities.findOne.mockResolvedValue(
+          storedKindRow(CommunityKind.BookClub),
+        );
+
+        await service.update('x', 'u1', { tagline: 'New tagline' });
+
+        expect(communities.save).toHaveBeenCalledWith(
+          expect.objectContaining({ nowReading: 'Stone Butch Blues' }),
+        );
+      });
     });
 
     it('allows a mod (not just the owner) to update', async () => {
@@ -3891,6 +4170,7 @@ describe('CommunitiesService', () => {
         {
           slug: 'trans-joy',
           name: 'Trans Joy',
+          kind: CommunityKind.Community,
           role: RosterRole.Mod,
           joinedAt: new Date('2026-02-02T00:00:00.000Z'),
           cardProgramId: 'cp-1',
@@ -3899,6 +4179,7 @@ describe('CommunitiesService', () => {
         {
           slug: 'book-club',
           name: 'Book Club',
+          kind: CommunityKind.BookClub,
           role: RosterRole.Member,
           joinedAt: new Date('2026-01-01T00:00:00.000Z'),
           cardProgramId: null,
@@ -3916,6 +4197,7 @@ describe('CommunitiesService', () => {
         {
           slug: 'trans-joy',
           name: 'Trans Joy',
+          kind: CommunityKind.Community,
           role: RosterRole.Mod,
           joinedAt: '2026-02-02T00:00:00.000Z',
           // The raw id is never handed out; only whether there is one.
@@ -3925,6 +4207,7 @@ describe('CommunitiesService', () => {
         {
           slug: 'book-club',
           name: 'Book Club',
+          kind: CommunityKind.BookClub,
           role: RosterRole.Member,
           joinedAt: '2026-01-01T00:00:00.000Z',
           hasCardProgram: false,
@@ -3936,6 +4219,35 @@ describe('CommunitiesService', () => {
       expect(qb.where).toHaveBeenCalledWith('m.user_id = :userId', {
         userId: 'me-1',
       });
+    });
+
+    it('returns both kinds from myCommunities with kind set', async () => {
+      const membersQueryBuilder = qbStub();
+      membersQueryBuilder.getRawMany!.mockResolvedValue([
+        {
+          slug: 'page-turners',
+          name: 'Page Turners',
+          kind: CommunityKind.BookClub,
+          role: RosterRole.Member,
+          joinedAt: new Date('2026-01-01T00:00:00.000Z'),
+          cardProgramId: null,
+          parentId: null,
+        },
+      ]);
+      members.createQueryBuilder.mockReturnValue(membersQueryBuilder);
+
+      const myCommunityRows = await service.myCommunities('me-1');
+
+      expect(membersQueryBuilder.addSelect).toHaveBeenCalledWith(
+        'c.kind',
+        'kind',
+      );
+      expect(myCommunityRows[0]!.kind).toBe('book_club');
+      // No kind predicate: the membership index keeps both kinds.
+      expect(membersQueryBuilder.andWhere).not.toHaveBeenCalledWith(
+        'c.kind = :communityKindFilter',
+        expect.anything(),
+      );
     });
 
     it('is sourced from community_members only, so a pending join request is never a membership', async () => {

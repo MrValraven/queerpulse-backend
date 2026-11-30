@@ -15,6 +15,7 @@ import { CommunityMember } from '../communities/entities/community-member.entity
 import {
   AccessTier,
   Community,
+  CommunityKind,
 } from '../communities/entities/community.entity';
 import {
   PlatformJoinRequest,
@@ -682,16 +683,25 @@ export class AdminOverviewService {
    *  re-derived here) into the one platform-wide figure the overview
    *  dashboard shows. `averageScore` is `null` only when there are no
    *  communities at all, the same "nothing to measure yet" convention the
-   *  rest of this DTO uses rather than a fabricated 0. */
-  private summariseCommunityHealth(communityCards: AdminCommunityCardDTO[]): {
+   *  rest of this DTO uses rather than a fabricated 0. Only the cards of
+   *  kind `community` are scored; book clubs are counted apart in
+   *  `bookClubCount`. */
+  private summariseCommunityHealth(allCards: AdminCommunityCardDTO[]): {
     averageScore: number | null;
     needingSupportCount: number;
+    bookClubCount: number;
   } {
+    const communityCards = allCards.filter(
+      (card) => card.kind === CommunityKind.Community,
+    );
+    const bookClubCount = allCards.filter(
+      (card) => card.kind === CommunityKind.BookClub,
+    ).length;
     const needingSupportCount = communityCards.filter(
       (communityCard) => communityCard.needsSupport,
     ).length;
     if (!communityCards.length) {
-      return { averageScore: null, needingSupportCount };
+      return { averageScore: null, needingSupportCount, bookClubCount };
     }
     const totalHealthScore = communityCards.reduce(
       (sum, communityCard) => sum + communityCard.healthScore,
@@ -700,6 +710,7 @@ export class AdminOverviewService {
     return {
       averageScore: Math.round(totalHealthScore / communityCards.length),
       needingSupportCount,
+      bookClubCount,
     };
   }
 

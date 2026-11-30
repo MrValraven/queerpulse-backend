@@ -1,4 +1,5 @@
 import { toImageUrl } from '../common/image-url';
+import { CommunityKind } from '../communities/entities/community.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { Notification, NotificationType } from './entities/notification.entity';
 
@@ -1315,9 +1316,27 @@ export function toClientPayload(
   return projected;
 }
 
+/**
+ * The community slug a notification names, or `null` when its payload holds
+ * none (or an empty or non-string value). The list read resolves the kind of
+ * every slug on a page with one lookup.
+ */
+export function communitySlugOf(notification: Notification): string | null {
+  const communitySlug = notification.payload?.communitySlug;
+  return typeof communitySlug === 'string' && communitySlug.length > 0
+    ? communitySlug
+    : null;
+}
+
+/**
+ * `communityKind` is resolved at read time and handed in. It stays out of
+ * `COMMON_PAYLOAD_KEYS`, so a value stored in the payload is never forwarded,
+ * and it is added only beside a `communitySlug` the payload projection kept.
+ */
 export function toNotificationResponse(
   notification: Notification,
   actorProfile: Profile | undefined,
+  communityKind?: CommunityKind,
 ): NotificationResponse {
   // PRD-423: a mention written inside a Go together chat names the mentioner
   // the way the chat does, by first name alone, and with an empty `slug` the
@@ -1326,11 +1345,18 @@ export function toNotificationResponse(
   const isGoTogetherChatMention =
     notification.type === NotificationType.Mention &&
     notification.payload?.isGoTogetherChat === true;
+  const clientPayload = toClientPayload(notification);
+  if (
+    communityKind !== undefined &&
+    clientPayload.communitySlug !== undefined
+  ) {
+    clientPayload.communityKind = communityKind;
+  }
   return {
     id: notification.id,
     userId: notification.userId,
     type: notification.type,
-    payload: toClientPayload(notification),
+    payload: clientPayload,
     read: notification.read,
     createdAt: notification.createdAt,
     otherActorCount: notification.otherActorCount ?? 0,

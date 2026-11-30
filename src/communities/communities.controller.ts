@@ -26,6 +26,7 @@ import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
 import { Feature } from '../common/feature.decorator';
 import { CommunitiesService } from './communities.service';
 import { CommunityPostsService } from './community-posts.service';
+import { parseCommunityKindFilter } from './community-kind';
 import { CreateCommunityDto } from './dto/create-community.dto';
 import { CreateCommunityTagRequestDto } from './dto/create-community-tag-request.dto';
 import { CreatePostDto } from './dto/create-post.dto';
@@ -45,6 +46,7 @@ import { UpdateCommunityDto } from './dto/update-community.dto';
 import { UpdateCommunityMemberRoleDto } from './dto/update-member-role.dto';
 import { UpdatePostDto } from './dto/update-post.dto';
 import { ReactionKey } from './entities/community-post-reaction.entity';
+import { CommunityKind } from './entities/community.entity';
 import {
   ApiBadRequestResponse,
   ApiConflictResponse,
@@ -86,7 +88,13 @@ export class CommunitiesController {
       'hourly-refreshed count of distinct members who posted or replied in ' +
       'the trailing week, and `busy=true` narrows to the ones at or above ' +
       'the busy threshold off the same counter. Each card carries that ' +
-      'number too, so a "busy this week" treatment needs no second call.',
+      'number too, so a "busy this week" treatment needs no second call. ' +
+      '`kind` (community, book_club or any) picks which kind the listing ' +
+      'returns; absent lists communities only.',
+  })
+  @ApiBadRequestResponse({
+    description:
+      'kind outside community, book_club or any answers community_kind_invalid.',
   })
   @ApiOkResponse({
     description:
@@ -103,7 +111,10 @@ export class CommunitiesController {
     @CurrentUser() user: CurrentUserData,
     @Query() query: ListCommunitiesQuery,
   ) {
-    return this.communitiesService.list(user.userId, query);
+    return this.communitiesService.list(user.userId, {
+      ...query,
+      kind: parseCommunityKindFilter(query.kind),
+    });
   }
 
   // Registered before `@Get(':slug')` — Nest/Express matches routes in
@@ -165,7 +176,10 @@ export class CommunitiesController {
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({ summary: 'Create a community (caller becomes owner).' })
   @ApiCreatedResponse({ description: 'The created community detail.' })
-  @ApiBadRequestResponse({ description: 'The community payload is invalid.' })
+  @ApiBadRequestResponse({
+    description:
+      'The community payload is invalid. A book club with no book answers with the reason code `book_club_now_reading_required`.',
+  })
   @ApiConflictResponse({
     description: 'Could not allocate a unique community ref.',
   })
@@ -174,7 +188,14 @@ export class CommunitiesController {
     @Body() dto: CreateCommunityDto,
   ) {
     const created = await this.communitiesService.create(user.userId, dto);
-    await this.creatorDraftSlots.discardAfterPublish(user.userId, 'community');
+    // Only a community has a server draft slot, so creating a book club
+    // leaves the member's community draft alone: book clubs have no server draft.
+    if (dto.kind !== CommunityKind.BookClub) {
+      await this.creatorDraftSlots.discardAfterPublish(
+        user.userId,
+        'community',
+      );
+    }
     return created;
   }
 

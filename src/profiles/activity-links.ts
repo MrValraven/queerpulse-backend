@@ -9,9 +9,12 @@
  *
  * Kept here as one small module rather than inline template literals so the
  * shapes have a single definition on this side of the wire. They mirror the
- * frontend's `routeMap.ts` (`communityPath`, `thread`, `personaPath`,
- * `nestedPersonaPath`) and `features/communities/communityPostPath.ts`;
+ * frontend's `routeMap.ts` (`thread`, `personaPath`, `nestedPersonaPath`);
  * changing a route there means changing it here.
+ *
+ * Community and book club links are built in
+ * `src/communities/community-paths.ts` (`communityPathFor`,
+ * `communityPostPathFor`), because the prefix depends on the community kind.
  */
 
 /** A gathering's detail page (`/gatherings/:slug`). */
@@ -19,13 +22,6 @@ export const gatheringPath = (slug: string): string => `/gatherings/${slug}`;
 
 /** A forum thread's detail page (`/thread/:slug`). */
 export const threadPath = (slug: string): string => `/thread/${slug}`;
-
-/** A community's detail page (`/community/:slug`). */
-export const communityPath = (slug: string): string => `/community/${slug}`;
-
-/** One community post's permalink (`/community/:slug/post/:postId`). */
-export const communityPostPath = (slug: string, postId: string): string =>
-  `${communityPath(slug)}/post/${postId}`;
 
 /** Any persona's public page by its handle (`/p/:handle`). */
 export const personaPath = (handle: string): string => `/p/${handle}`;

@@ -22,6 +22,10 @@ export const UPLOAD_ERROR_CODE = {
   UPLOAD_KEY_NOT_CONFIRMABLE: 'UPLOAD_KEY_NOT_CONFIRMABLE',
   // A write body carried more photo references than one request may verify.
   UPLOAD_TOO_MANY_REFERENCES: 'UPLOAD_TOO_MANY_REFERENCES',
+  // A photo slot (a community cover or avatar) was sent one of the member's
+  // own uploads of a kind or type the public photo route refuses to serve
+  // (see `isPublicPhotoKey`), so it would never show.
+  UPLOAD_NOT_PUBLIC_PHOTO: 'UPLOAD_NOT_PUBLIC_PHOTO',
 } as const;
 
 /** SEC-44: the 429 a presign answers once the daily allowance is spent. */

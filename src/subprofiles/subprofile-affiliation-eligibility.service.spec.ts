@@ -2,7 +2,10 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { In } from 'typeorm';
 import { CommunityMember } from '../communities/entities/community-member.entity';
-import { Community } from '../communities/entities/community.entity';
+import {
+  Community,
+  CommunityKind,
+} from '../communities/entities/community.entity';
 import { EventCohost } from '../events/entities/event-cohost.entity';
 import {
   EventLineupEntry,
@@ -250,6 +253,7 @@ describe('SubprofileAffiliationEligibilityService', () => {
       slug: 'book-club',
       name: 'Queer Book Club',
       ownerId: 'someone',
+      kind: CommunityKind.Community,
     };
     const picnicRow = {
       id: 'event-1',
@@ -298,6 +302,7 @@ describe('SubprofileAffiliationEligibilityService', () => {
           name: 'Queer Book Club',
           imageUrl: null,
           startsAt: null,
+          kind: CommunityKind.Community,
         },
         {
           targetType: 'event',
@@ -375,6 +380,28 @@ describe('SubprofileAffiliationEligibilityService', () => {
         String(call[0]).includes('"requesterBlock"'),
       );
       expect(hasRequesterBlockPredicate).toBe(false);
+    });
+
+    it('carries the kind on a community option', async () => {
+      communities.createQueryBuilder.mockReturnValue(
+        makeQueryBuilderStub([
+          { ...bookClubRow, kind: CommunityKind.BookClub },
+        ]),
+      );
+      events.createQueryBuilder.mockReturnValue(makeQueryBuilderStub([]));
+      events.find.mockResolvedValue([]);
+      eventCohosts.find.mockResolvedValue([]);
+      eventLineupEntries.find.mockResolvedValue([]);
+      eventRsvps.find.mockResolvedValue([]);
+
+      const options = await service.listOptions('owner-1', 'owner-1');
+
+      expect(options).toHaveLength(1);
+      expect(options[0]).toMatchObject({
+        targetType: 'community',
+        targetSlug: 'book-club',
+        kind: CommunityKind.BookClub,
+      });
     });
 
     it('also block-filters against a co-owner who asks, on both queries', async () => {

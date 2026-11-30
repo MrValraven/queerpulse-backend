@@ -15,6 +15,7 @@ import {
   AccessTier,
   Community,
   CommunityFrozenReason,
+  CommunityKind,
   CommunityType,
 } from './entities/community.entity';
 import {
@@ -130,6 +131,10 @@ export interface CommunityBrowseFacetCounts {
 export interface CommunityCardDTO {
   slug: string;
   name: string;
+  // `community` or `book_club`. Lets the client pick the right path prefix
+  // and copy for a card without a second fetch. Detail and space cards
+  // inherit it from here.
+  kind: CommunityKind;
   type: CommunityType;
   tagline: string;
   accessTier: AccessTier;
@@ -297,6 +302,7 @@ export function toCommunityCard(
   return {
     slug: c.slug,
     name: c.name,
+    kind: c.kind,
     type: c.type,
     tagline: c.tagline,
     accessTier: c.accessTier,
@@ -439,6 +445,9 @@ export interface RosterEntryDTO {
 export interface MyCommunityDTO {
   slug: string;
   name: string;
+  // `community` or `book_club`, so the membership index links to the right
+  // path prefix.
+  kind: CommunityKind;
   role: RosterRole;
   joinedAt: string;
   /**

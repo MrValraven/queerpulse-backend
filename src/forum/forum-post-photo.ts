@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { EntityManager, In } from 'typeorm';
+import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
 import { ForumPostPhotoDto, MAX_POST_PHOTOS } from './dto/forum-post-photo.dto';
 import { ForumPostPhoto } from './entities/forum-post-photo.entity';
 
@@ -72,6 +73,24 @@ export function normalizePostPhotos(
     if (normalized.length >= MAX_POST_PHOTOS) break;
   }
   return normalized;
+}
+
+/**
+ * Every post photo, and the legacy `image` column, is served by the
+ * `forum-post-photo` reference, which 404s any key outside
+ * `isPublicPhotoKey`, so a new value of another kind is refused here with its
+ * reason code. `alreadyStored` is what the post holds now (`[]` for a new
+ * post), so an edit that resends a photo the post already carries still saves.
+ */
+export function assertPublicPostPhotoKeys(
+  image: string | undefined,
+  photos: readonly PostPhotoInput[],
+  alreadyStored: readonly (string | null | undefined)[],
+): void {
+  assertPublicPhotoKey(image, alreadyStored);
+  for (const photo of photos) {
+    assertPublicPhotoKey(photo.storageKey, alreadyStored);
+  }
 }
 
 /**

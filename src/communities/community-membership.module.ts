@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ContentModerationModule } from '../content-moderation/content-moderation.module';
+import { CommunityKindLookupService } from './community-kind-lookup.service';
 import { CommunityMembershipService } from './community-membership.service';
 import { CommunityMember } from './entities/community-member.entity';
 import { CommunityPostReply } from './entities/community-post-reply.entity';
@@ -35,7 +36,16 @@ import { SubcommunityCascadeService } from './subcommunity-cascade.service';
     // imports nothing from this module or from `CommunitiesModule`.
     ContentModerationModule,
   ],
-  providers: [CommunityMembershipService, SubcommunityCascadeService],
-  exports: [CommunityMembershipService, SubcommunityCascadeService],
+  // `CommunityKindLookupService`: batched slug -> kind read for notifications and push.
+  providers: [
+    CommunityMembershipService,
+    SubcommunityCascadeService,
+    CommunityKindLookupService,
+  ],
+  exports: [
+    CommunityMembershipService,
+    SubcommunityCascadeService,
+    CommunityKindLookupService,
+  ],
 })
 export class CommunityMembershipModule {}
