@@ -217,6 +217,20 @@ export class CreateEventDto {
   @MaxLength(500)
   paymentUrl?: string | null;
   @IsOptional() @IsString() @MaxLength(500) paymentInstructions?: string | null;
+  // Where guests RSVP on another site (Shotgun, Eventbrite and the like).
+  // DISPLAY ONLY: this platform never learns whether anyone RSVP'd there. Same
+  // absent/null/value three-way as `paymentUrl` on update; a blank string is
+  // stored as null, and a link makes the service store `capacity` as null.
+  // The link must be https.
+  @IsOptional()
+  @ValidateIf(
+    (dto: CreateEventDto) =>
+      typeof dto.externalRsvpUrl !== 'string' ||
+      dto.externalRsvpUrl.trim() !== '',
+  )
+  @IsUrl({ protocols: ['https'], require_protocol: true })
+  @MaxLength(500)
+  externalRsvpUrl?: string | null;
   // ── Care (create-gathering v2), vocabularies in `../gathering-extras.ts` ──
   // An unknown key is a 400 and so is a duplicate, which makes the
   // three-theme cap count distinct themes. On update both arrays REPLACE

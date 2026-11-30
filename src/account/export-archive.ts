@@ -176,6 +176,11 @@ export const EXPORT_CSV_CATEGORIES = [
   'communityGiftsSent',
   // PRD-514: the ownership offers the member received or made.
   'communityOwnershipOffers',
+  // Cinema v1: the waiting access request, the member's submissions, and the
+  // credits on personas they run (identity tags included, theirs alone).
+  'cinemaAccessRequest',
+  'cinemaSubmissions',
+  'cinemaCredits',
 ] as const;
 
 /**

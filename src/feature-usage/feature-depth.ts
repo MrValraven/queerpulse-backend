@@ -169,12 +169,13 @@ export const FEATURE_DEPTH: Record<TrackedFeatureKey, DepthSpec> = {
   // A connected feed is the deliberate act; its entries are written by the
   // sync, not by the member, so they are not counted.
   personaFeedImport: { kind: 'rows', entities: [SubprofileFeed] },
-  // `CinemaTitle` is excluded: it is created only through
-  // `AdminTitlesController`, gated by `@Roles(Moderator, Admin)` and
-  // `@StaffRoles('editorial')`. There is no member-authored sibling row to
-  // fall back to (`WatchProgress` is a per-member watch record, exactly the
-  // shape this feature refuses to report; see the module comment above), so
-  // cinema is reach-only rather than reporting a staff count as member depth.
+  // Cinema stays reach-only. Titles are created only through
+  // `AdminCinemaTitlesController`, gated by `@Roles(Moderator, Admin)`, so no
+  // member authors a title. Submissions are uncounted on purpose: a submission
+  // is a request to staff and counting it would report a private request as
+  // depth, and `WatchProgress` is a per-member watch record, exactly the shape
+  // this feature refuses to report (see the module comment above). There is no
+  // member depth figure for cinema.
   cinema: {
     kind: 'reach-only',
     reason:

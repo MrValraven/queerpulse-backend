@@ -22,6 +22,7 @@ import {
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiParam,
   ApiTags,
   ApiUnauthorizedResponse,
   ApiUnprocessableEntityResponse,
@@ -39,6 +40,8 @@ import { ListStudioPlaylistsQuery } from './dto/list-studio-playlists.query';
 import { ReorderStudioPlaylistEntriesDto } from './dto/reorder-studio-playlist-entries.dto';
 import { UpdateStudioPlaylistDto } from './dto/update-studio-playlist.dto';
 import { StudioAccessGuard } from './studio-access.guard';
+import { StudioLinkParam } from './studio-link-param';
+import { ParseStudioLinkParamPipe } from './parse-studio-link-param.pipe';
 import { ListLikedStatusQuery } from './dto/list-liked-status.query';
 import { StudioLikedTracksPage } from './studio-liked-tracks-response';
 import { StudioLikedTracksService } from './studio-liked-tracks.service';
@@ -119,13 +122,20 @@ export class StudioPlaylistsController {
 
   @Get(':id')
   @ApiOperation({ summary: 'One playlist with its entries.' })
+  @ApiParam({
+    name: 'id',
+    description:
+      'A uuid, or a readable link param `<name>-<code>` or `<code>`.',
+  })
   @ApiOkResponse({ description: '`StudioPlaylist`.' })
-  @ApiNotFoundResponse({ description: 'Missing, or not visible to you.' })
+  @ApiNotFoundResponse({
+    description: 'Missing, not visible to you, or `studio_link_ambiguous`.',
+  })
   getPlaylist(
     @CurrentUser() user: CurrentUserData,
-    @Param('id', ParseUUIDPipe) playlistId: string,
+    @Param('id', ParseStudioLinkParamPipe) linkParam: StudioLinkParam,
   ): Promise<StudioPlaylistResponse> {
-    return this.playlistReads.getPlaylist(user.userId, playlistId);
+    return this.playlistReads.getPlaylistByLink(user.userId, linkParam);
   }
 
   @Patch(':id')

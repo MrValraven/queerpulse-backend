@@ -1722,6 +1722,83 @@ describe('EventsService', () => {
     expect(rsvpService.reconcileWaitlist).not.toHaveBeenCalled();
   });
 
+  // An event with an outside RSVP link has no seats here, so the link and the
+  // capacity are stored together: a link forces `capacity` to null.
+  describe('external RSVP link', () => {
+    const outsideLink = 'https://shotgun.live/e/abc';
+    const baseCreate = {
+      title: 'Thursday supper',
+      description: 'A long table and one pot.',
+      startAt: '2099-01-01T18:00:00.000Z',
+      timezone: 'Europe/Lisbon',
+    };
+    const storedEvent = (overrides: Record<string, unknown>) => ({
+      id: 'e1',
+      slug: 'x',
+      hostId: 'u1',
+      status: EventStatus.Published,
+      cost: null,
+      visibility: EventVisibility.Public,
+      startAt: new Date(Date.now() + 3_600_000),
+      endAt: null,
+      address: null,
+      capacity: null,
+      externalRsvpUrl: null,
+      ...overrides,
+    });
+
+    it('create stores externalRsvpUrl and drops capacity', async () => {
+      await service.create('host-1', {
+        ...baseCreate,
+        capacity: 40,
+        externalRsvpUrl: outsideLink,
+      });
+      const created = events.create.mock.calls[0]![0];
+      expect(created.capacity).toBeNull();
+      expect(created.externalRsvpUrl).toBe(outsideLink);
+    });
+
+    it('create stores a blank externalRsvpUrl as null', async () => {
+      await service.create('host-1', {
+        ...baseCreate,
+        capacity: 40,
+        externalRsvpUrl: '',
+      });
+      const created = events.create.mock.calls[0]![0];
+      expect(created.externalRsvpUrl).toBeNull();
+      expect(created.capacity).toBe(40);
+    });
+
+    it('update adding externalRsvpUrl clears capacity and promotes the waitlist', async () => {
+      events.findOne.mockResolvedValue(storedEvent({ capacity: 40 }));
+      await service.update('x', 'u1', { externalRsvpUrl: outsideLink });
+      const saved = events.save.mock.calls.at(-1)![0];
+      expect(saved.capacity).toBeNull();
+      expect(saved.externalRsvpUrl).toBe(outsideLink);
+      expect(rsvpService.reconcileWaitlist).toHaveBeenCalledWith('x');
+    });
+
+    it('update with externalRsvpUrl null keeps capacity null', async () => {
+      events.findOne.mockResolvedValue(
+        storedEvent({ externalRsvpUrl: outsideLink, capacity: null }),
+      );
+      await service.update('x', 'u1', { externalRsvpUrl: null });
+      const saved = events.save.mock.calls.at(-1)![0];
+      expect(saved.externalRsvpUrl).toBeNull();
+      expect(saved.capacity).toBeNull();
+    });
+
+    it('detail carries externalRsvpUrl for every reader', async () => {
+      events.findOne.mockResolvedValue(
+        storedEvent({ externalRsvpUrl: outsideLink }),
+      );
+      cohosts.exists.mockResolvedValue(false);
+      const detail = await service.getBySlug('x', 'stranger-1');
+      expect(detail.isOrganizer).toBe(false);
+      expect(detail.externalRsvpUrl).toBe(outsideLink);
+    });
+  });
+
   // The host's success panel reads "N notified" off `notifiedCount`, so the
   // number has to be the people this edit actually reached: distinct across
   // every occurrence it touched, and only those `createForRecipients` reports

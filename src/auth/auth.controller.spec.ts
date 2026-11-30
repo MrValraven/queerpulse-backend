@@ -791,6 +791,7 @@ describe('AuthController.me', () => {
         pronouns: 'she/her',
         avatarUrl: null,
         avatarCrop: undefined,
+        photoFraming: null,
       },
       // Mocked `staffRolesFor` — no staff-role grants for this fixture.
       staffRoles: [],
@@ -867,7 +868,64 @@ describe('AuthController.me', () => {
       pronouns: null,
       avatarUrl: `https://api.test/files/${key}`,
       avatarCrop: undefined,
+      photoFraming: null,
     });
+  });
+
+  it("returns the stored framing beside the member's own photo", async () => {
+    const { controller, usersService } = build();
+    const key =
+      'avatars/11111111-2222-3333-4444-555555555555/66666666-7777-8888-9999-000000000000.jpg';
+    usersService.findByIdWithProfile.mockResolvedValue({
+      id: 'u1',
+      email: 'a@b.c',
+      status: 'active',
+      role: 'member',
+      profile: {
+        slug: 'ada',
+        firstName: 'Ada',
+        lastName: 'Lovelace',
+        pronouns: null,
+        avatarUrl: key,
+        photoFraming: { focusX: 0.4, focusY: 0.25, zoom: 1.8 },
+      },
+    });
+    const out = await controller.me({
+      userId: 'u1',
+      email: 'a@b.c',
+      status: 'active',
+      role: 'member',
+    });
+    expect((out.profile as { photoFraming: unknown }).photoFraming).toEqual({
+      focusX: 0.4,
+      focusY: 0.25,
+      zoom: 1.8,
+    });
+  });
+
+  it('answers null framing when the stored avatar does not render', async () => {
+    const { controller, usersService } = build();
+    usersService.findByIdWithProfile.mockResolvedValue({
+      id: 'u1',
+      email: 'a@b.c',
+      status: 'active',
+      role: 'member',
+      profile: {
+        slug: 'ada',
+        firstName: 'Ada',
+        lastName: 'Lovelace',
+        pronouns: null,
+        avatarUrl: 'http://insecure.example/a.png',
+        photoFraming: { focusX: 0.4, focusY: 0.25, zoom: 1.8 },
+      },
+    });
+    const out = await controller.me({
+      userId: 'u1',
+      email: 'a@b.c',
+      status: 'active',
+      role: 'member',
+    });
+    expect((out.profile as { photoFraming: unknown }).photoFraming).toBeNull();
   });
 
   it('passes an absolute Google avatar URL through untouched', async () => {

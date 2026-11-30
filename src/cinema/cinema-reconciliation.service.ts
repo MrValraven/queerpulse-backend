@@ -1,15 +1,16 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, IsNull, LessThan, Not, Repository } from 'typeorm';
+import { CinemaCaptionAttachService } from './cinema-caption-attach.service';
+import { cinemaError } from './cinema.constants';
 import { CinemaService } from './cinema.service';
 import { CinemaTitle, TitleStatus } from './entities/cinema-title.entity';
 import { MuxService } from './mux.service';
-import { TitleDetail, toTitleDetail } from './title-response';
 
 // A title mid-ingest that hasn't moved in this long gets polled against the
-// Mux API — covers lost/undelivered webhooks without any queue infrastructure.
+// Mux API. Covers lost/undelivered webhooks without any queue infrastructure.
 const STUCK_AFTER_MS = 15 * 60 * 1000;
 
 const FAILED_UPLOAD_STATUSES = new Set(['errored', 'cancelled', 'timed_out']);
@@ -19,7 +20,7 @@ const FAILED_UPLOAD_STATUSES = new Set(['errored', 'cancelled', 'timed_out']);
  *
  * `@Cron` fires in EVERY app replica, so without a lock a two-replica deploy
  * polls Mux twice per stuck title every hour and two workers `save()` the same
- * row concurrently — the transitions themselves are idempotent, but
+ * row concurrently. The transitions themselves are idempotent, but
  * `lastIngestEventAt`/`errorMessage` can still lose an update. One
  * `pg_try_advisory_lock` makes the sweep single-flight across the whole
  * cluster with no queue infrastructure: whoever wins runs it, everybody else
@@ -41,13 +42,14 @@ export class CinemaReconciliationService {
     private readonly titles: Repository<CinemaTitle>,
     private readonly cinema: CinemaService,
     private readonly mux: MuxService,
+    private readonly captions: CinemaCaptionAttachService,
     private readonly config: ConfigService,
     private readonly dataSource: DataSource,
   ) {}
 
   /**
    * Hourly stuck-ingest sweep, held to ONE replica by a Postgres advisory lock
-   * (CNT-16).
+   * (CNT-16). The caption track sweep runs after it under the same lock.
    *
    * The lock is taken on a DEDICATED `QueryRunner`, not through the repository:
    * `pg_advisory_lock` is session-scoped, and a pooled query gives no guarantee
@@ -59,7 +61,7 @@ export class CinemaReconciliationService {
   @Cron(CronExpression.EVERY_HOUR)
   async reconcile(): Promise<void> {
     if (!this.config.get<string>('mux.tokenId')) {
-      return; // Mux not configured — nothing to reconcile against
+      return; // Mux not configured, so there is nothing to reconcile against
     }
 
     const lockRunner = this.dataSource.createQueryRunner();
@@ -72,7 +74,7 @@ export class CinemaReconciliationService {
         [RECONCILE_ADVISORY_LOCK_KEY],
       )) as { locked: boolean }[];
       if (lockRows[0]?.locked !== true) {
-        // Another replica is already sweeping. Nothing to log at warn level —
+        // Another replica is already sweeping. Nothing to log at warn level:
         // this is the expected outcome on every replica but one.
         this.logger.debug(
           'Cinema reconciliation skipped: another replica holds the sweep lock',
@@ -81,6 +83,7 @@ export class CinemaReconciliationService {
       }
       try {
         await this.sweepStuckTitles();
+        await this.sweepPendingCaptionTracks();
       } finally {
         await lockRunner.query('SELECT pg_advisory_unlock($1)', [
           RECONCILE_ADVISORY_LOCK_KEY,
@@ -88,6 +91,15 @@ export class CinemaReconciliationService {
       }
     } finally {
       await lockRunner.release();
+    }
+  }
+
+  // Its own catch, so a caption failure never hides or stops a title sweep.
+  private async sweepPendingCaptionTracks(): Promise<void> {
+    try {
+      await this.captions.sweepPendingTracks();
+    } catch (err) {
+      this.logger.error(`Caption reconciliation failed: ${String(err)}`);
     }
   }
 
@@ -129,18 +141,18 @@ export class CinemaReconciliationService {
     }
   }
 
-  async refreshTitle(id: string): Promise<TitleDetail> {
+  /** Polls Mux for one title now (staff route). Callers read the title
+   *  themselves afterwards. */
+  async refreshTitle(id: string): Promise<void> {
     const title = await this.titles.findOne({ where: { id } });
     if (!title) {
-      throw new NotFoundException('Title not found');
+      throw cinemaError('cinema_title_not_found');
     }
     await this.refreshTitleState(title);
-    const fresh = await this.titles.findOne({ where: { id } });
-    return toTitleDetail(fresh ?? title, null, true);
   }
 
   // Polls Mux and feeds results through the same idempotent transition
-  // methods the webhook uses — there is exactly one state machine.
+  // methods the webhook uses, so there is exactly one state machine.
   private async refreshTitleState(title: CinemaTitle): Promise<void> {
     // Main upload waiting on its asset.
     if (title.muxUploadId && !title.muxAssetId) {

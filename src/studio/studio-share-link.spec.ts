@@ -615,3 +615,94 @@ describe('parseStudioShareLink milestone links', () => {
     expect(match && textWithoutStudioShareLink(text, match)).toBe('we did it');
   });
 });
+
+describe('readable link parity rows', () => {
+  const READABLE_ORIGIN = 'https://queerpulse.com';
+  const READABLE_ORIGINS = [READABLE_ORIGIN];
+  const UUID_PARAM = '0f8a3c2e-5b1d-4e6f-9a7b-1c2d3e4f5a6b';
+
+  /** The same table sits in the frontend `studioLyricLinkParity.test.ts`. */
+  it.each([
+    [
+      '/studio/track/silver-hour-7c2d90e1?line=7&t=42',
+      {
+        kind: 'track',
+        id: 'silver-hour-7c2d90e1',
+        startAtSeconds: 42,
+        lineIndex: 7,
+        path: '/studio/track/silver-hour-7c2d90e1?t=42&line=7',
+      },
+    ],
+    [
+      '/studio/track/silver-hour-7c2d90e1?line=3',
+      {
+        kind: 'track',
+        id: 'silver-hour-7c2d90e1',
+        startAtSeconds: null,
+        lineIndex: 3,
+        path: '/studio/track/silver-hour-7c2d90e1?line=3',
+      },
+    ],
+    [
+      '/studio/album/dyke-bar-standards-1f9e04ab',
+      {
+        kind: 'release',
+        id: 'dyke-bar-standards-1f9e04ab',
+        startAtSeconds: null,
+        path: '/studio/album/dyke-bar-standards-1f9e04ab',
+      },
+    ],
+    [
+      '/studio/playlist/052f33ca',
+      {
+        kind: 'playlist',
+        id: '052f33ca',
+        startAtSeconds: null,
+        path: '/studio/playlist/052f33ca',
+      },
+    ],
+    [
+      '/studio/playlist/Late-Night-052F33CA',
+      {
+        kind: 'playlist',
+        id: 'late-night-052f33ca',
+        startAtSeconds: null,
+        path: '/studio/playlist/late-night-052f33ca',
+      },
+    ],
+    [
+      `/studio/track/${UUID_PARAM}?t=5`,
+      {
+        kind: 'track',
+        id: UUID_PARAM,
+        startAtSeconds: 5,
+        path: `/studio/track/${UUID_PARAM}?t=5`,
+      },
+    ],
+  ])('reads %s on the production origin', (urlPath, expected) => {
+    expect(
+      parseStudioShareLink(`${READABLE_ORIGIN}${urlPath}`, READABLE_ORIGINS),
+    ).toEqual(expected);
+  });
+
+  it.each([
+    ['a code one character short', '/studio/playlist/late-night-052f33c'],
+    ['a doubled hyphen', '/studio/playlist/late--night-052f33ca'],
+    ['an extra path segment', '/studio/playlist/late-night-052f33ca/extra'],
+    ['the collection segment', '/studio/collection/late-night-052f33ca'],
+    ['a 121-character param', `/studio/playlist/${'a'.repeat(112)}-052f33ca`],
+  ])('answers null for %s', (_label, urlPath) => {
+    expect(
+      parseStudioShareLink(`${READABLE_ORIGIN}${urlPath}`, READABLE_ORIGINS),
+    ).toBeNull();
+  });
+
+  it('takes a readable playlist link out of a note', () => {
+    expect(
+      textWithoutFirstStudioShareLink(
+        'listen https://queerpulse.com/studio/playlist/late-night-052f33ca tonight',
+        READABLE_ORIGINS,
+      ),
+    ).toBe('listen tonight');
+  });
+});

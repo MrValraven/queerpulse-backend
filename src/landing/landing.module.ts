@@ -9,6 +9,7 @@ import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { Community } from '../communities/entities/community.entity';
 import { Profile } from '../users/entities/profile.entity';
+import { User } from '../users/entities/user.entity';
 import { AdminLandingController } from './admin-landing.controller';
 import { LandingFeature } from './entities/landing-feature.entity';
 import { LandingController } from './landing.controller';
@@ -43,6 +44,8 @@ import { LandingVisitsService } from './landing-visits.service';
       MagazineArticle,
       MagazineAuthor,
       ContentModeration,
+      // Read-only: the public `joinedThisMonth` count.
+      User,
     ]),
   ],
   controllers: [

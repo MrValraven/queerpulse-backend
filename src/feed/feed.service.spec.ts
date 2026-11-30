@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { In } from 'typeorm';
 import { decodeCursor, encodeCursor } from '../common/cursor-pagination';
 import {
   CommunityMember,
@@ -243,6 +244,7 @@ const baseEvent = (overrides: Partial<Event> = {}): Event => ({
   costKind: null,
   paymentUrl: null,
   paymentInstructions: null,
+  externalRsvpUrl: null,
   themes: [],
   contentNotes: [],
   houseRules: null,
@@ -1511,6 +1513,105 @@ describe('FeedService', () => {
         }),
       ]);
       expect(items[0]?.actor?.handle).toBe('bilal-kaya');
+    });
+
+    it('adds the joining member framing to a community new member card', async () => {
+      const framing = { focusX: 0.25, focusY: 0.4, zoom: 1.5 };
+      const membership = baseCommunityMember({
+        id: 'membership-2',
+        userId: 'member-2',
+      });
+      communityMembers.createQueryBuilder.mockReturnValue(qbStub([membership]));
+      // One persistent mock answers both the `MemberRef` lookup and the
+      // framing lookup, so the joiner row carries a visible photo and a
+      // stored framing.
+      profiles.find.mockResolvedValue([
+        baseMemberProfile({
+          userId: 'member-2',
+          slug: 'bilal-kaya',
+          avatarUrl: 'https://x/a.png',
+          photoVisible: true,
+          photoFraming: framing,
+        }),
+      ]);
+      communities.find.mockResolvedValue([baseCommunity()]);
+
+      const candidates = await fetchCommunityNewMemberCandidates(
+        service,
+        'viewer-1',
+        undefined,
+        21,
+      );
+      const items = await (
+        service as unknown as {
+          toFeedItems: (candidates: unknown[]) => Promise<FeedItem[]>;
+        }
+      ).toFeedItems(candidates);
+
+      expect(items[0]?.actor?.avatarUrl).toBe('https://x/a.png');
+      expect(items[0]?.photoFraming).toEqual(framing);
+      expect(profiles.find).toHaveBeenCalledWith({
+        where: { userId: In(['member-2']) },
+        select: { userId: true, photoFraming: true },
+      });
+    });
+
+    it('withholds the joining member framing when their photo is hidden', async () => {
+      const membership = baseCommunityMember({
+        id: 'membership-2',
+        userId: 'member-2',
+      });
+      communityMembers.createQueryBuilder.mockReturnValue(qbStub([membership]));
+      profiles.find.mockResolvedValue([
+        baseMemberProfile({
+          userId: 'member-2',
+          slug: 'bilal-kaya',
+          avatarUrl: 'https://x/a.png',
+          photoVisible: false,
+          photoFraming: { focusX: 0.25, focusY: 0.4, zoom: 1.5 },
+        }),
+      ]);
+      communities.find.mockResolvedValue([baseCommunity()]);
+
+      const candidates = await fetchCommunityNewMemberCandidates(
+        service,
+        'viewer-1',
+        undefined,
+        21,
+      );
+      const items = await (
+        service as unknown as {
+          toFeedItems: (candidates: unknown[]) => Promise<FeedItem[]>;
+        }
+      ).toFeedItems(candidates);
+
+      expect(items[0]?.actor?.avatarUrl).toBeNull();
+      expect(items[0]?.photoFraming).toBeNull();
+    });
+
+    it('skips the framing lookup on a page with no community new member card', async () => {
+      const member = baseMemberProfile({ userId: 'member-2' });
+      profiles.find.mockResolvedValue([member]);
+
+      await (
+        service as unknown as {
+          toFeedItems: (candidates: unknown[]) => Promise<FeedItem[]>;
+        }
+      ).toFeedItems([
+        {
+          id: 'member-2',
+          createdAt: member.createdAt,
+          type: 'new_member',
+          authorId: 'member-2',
+          row: member,
+        },
+      ]);
+
+      const framingLookups = profiles.find.mock.calls.filter(
+        (call: unknown[]) =>
+          JSON.stringify(call[0]).includes('"photoFraming":true'),
+      );
+      expect(framingLookups).toEqual([]);
     });
   });
 

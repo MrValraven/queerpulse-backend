@@ -10,6 +10,7 @@ import {
 } from 'typeorm';
 import { User } from './user.entity';
 import { OpenToEntry } from '../../profiles/open-to';
+import { MemberPhotoFraming } from '../../profiles/member-photo-framing';
 
 export enum ProfileVisibility {
   Open = 'open',
@@ -60,6 +61,16 @@ export class Profile {
 
   @Column({ type: 'varchar', nullable: true })
   avatarUrl!: string | null;
+
+  /**
+   * Focal point and zoom for the tall member portrait, or `null` when the
+   * photo was never framed. Written only by `PATCH /profiles/me/photo-framing`
+   * (a conditional update keyed on the avatar it framed). `updateMe` resets it
+   * to `null` in the same save whenever `avatarUrl` changes. Readers emit it
+   * only beside an emitted avatar, through `photoFramingBeside`.
+   */
+  @Column({ type: 'jsonb', nullable: true, default: null })
+  photoFraming!: MemberPhotoFraming | null;
 
   @Column({
     type: 'enum',

@@ -127,6 +127,9 @@ export interface LandingFeaturesResponseDTO {
   changemakers: LandingChangemakerFeatureDTO[];
   gatherings: LandingGatheringFeatureDTO[];
   stories: LandingStoryFeatureDTO[];
+  /** How many active human accounts joined in the last 30 days. One public
+   *  number: no names, ids or per-day breakdown. */
+  joinedThisMonth: number;
 }
 
 // ---- Admin shapes (include inactive rows + eligibility state) -------------

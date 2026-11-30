@@ -11,6 +11,10 @@ import { communityPostPathFor } from '../communities/community-paths';
 import { Event } from '../events/entities/event.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import { matchNeighbourhood } from '../profiles/neighbourhoods';
+import {
+  photoFramingBeside,
+  type MemberPhotoFraming,
+} from '../profiles/member-photo-framing';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import {
   findStudioShareLinkMatch,
@@ -161,6 +165,15 @@ export interface FeedItem extends FeedItemSignals {
    * signed-in viewer) and is always undefined on every other item type.
    */
   sharedInterests?: string[];
+  /**
+   * `new_member` only (both the global source and the community one): where
+   * the member's photo sits in the tall portrait and how far it is zoomed.
+   * Gated through `photoFramingBeside` on the emitted `actor.avatarUrl`, so it
+   * is null whenever that avatar is null: a hidden photo, a stored value
+   * `toImageUrl` refuses, or an inactive-member stand-in. Null also means the
+   * photo was never framed. Undefined on every other item type.
+   */
+  photoFraming?: MemberPhotoFraming | null;
   /**
    * A plain-text preview of the item's own body (PRD-167). Carried for
    * `forum_thread`, whose card used to be the only one in the feed with no
@@ -488,6 +501,7 @@ export function newMemberToFeedItem(
   mutualConnectionCount?: number,
   sharedInterests?: string[],
 ): FeedItem {
+  const actorSummary = toAuthorSummary(actor);
   return {
     id: profile.userId,
     type: 'new_member',
@@ -495,7 +509,12 @@ export function newMemberToFeedItem(
     title: `${profile.firstName} ${profile.lastName}`.trim(),
     summary: profile.tagline ?? profile.bio ?? '',
     link: `/profile/${profile.slug}`,
-    actor: toAuthorSummary(actor),
+    actor: actorSummary,
+    // The framing rides only beside the avatar this item actually emits.
+    photoFraming: photoFramingBeside(
+      actorSummary?.avatarUrl ?? null,
+      profile.photoFraming,
+    ),
     // Mirrors `toMemberCard`'s gate exactly: only an `open` profile that also
     // left `hoodVisible` on exposes a neighbourhood, and it's the coarsened
     // `matchNeighbourhood(location)`, never the raw exact string. A member who
@@ -534,6 +553,11 @@ export function newMemberToFeedItem(
  * card carries no `interests` list of its own; `sharedInterests` is resolved
  * by `FeedService` from the joining member's public `tags` (fetched in one
  * batched lookup per page, since a `MemberRef` holds no tags).
+ *
+ * `photoFraming` is the joining member's stored framing, fetched by
+ * `FeedService` in one batched lookup per page (a `MemberRef` holds no
+ * framing). It is emitted only beside the emitted `actor.avatarUrl`, so a
+ * hidden photo or an inactive-member stand-in carries null.
  */
 export function communityNewMemberToFeedItem(
   membershipId: string,
@@ -542,7 +566,9 @@ export function communityNewMemberToFeedItem(
   community: Community | null,
   mutualConnectionCount?: number,
   sharedInterests?: string[],
+  photoFraming?: MemberPhotoFraming | null,
 ): FeedItem {
+  const actorSummary = toAuthorSummary(member);
   return {
     id: membershipId,
     type: 'new_member',
@@ -556,7 +582,11 @@ export function communityNewMemberToFeedItem(
     summary: community ? `Joined ${community.name}` : 'Joined a community',
     link:
       member && !member.isInactiveMember ? `/profile/${member.slug}` : '/feed',
-    actor: toAuthorSummary(member),
+    actor: actorSummary,
+    photoFraming: photoFramingBeside(
+      actorSummary?.avatarUrl ?? null,
+      photoFraming,
+    ),
     ...(mutualConnectionCount !== undefined ? { mutualConnectionCount } : {}),
     ...(sharedInterests !== undefined ? { sharedInterests } : {}),
     studioLink: null,

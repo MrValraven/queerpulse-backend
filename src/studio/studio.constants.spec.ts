@@ -598,6 +598,7 @@ describe('studioError', () => {
     ['studio_playlist_invite_unavailable', HttpStatus.CONFLICT],
     ['studio_playlist_credit_change_removes_editors', HttpStatus.CONFLICT],
     ['studio_playlist_editor_ineligible', HttpStatus.UNPROCESSABLE_ENTITY],
+    ['studio_link_ambiguous', HttpStatus.NOT_FOUND],
   ] as const)(
     'answers %s with HTTP %i and the code in the body',
     (code, status) => {
@@ -610,7 +611,7 @@ describe('studioError', () => {
   );
 
   it('lists every contract code exactly once', () => {
-    expect(new Set(STUDIO_ERROR_CODES).size).toBe(151);
+    expect(new Set(STUDIO_ERROR_CODES).size).toBe(152);
   });
 
   it('answers a missing spotlight artist as a NotFoundException with its code', () => {

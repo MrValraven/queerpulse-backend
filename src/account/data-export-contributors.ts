@@ -78,6 +78,11 @@ import {
 } from './data-export-contributors-community-badges';
 import { CommunityOwnershipOffersExportContributor } from './data-export-contributors-community-ownership';
 import {
+  CinemaAccessRequestExportContributor,
+  CinemaCreditsExportContributor,
+  CinemaSubmissionsExportContributor,
+} from './data-export-contributors-cinema';
+import {
   StudioAccessRequestExportContributor,
   StudioCopyrightClaimsExportContributor,
   StudioListeningExportContributor,
@@ -1156,5 +1161,11 @@ export const NEW_DOMAIN_EXPORT_CONTRIBUTORS = [
   CommunityGiftsSentExportContributor,
   // PRD-514: the ownership offers the member received or made.
   CommunityOwnershipOffersExportContributor,
+  // Cinema v1: the waiting access request, the member's submissions with their
+  // own screener URL and notes, and the credits on personas they run with
+  // their identity tags (data-export-contributors-cinema.ts).
+  CinemaAccessRequestExportContributor,
+  CinemaSubmissionsExportContributor,
+  CinemaCreditsExportContributor,
   MediaExportContributor,
 ] as const;

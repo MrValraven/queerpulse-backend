@@ -13,6 +13,7 @@ import {
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiParam,
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
@@ -27,6 +28,8 @@ import { ListStudioTracksQuery } from './dto/list-studio-tracks.query';
 import { SearchStudioQuery } from './dto/search-studio.query';
 import { StudioAccessGuard } from './studio-access.guard';
 import { StudioCatalogService } from './studio-catalog.service';
+import { StudioLinkParam } from './studio-link-param';
+import { ParseStudioLinkParamPipe } from './parse-studio-link-param.pipe';
 import {
   StudioArtistWithPlaylists,
   StudioPlaylistCard,
@@ -160,13 +163,20 @@ export class StudioListeningController {
 
   @Get('releases/:id')
   @ApiOperation({ summary: 'One release with its tracks.' })
+  @ApiParam({
+    name: 'id',
+    description:
+      'A uuid, or a readable link param `<name>-<code>` or `<code>`.',
+  })
   @ApiOkResponse({ description: '`StudioRelease`.' })
-  @ApiNotFoundResponse({ description: 'Missing, or not visible to you.' })
+  @ApiNotFoundResponse({
+    description: 'Missing, not visible to you, or `studio_link_ambiguous`.',
+  })
   getRelease(
     @CurrentUser() user: CurrentUserData,
-    @Param('id', ParseUUIDPipe) releaseId: string,
+    @Param('id', ParseStudioLinkParamPipe) linkParam: StudioLinkParam,
   ): Promise<StudioReleaseResponse> {
-    return this.catalog.getRelease(user.userId, releaseId);
+    return this.catalog.getReleaseByLink(user.userId, linkParam);
   }
 
   @Get('artists/:subprofileId')
@@ -204,13 +214,20 @@ export class StudioListeningController {
 
   @Get('tracks/:id')
   @ApiOperation({ summary: 'One track with credits and lyrics.' })
+  @ApiParam({
+    name: 'id',
+    description:
+      'A uuid, or a readable link param `<name>-<code>` or `<code>`.',
+  })
   @ApiOkResponse({ description: '`StudioTrack`.' })
-  @ApiNotFoundResponse({ description: 'Missing, or not visible to you.' })
+  @ApiNotFoundResponse({
+    description: 'Missing, not visible to you, or `studio_link_ambiguous`.',
+  })
   getTrack(
     @CurrentUser() user: CurrentUserData,
-    @Param('id', ParseUUIDPipe) trackId: string,
+    @Param('id', ParseStudioLinkParamPipe) linkParam: StudioLinkParam,
   ): Promise<StudioTrackResponse> {
-    return this.catalog.getTrack(user.userId, trackId);
+    return this.catalog.getTrackByLink(user.userId, linkParam);
   }
 
   // The body is a short-lived signed URL, so it is never cached.

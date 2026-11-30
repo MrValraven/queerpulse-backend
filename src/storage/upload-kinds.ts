@@ -23,7 +23,9 @@ export type UploadKind =
   | 'studio_audio'
   | 'vj_clip'
   | 'vj_thumbnail'
-  | 'vj_preview';
+  | 'vj_preview'
+  | 'cinema-poster'
+  | 'cinema-captions';
 
 export interface UploadKindSpec {
   /** Storage-key prefix the object is namespaced under (then `/<userId>/<uuid>.<ext>`). */
@@ -307,6 +309,33 @@ export const UPLOAD_KIND_SPECS: Readonly<Record<UploadKind, UploadKindSpec>> = {
   vj_preview: {
     prefix: 'vj-previews',
     maxBytes: 512 * 1024,
+    requiresSession: true,
+  },
+  // Cinema v1: a film's poster, the cover of a collection, or a film's still.
+  // Presigned by a member holding a Cinema grant, by a Moderator or Admin, or
+  // by a holder of the `editorial` grant (`assertCinemaPresignAllowed`, the
+  // rule behind `POST /uploads/presign`). `requiresSession: false` for the
+  // SAME reason as `event-cover`: the key is unguessable (it carries the
+  // uploader's id and a random uuid) and `GET /files/<key>` serves a
+  // session-gated kind ONLY to its uploader, which would blank the poster for
+  // every other viewer. Posters confirm through `POST /uploads/confirm` like
+  // any member image (magic bytes and the GPS check). 10 MB matches the other
+  // full-bleed covers.
+  'cinema-poster': {
+    prefix: 'cinema-posters',
+    maxBytes: 10 * MB,
+    requiresSession: false,
+  },
+  // Cinema v1: a WebVTT caption file for one film, uploaded by a Cinema
+  // maintainer (Moderator, Admin or `editorial`). `requiresSession: true`
+  // because these are staff working files: nothing serves them through
+  // `GET /files/*` (no `.vtt` content type is mapped there) and Mux reads each
+  // one through a one-hour signed GET (`createPresignedCaptionDownload`). They
+  // skip `POST /uploads/confirm`; the WEBVTT check runs when the file is
+  // attached to a film. 2 MB is generous for a feature-length caption track.
+  'cinema-captions': {
+    prefix: 'cinema-captions',
+    maxBytes: 2 * MB,
     requiresSession: true,
   },
 };

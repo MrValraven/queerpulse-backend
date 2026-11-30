@@ -308,6 +308,9 @@ export interface CreateEventInput {
   // stored as null, and both stored as null when `costKind` is `free`.
   paymentUrl?: string | null;
   paymentInstructions?: string | null;
+  // Where guests RSVP on another site. Display only: trimmed, blank stored as
+  // null, and a link makes the service store `capacity` as null.
+  externalRsvpUrl?: string | null;
   themes?: GatheringTheme[] | null;
   contentNotes?: ContentNote[] | null;
   houseRules?: string | null;
@@ -706,6 +709,10 @@ export class EventsService {
     dto: CreateEventInput,
     resolved: ResolvedNewEventFields,
   ): Event {
+    // A link means the other site owns the seats, so `capacity` is stored as
+    // null next to it. Every create path (the wizard, a series, a batch row)
+    // builds through here.
+    const externalRsvpUrl = EventsService.blankToNull(dto.externalRsvpUrl);
     return this.events.create({
       hostId,
       slug: '', // assigned (race-safely) by saveWithUniqueSlug
@@ -734,7 +741,7 @@ export class EventsService {
           }),
       isOnline: dto.isOnline ?? false,
       onlineUrl: dto.onlineUrl ?? null,
-      capacity: dto.capacity ?? null,
+      capacity: externalRsvpUrl ? null : (dto.capacity ?? null),
       visibility: resolved.visibility,
       status: resolved.status,
       coverImageUrl: dto.coverImageUrl ?? null,
@@ -777,6 +784,7 @@ export class EventsService {
         dto.costKind === 'free'
           ? null
           : EventsService.blankToNull(dto.paymentInstructions),
+      externalRsvpUrl,
       // Care (create-gathering v2), written onto every occurrence of a
       // series like the rest of the content. Each row gets its own arrays.
       themes: EventsService.distinctKeys(dto.themes),
@@ -1300,6 +1308,9 @@ export class EventsService {
             ),
           }
         : {}),
+      ...(dto.externalRsvpUrl !== undefined
+        ? { externalRsvpUrl: EventsService.blankToNull(dto.externalRsvpUrl) }
+        : {}),
       // Care (create-gathering v2). Both arrays REPLACE wholesale: the client
       // holds the whole selection, so a patch naming two themes means exactly
       // those two, and `null` clears. The strings follow the LOC-04 rule above.
@@ -1394,6 +1405,16 @@ export class EventsService {
       event.cost = null;
       event.paymentUrl = null;
       event.paymentInstructions = null;
+    }
+
+    // An event with an outside RSVP link has no seats here: the other site
+    // owns them. Checked against the EFFECTIVE link, so a patch that only
+    // sends a capacity to such an event also ends with `capacity` null. It
+    // runs before the save and so before `capacityIncreased` compares
+    // `oldCapacity` with the saved value, which lets a capped event that gains
+    // a link promote its waitlist.
+    if (event.externalRsvpUrl) {
+      event.capacity = null;
     }
 
     // Pushing the start later makes an already-sent reminder premature — re-arm
@@ -3964,6 +3985,9 @@ export class EventsService {
       paymentUrl: event.costKind === 'free' ? null : (event.paymentUrl ?? null),
       paymentInstructions:
         event.costKind === 'free' ? null : (event.paymentInstructions ?? null),
+      // The outside RSVP link goes to every reader of the detail, since a
+      // guest needs it to RSVP. Display only.
+      externalRsvpUrl: event.externalRsvpUrl ?? null,
       address: seesAddress ? event.address : null,
       arrivalNotes: seesExactLocation ? event.arrivalNotes : null,
       locationPrecision:

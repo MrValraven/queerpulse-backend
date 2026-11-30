@@ -452,6 +452,16 @@ export class Event {
   @Column({ type: 'varchar', length: 500, nullable: true })
   paymentInstructions!: string | null;
 
+  /**
+   * The host's https link to where guests RSVP on another site (Shotgun,
+   * Eventbrite and the like), or null when the host gave none. Display only:
+   * QueerPulse never learns whether anyone RSVP'd there, and no copy may
+   * claim it does. A gathering with a link stores `capacity` as null
+   * (enforced in `EventsService`), because the other site owns the seats.
+   */
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  externalRsvpUrl!: string | null;
+
   // ── Care (create-gathering v2) ───────────────────────────────────────────
   // Every vocabulary here is declared once in `../gathering-extras.ts`.
 

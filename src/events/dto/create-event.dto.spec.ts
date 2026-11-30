@@ -256,3 +256,38 @@ describe('CreateEventDto run-by listing', () => {
     expect(await runByErrors('lisboa-a-pe')).toHaveLength(1);
   });
 });
+
+describe('CreateEventDto external RSVP link', () => {
+  const validateLink = async (externalRsvpUrl: string) =>
+    validate(
+      plainToInstance(CreateEventDto, { ...validPayload, externalRsvpUrl }),
+    );
+
+  it('externalRsvpUrl accepts an https link', async () => {
+    const errors = await validateLink('https://shotgun.live/e/abc');
+    expect(errors).toHaveLength(0);
+  });
+
+  it('externalRsvpUrl refuses http', async () => {
+    const errors = await validateLink('http://shotgun.live/e/abc');
+    const linkError = errors.find(
+      (error) => error.property === 'externalRsvpUrl',
+    );
+    expect(linkError?.constraints).toHaveProperty('isUrl');
+  });
+
+  it('externalRsvpUrl accepts a blank string', async () => {
+    const errors = await validateLink('');
+    expect(errors).toHaveLength(0);
+  });
+
+  it('externalRsvpUrl refuses 501 characters', async () => {
+    const longLink = `https://shotgun.live/${'a'.repeat(501 - 'https://shotgun.live/'.length)}`;
+    expect(longLink).toHaveLength(501);
+    const errors = await validateLink(longLink);
+    const linkError = errors.find(
+      (error) => error.property === 'externalRsvpUrl',
+    );
+    expect(linkError?.constraints).toHaveProperty('maxLength');
+  });
+});

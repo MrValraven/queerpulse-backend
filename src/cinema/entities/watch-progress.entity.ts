@@ -13,6 +13,10 @@ import { CinemaTitle } from './cinema-title.entity';
 
 @Entity('cinema_watch_progress')
 @Unique('UQ_cinema_watch_progress_user_title', ['userId', 'titleId'])
+// Continue watching and the member export read a member's rows newest first
+// (`user_id`, `updated_at DESC`). The descending index lives in migration
+// `AddCinemaV1_1841100000000` only.
+@Index('IDX_cinema_watch_progress_user_updated', { synchronize: false })
 export class WatchProgress {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
@@ -36,7 +40,7 @@ export class WatchProgress {
   positionSeconds!: number;
 
   // Set exactly once, when this user's first progress report crosses the
-  // view threshold — the NULL guard makes view counting idempotent.
+  // view threshold: the NULL guard makes view counting idempotent.
   @Column({ type: 'timestamptz', nullable: true })
   viewCountedAt!: Date | null;
 

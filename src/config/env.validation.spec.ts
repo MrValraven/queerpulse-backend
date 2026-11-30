@@ -15,7 +15,21 @@ describe('env validate()', () => {
     GOOGLE_CLIENT_ID: 'client-id',
     GOOGLE_CLIENT_SECRET: 'client-secret',
     GOOGLE_CALLBACK_URL: 'http://localhost:3000/auth/google/callback',
+    // Cinema is launched, so boot requires all five Mux variables.
+    MUX_TOKEN_ID: 'token-id',
+    MUX_TOKEN_SECRET: 'token-secret',
+    MUX_WEBHOOK_SECRET: 'webhook-secret',
+    MUX_SIGNING_KEY_ID: 'signing-key-id',
+    MUX_SIGNING_PRIVATE_KEY: 'base64-pem',
   };
+
+  const muxVariableNames = [
+    'MUX_TOKEN_ID',
+    'MUX_TOKEN_SECRET',
+    'MUX_WEBHOOK_SECRET',
+    'MUX_SIGNING_KEY_ID',
+    'MUX_SIGNING_PRIVATE_KEY',
+  ];
 
   it('accepts valid env and coerces PORT to a number', () => {
     const result = validate(base);
@@ -38,8 +52,20 @@ describe('env validate()', () => {
     expect(() => validate({ ...base, SOME_FUTURE_VAR: 'x' })).not.toThrow();
   });
 
-  it('accepts env without any MUX_* vars (Mux is optional)', () => {
-    expect(() => validate(base)).not.toThrow();
+  it('refuses env without the Mux variables while cinema is launched', () => {
+    const rest: Record<string, string> = { ...base };
+    for (const name of muxVariableNames) {
+      delete rest[name];
+    }
+    expect(() => validate(rest)).toThrow(
+      /MUX_SIGNING_PRIVATE_KEY is required because the "cinema" feature is launched/,
+    );
+  });
+
+  it('refuses env missing a single Mux variable by name', () => {
+    const rest: Record<string, string> = { ...base };
+    delete rest.MUX_SIGNING_KEY_ID;
+    expect(() => validate(rest)).toThrow(/MUX_SIGNING_KEY_ID/);
   });
 
   it('rejects an unparseable JWT TTL by name', () => {

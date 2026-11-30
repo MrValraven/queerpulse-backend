@@ -87,6 +87,7 @@ export const EVENT_BATCH_COPIED_FIELDS = [
   'costKind',
   'paymentUrl',
   'paymentInstructions',
+  'externalRsvpUrl',
   'accessibility',
   'visibility',
   'communitySlug',
@@ -178,6 +179,7 @@ export interface EventBatchTemplateView {
   costKind: CostKind | null;
   paymentUrl: string | null;
   paymentInstructions: string | null;
+  externalRsvpUrl: string | null;
   accessibility: {
     answers: Record<string, 'yes' | 'no' | 'unknown'>;
     note: string;
@@ -423,6 +425,7 @@ export function templateCreateInput(
     costKind: template.costKind,
     paymentUrl: template.paymentUrl,
     paymentInstructions: template.paymentInstructions,
+    externalRsvpUrl: template.externalRsvpUrl,
     accessibility: {
       answers: template.accessibilityAnswers,
       note: template.accessibilityNote,

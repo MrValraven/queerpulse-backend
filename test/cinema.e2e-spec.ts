@@ -16,6 +16,7 @@ import {
   TitleKind,
   TitleStatus,
 } from '../src/cinema/entities/cinema-title.entity';
+import { CinemaAccessGrant } from '../src/cinema/entities/cinema-access-grant.entity';
 import { WatchProgress } from '../src/cinema/entities/watch-progress.entity';
 import { User, UserRole, UserStatus } from '../src/users/entities/user.entity';
 
@@ -51,9 +52,10 @@ describe('Cinema (e2e)', () => {
     })
       .overrideGuard(GoogleAuthGuard)
       .useValue(stubGuard)
-      // Cinema ships disabled by default (src/launchedFeatures.ts) because Mux
-      // isn't provisioned in test. Neutralise the flag gate so this suite can
-      // still exercise the cinema routes end-to-end.
+      // Cinema is launched (src/launchedFeatures.ts), so the flag gate would
+      // pass anyway. Neutralising it keeps this suite independent of the
+      // launch flags, so it keeps exercising the cinema routes end-to-end if
+      // the flag is ever switched off.
       .overrideGuard(LaunchedFeaturesGuard)
       .useValue({ canActivate: () => true })
       .compile();
@@ -67,13 +69,19 @@ describe('Cinema (e2e)', () => {
   });
 
   afterEach(async () => {
+    await ds.getRepository(CinemaAccessGrant).delete({});
     await ds.getRepository(WatchProgress).delete({});
     await ds.getRepository(CinemaTitle).delete({});
     await ds.getRepository(User).delete({});
   });
 
-  async function loginAsActiveMember(): Promise<string[]> {
-    await ds.getRepository(User).save(
+  /** Creates the active member, signs them in, and returns the session
+   *  cookies plus the member's id (for granting Cinema access). */
+  async function loginAsActiveMember(): Promise<{
+    cookies: string[];
+    userId: string;
+  }> {
+    const member = await ds.getRepository(User).save(
       ds.getRepository(User).create({
         googleId: 'g-cinema',
         email: 'cinema@example.com',
@@ -95,7 +103,15 @@ describe('Cinema (e2e)', () => {
         }),
       );
     expect(res.status).toBe(302);
-    return res.headers['set-cookie'] as unknown as string[];
+    return {
+      cookies: res.headers['set-cookie'] as unknown as string[],
+      userId: member.id,
+    };
+  }
+
+  async function grantCinemaAccess(userId: string): Promise<void> {
+    const grants = ds.getRepository(CinemaAccessGrant);
+    await grants.save(grants.create({ userId, grantedById: null }));
   }
 
   it('rejects unauthenticated access to the titles list', async () => {
@@ -138,13 +154,15 @@ describe('Cinema (e2e)', () => {
     expect(res.body).toEqual({ received: true });
   });
 
-  it('lists only published ready titles for an active member', async () => {
-    const cookies = await loginAsActiveMember();
+  it('lists only published ready titles for a member holding a Cinema grant', async () => {
+    const { cookies, userId } = await loginAsActiveMember();
+    await grantCinemaAccess(userId);
     const titles = ds.getRepository(CinemaTitle);
     await titles.save(
       titles.create({
         kind: TitleKind.Film,
         title: 'Published Film',
+        slug: 'published-film',
         status: TitleStatus.Ready,
         muxPlaybackId: 'pb-1',
         durationSeconds: 7200,
@@ -155,6 +173,7 @@ describe('Cinema (e2e)', () => {
       titles.create({
         kind: TitleKind.Short,
         title: 'Unfinished Draft',
+        slug: 'unfinished-draft',
         status: TitleStatus.Draft,
       }),
     );
@@ -163,9 +182,48 @@ describe('Cinema (e2e)', () => {
       .get('/cinema/titles')
       .set('Cookie', cookies);
     expect(res.status).toBe(200);
-    const items = res.body as { title: string; myProgress: unknown }[];
-    expect(items).toHaveLength(1);
-    expect(items[0]!.title).toBe('Published Film');
-    expect(items[0]!.myProgress).toBeNull();
+    expect(res.body).toMatchObject({
+      items: [
+        {
+          title: 'Published Film',
+          slug: 'published-film',
+          myProgress: null,
+        },
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 24,
+    });
+    expect((res.body as { items: unknown[] }).items).toHaveLength(1);
+  });
+
+  it('answers 403 cinema_access_required to a member without a grant', async () => {
+    const { cookies } = await loginAsActiveMember();
+
+    const res = await request(app.getHttpServer() as App)
+      .get('/cinema/titles')
+      .set('Cookie', cookies);
+    expect(res.status).toBe(403);
+    // `AllExceptionsFilter` adds the `error` reason phrase to every object body.
+    expect(res.body).toEqual({
+      statusCode: 403,
+      error: 'Forbidden',
+      code: 'cinema_access_required',
+      message: expect.any(String) as unknown,
+    });
+  });
+
+  it('reports no access, no pending request and no staff rights on /cinema/me', async () => {
+    const { cookies } = await loginAsActiveMember();
+
+    const res = await request(app.getHttpServer() as App)
+      .get('/cinema/me')
+      .set('Cookie', cookies);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      hasAccess: false,
+      hasPendingRequest: false,
+      canManage: false,
+    });
   });
 });

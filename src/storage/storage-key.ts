@@ -1,4 +1,5 @@
 import {
+  CINEMA_CAPTION_UPLOAD_TYPES,
   DOCUMENT_UPLOAD_TYPES,
   IMAGE_UPLOAD_TYPES,
   STUDIO_AUDIO_UPLOAD_TYPES,
@@ -63,7 +64,14 @@ export const UUID_SEGMENT =
 // `uploads.controller.ts`) is captured too — `storageKeyOwnerId` below reuses
 // this same pattern rather than duplicating it, so the ownership check can
 // never drift out of sync with what actually parses as a key.
-const KNOWN_EXTENSIONS = [...IMAGE_EXTENSIONS, ...DOCUMENT_EXTENSIONS];
+// Cinema v1: `cinema-captions/<userId>/<uuid>.vtt` parses so ownership checks
+// reach it. Nothing serves a `.vtt` through `GET /files/*` (no content type is
+// mapped for it), and `POST /uploads/confirm` refuses caption keys.
+const KNOWN_EXTENSIONS = [
+  ...IMAGE_EXTENSIONS,
+  ...DOCUMENT_EXTENSIONS,
+  ...Object.values(CINEMA_CAPTION_UPLOAD_TYPES).map((spec) => spec.extension),
+];
 
 const STORAGE_KEY_PATTERN = new RegExp(
   `^(${UPLOAD_PREFIXES.map(escapeForRegex).join('|')})/(${UUID_SEGMENT})/${UUID_SEGMENT}(${KNOWN_EXTENSIONS.map(escapeForRegex).join('|')})$`,

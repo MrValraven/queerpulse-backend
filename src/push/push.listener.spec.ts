@@ -910,6 +910,19 @@ describe('Studio share copy (Studio rich cards)', () => {
     expect(payload.l10n).toEqual({ bodyKey: 'push:messages.studio.track' });
   });
 
+  it('pushes the track share line for a readable track link', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(
+      makeEvent({ body: `${STUDIO_ORIGIN}/studio/track/silver-hour-7c2d90e1` }),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Shared a track from Studio');
+    expect(payload.l10n).toEqual({ bodyKey: 'push:messages.studio.track' });
+  });
+
   it('adds the note and leaves the link out for a DM with a note', async () => {
     const { listener, push } = build({
       participants: DIRECT_PARTICIPANTS,

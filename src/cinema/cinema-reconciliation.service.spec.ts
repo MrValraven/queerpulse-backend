@@ -1,8 +1,9 @@
-import { NotFoundException } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
+import { CinemaCaptionAttachService } from './cinema-caption-attach.service';
 import { CinemaReconciliationService } from './cinema-reconciliation.service';
 import { CinemaService } from './cinema.service';
 import {
@@ -31,6 +32,19 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     aspectRatio: null,
     publishedAt: null,
     viewCount: 0,
+    slug: 'my-film',
+    format: 'narrative',
+    year: null,
+    countries: [],
+    spokenLanguages: [],
+    directorStatement: null,
+    moods: [],
+    hasPhotosensitivityWarning: false,
+    removedAt: null,
+    removedReasonCode: null,
+    removedNote: null,
+    removedById: null,
+    sourceSubmissionId: null,
     createdBy: null,
     createdAt: new Date('2026-06-30T00:00:00Z'),
     updatedAt: new Date('2026-06-30T00:00:00Z'),
@@ -48,6 +62,7 @@ describe('CinemaReconciliationService', () => {
     onUploadFailed: jest.Mock;
   };
   let mux: { getUpload: jest.Mock; getAsset: jest.Mock };
+  let captions: { sweepPendingTracks: jest.Mock };
   let configValues: Record<string, string | undefined>;
   // The sweep is single-flighted across replicas by a Postgres advisory lock
   // (CNT-16) taken on a dedicated QueryRunner. `lockRunner.query` answers the
@@ -78,6 +93,7 @@ describe('CinemaReconciliationService', () => {
       onUploadFailed: jest.fn(),
     };
     mux = { getUpload: jest.fn(), getAsset: jest.fn() };
+    captions = { sweepPendingTracks: jest.fn().mockResolvedValue(undefined) };
     configValues = { 'mux.tokenId': 'token' };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -85,6 +101,7 @@ describe('CinemaReconciliationService', () => {
         { provide: getRepositoryToken(CinemaTitle), useValue: titles },
         { provide: CinemaService, useValue: cinema },
         { provide: MuxService, useValue: mux },
+        { provide: CinemaCaptionAttachService, useValue: captions },
         {
           provide: ConfigService,
           useValue: { get: jest.fn((key: string) => configValues[key]) },
@@ -122,6 +139,42 @@ describe('CinemaReconciliationService', () => {
       expect.anything(),
     );
     expect(lockRunner.release).toHaveBeenCalled();
+  });
+
+  it('sweeps pending caption tracks once while holding the lock', async () => {
+    await service.reconcile();
+    expect(captions.sweepPendingTracks).toHaveBeenCalledTimes(1);
+    const lockCallOrders = lockRunner.query.mock.invocationCallOrder;
+    const sweepOrder = captions.sweepPendingTracks.mock.invocationCallOrder[0]!;
+    // First query takes the lock, the last one releases it.
+    expect(lockCallOrders[0]).toBeLessThan(sweepOrder);
+    expect(lockCallOrders[lockCallOrders.length - 1]).toBeGreaterThan(
+      sweepOrder,
+    );
+    // The caption sweep runs after the title sweep.
+    expect(titles.find.mock.invocationCallOrder[0]).toBeLessThan(sweepOrder);
+  });
+
+  it('does not sweep captions when another replica holds the lock', async () => {
+    isLockAvailable = false;
+    await service.reconcile();
+    expect(captions.sweepPendingTracks).not.toHaveBeenCalled();
+  });
+
+  it('logs a caption sweep failure and still releases the lock', async () => {
+    const errorLog = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
+    captions.sweepPendingTracks.mockRejectedValue(new Error('db down'));
+    await expect(service.reconcile()).resolves.toBeUndefined();
+    expect(errorLog).toHaveBeenCalledWith(
+      expect.stringContaining('Caption reconciliation failed'),
+    );
+    expect(lockRunner.query).toHaveBeenCalledWith(
+      expect.stringContaining('pg_advisory_unlock'),
+      expect.anything(),
+    );
+    errorLog.mockRestore();
   });
 
   it('cuts stuck titles on last_ingest_event_at, not updated_at', async () => {
@@ -248,21 +301,15 @@ describe('CinemaReconciliationService', () => {
   });
 
   describe('refreshTitle', () => {
-    it('404s for an unknown title', async () => {
+    it('answers cinema_title_not_found for an unknown title', async () => {
       titles.findOne.mockResolvedValue(null);
-      await expect(service.refreshTitle('nope')).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
+      await expect(service.refreshTitle('nope')).rejects.toMatchObject({
+        response: { code: 'cinema_title_not_found', statusCode: 404 },
+      });
     });
 
-    it('refreshes state and returns the reloaded admin detail', async () => {
-      const stale = makeTitle();
-      const fresh = makeTitle({
-        status: TitleStatus.Ready,
-        muxPlaybackId: 'pb-9',
-        durationSeconds: 5400,
-      });
-      titles.findOne.mockResolvedValueOnce(stale).mockResolvedValueOnce(fresh);
+    it('refreshes state and resolves undefined', async () => {
+      titles.findOne.mockResolvedValueOnce(makeTitle());
       mux.getAsset.mockResolvedValue({
         status: 'ready',
         playbackId: 'pb-9',
@@ -270,10 +317,13 @@ describe('CinemaReconciliationService', () => {
         aspectRatio: '16:9',
         errorMessage: null,
       });
-      const detail = await service.refreshTitle('title-1');
-      expect(cinema.onAssetReady).toHaveBeenCalled();
-      expect(detail.status).toBe(TitleStatus.Ready);
-      expect(detail.durationSeconds).toBe(5400);
+      await expect(service.refreshTitle('title-1')).resolves.toBeUndefined();
+      expect(cinema.onAssetReady).toHaveBeenCalledWith('as-1', {
+        playbackId: 'pb-9',
+        durationSeconds: 5400,
+        aspectRatio: '16:9',
+      });
+      expect(titles.findOne).toHaveBeenCalledTimes(1);
     });
   });
 });

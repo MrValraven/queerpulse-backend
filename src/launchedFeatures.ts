@@ -103,12 +103,19 @@ export const launchedFeatures = {
   // `/subprofiles/:id/feeds*`) and its scheduled sync. Its own key so the
   // outbound fetching can be switched off without touching personas.
   personaFeedImport: { launched: true },
-  // Cinema ships off until Mux is provisioned: launching it makes the Mux
-  // credentials below mandatory at boot (see env.validation.ts). Flip to
-  // `launched: true` in an environment that has those vars set.
+  // Cinema v1 is live for members holding a Cinema access grant
+  // (`CinemaAccessGuard` checks the grant per request). Launching it makes all
+  // five Mux variables below mandatory at boot in every environment (see
+  // env.validation.ts): boot fails until they are set.
   cinema: {
-    launched: false,
-    requiredEnv: ['MUX_TOKEN_ID', 'MUX_TOKEN_SECRET', 'MUX_WEBHOOK_SECRET'],
+    launched: true,
+    requiredEnv: [
+      'MUX_TOKEN_ID',
+      'MUX_TOKEN_SECRET',
+      'MUX_WEBHOOK_SECRET',
+      'MUX_SIGNING_KEY_ID',
+      'MUX_SIGNING_PRIVATE_KEY',
+    ],
   },
   // Studio v1: listening and uploads for members holding a Studio access
   // grant. Every Studio controller is tagged `@Feature('studio')`; the grant

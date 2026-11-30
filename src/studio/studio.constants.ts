@@ -580,6 +580,7 @@ export type StudioErrorCode =
   | 'studio_playlist_invite_unavailable'
   | 'studio_playlist_credit_change_removes_editors'
   | 'studio_playlist_editor_ineligible'
+  | 'studio_link_ambiguous'
   // Studio landing v2: the 23 refusals of the public Studio page, its staff tools and access requests.
   | 'studio_landing_preview_unavailable'
   | 'studio_landing_preview_not_found'
@@ -935,6 +936,12 @@ const STUDIO_ERRORS: Readonly<
   studio_not_a_podcast: {
     status: HttpStatus.CONFLICT,
     message: 'Show notes and episodes belong to podcast shows.',
+  },
+  // Studio readable links: a short link whose code and name match more than
+  // one item the viewer can see.
+  studio_link_ambiguous: {
+    status: HttpStatus.NOT_FOUND,
+    message: 'This link matches more than one Studio item.',
   },
   // Collaborative playlists. The 404 says nothing about why, so a private
   // playlist and a missing one read the same.

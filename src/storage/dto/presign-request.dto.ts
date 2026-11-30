@@ -4,6 +4,7 @@ import {
   ALLOWED_IMAGE_TYPES,
   ALLOWED_STUDIO_AUDIO_TYPES,
   ALLOWED_VJ_CLIP_TYPES,
+  CINEMA_CAPTION_UPLOAD_TYPES,
 } from '../upload-content-types';
 import { UPLOAD_KINDS, UploadKind } from '../upload-kinds';
 
@@ -17,6 +18,8 @@ const ALLOWED_UPLOAD_CONTENT_TYPES: readonly string[] = [
   ...ALLOWED_DOCUMENT_TYPES,
   ...ALLOWED_STUDIO_AUDIO_TYPES,
   ...ALLOWED_VJ_CLIP_TYPES,
+  // Cinema v1: WebVTT caption files (`cinema-captions` only).
+  ...Object.keys(CINEMA_CAPTION_UPLOAD_TYPES),
 ];
 
 // Body for the unified `POST /uploads/presign`. `byteSize` lets the server

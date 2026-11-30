@@ -55,6 +55,19 @@ import {
 const REFERENCE_CHECK_BATCH_SIZE = 200;
 
 /**
+ * Step 2i: empties the identity tags on every Cinema credit of a persona the
+ * erased member still creates (`$1` is the member). Run after step 0c, so
+ * `subprofiles.user_id = $1` names exactly the personas step 3 cascades away.
+ * Those cascades set `cinema_title_credits.persona_id` to null and leave the
+ * credit as a plain name, and a self-declared identity must not outlive its
+ * persona on that plain-name credit. Personas handed to a co-owner earlier in
+ * the erasure keep their tags.
+ */
+export const CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL = `UPDATE "cinema_title_credits" SET "identity_tags" = '{}'
+ WHERE "persona_id" IN (SELECT "id" FROM "subprofiles" WHERE "user_id" = $1)
+   AND "identity_tags" <> '{}'`;
+
+/**
  * Executes the right to erasure. `POST /account/deletion-request` only *writes*
  * a `grace` row scheduled 30 days out; this is the thing that eventually makes
  * the erasure real.
@@ -487,6 +500,17 @@ export class AccountDeletionProcessorService {
       //     `buyer_user_id` null. Runs while `buyer_user_id` still names
       //     the member.
       await forgetBuyerPurchaseDetails(manager, userId);
+
+      // 2i. Cinema identity tags (Cinema v1). Personas still created by the
+      //     member cascade with the account, which sets `persona_id` null on
+      //     their credits; a self-declared identity must not outlive the
+      //     persona on a plain-name credit, so the tags are emptied first.
+      //     Personas handed to a co-owner in step 0c keep their tags. Every
+      //     other Cinema row cascades (access grant, access request,
+      //     submissions, watch progress) or is set null (`granted_by_id`,
+      //     `removed_by_id`, `decided_by_id`); objects a surviving row still
+      //     references survive through the media reference resolver in step 4.
+      await manager.query(CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL, [userId]);
 
       // 3. Hard-delete the user. Every other member-owned table carries an
       //    `ON DELETE CASCADE` FK to `users("id")` and goes with it — 70+ FKs

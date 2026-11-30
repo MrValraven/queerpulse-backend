@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, FindOperator } from 'typeorm';
 import {
   AccessTier,
   Community,
@@ -214,6 +214,7 @@ describe('LandingService', () => {
   };
   let authors: { find: jest.Mock };
   let contentModeration: { find: jest.Mock };
+  let users: { count: jest.Mock };
   // The transactional `EntityManager` seen inside `dataSource.transaction`'s
   // callback. `createFeature` and `reorderFeatures` both now do their
   // section-row-locking + writes through this, distinct from the outer
@@ -264,6 +265,7 @@ describe('LandingService', () => {
     };
     authors = { find: jest.fn().mockResolvedValue([]) };
     contentModeration = { find: jest.fn().mockResolvedValue([]) };
+    users = { count: jest.fn().mockResolvedValue(0) };
     manager = {
       createQueryBuilder: jest.fn(() => qbStub()),
       save: jest.fn((value: unknown) => Promise.resolve(value)),
@@ -300,6 +302,7 @@ describe('LandingService', () => {
           provide: getRepositoryToken(ContentModeration),
           useValue: contentModeration,
         },
+        { provide: getRepositoryToken(User), useValue: users },
         { provide: DataSource, useValue: dataSource },
       ],
     }).compile();
@@ -307,6 +310,52 @@ describe('LandingService', () => {
   });
 
   describe('getPublicFeatures', () => {
+    it('returns joinedThisMonth from the user count', async () => {
+      users.count.mockResolvedValue(14);
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.joinedThisMonth).toBe(14);
+    });
+
+    it('counts only active human accounts created in the last 30 days', async () => {
+      const thirtyDaysInMilliseconds = 30 * 24 * 60 * 60 * 1000;
+      const expectedLowerBound = Date.now() - thirtyDaysInMilliseconds;
+
+      await service.getPublicFeatures();
+
+      expect(users.count).toHaveBeenCalledTimes(1);
+      const countCalls = users.count.mock.calls as [
+        {
+          where: {
+            status: UserStatus;
+            isSystem: boolean;
+            createdAt: FindOperator<Date>;
+          };
+        },
+      ][];
+      const firstCountCall = countCalls[0];
+      if (!firstCountCall) {
+        throw new Error('users.count was not called');
+      }
+      const { where } = firstCountCall[0];
+      expect(where.status).toBe(UserStatus.Active);
+      expect(where.isSystem).toBe(false);
+      expect(where.createdAt.type).toBe('moreThanOrEqual');
+      const lowerBound = where.createdAt.value;
+      expect(Math.abs(lowerBound.getTime() - expectedLowerBound)).toBeLessThan(
+        60 * 1000,
+      );
+    });
+
+    it('returns 0 when nobody joined', async () => {
+      users.count.mockResolvedValue(0);
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.joinedThisMonth).toBe(0);
+    });
+
     it('drops a featured member whose profile visibility is Network', async () => {
       landingFeatures.find.mockImplementation(
         ({ where }: { where: { section: LandingSection } }) => {

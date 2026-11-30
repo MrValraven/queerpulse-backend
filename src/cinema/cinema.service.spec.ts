@@ -1,45 +1,16 @@
-import {
-  BadRequestException,
-  ConflictException,
-  ForbiddenException,
-  NotFoundException,
-} from '@nestjs/common';
+import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
-import {
-  resetImageUrlBaseForTesting,
-  setImageUrlBase,
-} from '../common/image-url';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
-import { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import { DataSource, Not } from 'typeorm';
+import { ModAuditService } from '../moderation/mod-audit.service';
+import { CinemaCaptionAttachService } from './cinema-caption-attach.service';
 import { CinemaService, MuxWebhookEvent } from './cinema.service';
 import {
   CinemaTitle,
   TitleKind,
   TitleStatus,
 } from './entities/cinema-title.entity';
-import { WatchProgress } from './entities/watch-progress.entity';
-import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { MuxService } from './mux.service';
-
-const member: CurrentUserData = {
-  userId: 'user-1',
-  email: 'm@example.com',
-  status: 'active',
-  role: 'member',
-};
-const moderator: CurrentUserData = {
-  ...member,
-  userId: 'mod-1',
-  role: 'moderator',
-};
-
-const PLAYBACK_TOKENS = {
-  hlsUrl: 'https://stream.mux.com/pb-1.m3u8?token=tok',
-  posterUrl: 'https://image.mux.com/pb-1/thumbnail.webp?token=tok',
-  storyboardUrl: 'https://image.mux.com/pb-1/storyboard.vtt?token=tok',
-  expiresAt: new Date('2026-07-04T21:00:00Z'),
-};
 
 function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
   return {
@@ -60,6 +31,19 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     aspectRatio: '16:9',
     publishedAt: new Date('2026-07-01T00:00:00Z'),
     viewCount: 0,
+    slug: 'my-film',
+    format: 'narrative',
+    year: null,
+    countries: [],
+    spokenLanguages: [],
+    directorStatement: null,
+    moods: [],
+    hasPhotosensitivityWarning: false,
+    removedAt: null,
+    removedReasonCode: null,
+    removedNote: null,
+    removedById: null,
+    sourceSubmissionId: null,
     createdBy: null,
     createdAt: new Date('2026-06-30T00:00:00Z'),
     updatedAt: new Date('2026-06-30T00:00:00Z'),
@@ -71,54 +55,50 @@ describe('CinemaService', () => {
   let service: CinemaService;
   let titles: {
     findOne: jest.Mock;
-    find: jest.Mock;
-    create: jest.Mock;
     save: jest.Mock;
-    remove: jest.Mock;
+    update: jest.Mock;
   };
-  let progress: { findOne: jest.Mock; find: jest.Mock; upsert: jest.Mock };
-  // The `editorial` staff grant is the second way to reach unpublished titles
-  // (OPS-03), so the service asks this repository whenever the caller's tier
-  // alone does not answer. Defaults to "no grant" and a test that cares about
-  // the grant opts in with `staffRoles.exists.mockResolvedValue(true)`.
-  let staffRoles: { exists: jest.Mock };
   let mux: {
-    signPlaybackTokens: jest.Mock;
     deleteAsset: jest.Mock;
     createDirectUpload: jest.Mock;
     getAsset: jest.Mock;
   };
-  let dataSource: { transaction: jest.Mock };
-  let updateExecute: jest.Mock;
-  let manager: { createQueryBuilder: jest.Mock; increment: jest.Mock };
-
-  const savedTitle = (): CinemaTitle =>
-    (titles.save.mock.calls as [CinemaTitle][])[0]![0];
-  type FindArg = {
-    where?: { status?: TitleStatus };
-    skip?: number;
-    take?: number;
+  let captions: {
+    onTrackReady: jest.Mock;
+    onTrackErrored: jest.Mock;
+    attachAllForReadyAsset: jest.Mock;
+    loadTitleTracks: jest.Mock;
   };
-  const findArg = (): FindArg => (titles.find.mock.calls as [FindArg][])[0]![0];
+  let modAudit: { writeAuditLog: jest.Mock };
+  let manager: { save: jest.Mock };
+  let dataSource: { transaction: jest.Mock };
+
+  // Webhook transitions save through the repository; an upload request saves
+  // through the transaction manager so its audit row commits with it.
+  const savedTitle = (): CinemaTitle => {
+    const repositoryCalls = titles.save.mock.calls as [CinemaTitle][];
+    if (repositoryCalls.length > 0) {
+      return repositoryCalls[0]![0];
+    }
+    return (manager.save.mock.calls as [unknown, CinemaTitle][])[0]![1];
+  };
+  // The ready transitions claim the row with a conditional update.
+  type TitleUpdateCall = [Record<string, unknown>, Partial<CinemaTitle>];
+  const updateCriteria = (): Record<string, unknown> =>
+    (titles.update.mock.calls as TitleUpdateCall[])[0]![0];
+  const updatedTitle = (): Partial<CinemaTitle> =>
+    (titles.update.mock.calls as TitleUpdateCall[])[0]![1];
+  const captionTrackRows = [{ id: 'cap-1' }, { id: 'cap-2' }];
 
   beforeEach(async () => {
     titles = {
       findOne: jest.fn().mockResolvedValue(null),
-      find: jest.fn().mockResolvedValue([]),
-      create: jest.fn().mockImplementation((t: CinemaTitle) => t),
       save: jest
         .fn()
         .mockImplementation((t: CinemaTitle) => Promise.resolve(t)),
-      remove: jest.fn().mockResolvedValue(undefined),
-    };
-    staffRoles = { exists: jest.fn().mockResolvedValue(false) };
-    progress = {
-      findOne: jest.fn().mockResolvedValue(null),
-      find: jest.fn().mockResolvedValue([]),
-      upsert: jest.fn().mockResolvedValue(undefined),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
     mux = {
-      signPlaybackTokens: jest.fn().mockResolvedValue(PLAYBACK_TOKENS),
       deleteAsset: jest.fn().mockResolvedValue(undefined),
       createDirectUpload: jest.fn().mockResolvedValue({
         uploadId: 'up-new',
@@ -126,176 +106,38 @@ describe('CinemaService', () => {
       }),
       getAsset: jest.fn(),
     };
-    updateExecute = jest.fn().mockResolvedValue({ affected: 1 });
-    const updateQb = {
-      update: jest.fn().mockReturnThis(),
-      set: jest.fn().mockReturnThis(),
-      where: jest.fn().mockReturnThis(),
-      execute: updateExecute,
+    captions = {
+      onTrackReady: jest.fn().mockResolvedValue(undefined),
+      onTrackErrored: jest.fn().mockResolvedValue(undefined),
+      attachAllForReadyAsset: jest.fn().mockResolvedValue(undefined),
+      loadTitleTracks: jest.fn().mockResolvedValue(captionTrackRows),
     };
+    modAudit = { writeAuditLog: jest.fn().mockResolvedValue('audit-1') };
     manager = {
-      createQueryBuilder: jest.fn().mockReturnValue(updateQb),
-      increment: jest.fn().mockResolvedValue(undefined),
+      save: jest
+        .fn()
+        .mockImplementation((_target: unknown, t: CinemaTitle) =>
+          Promise.resolve(t),
+        ),
     };
     dataSource = {
       transaction: jest
         .fn()
-        .mockImplementation((cb: (m: typeof manager) => Promise<unknown>) =>
-          cb(manager),
+        .mockImplementation((work: (m: typeof manager) => Promise<unknown>) =>
+          work(manager),
         ),
     };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         CinemaService,
         { provide: getRepositoryToken(CinemaTitle), useValue: titles },
-        { provide: getRepositoryToken(WatchProgress), useValue: progress },
-        { provide: getRepositoryToken(UserStaffRole), useValue: staffRoles },
         { provide: MuxService, useValue: mux },
+        { provide: CinemaCaptionAttachService, useValue: captions },
+        { provide: ModAuditService, useValue: modAudit },
         { provide: DataSource, useValue: dataSource },
       ],
     }).compile();
     service = module.get(CinemaService);
-    // Mappers resolve stored image keys through `toImageUrl`, which throws
-    // `Service temporarily unavailable` when the base was never wired. Only
-    // storage-key fixtures reach it (the M1 foreign-upload cases).
-    setImageUrlBase('https://api.test');
-  });
-
-  afterEach(() => {
-    resetImageUrlBaseForTesting();
-  });
-
-  describe('createPlaybackSession', () => {
-    it('returns a session for a member on a published ready title', async () => {
-      titles.findOne.mockResolvedValue(makeTitle());
-      const session = await service.createPlaybackSession(member, 'title-1');
-      expect(mux.signPlaybackTokens).toHaveBeenCalledWith('pb-1', 7200);
-      expect(session).toEqual({
-        ...PLAYBACK_TOKENS,
-        resumePositionSeconds: 0,
-        durationSeconds: 7200,
-      });
-    });
-
-    it('rejects a member on an unpublished ready title with 404', async () => {
-      titles.findOne.mockResolvedValue(makeTitle({ publishedAt: null }));
-      await expect(
-        service.createPlaybackSession(member, 'title-1'),
-      ).rejects.toBeInstanceOf(NotFoundException);
-      expect(mux.signPlaybackTokens).not.toHaveBeenCalled();
-    });
-
-    it('rejects a member on a non-ready title with 404', async () => {
-      titles.findOne.mockResolvedValue(
-        makeTitle({ status: TitleStatus.Processing }),
-      );
-      await expect(
-        service.createPlaybackSession(member, 'title-1'),
-      ).rejects.toBeInstanceOf(NotFoundException);
-    });
-
-    it('rejects an unknown title with 404', async () => {
-      titles.findOne.mockResolvedValue(null);
-      await expect(
-        service.createPlaybackSession(member, 'nope'),
-      ).rejects.toBeInstanceOf(NotFoundException);
-    });
-
-    it('lets a moderator preview an unpublished ready title', async () => {
-      titles.findOne.mockResolvedValue(makeTitle({ publishedAt: null }));
-      const session = await service.createPlaybackSession(moderator, 'title-1');
-      expect(session.hlsUrl).toBe(PLAYBACK_TOKENS.hlsUrl);
-    });
-
-    it('409s when a ready title has no playback id (defensive)', async () => {
-      titles.findOne.mockResolvedValue(makeTitle({ muxPlaybackId: null }));
-      await expect(
-        service.createPlaybackSession(member, 'title-1'),
-      ).rejects.toBeInstanceOf(ConflictException);
-    });
-
-    it('resumes from the saved position', async () => {
-      titles.findOne.mockResolvedValue(makeTitle());
-      progress.findOne.mockResolvedValue({ positionSeconds: 1284 });
-      const session = await service.createPlaybackSession(member, 'title-1');
-      expect(session.resumePositionSeconds).toBe(1284);
-    });
-
-    it('restarts from zero when saved position is inside the final 3%', async () => {
-      titles.findOne.mockResolvedValue(makeTitle({ durationSeconds: 7200 }));
-      progress.findOne.mockResolvedValue({ positionSeconds: 7000 }); // > 6984 = 97%
-      const session = await service.createPlaybackSession(member, 'title-1');
-      expect(session.resumePositionSeconds).toBe(0);
-    });
-  });
-
-  describe('listTitles', () => {
-    it('rejects includeAll for a plain member', async () => {
-      await expect(service.listTitles(member, true)).rejects.toBeInstanceOf(
-        ForbiddenException,
-      );
-      expect(titles.find).not.toHaveBeenCalled();
-    });
-
-    it('lists all statuses for a moderator with includeAll, exposing admin fields', async () => {
-      titles.find.mockResolvedValue([
-        makeTitle({
-          status: TitleStatus.Failed,
-          publishedAt: null,
-          errorMessage: 'bad codec',
-        }),
-      ]);
-      const result = await service.listTitles(moderator, true);
-      expect(result).toHaveLength(1);
-      expect(findArg().where).toBeUndefined();
-      // Admin list must distinguish drafts/processing/failed titles.
-      expect(result[0]!.status).toBe(TitleStatus.Failed);
-      expect(result[0]!.errorMessage).toBe('bad codec');
-    });
-
-    it('omits admin fields from the member-facing list', async () => {
-      titles.find.mockResolvedValue([makeTitle()]);
-      const result = await service.listTitles(member, false);
-      expect(result[0]!.status).toBeUndefined();
-      expect(result[0]!.errorMessage).toBeUndefined();
-    });
-
-    it('lists only published ready titles for members, with progress merged', async () => {
-      titles.find.mockResolvedValue([makeTitle()]);
-      progress.find.mockResolvedValue([
-        { titleId: 'title-1', positionSeconds: 7100, viewCountedAt: null },
-      ]);
-      const result = await service.listTitles(member, false);
-      expect(result).toHaveLength(1);
-      expect(result[0]!.myProgress).toEqual({
-        positionSeconds: 7100,
-        finished: true, // 7100 >= 97% of 7200
-      });
-      expect(findArg().where?.status).toBe(TitleStatus.Ready);
-    });
-
-    it('returns null progress when the member has none', async () => {
-      titles.find.mockResolvedValue([makeTitle()]);
-      progress.find.mockResolvedValue([]);
-      const result = await service.listTitles(member, false);
-      expect(result[0]!.myProgress).toBeNull();
-    });
-
-    // CNT-17: the list was capped but never offset, so the tail of a growing
-    // catalog was unreachable.
-    it('defaults to the first page at the previous hard cap', async () => {
-      titles.find.mockResolvedValue([]);
-      await service.listTitles(member, false);
-      expect(findArg().skip).toBe(0);
-      expect(findArg().take).toBe(200);
-    });
-
-    it('offsets by the requested page and honours pageSize', async () => {
-      titles.find.mockResolvedValue([]);
-      await service.listTitles(member, false, 3, 25);
-      expect(findArg().skip).toBe(50);
-      expect(findArg().take).toBe(25);
-    });
   });
 
   describe('requestUpload', () => {
@@ -309,7 +151,7 @@ describe('CinemaService', () => {
           muxPlaybackId: null,
         }),
       );
-      const result = await service.requestUpload('title-1');
+      const result = await service.requestUpload('staff-1', 'title-1');
       expect(mux.createDirectUpload).toHaveBeenCalledWith('title-1');
       expect(result).toEqual({
         uploadId: 'up-new',
@@ -329,7 +171,7 @@ describe('CinemaService', () => {
           errorMessage: 'bad codec',
         }),
       );
-      await service.requestUpload('title-1');
+      await service.requestUpload('staff-1', 'title-1');
       expect(mux.deleteAsset).toHaveBeenCalledWith('as-old');
       const saved = savedTitle();
       expect(saved.status).toBe(TitleStatus.AwaitingUpload);
@@ -339,7 +181,7 @@ describe('CinemaService', () => {
 
     it('stages a replacement upload for a ready title without touching the live asset', async () => {
       titles.findOne.mockResolvedValue(makeTitle());
-      await service.requestUpload('title-1');
+      await service.requestUpload('staff-1', 'title-1');
       const saved = savedTitle();
       expect(saved.pendingMuxUploadId).toBe('up-new');
       expect(saved.status).toBe(TitleStatus.Ready);
@@ -357,7 +199,7 @@ describe('CinemaService', () => {
           pendingMuxAssetId: 'as-old',
         }),
       );
-      await service.requestUpload('title-1');
+      await service.requestUpload('staff-1', 'title-1');
       expect(mux.deleteAsset).toHaveBeenCalledWith('as-old');
       const saved = savedTitle();
       expect(saved.pendingMuxUploadId).toBe('up-new');
@@ -366,14 +208,98 @@ describe('CinemaService', () => {
       expect(saved.status).toBe(TitleStatus.Ready);
     });
 
-    it('409s while an upload is processing', async () => {
+    it('answers cinema_upload_already_processing and cinema_mux_unavailable', async () => {
       titles.findOne.mockResolvedValue(
         makeTitle({ status: TitleStatus.Processing, publishedAt: null }),
       );
-      await expect(service.requestUpload('title-1')).rejects.toBeInstanceOf(
-        ConflictException,
-      );
+      await expect(
+        service.requestUpload('staff-1', 'title-1'),
+      ).rejects.toMatchObject({
+        response: { code: 'cinema_upload_already_processing', statusCode: 409 },
+      });
       expect(mux.createDirectUpload).not.toHaveBeenCalled();
+
+      titles.findOne.mockResolvedValue(
+        makeTitle({ status: TitleStatus.Draft, publishedAt: null }),
+      );
+      mux.createDirectUpload.mockRejectedValue(new Error('mux down'));
+      await expect(
+        service.requestUpload('staff-1', 'title-1'),
+      ).rejects.toMatchObject({
+        response: { code: 'cinema_mux_unavailable', statusCode: 502 },
+      });
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+    });
+
+    it('answers cinema_title_not_found for an unknown title', async () => {
+      titles.findOne.mockResolvedValue(null);
+      await expect(
+        service.requestUpload('staff-1', 'nope'),
+      ).rejects.toMatchObject({
+        response: { code: 'cinema_title_not_found', statusCode: 404 },
+      });
+      expect(mux.createDirectUpload).not.toHaveBeenCalled();
+    });
+
+    it('audits an upload request in the save transaction', async () => {
+      titles.findOne.mockResolvedValue(
+        makeTitle({
+          status: TitleStatus.Draft,
+          publishedAt: null,
+          muxUploadId: null,
+          muxAssetId: null,
+          muxPlaybackId: null,
+        }),
+      );
+      await service.requestUpload('staff-1', 'title-1');
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(manager.save).toHaveBeenCalledWith(
+        CinemaTitle,
+        expect.objectContaining({
+          id: 'title-1',
+          muxUploadId: 'up-new',
+          status: TitleStatus.AwaitingUpload,
+        }),
+      );
+      expect(modAudit.writeAuditLog).toHaveBeenCalledWith(
+        null,
+        'staff-1',
+        'cinema_title_upload_requested',
+        undefined,
+        'title-1',
+        undefined,
+        manager,
+        null,
+      );
+      // The Mux mint runs before the transaction opens.
+      expect(mux.createDirectUpload.mock.invocationCallOrder[0]).toBeLessThan(
+        dataSource.transaction.mock.invocationCallOrder[0]!,
+      );
+    });
+  });
+
+  describe('deleteMuxAssetsBestEffort', () => {
+    it('deletes the live and the pending Mux asset', async () => {
+      await service.deleteMuxAssetsBestEffort({
+        id: 'title-1',
+        muxAssetId: 'as-1',
+        pendingMuxAssetId: 'as-2',
+      });
+      expect(mux.deleteAsset).toHaveBeenCalledWith('as-1');
+      expect(mux.deleteAsset).toHaveBeenCalledWith('as-2');
+    });
+
+    it('swallows a Mux failure', async () => {
+      mux.deleteAsset.mockRejectedValue(new Error('mux down'));
+      await expect(
+        service.deleteMuxAssetsBestEffort({
+          id: 'title-1',
+          muxAssetId: 'as-1',
+          pendingMuxAssetId: null,
+        }),
+      ).resolves.toBeUndefined();
+      expect(mux.deleteAsset).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -515,6 +441,45 @@ describe('CinemaService', () => {
       );
     });
 
+    it('routes text track events and ignores non-text ones', async () => {
+      await service.handleWebhookEvent({
+        type: 'video.asset.track.ready',
+        data: { id: 'trk-1', type: 'text' },
+      });
+      expect(captions.onTrackReady).toHaveBeenCalledWith('trk-1');
+      await service.handleWebhookEvent({
+        type: 'video.asset.track.ready',
+        data: { id: 'trk-2', type: 'audio' },
+      });
+      expect(captions.onTrackReady).toHaveBeenCalledTimes(1);
+
+      await service.handleWebhookEvent({
+        type: 'video.asset.track.errored',
+        data: {
+          id: 'trk-3',
+          type: 'text',
+          errors: { messages: ['bad cue', 'no header'] },
+        },
+      });
+      expect(captions.onTrackErrored).toHaveBeenCalledWith(
+        'trk-3',
+        'bad cue; no header',
+      );
+      await service.handleWebhookEvent({
+        type: 'video.asset.track.errored',
+        data: { id: 'trk-4', type: 'text' },
+      });
+      expect(captions.onTrackErrored).toHaveBeenCalledWith(
+        'trk-4',
+        'Mux reported this caption track as errored',
+      );
+      await service.handleWebhookEvent({
+        type: 'video.asset.track.errored',
+        data: { id: 'trk-5', type: 'video' },
+      });
+      expect(captions.onTrackErrored).toHaveBeenCalledTimes(2);
+    });
+
     it('acknowledges unknown event types without dispatching', async () => {
       const onUploadAssetCreated = jest
         .spyOn(service, 'onUploadAssetCreated')
@@ -590,10 +555,82 @@ describe('CinemaService', () => {
         durationSeconds: 5400,
         aspectRatio: '16:9',
       });
-      const saved = savedTitle();
+      expect(updateCriteria()).toEqual({
+        id: 'title-1',
+        muxAssetId: 'as-1',
+        status: Not(TitleStatus.Ready),
+      });
+      const saved = updatedTitle();
       expect(saved.status).toBe(TitleStatus.Ready);
       expect(saved.muxPlaybackId).toBe('pb-new');
       expect(saved.durationSeconds).toBe(5400);
+      expect(titles.save).not.toHaveBeenCalled();
+    });
+
+    it('attaches captions on a first ready', async () => {
+      titles.findOne.mockResolvedValue(
+        makeTitle({
+          status: TitleStatus.Processing,
+          publishedAt: null,
+          muxAssetId: 'as-1',
+          muxPlaybackId: null,
+        }),
+      );
+      await service.onAssetReady('as-1', {
+        playbackId: 'pb-new',
+        durationSeconds: 5400,
+        aspectRatio: '16:9',
+      });
+      expect(captions.attachAllForReadyAsset).toHaveBeenCalledWith(
+        'title-1',
+        'as-1',
+        { isReplacement: false, tracks: captionTrackRows },
+      );
+      expect(captions.loadTitleTracks.mock.invocationCallOrder[0]).toBeLessThan(
+        titles.update.mock.invocationCallOrder[0]!,
+      );
+      expect(titles.update.mock.invocationCallOrder[0]).toBeLessThan(
+        captions.attachAllForReadyAsset.mock.invocationCallOrder[0]!,
+      );
+    });
+
+    it('does not attach captions when a concurrent ready already claimed the title', async () => {
+      titles.findOne.mockResolvedValue(
+        makeTitle({
+          status: TitleStatus.Processing,
+          publishedAt: null,
+          muxAssetId: 'as-1',
+          muxPlaybackId: null,
+        }),
+      );
+      titles.update.mockResolvedValue({ affected: 0 });
+      await service.onAssetReady('as-1', {
+        playbackId: 'pb-new',
+        durationSeconds: 5400,
+        aspectRatio: '16:9',
+      });
+      expect(captions.attachAllForReadyAsset).not.toHaveBeenCalled();
+    });
+
+    it('lets a failed caption load throw before claiming, so the ready is retried', async () => {
+      titles.findOne.mockResolvedValue(
+        makeTitle({
+          status: TitleStatus.Processing,
+          publishedAt: null,
+          muxAssetId: 'as-1',
+          muxPlaybackId: null,
+        }),
+      );
+      captions.loadTitleTracks.mockRejectedValue(new Error('db down'));
+      await expect(
+        service.onAssetReady('as-1', {
+          playbackId: 'pb-new',
+          durationSeconds: 5400,
+          aspectRatio: '16:9',
+        }),
+      ).rejects.toThrow('db down');
+      expect(titles.update).not.toHaveBeenCalled();
+      expect(captions.attachAllForReadyAsset).not.toHaveBeenCalled();
     });
 
     it('onAssetReady is a no-op on replay', async () => {
@@ -604,6 +641,8 @@ describe('CinemaService', () => {
         aspectRatio: '16:9',
       });
       expect(titles.save).not.toHaveBeenCalled();
+      expect(titles.update).not.toHaveBeenCalled();
+      expect(captions.attachAllForReadyAsset).not.toHaveBeenCalled();
     });
 
     it('onAssetReady swaps a pending replacement and deletes the old asset', async () => {
@@ -620,7 +659,11 @@ describe('CinemaService', () => {
         durationSeconds: 6000,
         aspectRatio: '4:3',
       });
-      const saved = savedTitle();
+      expect(updateCriteria()).toEqual({
+        id: 'title-1',
+        pendingMuxAssetId: 'as-2',
+      });
+      const saved = updatedTitle();
       expect(saved.muxAssetId).toBe('as-2');
       expect(saved.muxUploadId).toBe('up-2');
       expect(saved.muxPlaybackId).toBe('pb-2');
@@ -628,8 +671,75 @@ describe('CinemaService', () => {
       expect(saved.pendingMuxAssetId).toBeNull();
       expect(saved.pendingMuxUploadId).toBeNull();
       expect(saved.status).toBe(TitleStatus.Ready);
-      expect(saved.publishedAt).toEqual(publishedAt); // stays published
+      // Publish state stays as stored: the claim never writes publishedAt.
+      expect(saved).not.toHaveProperty('publishedAt');
       expect(mux.deleteAsset).toHaveBeenCalledWith('as-1');
+    });
+
+    it('re-attaches captions on a replacement swap before deleting the old asset', async () => {
+      titles.findOne.mockResolvedValue(
+        makeTitle({
+          muxAssetId: 'as-old',
+          pendingMuxUploadId: 'up-2',
+          pendingMuxAssetId: 'as-new',
+        }),
+      );
+      await service.onAssetReady('as-new', {
+        playbackId: 'pb-2',
+        durationSeconds: 6000,
+        aspectRatio: '16:9',
+      });
+      expect(captions.attachAllForReadyAsset).toHaveBeenCalledWith(
+        'title-1',
+        'as-new',
+        { isReplacement: true, tracks: captionTrackRows },
+      );
+      expect(mux.deleteAsset).toHaveBeenCalledWith('as-old');
+      const saveOrder = titles.update.mock.invocationCallOrder[0];
+      const attachOrder =
+        captions.attachAllForReadyAsset.mock.invocationCallOrder[0]!;
+      const deleteOrder = mux.deleteAsset.mock.invocationCallOrder[0]!;
+      expect(saveOrder).toBeLessThan(attachOrder);
+      expect(attachOrder).toBeLessThan(deleteOrder);
+    });
+
+    it('does not re-attach or delete when a concurrent swap already won', async () => {
+      titles.findOne.mockResolvedValue(
+        makeTitle({
+          muxAssetId: 'as-old',
+          pendingMuxUploadId: 'up-2',
+          pendingMuxAssetId: 'as-new',
+        }),
+      );
+      titles.update.mockResolvedValue({ affected: 0 });
+      await service.onAssetReady('as-new', {
+        playbackId: 'pb-2',
+        durationSeconds: 6000,
+        aspectRatio: '16:9',
+      });
+      expect(captions.attachAllForReadyAsset).not.toHaveBeenCalled();
+      expect(mux.deleteAsset).not.toHaveBeenCalled();
+    });
+
+    it('keeps the old asset when the caption tracks cannot be loaded for a swap', async () => {
+      titles.findOne.mockResolvedValue(
+        makeTitle({
+          muxAssetId: 'as-old',
+          pendingMuxUploadId: 'up-2',
+          pendingMuxAssetId: 'as-new',
+        }),
+      );
+      captions.loadTitleTracks.mockRejectedValue(new Error('db down'));
+      await expect(
+        service.onAssetReady('as-new', {
+          playbackId: 'pb-2',
+          durationSeconds: 6000,
+          aspectRatio: '16:9',
+        }),
+      ).rejects.toThrow('db down');
+      expect(titles.update).not.toHaveBeenCalled();
+      expect(captions.attachAllForReadyAsset).not.toHaveBeenCalled();
+      expect(mux.deleteAsset).not.toHaveBeenCalled();
     });
 
     it('onAssetErrored fails the main asset with the message', async () => {
@@ -691,7 +801,7 @@ describe('CinemaService', () => {
     });
 
     it('ignores a late asset.errored on a Ready/published title', async () => {
-      // Main asset (as-1) errors after the title is already Ready — a stale or
+      // Main asset (as-1) errors after the title is already Ready. A stale or
       // replayed event must not yank a live title back to Failed.
       titles.findOne.mockResolvedValue(makeTitle()); // Ready, published, as-1
       await service.onAssetErrored('as-1', 'transient blip');
@@ -727,7 +837,7 @@ describe('CinemaService', () => {
       });
       await service.syncAssetState('as-1');
       expect(mux.getAsset).toHaveBeenCalledWith('as-1');
-      const saved = savedTitle();
+      const saved = updatedTitle();
       expect(saved.status).toBe(TitleStatus.Ready);
       expect(saved.muxPlaybackId).toBe('pb-late');
       expect(saved.durationSeconds).toBe(4800);
@@ -766,234 +876,6 @@ describe('CinemaService', () => {
       titles.findOne.mockResolvedValue(null);
       await service.syncAssetState('as-x');
       expect(mux.getAsset).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('admin CRUD', () => {
-    it('creates a draft title owned by the caller', async () => {
-      const detail = await service.createTitle(moderator, {
-        kind: TitleKind.Short,
-        title: 'New Short',
-      });
-      expect(titles.save).toHaveBeenCalledWith(
-        expect.objectContaining({
-          kind: TitleKind.Short,
-          title: 'New Short',
-          status: TitleStatus.Draft,
-          createdBy: { id: 'mod-1' },
-        }),
-      );
-      expect(detail.status).toBe(TitleStatus.Draft);
-    });
-
-    it('refuses to publish a title that is not ready', async () => {
-      titles.findOne.mockResolvedValue(
-        makeTitle({ status: TitleStatus.Processing, publishedAt: null }),
-      );
-      await expect(
-        service.updateTitle('mod-1', 'title-1', { published: true }),
-      ).rejects.toBeInstanceOf(BadRequestException);
-      expect(titles.save).not.toHaveBeenCalled();
-    });
-
-    it('refuses to publish a ready title with no playback id', async () => {
-      titles.findOne.mockResolvedValue(
-        makeTitle({ publishedAt: null, muxPlaybackId: null }),
-      );
-      await expect(
-        service.updateTitle('mod-1', 'title-1', { published: true }),
-      ).rejects.toBeInstanceOf(BadRequestException);
-      expect(titles.save).not.toHaveBeenCalled();
-    });
-
-    it('publishes a ready title', async () => {
-      titles.findOne.mockResolvedValue(makeTitle({ publishedAt: null }));
-      const detail = await service.updateTitle('mod-1', 'title-1', {
-        published: true,
-      });
-      expect(detail.publishedAt).toBeInstanceOf(Date);
-    });
-
-    it('keeps the original publish date when re-publishing', async () => {
-      const original = new Date('2026-07-01T00:00:00Z');
-      titles.findOne.mockResolvedValue(makeTitle({ publishedAt: original }));
-      const detail = await service.updateTitle('mod-1', 'title-1', {
-        published: true,
-      });
-      expect(detail.publishedAt).toEqual(original);
-    });
-
-    it('unpublishes a title', async () => {
-      titles.findOne.mockResolvedValue(makeTitle());
-      const detail = await service.updateTitle('mod-1', 'title-1', {
-        published: false,
-      });
-      expect(detail.publishedAt).toBeNull();
-    });
-
-    it('404s when updating an unknown title', async () => {
-      titles.findOne.mockResolvedValue(null);
-      await expect(
-        service.updateTitle('mod-1', 'nope', { title: 'x' }),
-      ).rejects.toBeInstanceOf(NotFoundException);
-    });
-
-    // M1 (storage-key impersonation): the cover field is exempt from the strict
-    // interceptor rule (staff-curated, multi-editor), so the service draws the
-    // line — a foreign cover key is allowed ONLY when it is already stored.
-    describe('foreign cover upload (M1)', () => {
-      const OTHER_ID = '22222222-2222-2222-2222-222222222222';
-      const FILE_SEGMENT = '33333333-3333-3333-3333-333333333333';
-      const FOREIGN_COVER = `story-covers/${OTHER_ID}/${FILE_SEGMENT}.jpg`;
-
-      it('rejects a new foreign cover on create', async () => {
-        await expect(
-          service.createTitle(moderator, {
-            kind: TitleKind.Short,
-            title: 'New Short',
-            coverImageUrl: FOREIGN_COVER,
-          }),
-        ).rejects.toBeInstanceOf(ForbiddenException);
-        expect(titles.save).not.toHaveBeenCalled();
-      });
-
-      it('rejects a foreign cover the title does not already carry on update', async () => {
-        titles.findOne.mockResolvedValue(makeTitle({ coverImageUrl: null }));
-        await expect(
-          service.updateTitle('mod-1', 'title-1', {
-            coverImageUrl: FOREIGN_COVER,
-          }),
-        ).rejects.toBeInstanceOf(ForbiddenException);
-        expect(titles.save).not.toHaveBeenCalled();
-      });
-
-      it('allows re-saving the foreign cover already stored on update', async () => {
-        titles.findOne.mockResolvedValue(
-          makeTitle({ coverImageUrl: FOREIGN_COVER }),
-        );
-        await expect(
-          service.updateTitle('mod-1', 'title-1', {
-            coverImageUrl: FOREIGN_COVER,
-          }),
-        ).resolves.toBeDefined();
-      });
-    });
-
-    it('deletes the row and both Mux assets', async () => {
-      titles.findOne.mockResolvedValue(
-        makeTitle({ muxAssetId: 'as-1', pendingMuxAssetId: 'as-2' }),
-      );
-      await service.deleteTitle('title-1');
-      expect(mux.deleteAsset).toHaveBeenCalledWith('as-1');
-      expect(mux.deleteAsset).toHaveBeenCalledWith('as-2');
-      expect(titles.remove).toHaveBeenCalled();
-    });
-
-    it('still deletes the row when Mux asset deletion fails (best-effort)', async () => {
-      titles.findOne.mockResolvedValue(makeTitle({ muxAssetId: 'as-1' }));
-      mux.deleteAsset.mockRejectedValue(new Error('mux down'));
-      await service.deleteTitle('title-1');
-      expect(titles.remove).toHaveBeenCalled();
-    });
-  });
-
-  describe('reportProgress', () => {
-    it('upserts progress and counts a view when crossing the threshold', async () => {
-      titles.findOne.mockResolvedValue(makeTitle());
-      const result = await service.reportProgress(member, 'title-1', 90);
-      expect(progress.upsert).toHaveBeenCalledWith(
-        { userId: 'user-1', titleId: 'title-1', positionSeconds: 90 },
-        { conflictPaths: ['userId', 'titleId'] },
-      );
-      expect(manager.increment).toHaveBeenCalledWith(
-        CinemaTitle,
-        { id: 'title-1' },
-        'viewCount',
-        1,
-      );
-      expect(result).toEqual({ positionSeconds: 90, viewCounted: true });
-    });
-
-    it('does not double-count when the view was already counted', async () => {
-      titles.findOne.mockResolvedValue(makeTitle());
-      updateExecute.mockResolvedValue({ affected: 0 });
-      const result = await service.reportProgress(member, 'title-1', 90);
-      expect(manager.increment).not.toHaveBeenCalled();
-      expect(result.viewCounted).toBe(false);
-    });
-
-    it('skips view counting below the threshold', async () => {
-      titles.findOne.mockResolvedValue(makeTitle());
-      const result = await service.reportProgress(member, 'title-1', 45);
-      expect(dataSource.transaction).not.toHaveBeenCalled();
-      expect(result).toEqual({ positionSeconds: 45, viewCounted: false });
-    });
-
-    it('uses the 50%-of-duration arm for very short titles', async () => {
-      titles.findOne.mockResolvedValue(
-        makeTitle({ kind: TitleKind.Short, durationSeconds: 30 }),
-      );
-      // threshold = min(60, ceil(30 * 0.5)) = 15
-      await service.reportProgress(member, 'title-1', 14);
-      expect(dataSource.transaction).not.toHaveBeenCalled();
-      const result = await service.reportProgress(member, 'title-1', 15);
-      expect(result.viewCounted).toBe(true);
-    });
-
-    it('rejects positions beyond the title duration', async () => {
-      titles.findOne.mockResolvedValue(makeTitle({ durationSeconds: 7200 }));
-      await expect(
-        service.reportProgress(member, 'title-1', 7300),
-      ).rejects.toBeInstanceOf(BadRequestException);
-      expect(progress.upsert).not.toHaveBeenCalled();
-    });
-
-    it('404s for a member on an unpublished title', async () => {
-      titles.findOne.mockResolvedValue(makeTitle({ publishedAt: null }));
-      await expect(
-        service.reportProgress(member, 'title-1', 90),
-      ).rejects.toBeInstanceOf(NotFoundException);
-    });
-
-    it('saves progress but does not count a view for a moderator preview', async () => {
-      // Moderators may report progress against an unpublished title (preview);
-      // that must never inflate the public view count.
-      titles.findOne.mockResolvedValue(makeTitle({ publishedAt: null }));
-      const result = await service.reportProgress(moderator, 'title-1', 90);
-      expect(progress.upsert).toHaveBeenCalled();
-      expect(dataSource.transaction).not.toHaveBeenCalled();
-      expect(result).toEqual({ positionSeconds: 90, viewCounted: false });
-    });
-  });
-
-  describe('getTitle', () => {
-    it('hides drafts from members', async () => {
-      titles.findOne.mockResolvedValue(
-        makeTitle({ status: TitleStatus.Draft, publishedAt: null }),
-      );
-      await expect(service.getTitle(member, 'title-1')).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
-    });
-
-    it('shows drafts (with status fields) to moderators', async () => {
-      titles.findOne.mockResolvedValue(
-        makeTitle({
-          status: TitleStatus.Failed,
-          publishedAt: null,
-          errorMessage: 'bad codec',
-        }),
-      );
-      const detail = await service.getTitle(moderator, 'title-1');
-      expect(detail.status).toBe(TitleStatus.Failed);
-      expect(detail.errorMessage).toBe('bad codec');
-    });
-
-    it('omits admin fields for members', async () => {
-      titles.findOne.mockResolvedValue(makeTitle());
-      const detail = await service.getTitle(member, 'title-1');
-      expect(detail.status).toBeUndefined();
-      expect(detail.errorMessage).toBeUndefined();
     });
   });
 });

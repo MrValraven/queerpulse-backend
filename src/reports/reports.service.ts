@@ -14,6 +14,8 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { randomBytes } from 'crypto';
 import { In, IsNull, MoreThanOrEqual, Repository } from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
+import { cinemaError } from '../cinema/cinema.constants';
+import { visibleCinemaTitleSql } from '../cinema/cinema-visibility';
 import { ContentModeration } from '../content-moderation/entities/content-moderation.entity';
 import { EventPhoto } from '../events/entities/event-photo.entity';
 import { GroupListing } from '../housing-groups/entities/group-listing.entity';
@@ -313,6 +315,18 @@ export const LISTENER_PLAYABLE_TRACK_SQL = `SELECT "track"."id"::text AS "id"
    AND ${playableTrackSql('track', 'release', 'persona')}
  LIMIT 1`;
 
+/** Cinema v1: a film a member can file a report on, by its uuid. `$1` is the
+ *  title id and `$2` the reporter's id: one row when the film is visible to
+ *  members and the reporter holds a Cinema grant, none otherwise. */
+export const CINEMA_REPORTABLE_TITLE_SQL = `SELECT "title"."id"::text AS "id"
+  FROM "cinema_titles" "title"
+ WHERE "title"."id" = $1
+   AND ${visibleCinemaTitleSql('title')}
+   AND EXISTS (
+     SELECT 1 FROM "cinema_access_grants" "grant" WHERE "grant"."user_id" = $2
+   )
+ LIMIT 1`;
+
 /**
  * Makes a caller-supplied string safe to interpolate into a `key=value` log
  * line: collapses every character outside a conservative allowlist to `_`, then
@@ -526,6 +540,13 @@ export class ReportsService {
     // its uuid, canonicalised before the dedupe lookup and the insert.
     if (input.subjectType === ReportSubjectType.StudioTrack) {
       input = await this.withCanonicalStudioTrackSubject(input);
+    }
+
+    // Cinema v1: a film report names a visible film by its uuid and needs a
+    // reporter who holds a Cinema grant, canonicalised before the dedupe
+    // lookup and the insert.
+    if (input.subjectType === ReportSubjectType.CinemaTitle) {
+      input = await this.withCanonicalCinemaTitleSubject(input, reporterId);
     }
 
     // Studio v3: a persona post report names a post by its uuid,
@@ -1061,6 +1082,32 @@ export class ReportsService {
       throw new NotFoundException('Track not found');
     }
     return { ...input, subjectId: trackId };
+  }
+
+  /**
+   * Cinema v1: a film report names a film members can see right now, by its
+   * uuid, and the reporter holds a Cinema grant. A slug, an unknown id, a
+   * hidden film, a reporter without a grant and a signed-out filing all get
+   * the same 404 `cinema_title_not_found` the member routes answer, so filing
+   * never confirms that a hidden film exists. The uuid is lowercased so an
+   * uppercase spelling lands on the key `cinema_titles.id::text` produces.
+   */
+  private async withCanonicalCinemaTitleSubject(
+    input: CreateReportInput,
+    reporterId: string | null,
+  ): Promise<CreateReportInput> {
+    if (reporterId === null || !UUID_RE.test(input.subjectId)) {
+      throw cinemaError('cinema_title_not_found');
+    }
+    const titleId = input.subjectId.toLowerCase();
+    const rows: { id: string }[] = await this.reports.manager.query(
+      CINEMA_REPORTABLE_TITLE_SQL,
+      [titleId, reporterId],
+    );
+    if (!rows.length) {
+      throw cinemaError('cinema_title_not_found');
+    }
+    return { ...input, subjectId: titleId };
   }
 
   /**

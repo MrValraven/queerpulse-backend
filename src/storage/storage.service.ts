@@ -20,6 +20,8 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import {
+  CINEMA_CAPTION_UPLOAD_TYPES,
+  CINEMA_POSTER_UPLOAD_TYPES,
   DOCUMENT_UPLOAD_TYPES,
   IMAGE_UPLOAD_TYPES,
   LISTING_MENU_UPLOAD_TYPES,
@@ -160,6 +162,8 @@ export class StorageService {
     if (kind === 'vj_preview') return VJ_PREVIEW_UPLOAD_TYPES;
     if (kind === 'studio_audio') return STUDIO_AUDIO_UPLOAD_TYPES;
     if (kind === 'listing-menu') return LISTING_MENU_UPLOAD_TYPES;
+    if (kind === 'cinema-poster') return CINEMA_POSTER_UPLOAD_TYPES;
+    if (kind === 'cinema-captions') return CINEMA_CAPTION_UPLOAD_TYPES;
     return StorageService.DOCUMENT_KINDS.has(kind)
       ? DOCUMENT_UPLOAD_TYPES
       : IMAGE_UPLOAD_TYPES;
@@ -300,6 +304,29 @@ export class StorageService {
     });
     return getSignedUrl(this.presigningClient(), command, {
       expiresIn: PRESIGN_EXPIRY_SECONDS,
+    });
+  }
+
+  /**
+   * Cinema v1: a presigned GET for one caption file, valid for
+   * `expiresInSeconds` (the caller passes `CINEMA_LIMITS.captionUrlTtlSeconds`,
+   * one hour). Mux fetches the file from this URL when a caption track is
+   * attached, so the signed `ResponseContentType` is always `text/vtt`
+   * whatever content type the PUT stored. Nothing serves a caption through
+   * `GET /files/*`.
+   */
+  async createPresignedCaptionDownload(
+    key: string,
+    expiresInSeconds: number,
+  ): Promise<string> {
+    const command = new GetObjectCommand({
+      Bucket: this.requireConfig('storage.bucket'),
+      Key: key,
+      ResponseContentType: 'text/vtt',
+      ResponseContentDisposition: 'inline',
+    });
+    return getSignedUrl(this.presigningClient(), command, {
+      expiresIn: expiresInSeconds,
     });
   }
 

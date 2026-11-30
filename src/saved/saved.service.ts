@@ -159,11 +159,18 @@ export class SavedService {
       availableRefs,
       userId,
     );
+    // Cinema v1: an available saved film opens at its current slug, not the
+    // one the client stored. One query, none without a film on the page.
+    const hrefBySavedId = await this.availability.filmHrefs(
+      availableRefs,
+      rows,
+    );
     return toResolvedSavedItemDTOs(
       rows,
       availableRefs,
       withdrawnRefs,
       coverUrlBySavedId,
+      hrefBySavedId,
     );
   }
 

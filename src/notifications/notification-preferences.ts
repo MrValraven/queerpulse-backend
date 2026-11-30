@@ -219,6 +219,9 @@ export const NOTIFICATION_TYPE_CATEGORY: Partial<
     NotificationPreferenceCategory.Personas,
   [NotificationType.StudioCreditAccepted]:
     NotificationPreferenceCategory.Personas,
+  // Cinema: a film credits a persona you run, so it answers to the same
+  // toggle as the Studio credit notices.
+  [NotificationType.CinemaCredited]: NotificationPreferenceCategory.Personas,
   // Studio purchases: a payment claim on a persona you run answers to the
   // same toggle as the invites.
   [NotificationType.StudioPurchaseClaimed]:
@@ -542,6 +545,10 @@ export const ALWAYS_DELIVERED_NOTIFICATION_TYPES: readonly NotificationType[] =
     NotificationType.JoinRequestApproved,
     NotificationType.JoinRequestDeclined,
     NotificationType.StudioAccessGranted,
+    // Cinema: the access grant and the verdict on a submission are answers to
+    // something the member asked for.
+    NotificationType.CinemaAccessGranted,
+    NotificationType.CinemaSubmissionDecided,
     NotificationType.ListingApproved,
     NotificationType.ListingReview,
     NotificationType.ListingClaimApproved,

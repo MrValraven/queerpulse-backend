@@ -23,7 +23,11 @@ import {
  * (or `RULED_OUT_IMAGE_FIELDS` entry) that owns the underlying entity column.
  */
 const DTO_FIELD_TO_SOURCE_FIELD: Record<string, string> = {
-  'CreateTitleDto.coverImageUrl': 'CinemaTitle.coverImageUrl',
+  'CreateCinemaTitleDto.coverImageUrl': 'CinemaTitle.coverImageUrl',
+  'UpdateCinemaTitleDto.coverImageUrl': 'CinemaTitle.coverImageUrl',
+  'CreateCinemaCollectionDto.coverImageUrl': 'CinemaCollection.coverImageUrl',
+  'UpdateCinemaCollectionDto.coverImageUrl': 'CinemaCollection.coverImageUrl',
+  'CreateCinemaSubmissionDto.posterKey': 'CinemaSubmission.posterKey',
   'CreateHousingListingDto.gallery': 'HousingListing.gallery',
   'UpdateHousingListingDto.gallery': 'HousingListing.gallery',
   'CreatePostDto.image': 'CommunityPost.image',
@@ -794,5 +798,33 @@ describe('Pulse Live question images', () => {
 
   it('rules out the frozen snapshot of an ended session', () => {
     expect(RULED_OUT_IMAGE_FIELDS).toContain('QuizshowSession.quizSnapshot');
+  });
+});
+
+describe('Cinema key columns', () => {
+  it('registers every Cinema key column as a source', () => {
+    const fields = MEDIA_REFERENCE_SOURCES.map((source) => source.field);
+    expect(fields).toEqual(
+      expect.arrayContaining([
+        'CinemaTitle.coverImageUrl',
+        'CinemaCollection.coverImageUrl',
+        'CinemaSubmission.posterKey',
+        'CinemaCaptionTrack.vttKey',
+      ]),
+    );
+  });
+
+  it('gives the film and collection covers a slug and the other two their own types', () => {
+    const sourceTypes = new Map(
+      MEDIA_REFERENCE_SOURCES.map((source) => [source.field, source.type]),
+    );
+    expect(sourceTypes.get('CinemaTitle.coverImageUrl')).toBe('cinema-cover');
+    expect(sourceTypes.get('CinemaCollection.coverImageUrl')).toBe(
+      'cinema-collection-cover',
+    );
+    expect(sourceTypes.get('CinemaSubmission.posterKey')).toBe(
+      'cinema-submission-poster',
+    );
+    expect(sourceTypes.get('CinemaCaptionTrack.vttKey')).toBe('cinema-caption');
   });
 });

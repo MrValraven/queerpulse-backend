@@ -79,8 +79,14 @@ export const SHARED_UPLOAD_HANDLERS: ReadonlySet<string> = new Set([
   'AdminLandlordsController.update',
   'AdminChangemakersController.create',
   'AdminChangemakersController.update',
-  'AdminTitlesController.create',
-  'AdminTitlesController.update',
+  // Cinema v1: any maintainer edits any film, collection or caption track;
+  // paired with `assertNoForeignUploadIntroduced` in the admin services.
+  'AdminCinemaTitlesController.create',
+  'AdminCinemaTitlesController.update',
+  'AdminCinemaTitlePartsController.createCaptionTrack',
+  'AdminCinemaTitlePartsController.replaceCaptionFile',
+  'AdminCinemaCollectionsController.create',
+  'AdminCinemaCollectionsController.update',
   // Studio discovery scenes: any moderator or admin edits any scene. Paired
   // with the service-side unchanged-value check in AdminStudioScenesService.
   'AdminStudioScenesController.create',

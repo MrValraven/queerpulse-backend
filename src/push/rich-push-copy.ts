@@ -91,6 +91,32 @@ export const RICH_PUSH_COPY_PT: Readonly<Record<string, string>> = {
   'push:studioLandingPreviewLive.title': 'Aprovação para a página do Studio',
   'push:studioLandingPreviewLive.body':
     '{track} de {persona} está aprovada para a página do Studio',
+  // Cinema: word for word the Portuguese copy in the app's pushMessages.ts.
+  'push:cinemaAccessGranted.title': 'Tens acesso ao Cinema',
+  'push:cinemaAccessGranted.body':
+    'O Cinema está aberto para ti. Toca para começar a ver.',
+  'push:cinemaSubmissionDecided.accepted.title': 'A tua submissão foi aceite',
+  'push:cinemaSubmissionDecided.declined.title':
+    'Uma decisão sobre a tua submissão',
+  'push:cinemaSubmissionDecided.body':
+    '{film}: toca para ler a nota da nossa equipa',
+  'push:cinemaCredited.title': 'Tens um novo crédito num filme',
+  'push:cinemaCredited.body.director':
+    '{persona} tem crédito de realização em {film}',
+  'push:cinemaCredited.body.co_director':
+    '{persona} tem crédito de correalização em {film}',
+  'push:cinemaCredited.body.writer':
+    '{persona} tem crédito de argumento em {film}',
+  'push:cinemaCredited.body.producer':
+    '{persona} tem crédito de produção em {film}',
+  'push:cinemaCredited.body.cinematographer':
+    '{persona} tem crédito de direção de fotografia em {film}',
+  'push:cinemaCredited.body.editor':
+    '{persona} tem crédito de montagem em {film}',
+  'push:cinemaCredited.body.composer':
+    '{persona} tem crédito de música em {film}',
+  'push:cinemaCredited.body.cast': '{persona} faz parte do elenco de {film}',
+  'push:cinemaCredited.body.other': '{persona} tem crédito em {film}',
   // Studio purchases: word for word the Portuguese copy in the app's
   // pushMessages.ts, so the service worker and iOS render the same text.
   'push:studioPurchaseClaimed.title': 'Novo pagamento para confirmar',

@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, UseInterceptors } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ConnectionsModule } from '../connections/connections.module';
 import { ModerationModule } from '../moderation/moderation.module';
@@ -72,6 +72,7 @@ import { StudioArtistMilestonesService } from './studio-artist-milestones.servic
 import { StudioArtistPlacementsService } from './studio-artist-placements.service';
 import { StudioArtistPlaysService } from './studio-artist-plays.service';
 import { StudioArtistSupporterController } from './studio-artist-supporter.controller';
+import { StudioArtistTitleInterceptor } from './studio-artist-title.interceptor';
 import { StudioAudioConfirmService } from './studio-audio-confirm.service';
 import { StudioCatalogService } from './studio-catalog.service';
 import { StudioClaimsAdminService } from './studio-claims-admin.service';
@@ -167,6 +168,66 @@ import { StudioLandingController } from './studio-landing.controller';
 import { StudioLandingPreviewsController } from './studio-landing-previews.controller';
 import { StudioLandingPreviewsService } from './studio-landing-previews.service';
 import { StudioLandingReadService } from './studio-landing-read.service';
+
+const STUDIO_CONTROLLERS = [
+  StudioMeController,
+  StudioListeningController,
+  StudioReleasesController,
+  StudioTracksController,
+  // Playlist folders before the playlists controller: `GET
+  // studio/playlists/folders` must match here, never `GET :id`.
+  StudioPlaylistFoldersController,
+  StudioPlaylistsController,
+  StudioPlaylistEditorsController,
+  StudioPlaylistListingsController,
+  StudioProfilePlaylistsController,
+  StudioStatsController,
+  StudioMilestonesController,
+  StudioPlaysController,
+  StudioListeningHistoryController,
+  StudioArtistSupporterController,
+  StudioLandingController,
+  StudioLandingPreviewsController,
+  StudioFoundingArtistsController,
+  StudioAccessRequestsController,
+  StudioPaymentMethodsController,
+  StudioPurchasesController,
+  StudioPurchaseLibraryController,
+  StudioSalesController,
+  StudioReleaseToolsController,
+  StudioPreviewsController,
+  StudioPressKitController,
+  StudioPlaybackPreferencesController,
+  StudioWelcomeController,
+  StudioCurationController,
+  StudioScenesController,
+  StudioPersonaCreditsController,
+  StudioCreditsInboxController,
+  StudioArtistAppearsOnController,
+  StudioRelatedArtistsController,
+  StudioRadioController,
+  StudioEpisodesController,
+  StudioClaimsController,
+  AdminStudioAccessController,
+  AdminStudioReleasesController,
+  AdminStudioDisputesController,
+  AdminStudioCurationController,
+  AdminStudioSpotlightController,
+  AdminStudioScenesController,
+  AdminStudioCopyrightClaimsController,
+  AdminStudioTracksController,
+  AdminStudioLandingController,
+  AdminStudioAccessRequestsController,
+];
+
+// Every Studio controller titles bare-named artists after their linked owner
+// ("Tiago Costa | Poet") on its way out. Attaching the interceptor here, over
+// the one controller list, covers a controller added later without anyone
+// remembering a decorator. It is the same class-level `@UseInterceptors`
+// metadata a decorator would write, applied before Nest scans the module.
+for (const controller of STUDIO_CONTROLLERS) {
+  UseInterceptors(StudioArtistTitleInterceptor)(controller);
+}
 
 /**
  * Studio (`QUEERPULSE-STUDIO-V1-DESIGN-2026-10-08.md`, v2
@@ -270,56 +331,7 @@ import { StudioLandingReadService } from './studio-landing-read.service';
     // imports only `SocialModule`, so the graph stays acyclic.
     SavedModule,
   ],
-  controllers: [
-    StudioMeController,
-    StudioListeningController,
-    StudioReleasesController,
-    StudioTracksController,
-    // Playlist folders before the playlists controller: `GET
-    // studio/playlists/folders` must match here, never `GET :id`.
-    StudioPlaylistFoldersController,
-    StudioPlaylistsController,
-    StudioPlaylistEditorsController,
-    StudioPlaylistListingsController,
-    StudioProfilePlaylistsController,
-    StudioStatsController,
-    StudioMilestonesController,
-    StudioPlaysController,
-    StudioListeningHistoryController,
-    StudioArtistSupporterController,
-    StudioLandingController,
-    StudioLandingPreviewsController,
-    StudioFoundingArtistsController,
-    StudioAccessRequestsController,
-    StudioPaymentMethodsController,
-    StudioPurchasesController,
-    StudioPurchaseLibraryController,
-    StudioSalesController,
-    StudioReleaseToolsController,
-    StudioPreviewsController,
-    StudioPressKitController,
-    StudioPlaybackPreferencesController,
-    StudioWelcomeController,
-    StudioCurationController,
-    StudioScenesController,
-    StudioPersonaCreditsController,
-    StudioCreditsInboxController,
-    StudioArtistAppearsOnController,
-    StudioRelatedArtistsController,
-    StudioRadioController,
-    StudioEpisodesController,
-    StudioClaimsController,
-    AdminStudioAccessController,
-    AdminStudioReleasesController,
-    AdminStudioDisputesController,
-    AdminStudioCurationController,
-    AdminStudioSpotlightController,
-    AdminStudioScenesController,
-    AdminStudioCopyrightClaimsController,
-    AdminStudioTracksController,
-    AdminStudioLandingController,
-    AdminStudioAccessRequestsController,
-  ],
+  controllers: STUDIO_CONTROLLERS,
   providers: [
     StudioAccessService,
     StudioAccessGuard,

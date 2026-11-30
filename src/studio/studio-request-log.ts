@@ -162,12 +162,14 @@ export function dropStudioListeningUrl(
  * Studio v3 adds the private preview page and the press kit pages, which name
  * a release or an artist a member was shown. Liked songs adds `/studio/liked`,
  * the member's own liked tracks. Studio listening adds `/studio/listening`,
- * the member's own history. Studio purchases adds `/studio/payments`, the
- * artist's payment methods page, and the account page
+ * the member's own history. Studio readable links add
+ * `/studio/playlist/<name>-<code>` (album and track keep their segment).
+ * Studio purchases adds `/studio/payments`, the artist's payment methods
+ * page, and the account page
  * `/account/music-purchases`.
  */
 const STUDIO_LISTENING_PAGE_PATTERN =
-  /(?:^|\/)studio\/(?:collection|album|track|artist|set|live|search|library|browse|scene|preview|press|liked|listening|payments)(?:\/|$)/i;
+  /(?:^|\/)studio\/(?:collection|playlist|album|track|artist|set|live|search|library|browse|scene|preview|press|liked|listening|payments)(?:\/|$)/i;
 
 function isStudioListeningReferer(referer: string): boolean {
   try {

@@ -62,6 +62,7 @@ function templateEvent(overrides: Partial<Event> = {}): Event {
     costKind: 'fixed',
     paymentUrl: 'https://pay.example.com/quiz',
     paymentInstructions: 'Pay at the door',
+    externalRsvpUrl: null,
     accessibilityAnswers: TEMPLATE_ACCESSIBILITY_ANSWERS,
     accessibilityNote: 'Two steps at the bar',
     visibility: EventVisibility.Public,
@@ -366,6 +367,27 @@ describe('templateCreateInput', () => {
 
 describe('composeBatchEventInput', () => {
   const templateFields = templateCreateInput(templateEvent(), KEPT_ALL);
+
+  it('batch template copies externalRsvpUrl', () => {
+    const linkedTemplateFields = templateCreateInput(
+      templateEvent({ externalRsvpUrl: 'https://shotgun.live/e/abc' }),
+      KEPT_ALL,
+    );
+    const firstRow = composeBatchEventInput(
+      linkedTemplateFields,
+      sharedOf(),
+      rowOf({ date: '2026-11-07' }),
+      WINTER_SCHEDULE,
+    );
+    const secondRow = composeBatchEventInput(
+      linkedTemplateFields,
+      sharedOf(),
+      rowOf({ date: '2026-11-14' }),
+      WINTER_SCHEDULE,
+    );
+    expect(firstRow.externalRsvpUrl).toBe('https://shotgun.live/e/abc');
+    expect(secondRow.externalRsvpUrl).toBe('https://shotgun.live/e/abc');
+  });
 
   it('takes title and description from the row', () => {
     const result = composeBatchEventInput(

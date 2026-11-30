@@ -99,6 +99,7 @@ function build() {
   // to "nothing resolves" by default so a test that cares has to say so.
   const availability = {
     availableRefs: jest.fn().mockResolvedValue(new Set<string>()),
+    filmHrefs: jest.fn().mockResolvedValue(new Map<string, string>()),
   };
 
   const service = new CollectionsService(
@@ -256,6 +257,43 @@ describe('CollectionsService', () => {
       // Orphan falls back to a bare title keyed off the subject id.
       expect(detail.items[1]!.title).toBe('orphaned-slug');
       expect(detail.itemCount).toBe(2);
+    });
+
+    it('opens a filed film at its current slug, not the stored snapshot href', async () => {
+      const filmId = '9c000000-0000-4000-8000-000000000001';
+      const {
+        service,
+        collections,
+        collectionItems,
+        savedItems,
+        availability,
+      } = build();
+      collections.findOne.mockResolvedValue(collectionRow());
+      collectionItems.find.mockResolvedValue([
+        itemRow({ subjectKind: SavedKind.Film, subjectId: filmId }),
+      ]);
+      savedItems.find.mockResolvedValue([
+        savedRow({
+          subjectType: SavedKind.Film,
+          subjectId: filmId,
+          title: 'Noite',
+          href: '/cinema/films/noite',
+        }),
+      ]);
+      availability.availableRefs.mockResolvedValue(new Set([`film:${filmId}`]));
+      availability.filmHrefs.mockResolvedValue(
+        new Map([[`film:${filmId}`, '/cinema/films/noite-2']]),
+      );
+
+      const detail = await service.getOne('owner-1', 'col-1');
+
+      expect(availability.filmHrefs).toHaveBeenCalledTimes(1);
+      expect(detail.items[0]).toEqual(
+        expect.objectContaining({
+          availability: 'available',
+          href: '/cinema/films/noite-2',
+        }),
+      );
     });
 
     it('resolves availability once for the whole page, through the owner (PRD-169)', async () => {

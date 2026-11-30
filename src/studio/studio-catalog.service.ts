@@ -78,6 +78,11 @@ import {
   toStudioTrackSummary,
 } from './studio-response';
 import { StudioReleaseExtrasService } from './studio-release-extras.service';
+import { StudioLinkParam } from './studio-link-param';
+import {
+  findStudioLinkCandidateIds,
+  readByStudioLinkParam,
+} from './studio-link-reads';
 import { notWithheldTrackSql } from './studio-playlist-visibility';
 import { studioSafetyError } from './studio-safety.constants';
 import {
@@ -477,6 +482,23 @@ export class StudioCatalogService {
     };
   }
 
+  /** Studio readable links: `GET /studio/releases/:id` with a uuid, a bare
+   *  code or `<name>-<code>`. Every candidate is read through `getRelease`,
+   *  which writes nothing, so a link answers what the uuid would. */
+  getReleaseByLink(
+    viewerId: string,
+    linkParam: StudioLinkParam,
+  ): Promise<StudioReleaseResponse> {
+    return readByStudioLinkParam({
+      linkParam,
+      findCandidateIds: (code) =>
+        findStudioLinkCandidateIds(this.releases, code),
+      readById: (releaseId) => this.getRelease(viewerId, releaseId),
+      nameOf: (release) => release.title,
+      notFound: () => new NotFoundException('Release not found'),
+    });
+  }
+
   /** Studio v3: a scheduled release answers granted listeners too, with no
    *  tracks (the mapper withholds them) and its time. */
   async getRelease(
@@ -814,6 +836,22 @@ export class StudioCatalogService {
       }
       throw error;
     }
+  }
+
+  /** Studio readable links: `GET /studio/tracks/:id` with a uuid, a bare
+   *  code or `<name>-<code>`. Every candidate is read through `getTrack`,
+   *  which writes nothing, so a link answers what the uuid would. */
+  getTrackByLink(
+    viewerId: string,
+    linkParam: StudioLinkParam,
+  ): Promise<StudioTrackResponse> {
+    return readByStudioLinkParam({
+      linkParam,
+      findCandidateIds: (code) => findStudioLinkCandidateIds(this.tracks, code),
+      readById: (trackId) => this.getTrack(viewerId, trackId),
+      nameOf: (track) => track.title,
+      notFound: () => new NotFoundException('Track not found'),
+    });
   }
 
   async getTrack(

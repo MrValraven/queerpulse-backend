@@ -1103,6 +1103,37 @@ describe('StudioCatalogService', () => {
     });
   });
 
+  // Studio readable links.
+  describe('getReleaseByLink', () => {
+    it('answers the getRelease response for the one visible candidate', async () => {
+      ownership.isPersonaMember.mockResolvedValue(true);
+      const candidateQueryBuilder = queryBuilderMock();
+      candidateQueryBuilder.getRawMany.mockResolvedValue([
+        { id: releaseRow(1).id },
+      ]);
+      releases.createQueryBuilder
+        .mockReturnValueOnce(candidateQueryBuilder)
+        .mockReturnValueOnce(queryBuilderMock({ one: releaseRow(1) }))
+        .mockReturnValueOnce(queryBuilderMock({ one: releaseRow(1) }));
+
+      const byLink = await service.getReleaseByLink(VIEWER_ID, {
+        kind: 'code',
+        code: '052f33ca',
+        slug: 'x',
+      });
+      const byId = await service.getRelease(VIEWER_ID, releaseRow(1).id);
+
+      expect(byLink).toEqual(byId);
+      expect(candidateQueryBuilder.where).toHaveBeenCalledWith(
+        'item.id BETWEEN :lowestId AND :highestId',
+        {
+          lowestId: '052f33ca-0000-0000-0000-000000000000',
+          highestId: '052f33ca-ffff-ffff-ffff-ffffffffffff',
+        },
+      );
+    });
+  });
+
   describe('getTrack', () => {
     beforeEach(() => {
       tracks.findOne.mockResolvedValue({

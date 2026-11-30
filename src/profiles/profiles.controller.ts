@@ -9,6 +9,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle, seconds } from '@nestjs/throttler';
 import {
   CurrentUser,
   CurrentUserData,
@@ -30,11 +31,12 @@ import { ReplaceSkillsDto } from './dto/replace-skills.dto';
 import { ReplaceSocialsDto } from './dto/replace-socials.dto';
 import { ReplaceWorkDto } from './dto/replace-work.dto';
 import { RespondToBoardItemDto } from './dto/respond-to-board-item.dto';
+import { UpdateMemberPhotoFramingDto } from './dto/update-member-photo-framing.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UpdateUsernameDto } from './dto/update-username.dto';
 import { LastActiveService } from './last-active.service';
 import { NowInsightsService } from './now-insights.service';
-import { ProfilesService } from './profiles.service';
+import { MemberPhotoFramingResult, ProfilesService } from './profiles.service';
 import {
   ApiBadRequestResponse,
   ApiConflictResponse,
@@ -75,6 +77,45 @@ export class ProfilesController {
     @Body() dto: UpdateProfileDto,
   ) {
     return this.profilesService.updateMe(user.userId, dto);
+  }
+
+  // pending-ok: frame the photo on your own draft profile, same as PATCH me.
+  // Declared before the 'me/...' routes and every ':slug' route so the static
+  // path is never captured by a dynamic one. This handler is deliberately
+  // absent from `SHARED_UPLOAD_HANDLERS`: the storage-key interceptor keeps
+  // its strict rule here, so the body may only name the caller's own avatar
+  // key (`avatars/<callerId>/...`) and a key owned by another account answers
+  // 403 `UPLOAD_NOT_YOURS`. The handler name `updatePhotoFraming` is what the
+  // interceptor looks up, so it must not be renamed.
+  @ApiOperation({
+    summary: "Reposition the caller's own photo on tall member cards",
+  })
+  @ApiOkResponse({
+    description: 'The stored, normalized framing: { photoFraming }.',
+  })
+  @ApiUnauthorizedResponse({ description: 'Missing or invalid session.' })
+  @ApiNotFoundResponse({
+    description: 'The caller has no profile (code PROFILE_NOT_FOUND).',
+  })
+  @ApiConflictResponse({
+    description:
+      'The caller has no photo that renders (code PHOTO_FRAMING_NO_PHOTO), or the photo changed since it was framed (code PHOTO_FRAMING_PHOTO_CHANGED).',
+  })
+  @ApiBadRequestResponse({
+    description:
+      'Malformed body: non-finite or non-number values, a missing framing, an empty avatarUrl or extra keys.',
+  })
+  @ApiForbiddenResponse({
+    description:
+      'The body names a storage key owned by another account (code UPLOAD_NOT_YOURS).',
+  })
+  @Throttle({ default: { limit: 30, ttl: seconds(60) } })
+  @Patch('me/photo-framing')
+  updatePhotoFraming(
+    @CurrentUser() user: CurrentUserData,
+    @Body() dto: UpdateMemberPhotoFramingDto,
+  ): Promise<MemberPhotoFramingResult> {
+    return this.profilesService.updatePhotoFraming(user.userId, dto);
   }
 
   // Set/rename the caller's mandatory global @username (design plan PART C /

@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { visibleCinemaTitleSql } from '../cinema/cinema-visibility';
 import { forumThreadVisibleSql } from '../forum/forum-threads.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import {
@@ -347,21 +348,83 @@ describe('SavedAvailabilityService', () => {
   });
 
   it('refuses a kind whose feature is not launched, without querying', async () => {
-    await build({ job: ['senior-eng'], title: ['a-film-uuid'] });
+    await build({ job: ['senior-eng'] });
 
     const available = await service.availableRefs(
-      [
-        ref(SavedKind.Job, 'senior-eng'),
-        ref(SavedKind.Film, '00000000-0000-4000-8000-000000000000'),
-      ],
+      [ref(SavedKind.Job, 'senior-eng')],
       'viewer-1',
     );
 
-    // `jobs` and `cinema` are both `launched: false`, so every route that
-    // would render these is 404ed by `LaunchedFeaturesGuard`. No page to
-    // navigate to means no availability to claim.
+    // `jobs` is `launched: false`, so every route that would render it is
+    // 404ed by `LaunchedFeaturesGuard`. No page to navigate to means no
+    // availability to claim.
     expect(available.size).toBe(0);
     expect(manager.createQueryBuilder).not.toHaveBeenCalled();
+  });
+
+  describe('Cinema films (launched)', () => {
+    const FILM_ID = '9c000000-0000-4000-8000-000000000001';
+    const filmQueryBuilder = () =>
+      manager.createQueryBuilder.mock.results[0]!.value as Record<
+        string,
+        jest.Mock
+      >;
+
+    it('shows a granted member the film, gated by the grant and the visibility rule', async () => {
+      await build({ title: [FILM_ID] });
+
+      const available = await service.availableRefs(
+        [ref(SavedKind.Film, FILM_ID)],
+        'viewer-1',
+      );
+
+      expect(available).toEqual(new Set([`film:${FILM_ID}`]));
+      const predicates = (filmQueryBuilder().andWhere?.mock.calls ?? []).map(
+        ([predicate]) => predicate as string,
+      );
+      expect(predicates).toEqual(
+        expect.arrayContaining([
+          visibleCinemaTitleSql('title'),
+          expect.stringContaining('FROM "cinema_access_grants"'),
+        ]),
+      );
+    });
+
+    it('reads a film unavailable when the query returns no row (no grant, taken down or unpublished)', async () => {
+      await build({ title: [] });
+
+      const available = await service.availableRefs(
+        [ref(SavedKind.Film, FILM_ID)],
+        'viewer-1',
+      );
+
+      expect(available.size).toBe(0);
+    });
+
+    it('answers a signed-out viewer nothing, without querying', async () => {
+      await build({ title: [FILM_ID] });
+
+      const available = await service.availableRefs(
+        [ref(SavedKind.Film, FILM_ID)],
+        null,
+      );
+
+      expect(available.size).toBe(0);
+      expect(manager.createQueryBuilder).not.toHaveBeenCalled();
+    });
+
+    it('serves /cinema/films/<slug> as the href of an available film', async () => {
+      await build({ title: [FILM_ID] });
+      (manager as unknown as { query: jest.Mock }).query = jest
+        .fn()
+        .mockResolvedValue([{ id: FILM_ID, slug: 'noite-2' }]);
+
+      const hrefs = await service.filmHrefs(new Set([`film:${FILM_ID}`]), [
+        ref(SavedKind.Film, FILM_ID),
+      ]);
+
+      expect(hrefs.get(`film:${FILM_ID}`)).toBe('/cinema/films/noite-2');
+    });
   });
 
   describe('Studio cards', () => {

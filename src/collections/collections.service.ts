@@ -286,11 +286,23 @@ export class CollectionsService {
       viewerId,
     );
 
+    // Cinema v1: an available saved film opens at its current slug, not the
+    // one stored at save time (slugs are editable with no redirect).
+    const hrefBySavedId = await this.availability.filmHrefs(
+      availableRefs,
+      saved,
+    );
+
     return items.map((item) => {
       const ref = `${item.subjectKind}:${item.subjectId}`;
       const snapshot = snapshotByRef.get(ref);
       if (snapshot)
-        return toResolvedSavedItemDTO(snapshot, availableRefs.has(ref));
+        return toResolvedSavedItemDTO(
+          snapshot,
+          availableRefs.has(ref),
+          false,
+          hrefBySavedId.get(ref) ?? null,
+        );
       // Save was removed after filing: keep the row visible with a bare title,
       // and say plainly that there is nothing to open.
       return {

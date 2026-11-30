@@ -44,6 +44,14 @@ import { dropCommunityGivingRequestBody } from './communities/community-giving-r
 import { dropStudioMoneyRequestBody } from './studio/studio-purchase-request-log';
 // Also import-free, for the same reason.
 import {
+  dropCinemaMemberUrl,
+  dropCinemaPrivateRequestBody,
+  dropCinemaReferer,
+  dropCinemaStaffQuery,
+  isCinemaBreadcrumbUrl,
+} from './cinema/cinema-request-log';
+// Also import-free, for the same reason.
+import {
   dropQuizshowRequestBody,
   redactQuizshowJoinCodeReferer,
 } from './quizshow/quizshow-request-log';
@@ -113,6 +121,10 @@ export function scrubSensitiveQueryParameters(
   dropCommunityGivingRequestBody(request);
   // Payment-method, purchase, wall and decline bodies hold IBANs, MB WAY numbers and payer names.
   dropStudioMoneyRequestBody(request);
+  // Screener URLs, submission notes and identity tags ride Cinema bodies.
+  dropCinemaPrivateRequestBody(request);
+  // A staff submission or title search term rides the query string.
+  dropCinemaStaffQuery(request);
   // Pulse Live bodies hold join codes and quiz text, and its socket frames
   // never reach Sentry.
   dropQuizshowRequestBody(request);
@@ -122,6 +134,7 @@ export function scrubSensitiveQueryParameters(
   redactJoinCodeTransaction(event);
   // The Referer header can name the same listening page the URL would.
   dropStudioListeningReferer(request);
+  dropCinemaReferer(request);
   dropCreatorDraftReferer(request);
   dropLeadsReferer(request);
   dropCulturalProductionReferer(request);
@@ -137,6 +150,8 @@ export function scrubSensitiveQueryParameters(
   if (
     request &&
     !dropStudioListeningUrl(request) &&
+    // Cinema records nothing about what a member watches, searches or declares.
+    !dropCinemaMemberUrl(request) &&
     !dropCreatorDraftUrl(request) &&
     // Lead names, emails and notes ride in leads bodies and query strings.
     !dropLeadsUrl(request) &&
@@ -179,7 +194,8 @@ export function scrubSensitiveQueryParameters(
       !isCreatorDraftBreadcrumb(breadcrumb) &&
       !isLeadsBreadcrumb(breadcrumb) &&
       !isCulturalProductionBreadcrumb(breadcrumb) &&
-      !isVjBreadcrumb(breadcrumb),
+      !isVjBreadcrumb(breadcrumb) &&
+      !isCinemaBreadcrumbUrl(breadcrumb.data?.url),
   );
   for (const breadcrumb of event.breadcrumbs ?? []) {
     const url: unknown = breadcrumb.data?.url;

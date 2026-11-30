@@ -32,6 +32,9 @@ import {
   CardIssuerType,
   CommunityCard,
 } from '../membership-cards/entities/community-card.entity';
+import { CinemaCaptionTrack } from '../cinema/entities/cinema-caption-track.entity';
+import { CinemaCollection } from '../cinema/entities/cinema-collection.entity';
+import { CinemaSubmission } from '../cinema/entities/cinema-submission.entity';
 import { CinemaTitle } from '../cinema/entities/cinema-title.entity';
 import { Landlord } from '../landlords/entities/landlord.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
@@ -275,7 +278,38 @@ export const PLAIN_MEDIA_REFERENCE_SOURCES: MediaReferenceSource[] = [
     column: 'coverImageUrl',
     idColumn: 'id',
     labelColumns: ['title'],
-    // No slug column on CinemaTitle — label-only reference on the frontend.
+    // The slug lets the frontend link `/cinema/films/<slug>`.
+    slugColumn: 'slug',
+  }),
+  plainSource({
+    type: 'cinema-collection-cover',
+    field: 'CinemaCollection.coverImageUrl',
+    entity: CinemaCollection,
+    column: 'coverImageUrl',
+    idColumn: 'id',
+    labelColumns: ['title'],
+    slugColumn: 'slug',
+  }),
+  plainSource({
+    // A submitted film's poster, always the submitter's own key. Without this
+    // the orphan sweep and My uploads would read a live poster as unused.
+    type: 'cinema-submission-poster',
+    field: 'CinemaSubmission.posterKey',
+    entity: CinemaSubmission,
+    column: 'posterKey',
+    idColumn: 'id',
+    labelColumns: ['title'],
+  }),
+  plainSource({
+    // A caption or subtitle file. The entity id is the title the track sits
+    // on and the label is the track label, so the staff media pages say which
+    // film and which language the file serves.
+    type: 'cinema-caption',
+    field: 'CinemaCaptionTrack.vttKey',
+    entity: CinemaCaptionTrack,
+    column: 'vttKey',
+    idColumn: 'titleId',
+    labelColumns: ['label'],
   }),
   // Studio v1: a release cover, always a persona-scoped key. Without this the
   // orphan sweep and My uploads would read a live cover as unused.

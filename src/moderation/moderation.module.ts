@@ -24,6 +24,7 @@ import { ModerationService } from './moderation.service';
 import { ReportConversationContextController } from './report-conversation-context.controller';
 import { ReportConversationContextService } from './report-conversation-context.service';
 import { ReportSubjectResolverService } from './report-subject-resolver.service';
+import { CinemaTakedownReportService } from './cinema-takedown-report.service';
 import { StudioTakedownReportService } from './studio-takedown-report.service';
 
 @Module({
@@ -138,6 +139,10 @@ import { StudioTakedownReportService } from './studio-takedown-report.service';
     // Studio takedown removes, inside the takedown's transaction. Exported for `StudioModule`, which
     // already imports this module; it injects only `NotificationsService`.
     StudioTakedownReportService,
+    // Cinema v1: resolves every open report about a film a Cinema takedown
+    // removes, inside the takedown's transaction. Exported for `CinemaModule`;
+    // it injects only `NotificationsService`.
+    CinemaTakedownReportService,
   ],
   // `ModAuditService` is the single writer into `mod_audit_logs` and the
   // reader behind `GET /mod/audit` + its CSV export. `ForumModule` imports
@@ -151,6 +156,11 @@ import { StudioTakedownReportService } from './studio-takedown-report.service';
   // reaches `PlatformLogModule`. `AccountEnforcementService`/
   // `AdminMemberModerationService` stay unexported; nothing outside consumes
   // them.
-  exports: [ModAuditService, ModerationService, StudioTakedownReportService],
+  exports: [
+    ModAuditService,
+    ModerationService,
+    StudioTakedownReportService,
+    CinemaTakedownReportService,
+  ],
 })
 export class ModerationModule {}

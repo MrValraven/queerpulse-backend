@@ -1,13 +1,17 @@
-import { MemberRef } from '../common/member-ref';
+import { inactiveMemberRef, MemberRef } from '../common/member-ref';
 import { CommunityPost } from '../communities/entities/community-post.entity';
 import {
   Community,
   CommunityKind,
 } from '../communities/entities/community.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
+import type { MemberPhotoFraming } from '../profiles/member-photo-framing';
+import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import {
+  communityNewMemberToFeedItem,
   communityPostToFeedItem,
   forumThreadToFeedItem,
+  newMemberToFeedItem,
 } from './feed-response';
 
 // Only the columns the two mappers read. The cast keeps each fixture to the
@@ -45,6 +49,31 @@ const author: MemberRef = {
   pronouns: 'she/her',
   avatarUrl: null,
 };
+
+// Only the columns `newMemberToFeedItem` reads.
+const profileWith = (overrides: Partial<Profile> = {}): Profile =>
+  ({
+    userId: 'member-1',
+    slug: 'ava',
+    firstName: 'Ava',
+    lastName: 'Lee',
+    tagline: null,
+    bio: null,
+    visibility: ProfileVisibility.Open,
+    hoodVisible: false,
+    location: null,
+    tags: [],
+    photoFraming: null,
+    createdAt: new Date('2026-07-12T00:00:00.000Z'),
+    ...overrides,
+  }) as Profile;
+
+const refWith = (overrides: Partial<MemberRef> = {}): MemberRef => ({
+  ...author,
+  ...overrides,
+});
+
+const FRAMING: MemberPhotoFraming = { focusX: 0.25, focusY: 0.4, zoom: 1.5 };
 
 const STUDIO_ORIGINS = ['https://queerpulse.test'];
 const STUDIO_TRACK_ID = '0f8a3c2e-5b1d-4e6f-9a7b-1c2d3e4f5a6b';
@@ -184,6 +213,20 @@ describe('feed-response mappers', () => {
       expect(item.summary).toBe('New one from Lua');
     });
 
+    it('carries the readable path of a playlist link', () => {
+      const item = communityPostToFeedItem(
+        basePost({
+          body: 'new playlist https://queerpulse.test/studio/playlist/late-night-052f33ca',
+        }),
+        null,
+        author,
+        STUDIO_ORIGINS,
+      );
+
+      expect(item.studioLink).toBe('/studio/playlist/late-night-052f33ca');
+      expect(item.summary).toBe('new playlist');
+    });
+
     it('reads a markdown-wrapped Studio link as its label in the summary', () => {
       const item = communityPostToFeedItem(
         basePost({
@@ -268,6 +311,85 @@ describe('feed-response mappers', () => {
 
     it('sets no Studio link on a forum thread', () => {
       expect(forumThreadToFeedItem(baseThread(), author).studioLink).toBeNull();
+    });
+  });
+
+  describe('new member photo framing', () => {
+    it('carries the profile framing next to the actor photo', () => {
+      const item = newMemberToFeedItem(
+        profileWith({ photoFraming: FRAMING }),
+        refWith({ avatarUrl: 'https://x/a.png' }),
+      );
+
+      expect(item.photoFraming).toEqual(FRAMING);
+    });
+
+    it('withholds it when the actor photo is hidden', () => {
+      const item = newMemberToFeedItem(
+        profileWith({ photoFraming: FRAMING }),
+        refWith({ avatarUrl: null }),
+      );
+
+      expect(item.actor?.avatarUrl).toBeNull();
+      expect(item.photoFraming).toBeNull();
+    });
+
+    it('withholds it when the stored photo does not render', () => {
+      const item = newMemberToFeedItem(
+        profileWith({ photoFraming: FRAMING }),
+        refWith({ avatarUrl: 'http://x/a.png' }),
+      );
+
+      expect(item.actor?.avatarUrl).toBeNull();
+      expect(item.photoFraming).toBeNull();
+    });
+
+    it('withholds it from an inactive member stand-in', () => {
+      const item = newMemberToFeedItem(
+        profileWith({ photoFraming: FRAMING }),
+        inactiveMemberRef(),
+      );
+
+      expect(item.photoFraming).toBeNull();
+    });
+
+    it('carries a community joiner framing next to their photo', () => {
+      const item = communityNewMemberToFeedItem(
+        'm1',
+        new Date(),
+        refWith({ avatarUrl: 'https://x/a.png' }),
+        null,
+        undefined,
+        undefined,
+        FRAMING,
+      );
+
+      expect(item.photoFraming).toEqual(FRAMING);
+    });
+
+    it('withholds a community joiner framing from an inactive member stand-in', () => {
+      const item = communityNewMemberToFeedItem(
+        'm1',
+        new Date(),
+        inactiveMemberRef(),
+        null,
+        undefined,
+        undefined,
+        FRAMING,
+      );
+
+      expect(item.photoFraming).toBeNull();
+    });
+
+    it('answers null for a community joiner without framing', () => {
+      const item = communityNewMemberToFeedItem(
+        'm1',
+        new Date(),
+        refWith({ avatarUrl: 'https://x/a.png' }),
+        null,
+      );
+
+      expect(item.photoFraming).toBeNull();
     });
   });
 });

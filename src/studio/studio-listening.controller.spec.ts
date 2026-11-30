@@ -6,6 +6,7 @@ import { encodeStudioSearchCursor } from './studio-search-cursor';
 
 const VIEWER = { userId: 'viewer-1' } as CurrentUserData;
 const PERSONA_ID = 'b1000000-0000-4000-8000-000000000001';
+const TRACK_ID = 'b1000000-0000-4000-8000-000000000002';
 const playlistCard = { id: 'playlist-1' };
 
 describe('StudioListeningController', () => {
@@ -18,6 +19,7 @@ describe('StudioListeningController', () => {
     searchPage: jest.Mock;
     getArtist: jest.Mock;
     getTracks: jest.Mock;
+    getTrackByLink: jest.Mock;
   };
   let playlistReads: {
     searchPlaylists: jest.Mock;
@@ -45,6 +47,7 @@ describe('StudioListeningController', () => {
       }),
       getArtist: jest.fn().mockResolvedValue({ artist: { id: PERSONA_ID } }),
       getTracks: jest.fn().mockResolvedValue({ items: [] }),
+      getTrackByLink: jest.fn().mockResolvedValue({ id: TRACK_ID }),
     };
     playlistReads = {
       searchPlaylists: jest.fn().mockResolvedValue([playlistCard]),
@@ -67,6 +70,17 @@ describe('StudioListeningController', () => {
       'track-b',
       'track-a',
     ]);
+  });
+
+  // Studio readable links: the pipe hands the parsed link param through.
+  it('reads one track through its link param', async () => {
+    await expect(
+      controller.getTrack(VIEWER, { kind: 'id', id: TRACK_ID }),
+    ).resolves.toEqual({ id: TRACK_ID });
+    expect(catalog.getTrackByLink).toHaveBeenCalledWith('viewer-1', {
+      kind: 'id',
+      id: TRACK_ID,
+    });
   });
 
   it('passes the genre and the mood to the home feed', async () => {

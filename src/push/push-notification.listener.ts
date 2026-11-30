@@ -29,6 +29,7 @@ import { GATHERINGS_BOARD_PATH, gatheringPath } from '../events/event-paths';
 import { HOST_SWITCHED_OFF_REASON } from '../go-together/go-together-notice-reasons';
 import { isStorageKey } from '../storage/storage-key';
 import { Profile } from '../users/entities/profile.entity';
+import { CINEMA_CREDIT_ROLES } from '../cinema/cinema.constants';
 import { GENERIC_PUSH_COPY } from './generic-push-copy';
 import { PushMessageListener } from './push.listener';
 import { PushPreviewPrivacyService } from './push-preview-privacy.service';
@@ -38,6 +39,34 @@ import type { PushPayload } from './push.service';
  *  `routes.goTogetherFeedback` in the frontend's `routeMap.ts`, the same
  *  link the bell row opens (`notifications.adapters.ts`). */
 const GO_TOGETHER_FEEDBACK_PATH = '/go-together/feedback';
+
+type CinemaCreditRole = (typeof CINEMA_CREDIT_ROLES)[number];
+
+/** Whether a payload role is one of the Cinema credit roles. */
+function isCinemaCreditRole(role: string): role is CinemaCreditRole {
+  return (CINEMA_CREDIT_ROLES as readonly string[]).includes(role);
+}
+
+/**
+ * The English push body of a Cinema credit, one line per role. LOCKSTEP with
+ * `push:cinemaCredited.body.<role>` in `rich-push-copy.ts` and in the
+ * frontend's `pushMessages.ts`.
+ */
+const CINEMA_CREDITED_BODY_EN: Readonly<
+  Record<CinemaCreditRole, (persona: string, film: string) => string>
+> = {
+  director: (persona, film) => `${persona} is credited as director on ${film}`,
+  co_director: (persona, film) =>
+    `${persona} is credited as co-director on ${film}`,
+  writer: (persona, film) => `${persona} is credited as writer on ${film}`,
+  producer: (persona, film) => `${persona} is credited as producer on ${film}`,
+  cinematographer: (persona, film) =>
+    `${persona} is credited as cinematographer on ${film}`,
+  editor: (persona, film) => `${persona} is credited as editor on ${film}`,
+  composer: (persona, film) => `${persona} is credited as composer on ${film}`,
+  cast: (persona, film) => `${persona} is in the cast of ${film}`,
+  other: (persona, film) => `${persona} is credited on ${film}`,
+};
 
 /**
  * PRD-512: the push fatigue window. A member pushed about one bundled subject
@@ -237,6 +266,18 @@ export class PushNotificationListener {
           return;
         case NotificationType.StudioLandingPreviewLive:
           await this.pushStudioLandingPreviewLive(userIds, notification);
+          return;
+        // Cinema: the access grant and the verdict on a submission answer
+        // something the member asked for, so both push unconditionally. A
+        // film credit answers to the `Personas` switch like the Studio ones.
+        case NotificationType.CinemaAccessGranted:
+          await this.pushCinemaAccessGranted(userIds, notification);
+          return;
+        case NotificationType.CinemaSubmissionDecided:
+          await this.pushCinemaSubmissionDecided(userIds, notification);
+          return;
+        case NotificationType.CinemaCredited:
+          await this.pushCinemaCredited(userIds, notification);
           return;
         // Studio purchases: a claim answers to the `Personas` switch, the
         // buyer's confirmation and decline always arrive. An expired claim
@@ -1242,6 +1283,97 @@ export class PushNotificationListener {
       l10n: {
         titleKey: 'push:studioAccessGranted.title',
         bodyKey: 'push:studioAccessGranted.body',
+      },
+      timestamp: notification.createdAt.getTime(),
+    });
+  }
+
+  /**
+   * "You have Cinema access". Goes to the member granted access, from
+   * Waiting for Cinema or the member drawer, with no category gate, since the
+   * grant is about their own account; quiet hours already ran for the batch.
+   * The payload is empty and no member is resolved. Opens Cinema.
+   */
+  private async pushCinemaAccessGranted(
+    userIds: string[],
+    notification: Notification,
+  ): Promise<void> {
+    await this.previewPrivacy.sendSplitByPreviewPreference(userIds, {
+      title: 'You have Cinema access',
+      body: 'Cinema is open for you. Tap to start watching.',
+      tag: `notification:${notification.id}`,
+      data: { url: '/cinema' },
+      l10n: {
+        titleKey: 'push:cinemaAccessGranted.title',
+        bodyKey: 'push:cinemaAccessGranted.body',
+      },
+      timestamp: notification.createdAt.getTime(),
+    });
+  }
+
+  /**
+   * "Your submission was accepted" or "A decision on your submission"
+   * (Cinema). Goes to the submitter with no category gate, since it answers
+   * something the member asked for. The body never carries the note: the
+   * member reads it on the submissions page. A payload without a film title,
+   * or with a decision other than `accepted` or `declined`, is malformed and
+   * sends no push; the bell row is unaffected. No member is resolved.
+   */
+  private async pushCinemaSubmissionDecided(
+    userIds: string[],
+    notification: Notification,
+  ): Promise<void> {
+    const film = this.payloadString(notification, 'filmTitle');
+    const decision = this.payloadString(notification, 'decision');
+    if (!film || (decision !== 'accepted' && decision !== 'declined')) return;
+    const isAccepted = decision === 'accepted';
+    await this.previewPrivacy.sendSplitByPreviewPreference(userIds, {
+      title: isAccepted
+        ? 'Your submission was accepted'
+        : 'A decision on your submission',
+      body: `${film}: tap to read the note from our team`,
+      tag: `notification:${notification.id}`,
+      data: { url: '/cinema/submit/mine' },
+      l10n: {
+        titleKey: isAccepted
+          ? 'push:cinemaSubmissionDecided.accepted.title'
+          : 'push:cinemaSubmissionDecided.declined.title',
+        bodyKey: 'push:cinemaSubmissionDecided.body',
+        params: { film },
+      },
+      timestamp: notification.createdAt.getTime(),
+    });
+  }
+
+  /**
+   * "A film credits a persona you run" (Cinema). Names the persona, the film
+   * and the role through one body line per role, behind the `Personas`
+   * switch, and opens the credits page. A payload missing the persona name or
+   * the film title, or carrying a role outside the catalogue, is malformed and
+   * sends no push; the bell row is unaffected. No member is resolved.
+   */
+  private async pushCinemaCredited(
+    userIds: string[],
+    notification: Notification,
+  ): Promise<void> {
+    const persona = this.payloadString(notification, 'personaName');
+    const film = this.payloadString(notification, 'filmTitle');
+    const role = this.payloadString(notification, 'role');
+    if (!persona || !film || !role || !isCinemaCreditRole(role)) return;
+    const recipientUserIds = await this.pushEnabledRecipients(
+      userIds,
+      NotificationPreferenceCategory.Personas,
+    );
+    if (recipientUserIds.length === 0) return;
+    await this.previewPrivacy.sendSplitByPreviewPreference(recipientUserIds, {
+      title: 'You have a new film credit',
+      body: CINEMA_CREDITED_BODY_EN[role](persona, film),
+      tag: `notification:${notification.id}`,
+      data: { url: '/cinema/credits' },
+      l10n: {
+        titleKey: 'push:cinemaCredited.title',
+        bodyKey: `push:cinemaCredited.body.${role}`,
+        params: { persona, film },
       },
       timestamp: notification.createdAt.getTime(),
     });

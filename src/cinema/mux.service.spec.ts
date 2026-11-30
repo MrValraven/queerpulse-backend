@@ -144,7 +144,91 @@ describe('MuxService.deleteAsset', () => {
   });
 });
 
+describe('MuxService.cancelDirectUpload', () => {
+  it('cancels a waiting upload', async () => {
+    const service = await makeService();
+    const cancel = jest.fn().mockResolvedValue({ id: 'up-1' });
+    (service as unknown as { client: unknown }).client = {
+      video: { uploads: { cancel } },
+    };
+    await expect(service.cancelDirectUpload('up-1')).resolves.toBeUndefined();
+    expect(cancel).toHaveBeenCalledWith('up-1');
+  });
+
+  it('swallows a 404 from Mux', async () => {
+    const service = await makeService();
+    (service as unknown as { client: unknown }).client = {
+      video: {
+        uploads: { cancel: jest.fn().mockRejectedValue({ status: 404 }) },
+      },
+    };
+    await expect(service.cancelDirectUpload('up-1')).resolves.toBeUndefined();
+  });
+
+  it('treats an upload that already finished as a no-op', async () => {
+    const service = await makeService();
+    const retrieve = jest
+      .fn()
+      .mockResolvedValue({ status: 'asset_created', asset_id: 'asset-1' });
+    (service as unknown as { client: unknown }).client = {
+      video: {
+        uploads: {
+          cancel: jest.fn().mockRejectedValue({ status: 400 }),
+          retrieve,
+        },
+      },
+    };
+    await expect(service.cancelDirectUpload('up-1')).resolves.toBeUndefined();
+    expect(retrieve).toHaveBeenCalledWith('up-1');
+  });
+
+  it('rethrows a 4xx for an upload that is still waiting', async () => {
+    const service = await makeService();
+    (service as unknown as { client: unknown }).client = {
+      video: {
+        uploads: {
+          cancel: jest.fn().mockRejectedValue({ status: 400 }),
+          retrieve: jest
+            .fn()
+            .mockResolvedValue({ status: 'waiting', asset_id: null }),
+        },
+      },
+    };
+    await expect(service.cancelDirectUpload('up-1')).rejects.toEqual({
+      status: 400,
+    });
+  });
+
+  it('rethrows server errors', async () => {
+    const service = await makeService();
+    (service as unknown as { client: unknown }).client = {
+      video: {
+        uploads: { cancel: jest.fn().mockRejectedValue({ status: 500 }) },
+      },
+    };
+    await expect(service.cancelDirectUpload('up-1')).rejects.toEqual({
+      status: 500,
+    });
+  });
+});
+
 describe('MuxService.createDirectUpload', () => {
+  it('sets cors_origin from app.frontendUrl', async () => {
+    const service = await makeService({
+      'app.frontendUrl': 'https://app.example',
+    });
+    const create = jest
+      .fn()
+      .mockResolvedValue({ id: 'up-1', url: 'https://storage.mux.com/put' });
+    (service as unknown as { client: unknown }).client = {
+      video: { uploads: { create } },
+    };
+    await service.createDirectUpload('title-uuid');
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ cors_origin: 'https://app.example' }),
+    );
+  });
+
   it('requests a signed-policy basic-quality upload and maps the result', async () => {
     const service = await makeService();
     const create = jest
@@ -282,5 +366,82 @@ describe('MuxService.verifyWebhook', () => {
         'mux-signature': signatureFor(body, WEBHOOK_SECRET),
       }),
     ).rejects.toBeInstanceOf(InternalServerErrorException);
+  });
+});
+
+describe('MuxService text tracks', () => {
+  const trackInput = {
+    url: 'https://bucket/signed',
+    languageCode: 'pt-BR',
+    name: 'Português (Brasil)',
+    isClosedCaptions: true,
+    passthrough: 'cap-1',
+  };
+
+  async function makeServiceWithAssets(
+    assets: Record<string, jest.Mock>,
+  ): Promise<MuxService> {
+    const service = await makeService();
+    (service as unknown as { client: unknown }).client = {
+      video: { assets },
+    };
+    return service;
+  }
+
+  it('creates a subtitles text track with the caption id as passthrough', async () => {
+    const createTrack = jest.fn().mockResolvedValue({ id: 'trk-1' });
+    const service = await makeServiceWithAssets({ createTrack });
+    await expect(service.createTextTrack('as-1', trackInput)).resolves.toEqual({
+      trackId: 'trk-1',
+    });
+    expect(createTrack).toHaveBeenCalledWith('as-1', {
+      url: 'https://bucket/signed',
+      type: 'text',
+      text_type: 'subtitles',
+      language_code: 'pt-BR',
+      name: 'Português (Brasil)',
+      closed_captions: true,
+      passthrough: 'cap-1',
+    });
+  });
+
+  it('refuses a created track without an id', async () => {
+    const createTrack = jest.fn().mockResolvedValue({});
+    const service = await makeServiceWithAssets({ createTrack });
+    await expect(service.createTextTrack('as-1', trackInput)).rejects.toThrow(
+      'Mux returned a text track without an id',
+    );
+  });
+
+  it('treats a missing track as already deleted', async () => {
+    const deleteTrack = jest.fn().mockRejectedValue({ status: 404 });
+    const service = await makeServiceWithAssets({ deleteTrack });
+    await expect(service.deleteTrack('as-1', 'trk-1')).resolves.toBeUndefined();
+  });
+
+  it('rethrows a non-404 error when deleting a track', async () => {
+    const deleteTrack = jest.fn().mockRejectedValue({ status: 500 });
+    const service = await makeServiceWithAssets({ deleteTrack });
+    await expect(service.deleteTrack('as-1', 'trk-1')).rejects.toEqual({
+      status: 500,
+    });
+  });
+
+  it('lists only text tracks', async () => {
+    const retrieve = jest.fn().mockResolvedValue({
+      tracks: [
+        { id: 'v', type: 'video', status: 'ready' },
+        {
+          id: 'trk-1',
+          type: 'text',
+          status: 'preparing',
+          passthrough: 'cap-1',
+        },
+      ],
+    });
+    const service = await makeServiceWithAssets({ retrieve });
+    await expect(service.listTextTracks('as-1')).resolves.toEqual([
+      { trackId: 'trk-1', status: 'preparing', passthrough: 'cap-1' },
+    ]);
   });
 });

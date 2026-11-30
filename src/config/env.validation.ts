@@ -649,9 +649,9 @@ export function validate(
   }
 
   // Every launched feature's required env vars must be present (see
-  // src/launchedFeatures.ts). Currently only cinema declares any (Mux), and it
-  // ships disabled — so this is a no-op until a feature with requiredEnv is
-  // switched on.
+  // src/launchedFeatures.ts). Currently only cinema declares any (the five Mux
+  // variables), and it is launched, so this check is live: boot fails until all
+  // five are set.
   problems.push(...missingLaunchedFeatureEnv(config));
 
   // Survivable findings are printed before the fatal check, so they are visible

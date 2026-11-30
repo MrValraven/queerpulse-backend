@@ -1,6 +1,9 @@
 import { ConfigService } from '@nestjs/config';
 import { DataSource, Repository } from 'typeorm';
-import { AccountDeletionProcessorService } from './account-deletion-processor.service';
+import {
+  AccountDeletionProcessorService,
+  CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL,
+} from './account-deletion-processor.service';
 import { ContentOwnerErasureService } from './content-owner-erasure.service';
 import {
   DeletionRequest,
@@ -617,6 +620,32 @@ describe('AccountDeletionProcessorService storage erasure', () => {
       expect(queryCalls[erasureIndex]![1]).toEqual([USER_ID]);
       expect(manager.query.mock.invocationCallOrder[erasureIndex]).toBeLessThan(
         firstCallOrder(manager.delete),
+      );
+    });
+
+    // Cinema v1: a credit on a persona that goes with the account would be left
+    // as a plain name still carrying a self-declared identity, so the tags are
+    // emptied inside the transaction first.
+    it('clears identity tags on credits of personas that go with the account, before the user row', async () => {
+      await service.processDueDeletions();
+
+      const queryCalls = manager.query.mock.calls as Array<[string, unknown[]]>;
+      const clearIndex = queryCalls.findIndex(
+        ([sql]) => sql === CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL,
+      );
+      expect(clearIndex).toBeGreaterThanOrEqual(0);
+      expect(queryCalls[clearIndex]![1]).toEqual([USER_ID]);
+      expect(manager.query.mock.invocationCallOrder[clearIndex]).toBeLessThan(
+        firstCallOrder(manager.delete),
+      );
+    });
+
+    it('limits the identity tag clearing to personas the erased member still creates', () => {
+      expect(CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL).toContain(
+        `SELECT "id" FROM "subprofiles" WHERE "user_id" = $1`,
+      );
+      expect(CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL).toContain(
+        `"identity_tags" = '{}'`,
       );
     });
 

@@ -54,7 +54,7 @@ const VENUE_REF = {
   ownerId: null,
 };
 
-/** The 40 keys of `EventBatchTemplateView`, contract section 4. */
+/** The 41 keys of `EventBatchTemplateView`, contract section 4. */
 const CONTRACT_VIEW_KEYS = [
   'slug',
   'title',
@@ -81,6 +81,7 @@ const CONTRACT_VIEW_KEYS = [
   'costKind',
   'paymentUrl',
   'paymentInstructions',
+  'externalRsvpUrl',
   'accessibility',
   'visibility',
   'community',
@@ -790,7 +791,7 @@ describe('EventBatchTemplateService', () => {
     it('has exactly the contract keys', async () => {
       const view = await service.getTemplateView(TEMPLATE_SLUG, HOST_ID);
 
-      expect(CONTRACT_VIEW_KEYS).toHaveLength(40);
+      expect(CONTRACT_VIEW_KEYS).toHaveLength(41);
       expect(Object.keys(view).sort()).toEqual([...CONTRACT_VIEW_KEYS].sort());
     });
   });

@@ -1,5 +1,6 @@
 import { MAX_QUERY_VALUE_DECODE_PASSES } from '../common/redact-url';
 import { resolveAllowedOrigins } from '../config/frontend-origins';
+import { parseStudioLinkParam } from './studio-link-param';
 
 /**
  * Studio rich cards: the backend reader of a Studio share link. The grammar
@@ -7,9 +8,13 @@ import { resolveAllowedOrigins } from '../config/frontend-origins';
  * frontend mirror is `queerpulse/src/features/studio/share/studioLinkTarget.ts`.
  *
  * A Studio link is an absolute URL on one of this deployment's frontend
- * origins, or a root-relative path, whose path is `/studio/track`,
- * `/studio/album` or `/studio/collection` and whose `id` is a uuid. A
- * milestone link is `/studio/artist` with an `id` uuid and a `milestone` uuid.
+ * origins, or a root-relative path, in one of two shapes. The old shape has
+ * the path `/studio/track`, `/studio/album` or `/studio/collection` and an
+ * `id` uuid in the query. The readable shape (Studio readable links) has the
+ * path `/studio/track/<param>`, `/studio/album/<param>` or
+ * `/studio/playlist/<param>`, where `<param>` is a uuid, a bare 8 hex code or
+ * `<name>-<code>` (see `studio-link-param.ts`). A milestone link is
+ * `/studio/artist` with an `id` uuid and a `milestone` uuid.
  * Preview links (`/studio/preview/<token>`) are bearer secrets and never
  * parse; artist pages stay plain links unless they carry a `milestone` uuid,
  * and scenes and shelves stay plain links. This module reads no
@@ -21,7 +26,12 @@ export type StudioShareKind = 'track' | 'release' | 'playlist' | 'milestone';
 
 export interface StudioShareLink {
   kind: StudioShareKind;
-  /** The uuid from `id`, lower-cased. A milestone link holds the milestone uuid here. */
+  /**
+   * The uuid from `id` (old shape) or the link param from the path (readable
+   * shape), lower-cased. A milestone link holds the milestone uuid here. No
+   * reader loads an item by this value; a reader that loads the item resolves
+   * a readable-shape `id` through the read endpoints' resolver first.
+   */
   id: string;
   /** Milestone links only: the persona uuid from `id`, lower-cased; `id` holds the milestone. */
   artistId?: string;
@@ -34,7 +44,12 @@ export interface StudioShareLink {
    * only, never the words.
    */
   lineIndex?: number;
-  /** The canonical root-relative form, `/studio/track?id=<id>` plus `&t=<s>` when set, then `&line=<n>` when set. */
+  /**
+   * The canonical root-relative form. Old shape: `/studio/track?id=<id>` plus
+   * `&t=<s>` when set, then `&line=<n>` when set. Readable shape:
+   * `/studio/<track|album|playlist>/<id>` plus `?t=<s>` when set, then
+   * `&line=<n>` (`?line=<n>` when there is no `t`).
+   */
   path: string;
 }
 
@@ -52,6 +67,14 @@ const KIND_BY_PATH = new Map<string, StudioShareKind>([
   ['/studio/track', 'track'],
   ['/studio/album', 'release'],
   ['/studio/collection', 'playlist'],
+]);
+
+const READABLE_PATH_PATTERN = /^\/studio\/(track|album|playlist)\/([^/]+)$/;
+
+const KIND_BY_READABLE_SEGMENT = new Map<string, StudioShareKind>([
+  ['track', 'track'],
+  ['album', 'release'],
+  ['playlist', 'playlist'],
 ]);
 
 const PATH_BY_KIND: Readonly<Record<StudioShareKind, string>> = {
@@ -321,6 +344,14 @@ function parseWithOriginSet(
   if (parsed.pathname === PATH_BY_KIND.milestone) {
     return parseMilestoneLink(parsed.searchParams);
   }
+  const readableMatch = READABLE_PATH_PATTERN.exec(parsed.pathname);
+  if (readableMatch) {
+    return parseReadableLink(
+      parsed.searchParams,
+      readableMatch[1] ?? '',
+      readableMatch[2] ?? '',
+    );
+  }
   const kind = KIND_BY_PATH.get(parsed.pathname);
   if (!kind) {
     return null;
@@ -330,13 +361,56 @@ function parseWithOriginSet(
     return null;
   }
   const id = rawId.toLowerCase();
+  return linkWithTimeAndLine(
+    kind,
+    id,
+    `${PATH_BY_KIND[kind]}?id=${id}`,
+    '&',
+    parsed.searchParams,
+  );
+}
+
+/** The readable shape: `/studio/<segment>/<param>` with a valid link param. */
+function parseReadableLink(
+  searchParams: URLSearchParams,
+  segment: string,
+  rawParam: string,
+): StudioShareLink | null {
+  const kind = KIND_BY_READABLE_SEGMENT.get(segment);
+  if (!kind || !parseStudioLinkParam(rawParam)) {
+    return null;
+  }
+  const id = rawParam.toLowerCase();
+  return linkWithTimeAndLine(
+    kind,
+    id,
+    `/studio/${segment}/${id}`,
+    '?',
+    searchParams,
+  );
+}
+
+/**
+ * Adds the track-only `t` and `line` parts to a link. `firstSeparator` is the
+ * character that opens the query on `basePath`: `&` when the path already
+ * holds `?id=`, `?` for a readable path.
+ */
+function linkWithTimeAndLine(
+  kind: StudioShareKind,
+  id: string,
+  basePath: string,
+  firstSeparator: '?' | '&',
+  searchParams: URLSearchParams,
+): StudioShareLink {
   const startAtSeconds =
-    kind === 'track' ? parseStartAtSeconds(parsed.searchParams.get('t')) : null;
-  const basePath = `${PATH_BY_KIND[kind]}?id=${id}`;
+    kind === 'track' ? parseStartAtSeconds(searchParams.get('t')) : null;
   const timedPath =
-    startAtSeconds === null ? basePath : `${basePath}&t=${startAtSeconds}`;
+    startAtSeconds === null
+      ? basePath
+      : `${basePath}${firstSeparator}t=${startAtSeconds}`;
+  const lineSeparator = startAtSeconds === null ? firstSeparator : '&';
   const lineIndex =
-    kind === 'track' ? parseLineIndex(parsed.searchParams.get('line')) : null;
+    kind === 'track' ? parseLineIndex(searchParams.get('line')) : null;
   if (lineIndex === null) {
     return { kind, id, startAtSeconds, path: timedPath };
   }
@@ -345,7 +419,7 @@ function parseWithOriginSet(
     id,
     startAtSeconds,
     lineIndex,
-    path: `${timedPath}&line=${lineIndex}`,
+    path: `${timedPath}${lineSeparator}line=${lineIndex}`,
   };
 }
 

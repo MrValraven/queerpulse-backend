@@ -1619,14 +1619,19 @@ describe('ProfilesService replace-list endpoints', () => {
     delete: jest.Mock;
     create: jest.Mock;
     save: jest.Mock;
+    update: jest.Mock;
   };
-  const txDataSource = () => ({
+  const buildTxManager = (): TxManager => ({
+    delete: jest.fn(),
+    create: jest.fn((_e: unknown, v: unknown) => v),
+    save: jest.fn(),
+    update: jest.fn(),
+  });
+  // A test that needs to assert on the transaction manager passes its own
+  // through `build({ txManager })`; every other test gets a fresh one.
+  const txDataSource = (manager: TxManager = buildTxManager()) => ({
     transaction: jest.fn(async (cb: (m: TxManager) => Promise<void>) => {
-      await cb({
-        delete: jest.fn(),
-        create: jest.fn((_e: unknown, v: unknown) => v),
-        save: jest.fn(),
-      });
+      await cb(manager);
     }),
   });
 
@@ -1654,6 +1659,7 @@ describe('ProfilesService replace-list endpoints', () => {
     communities?: RepoMock;
     featuredCommunities?: RepoMock;
     communityMembers?: RepoMock;
+    txManager?: TxManager;
   }) => {
     const module = await Test.createTestingModule({
       providers: [
@@ -1721,7 +1727,7 @@ describe('ProfilesService replace-list endpoints', () => {
           provide: getRepositoryToken(ProfileNowHistory),
           useValue: { create: jest.fn((input: unknown) => input) },
         },
-        { provide: DataSource, useValue: txDataSource() },
+        { provide: DataSource, useValue: txDataSource(overrides.txManager) },
         {
           provide: VouchService,
           useValue: {
@@ -1872,7 +1878,9 @@ describe('ProfilesService replace-list endpoints', () => {
       createQueryBuilder: jest.fn(() => qbStub()),
       save: jest.fn().mockResolvedValue(p),
     };
+    const txManager = buildTxManager();
     service = await build({
+      txManager,
       profiles: profilesRepo,
       // buildFullProfile -> loadGroups needs a real chainable stub; the
       // default groupMemberships override only stubs `createQueryBuilder` as
@@ -1888,7 +1896,15 @@ describe('ProfilesService replace-list endpoints', () => {
     // The DTO's avatarUrl rides in on `rest` via `Object.assign(profile, rest)`
     // — no dedicated service code, exactly like SubprofilesService.update.
     expect(p.avatarUrl).toBe(key);
-    expect(profilesRepo.save).toHaveBeenCalledWith(p);
+    // A changed avatar saves inside the transaction, so the plain repository
+    // save is never used and the framing reset rides the same manager.
+    expect(txManager.save).toHaveBeenCalledWith(p);
+    expect(profilesRepo.save).not.toHaveBeenCalled();
+    expect(txManager.update).toHaveBeenCalledWith(
+      Profile,
+      { userId: 'u1' },
+      { photoFraming: null },
+    );
     expect(res.avatarUrl).toBe(`https://api.test/files/${key}`);
   });
 
@@ -1918,7 +1934,9 @@ describe('ProfilesService replace-list endpoints', () => {
       createQueryBuilder: jest.fn(() => qbStub()),
       save: jest.fn().mockResolvedValue(p),
     };
+    const txManager = buildTxManager();
     service = await build({
+      txManager,
       profiles: profilesRepo,
       groupMemberships: {
         find: jest.fn().mockResolvedValue([]),
@@ -1929,6 +1947,13 @@ describe('ProfilesService replace-list endpoints', () => {
     const res = await service.updateMe('u1', { avatarUrl: null });
 
     expect(p.avatarUrl).toBeNull();
+    expect(txManager.save).toHaveBeenCalledWith(p);
+    expect(profilesRepo.save).not.toHaveBeenCalled();
+    expect(txManager.update).toHaveBeenCalledWith(
+      Profile,
+      { userId: 'u1' },
+      { photoFraming: null },
+    );
     expect(res.avatarUrl).toBeNull();
   });
 

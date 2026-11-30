@@ -20,6 +20,7 @@ import { ownRosterRowCountsSql } from '../communities/subcommunity-rules';
 import { ConnectionsService } from '../connections/connections.service';
 import { ConnectionStatus } from '../connections/entities/connection.entity';
 import { directoryTierClause } from '../profiles/member-directory.query';
+import type { MemberPhotoFraming } from '../profiles/member-photo-framing';
 import {
   Event,
   EventStatus,
@@ -2113,6 +2114,32 @@ export class FeedService {
   }
 
   /**
+   * The stored photo framing of each joining member on a
+   * `community_new_member` card, keyed by user id. The batch exists because
+   * that card's member comes from the shared `MemberRef` lookup, and a
+   * `MemberRef` holds no framing (the global `new_member` source reads it off
+   * its own profile row). Fetching it here exposes nothing on its own: the
+   * builder emits a framing only beside the card's emitted `actor.avatarUrl`
+   * (`photoFramingBeside`), so a hidden photo or an inactive-member stand-in
+   * still carries null. A page with no such card makes no query. Members
+   * whose photo was never framed are left out of the map.
+   */
+  private async photoFramingByMemberId(
+    memberUserIds: string[],
+  ): Promise<Map<string, MemberPhotoFraming>> {
+    const framingByMemberId = new Map<string, MemberPhotoFraming>();
+    if (memberUserIds.length === 0) return framingByMemberId;
+    const rows = await this.profiles.find({
+      where: { userId: In(memberUserIds) },
+      select: { userId: true, photoFraming: true },
+    });
+    for (const row of rows) {
+      if (row.photoFraming) framingByMemberId.set(row.userId, row.photoFraming);
+    }
+    return framingByMemberId;
+  }
+
+  /**
    * What ranking worked out about this page, threaded into the mapping so the
    * response can say WHY each item is here (SOC-04). Absent on every tab but
    * `all`, where the tab itself is the explanation.
@@ -2179,7 +2206,9 @@ export class FeedService {
     ];
     // The "You both like X" line needs the joining member's tags for the
     // community source only (the global source's row is the profile itself).
-    // A page with no new-member cards at all skips the lookup entirely.
+    // A page with no new-member cards at all skips the lookup entirely. The
+    // same list feeds the photo framing lookup, which a page with no
+    // community new-member card also skips.
     const communityNewMemberUserIds = [
       ...new Set(
         candidates
@@ -2195,6 +2224,7 @@ export class FeedService {
       threadCards,
       mutualCountByMemberId,
       interestTags,
+      framingByMemberId,
     ] = await Promise.all([
       new MemberLookup(this.profiles).byUserIds(authorIds),
       ranking
@@ -2206,6 +2236,7 @@ export class FeedService {
       newMemberUserIds.length
         ? this.interestTagsForPage(communityNewMemberUserIds, viewerId)
         : Promise.resolve(null),
+      this.photoFramingByMemberId(communityNewMemberUserIds),
     ]);
 
     /** The interests this member shares with the viewer, or undefined when
@@ -2379,6 +2410,7 @@ export class FeedService {
               community,
               mutualCountFor(c.authorId),
               sharedInterestsFor(c.authorId, null),
+              framingByMemberId.get(c.authorId ?? '') ?? null,
             ),
             ...signals,
           };

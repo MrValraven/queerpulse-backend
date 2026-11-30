@@ -198,6 +198,18 @@ export enum ReportSubjectType {
   //
   // Backed by `AddCommunityBadges1840700000000`.
   CommunityGift = 'community_gift',
+
+  // Cinema films. ONE Cinema film (`cinema_titles`), addressed by its uuid.
+  // Filing needs a visible title and a reporter holding a Cinema grant;
+  // anything else gets 404 `cinema_title_not_found`, so filing never confirms
+  // a hidden film. Resolved by `ReportSubjectResolverService` to no author
+  // (films are staff-owned, so a sanction never lands on a staff member),
+  // with the film title as the excerpt. Staff act through
+  // `POST /admin/cinema/titles/:id/take-down` with `reportId`, so this subject
+  // stays out of `ModerationService.CONTENT_TAKEDOWN_SUBJECT_TYPES`.
+  //
+  // Backed by `AddCinemaV1EnumValues1841100100000`.
+  CinemaTitle = 'cinema_title',
 }
 
 // Mirrors the frontend's `ReportDTO`/`ModReportDTO` status union

@@ -736,6 +736,29 @@ describe('StudioPlaylistReadsService', () => {
     });
   });
 
+  // Studio readable links.
+  describe('getPlaylistByLink', () => {
+    it('answers the getPlaylist response for the one visible candidate', async () => {
+      const candidateQueryBuilder = queryBuilderMock({
+        raw: [{ id: PLAYLIST_ID }],
+      });
+      queueBuilders(playlists, [candidateQueryBuilder]);
+
+      const byLink = await service.getPlaylistByLink(OWNER_ID, {
+        kind: 'code',
+        code: '052f33ca',
+        slug: 'x',
+      });
+      const byId = await service.getPlaylist(OWNER_ID, PLAYLIST_ID);
+
+      expect(byLink).toEqual(byId);
+      expect(playlists.findOne).toHaveBeenCalledWith({
+        where: { id: PLAYLIST_ID },
+      });
+      expect(candidateQueryBuilder.limit).toHaveBeenCalledWith(10);
+    });
+  });
+
   describe('lists', () => {
     it('lists the owner playlists newest updated first, 24 to a page, with a cursor', async () => {
       const rows = Array.from({ length: 25 }, (_unused, index) =>

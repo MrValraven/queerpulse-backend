@@ -45,7 +45,7 @@ describe('early access reads', () => {
       stubRegistry({ isLaunched: false, isEarlyAccess: false });
       const { manager, query } = buildFakeManager([{ exists: true }]);
       await expect(
-        canViewerUseFeature(manager, 'cinema', 'viewer-1'),
+        canViewerUseFeature(manager, 'companies', 'viewer-1'),
       ).resolves.toBe(false);
       expect(query).not.toHaveBeenCalled();
     });
@@ -94,7 +94,7 @@ describe('early access reads', () => {
       stubRegistry({ isLaunched: false, isEarlyAccess: false });
       const { manager, query } = buildFakeManager([{ user_id: 'user-1' }]);
       await expect(
-        usersWithFeatureAccess(manager, 'cinema', ['user-1']),
+        usersWithFeatureAccess(manager, 'companies', ['user-1']),
       ).resolves.toEqual([]);
       expect(query).not.toHaveBeenCalled();
     });
@@ -138,7 +138,7 @@ describe('early access reads', () => {
       const { manager, query } = buildFakeManager([
         { feature_key: 'quizshow' },
         { feature_key: 'retired-feature' },
-        { feature_key: 'cinema' },
+        { feature_key: 'companies' },
         { feature_key: 'studio' },
       ]);
       await expect(

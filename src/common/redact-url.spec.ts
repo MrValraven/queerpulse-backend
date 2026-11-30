@@ -147,6 +147,19 @@ describe('Studio url values (Studio rich cards)', () => {
     ).toBe(`/link-preview?url=${REDACTED_QUERY_VALUE}`);
   });
 
+  it('redacts a readable Studio playlist address', () => {
+    const readableUrl =
+      'https://queerpulse.com/studio/playlist/late-night-052f33ca';
+    expect(
+      redactSensitiveQueryParameters(
+        `/link-preview?url=${encodeURIComponent(readableUrl)}`,
+      ),
+    ).toBe(`/link-preview?url=${REDACTED_QUERY_VALUE}`);
+    expect(
+      redactSensitiveQueryParameters(`/link-preview?url=${readableUrl}`),
+    ).toBe(`/link-preview?url=${REDACTED_QUERY_VALUE}`);
+  });
+
   it('redacts an unencoded Studio address', () => {
     expect(
       redactSensitiveQueryParameters(`/link-preview?url=${TRACK_URL}`),

@@ -6,6 +6,7 @@ import { isLandingVisitBeacon } from '../landing/landing-visit-request-log';
 import { isLeadsRequest } from '../leads/leads-request-log';
 import { isStudioLandingPublicRequest } from '../studio/studio-landing-request-log';
 import { isStudioListeningRequest } from '../studio/studio-request-log';
+import { isCinemaMemberRequest } from '../cinema/cinema-request-log';
 import { isVjRequest } from '../vj/vj-request-log';
 import { MetricsService } from './metrics.service';
 
@@ -42,7 +43,9 @@ export class HttpMetricsMiddleware implements NestMiddleware {
       isVjRequest(requestUrl) ||
       isLandingVisitBeacon(requestUrl, request.method) ||
       // The Studio page reads are served to strangers and record nothing.
-      isStudioLandingPublicRequest(requestUrl, request.method)
+      isStudioLandingPublicRequest(requestUrl, request.method) ||
+      // Cinema records nothing about what a member watches or searches.
+      isCinemaMemberRequest(requestUrl)
     ) {
       next();
       return;

@@ -29,6 +29,20 @@ export type AssetState = {
   errorMessage: string | null;
 };
 
+export type MuxTextTrackInput = {
+  url: string;
+  languageCode: string;
+  name: string;
+  isClosedCaptions: boolean;
+  passthrough: string;
+};
+
+export type MuxTextTrackState = {
+  trackId: string;
+  status: 'preparing' | 'ready' | 'errored' | 'deleted';
+  passthrough: string | null;
+};
+
 export type PlaybackTokens = {
   hlsUrl: string;
   posterUrl: string;
@@ -36,7 +50,7 @@ export type PlaybackTokens = {
   expiresAt: Date;
 };
 
-// The only file that talks to the Mux SDK — everything else in the module
+// The only file that talks to the Mux SDK: everything else in the module
 // depends on these methods, which is also the seam for a future provider swap.
 @Injectable()
 export class MuxService {
@@ -91,10 +105,83 @@ export class MuxService {
       await this.mux().video.assets.delete(assetId);
     } catch (err) {
       if ((err as { status?: number })?.status === 404) {
-        return; // already gone — deletion is idempotent
+        return; // already gone, deletion is idempotent
       }
       throw err;
     }
+  }
+
+  /**
+   * Cancels a direct upload still waiting for its file, so a late PUT creates
+   * no asset. Idempotent: an upload Mux no longer knows (404), or one that
+   * already finished, errored, timed out or was cancelled (Mux refuses the
+   * cancel with a 4xx once the upload leaves `waiting`), is a no-op. Any other
+   * failure is thrown for the caller's best-effort handling.
+   */
+  async cancelDirectUpload(uploadId: string): Promise<void> {
+    try {
+      await this.mux().video.uploads.cancel(uploadId);
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 404) {
+        return; // already gone
+      }
+      if (status !== undefined && status >= 400 && status < 500) {
+        const upload = await this.getUpload(uploadId);
+        if (upload.status !== 'waiting') {
+          return; // already finished, nothing left to cancel
+        }
+      }
+      throw err;
+    }
+  }
+
+  // Text-track methods throw the raw SDK error; callers map it to
+  // cinema_mux_unavailable.
+  async createTextTrack(
+    assetId: string,
+    input: MuxTextTrackInput,
+  ): Promise<{ trackId: string }> {
+    const track = await this.mux().video.assets.createTrack(assetId, {
+      url: input.url,
+      type: 'text',
+      text_type: 'subtitles',
+      language_code: input.languageCode,
+      name: input.name,
+      closed_captions: input.isClosedCaptions,
+      passthrough: input.passthrough,
+    });
+    if (!track.id) {
+      throw new InternalServerErrorException(
+        'Mux returned a text track without an id',
+      );
+    }
+    return { trackId: track.id };
+  }
+
+  async deleteTrack(assetId: string, trackId: string): Promise<void> {
+    try {
+      await this.mux().video.assets.deleteTrack(assetId, trackId);
+    } catch (err) {
+      if ((err as { status?: number })?.status === 404) {
+        return; // already gone, deletion is idempotent
+      }
+      throw err;
+    }
+  }
+
+  async listTextTracks(assetId: string): Promise<MuxTextTrackState[]> {
+    const asset = await this.mux().video.assets.retrieve(assetId);
+    const textTracks: MuxTextTrackState[] = [];
+    for (const track of asset.tracks ?? []) {
+      if (track.type !== 'text' || !track.id) continue;
+      textTracks.push({
+        trackId: track.id,
+        status: track.status ?? 'preparing',
+        passthrough: track.passthrough ?? null,
+      });
+    }
+    return textTracks;
   }
 
   async signPlaybackTokens(
@@ -137,7 +224,7 @@ export class MuxService {
   ): Promise<unknown> {
     const secret = this.requireConfig('mux.webhookSecret');
     try {
-      // unwrap is async in SDK v14 (WebCrypto HMAC) — must await here so
+      // unwrap is async in SDK v14 (WebCrypto HMAC), must await here so
       // signature failures are caught and mapped, not left as rejections.
       return await this.mux().webhooks.unwrap(
         rawBody,

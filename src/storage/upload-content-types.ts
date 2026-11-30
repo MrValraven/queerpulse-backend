@@ -112,3 +112,27 @@ export const VJ_PREVIEW_UPLOAD_TYPES: Readonly<Record<string, VjUploadSpec>> = {
   'video/webm': { extension: '.webm' },
   'video/mp4': { extension: '.mp4' },
 };
+
+/**
+ * Cinema v1: the image types a film poster, collection cover or film still
+ * accepts. JPEG, PNG and WebP only (no GIF), each key ending in its own
+ * extension so `GET /files/*` serves the right content type.
+ */
+export const CINEMA_POSTER_UPLOAD_TYPES: Readonly<
+  Record<string, ImageUploadSpec>
+> = {
+  'image/jpeg': { extension: '.jpg' },
+  'image/png': { extension: '.png' },
+  'image/webp': { extension: '.webp' },
+};
+
+/**
+ * Cinema v1: the single format of a caption file, WebVTT. Mux reads the
+ * object through a signed GET that forces `text/vtt`; nothing serves it
+ * through `GET /files/*`.
+ */
+export const CINEMA_CAPTION_UPLOAD_TYPES: Readonly<
+  Record<string, ImageUploadSpec>
+> = {
+  'text/vtt': { extension: '.vtt' },
+};

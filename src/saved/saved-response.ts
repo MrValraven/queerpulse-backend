@@ -108,12 +108,13 @@ export function toResolvedSavedItemDTO(
   row: SavedItem,
   isAvailable: boolean,
   isWithdrawn = false,
+  liveHref: string | null = null,
 ): ResolvedSavedItemDTO {
   const dto: ResolvedSavedItemDTO = {
     id: toSavedId(row.subjectType, row.subjectId),
     kind: row.subjectType,
     title: row.title,
-    href: isAvailable ? (row.href ?? null) : null,
+    href: isAvailable ? (liveHref ?? row.href ?? null) : null,
     meta: row.meta ?? undefined,
     description: row.description ?? undefined,
     readTime: row.readTime ?? undefined,
@@ -128,12 +129,15 @@ export function toResolvedSavedItemDTO(
 
 /** Maps a whole page against the set of composite refs that resolved and,
  *  for the member's own library, the set `withdrawnRefs` found and the
- *  Studio covers `savedStudioCoverUrls` found. */
+ *  Studio covers `savedStudioCoverUrls` found. An available row whose saved
+ *  id is in `hrefBySavedId` takes that href over its stored snapshot (a saved
+ *  film's live slug). */
 export function toResolvedSavedItemDTOs(
   rows: readonly SavedItem[],
   availableRefs: ReadonlySet<string>,
   withdrawnRefs: ReadonlySet<string> = new Set(),
   coverUrlBySavedId?: ReadonlyMap<string, string>,
+  hrefBySavedId: ReadonlyMap<string, string> = new Map(),
 ): ResolvedSavedItemDTO[] {
   return rows.map((row) => {
     const savedId = toSavedId(row.subjectType, row.subjectId);
@@ -142,6 +146,7 @@ export function toResolvedSavedItemDTOs(
       row,
       isAvailable,
       withdrawnRefs.has(savedId),
+      hrefBySavedId.get(savedId) ?? null,
     );
     if (!coverUrlBySavedId || !SAVED_KINDS_WITH_COVER.has(row.subjectType)) {
       return dto;
@@ -170,6 +175,7 @@ export function toResolvedSavedItemDTOs(
 export function toSharedSavedItemDTO(
   row: SavedItem,
   isAvailable: boolean,
+  liveHref: string | null = null,
 ): ResolvedSavedItemDTO {
   if (!isAvailable) {
     return {
@@ -184,18 +190,21 @@ export function toSharedSavedItemDTO(
       availability: 'unavailable',
     };
   }
-  return toResolvedSavedItemDTO(row, isAvailable);
+  return toResolvedSavedItemDTO(row, isAvailable, false, liveHref);
 }
 
 /** Maps a whole shared-list page through {@link toSharedSavedItemDTO}. */
 export function toSharedSavedItemDTOs(
   rows: readonly SavedItem[],
   availableRefs: ReadonlySet<string>,
+  hrefBySavedId: ReadonlyMap<string, string> = new Map(),
 ): ResolvedSavedItemDTO[] {
-  return rows.map((row) =>
-    toSharedSavedItemDTO(
+  return rows.map((row) => {
+    const savedId = toSavedId(row.subjectType, row.subjectId);
+    return toSharedSavedItemDTO(
       row,
-      availableRefs.has(toSavedId(row.subjectType, row.subjectId)),
-    ),
-  );
+      availableRefs.has(savedId),
+      hrefBySavedId.get(savedId) ?? null,
+    );
+  });
 }

@@ -404,6 +404,16 @@ describe('dropStudioListeningReferer', () => {
     expect(request.headers).toEqual({ accept: 'application/json' });
   });
 
+  it('drops a readable playlist referer', () => {
+    const request = {
+      headers: {
+        Referer: 'https://queerpulse.com/studio/playlist/late-night-052f33ca',
+      },
+    };
+    expect(dropStudioListeningReferer(request)).toBe(true);
+    expect(request.headers).toEqual({});
+  });
+
   it('drops a scene page referer, since the scene page plays music', () => {
     const request = {
       headers: {

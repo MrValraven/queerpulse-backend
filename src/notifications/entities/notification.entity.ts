@@ -2025,6 +2025,58 @@ export enum NotificationType {
   StudioLandingPreviewLive = 'studio_landing_preview_live',
 
   /**
+   * Cinema. Our team granted this member Cinema access, from Waiting for
+   * Cinema or the member drawer.
+   *
+   * RECIPIENTS: the member granted access, once per new grant.
+   *
+   * NO ACTOR IN THE PAYLOAD: the staff member who granted it is never stored,
+   * and this type appears under no key in `ACTOR_PAYLOAD_KEY`.
+   *
+   * BUNDLES: never. One grant is one row.
+   *
+   * PAYLOAD: `{}`.
+   *
+   * See migration `AddCinemaV1EnumValues1841100100000`.
+   */
+  CinemaAccessGranted = 'cinema_access_granted',
+
+  /**
+   * Cinema. Our team accepted or declined a film submission.
+   *
+   * RECIPIENTS: the member who sent the submission.
+   *
+   * NO ACTOR IN THE PAYLOAD: the staff member who decided is never stored,
+   * and this type appears under no key in `ACTOR_PAYLOAD_KEY`.
+   *
+   * BUNDLES: never. One decision is one row.
+   *
+   * PAYLOAD: `{ submissionId, filmTitle, decision: 'accepted' | 'declined' }`.
+   * The note from our team is read on `/cinema/submit/mine`, never here.
+   *
+   * See migration `AddCinemaV1EnumValues1841100100000`.
+   */
+  CinemaSubmissionDecided = 'cinema_submission_decided',
+
+  /**
+   * Cinema. A film credits a persona this member runs.
+   *
+   * RECIPIENTS: owners and co-owners of the linked persona.
+   *
+   * NO ACTOR IN THE PAYLOAD: the staff member who added the credit is never
+   * stored, and this type appears under no key in `ACTOR_PAYLOAD_KEY`.
+   *
+   * BUNDLES: never. One credit is one row. It answers to the `personas`
+   * category in both channels, beside `StudioCreditRequested`.
+   *
+   * PAYLOAD: `{ creditId, titleSlug, filmTitle, role, subprofileId,
+   * personaName }`. The persona id stays server-side.
+   *
+   * See migration `AddCinemaV1EnumValues1841100100000`.
+   */
+  CinemaCredited = 'cinema_credited',
+
+  /**
    * Studio purchases. A buyer filed a payment claim on an item of a persona
    * this member runs, and it waits for an answer in "Sales".
    *

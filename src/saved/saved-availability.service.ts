@@ -1,10 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ObjectLiteral, Repository, SelectQueryBuilder } from 'typeorm';
-import {
-  CinemaTitle,
-  TitleStatus,
-} from '../cinema/entities/cinema-title.entity';
+import { titleVisibleThroughBlocksSql } from '../cinema/cinema-block-sql';
+import { visibleCinemaTitleSql } from '../cinema/cinema-visibility';
+import { CinemaTitle } from '../cinema/entities/cinema-title.entity';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import {
   AccessTier,
@@ -77,6 +76,9 @@ export type SavedViewerId = string | null;
  */
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Where a saved film opens: the film page, addressed by its current slug. */
+export const SAVED_FILM_HREF_PREFIX = '/cinema/films/';
 
 /** The feature whose launch flag gates each kind's own pages. A saved item
  *  pointing into an unlaunched surface has nowhere to navigate: every route
@@ -251,7 +253,7 @@ export class SavedAvailabilityService {
       case SavedKind.Article:
         return this.resolveArticles(subjectIds);
       case SavedKind.Film:
-        return this.resolveFilms(subjectIds);
+        return this.resolveFilms(subjectIds, viewerId);
       case SavedKind.Job:
         return this.resolveJobs(subjectIds, viewerId);
       case SavedKind.Post:
@@ -291,22 +293,75 @@ export class SavedAvailabilityService {
   }
 
   /**
-   * A cinema title is addressed by its uuid rather than a slug (the table has
-   * no slug column), so a non-uuid subject id resolves to nothing rather than
-   * erroring the whole page. Playable means `ready` and published, matching
-   * what the catalogue serves.
+   * Cinema v1, a granted member's card. A saved film is addressed by its title
+   * uuid. It is available when the viewer holds a Cinema grant and the title
+   * passes `visibleCinemaTitleSql` (ready, published, not taken down), so a
+   * film taken down or unpublished after it was saved reads unavailable on the
+   * next request and comes back on a restore. A revoked grant reads every film
+   * unavailable, which is what Cinema shows them. A film the Cinema block rule
+   * hides from the viewer (a director or co-director whose persona creator is
+   * blocked either way with them) reads unavailable the same way, so a block
+   * looks like a takedown. A non-uuid subject id resolves to nothing rather
+   * than erroring the whole page.
    */
-  private async resolveFilms(subjectIds: string[]): Promise<string[]> {
+  private async resolveFilms(
+    subjectIds: string[],
+    viewerId: SavedViewerId,
+  ): Promise<string[]> {
+    if (viewerId === null) return [];
     const ids = subjectIds.filter((subjectId) => UUID_PATTERN.test(subjectId));
     if (!ids.length) return [];
     const queryBuilder = this.queryBuilderFor(CinemaTitle, 'title')
       .where('title.id IN (:...ids)', { ids })
-      .andWhere('title.status = :readyStatus', {
-        readyStatus: TitleStatus.Ready,
-      })
-      .andWhere('title.publishedAt IS NOT NULL')
-      .andWhere('title.publishedAt <= now()');
+      .andWhere(visibleCinemaTitleSql('title'))
+      .andWhere('title.publishedAt <= now()')
+      .andWhere(
+        `EXISTS (
+          SELECT 1 FROM "cinema_access_grants" "saved_cinema_grant"
+           WHERE "saved_cinema_grant"."user_id" = :savedCinemaViewerId
+        )`,
+        { savedCinemaViewerId: viewerId },
+      )
+      .andWhere(titleVisibleThroughBlocksSql('title', ':savedCinemaViewerId'));
     return this.subjectKeys(queryBuilder, 'title.id');
+  }
+
+  /**
+   * The live href of each available saved film, keyed by saved id
+   * (`film:<uuid>`). Slugs are editable with no redirect, so the snapshot a
+   * client stored at save time can point at a slug that no longer exists; the
+   * current slug always wins. One query for the whole page, and none when the
+   * page holds no available film.
+   */
+  async filmHrefs(
+    availableRefs: ReadonlySet<string>,
+    rows: readonly SavedSubjectRef[],
+  ): Promise<Map<string, string>> {
+    const hrefBySavedId = new Map<string, string>();
+    const filmIds = [
+      ...new Set(
+        rows
+          .filter(
+            (row) =>
+              row.subjectType === SavedKind.Film &&
+              availableRefs.has(toSavedId(row.subjectType, row.subjectId)),
+          )
+          .map((row) => row.subjectId),
+      ),
+    ];
+    if (!filmIds.length) return hrefBySavedId;
+    const titleRows = await this.savedItems.manager.query<
+      { id: string; slug: string }[]
+    >('SELECT "id", "slug" FROM "cinema_titles" WHERE "id" = ANY($1::uuid[])', [
+      filmIds,
+    ]);
+    for (const titleRow of titleRows) {
+      hrefBySavedId.set(
+        toSavedId(SavedKind.Film, titleRow.id),
+        `${SAVED_FILM_HREF_PREFIX}${titleRow.slug}`,
+      );
+    }
+    return hrefBySavedId;
   }
 
   /**

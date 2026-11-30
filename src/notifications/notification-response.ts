@@ -567,6 +567,24 @@ const PAYLOAD_ALLOWLIST: Partial<Record<NotificationType, readonly string[]>> =
       'mainPersonaName',
       'trackTitle',
     ],
+    // Cinema: the verdict on the recipient's own submission. The submission
+    // id opens the note on the submissions page; the staff member who decided
+    // is never stored. The access grant notice carries no payload.
+    [NotificationType.CinemaSubmissionDecided]: [
+      'submissionId',
+      'filmTitle',
+      'decision',
+    ],
+    // Cinema: a film credits a persona the recipient runs. The film slug is
+    // public, the persona name is already public, and the persona id
+    // (`subprofileId`) stays server-side.
+    [NotificationType.CinemaCredited]: [
+      'creditId',
+      'titleSlug',
+      'filmTitle',
+      'role',
+      'personaName',
+    ],
     // Studio purchases: a payment claim on a persona the recipient runs. The
     // persona id rides along for the Payments link; the purchase id stays
     // server-side and the buyer is never stored.

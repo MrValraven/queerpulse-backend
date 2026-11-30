@@ -1,4 +1,6 @@
 import { toImageUrl } from '../common/image-url';
+import { SubprofileLinkVisibility } from '../subprofiles/entities/subprofile.entity';
+import { personaTitleName } from '../subprofiles/persona-title-name';
 import {
   StudioPurchaseDeclineReason,
   StudioPurchaseItemKind,
@@ -14,6 +16,7 @@ import {
   StudioPurchaseItem,
 } from './studio-purchases-response';
 import { listenablePersonaSql } from './studio-visibility';
+import { isStudioArtistPersonaKind } from './studio.constants';
 
 /*
  * Purchase rows as raw SQL reads them (contract 3.0 and 3.1). Every service
@@ -54,6 +57,13 @@ export interface PurchaseRow {
   live_track_title: string | null;
   live_persona_name: string | null;
   live_persona_handle: string | null;
+  /** The live persona's kind, for the persona title rule. Every
+   *  `PURCHASE_ROW_SELECT_SQL` row carries it; optional so a row built by
+   *  hand without it keeps the plain live name. */
+  live_persona_kind?: string | null;
+  /** The owner's name, LINKED personas only (null otherwise), so a persona
+   *  still named after its profession reads "Owner Name | Poet". */
+  live_persona_owner_name?: string | null;
   is_persona_linkable: boolean;
 }
 
@@ -90,11 +100,15 @@ export const PURCHASE_ROW_SELECT_SQL = `SELECT "purchase"."id",
        "item_track"."title" AS "live_track_title",
        "item_persona"."display_name" AS "live_persona_name",
        "item_persona"."handle" AS "live_persona_handle",
+       "item_persona"."kind"::text AS "live_persona_kind",
+       NULLIF(btrim("item_owner_profile"."first_name" || ' ' || "item_owner_profile"."last_name"), '') AS "live_persona_owner_name",
        COALESCE(${listenablePersonaSql('item_persona')}, false) AS "is_persona_linkable"
   FROM "studio_purchases" "purchase"
   LEFT JOIN "studio_tracks" "item_track" ON "item_track"."id" = "purchase"."track_id"
   LEFT JOIN "studio_releases" "item_release" ON "item_release"."id" = COALESCE("purchase"."release_id", "item_track"."release_id")
-  LEFT JOIN "subprofiles" "item_persona" ON "item_persona"."id" = "purchase"."subprofile_id"`;
+  LEFT JOIN "subprofiles" "item_persona" ON "item_persona"."id" = "purchase"."subprofile_id"
+  LEFT JOIN "profiles" "item_owner_profile" ON "item_owner_profile"."user_id" = "item_persona"."user_id"
+   AND "item_persona"."link_visibility" = '${SubprofileLinkVisibility.Linked}'`;
 
 /** The title of the item while it exists, else the snapshot. A track purchase
  *  reads the track title, a release purchase the release title. */
@@ -121,7 +135,10 @@ export function toStudioPurchaseItem(row: PurchaseRow): StudioPurchaseItem {
 }
 
 /** Contract 3.0 `StudioPurchaseArtist`: the live name (the handle when the
- *  display name is blank) while the persona exists, else the snapshot. */
+ *  display name is blank) while the persona exists, else the snapshot. A
+ *  live name that is still the persona's profession label is titled after a
+ *  linked owner through `personaTitleName` ("Owner Name | Poet"); the
+ *  snapshot is kept as filed. */
 export function toStudioPurchaseArtist(row: PurchaseRow): StudioPurchaseArtist {
   const hasLivePersona =
     row.subprofile_id !== null && row.live_persona_name !== null;
@@ -134,9 +151,19 @@ export function toStudioPurchaseArtist(row: PurchaseRow): StudioPurchaseArtist {
     };
   }
   const liveName = (row.live_persona_name ?? '').trim();
+  const liveKind = row.live_persona_kind ?? '';
+  const titledLiveName = isStudioArtistPersonaKind(liveKind)
+    ? personaTitleName({
+        displayName: liveName,
+        kind: liveKind,
+        ownerName: row.live_persona_owner_name,
+      })
+    : liveName;
   return {
     name:
-      liveName !== '' ? liveName : (row.live_persona_handle ?? row.artist_name),
+      liveName !== ''
+        ? titledLiveName
+        : (row.live_persona_handle ?? row.artist_name),
     subprofileId: row.subprofile_id,
     handle: row.live_persona_handle,
     isLinkable: row.is_persona_linkable,

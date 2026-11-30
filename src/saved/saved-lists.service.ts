@@ -331,10 +331,15 @@ export class SavedListsService {
       items,
       viewerId,
     );
+    // Cinema v1: an available saved film opens at its current slug.
+    const hrefBySavedId = await this.availability.filmHrefs(
+      availableRefs,
+      items,
+    );
     return {
       name: list.name,
       itemCount: items.length,
-      items: toSharedSavedItemDTOs(items, availableRefs),
+      items: toSharedSavedItemDTOs(items, availableRefs, hrefBySavedId),
     };
   }
 

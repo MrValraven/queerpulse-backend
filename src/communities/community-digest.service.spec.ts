@@ -261,6 +261,40 @@ describe('CommunityDigestService', () => {
       ]);
     });
 
+    it('takes a readable Studio album link out of the excerpt', async () => {
+      members.find.mockResolvedValue([
+        {
+          communityId: 'community-1',
+          role: RosterRole.Member,
+          notificationLevel: CommunityNotificationLevel.All,
+        },
+      ]);
+      communities.find.mockResolvedValueOnce([
+        {
+          id: 'community-1',
+          slug: 'trans-nb-network',
+          name: 'Trans & Non-Binary Network',
+          parentId: null,
+          avatarImageUrl: null,
+        },
+      ]);
+      posts.query.mockResolvedValueOnce([
+        {
+          id: 'post-1',
+          community_id: 'community-1',
+          body: 'note\n\nhttps://queerpulse.com/studio/album/dyke-bar-standards-1f9e04ab',
+          kind: 'post',
+          created_at: new Date('2026-01-01T00:00:00Z'),
+        },
+      ]);
+
+      const result = await service.getDigest('user-1');
+
+      expect(result.communities[0]?.excerpts).toEqual([
+        expect.objectContaining({ postId: 'post-1', excerpt: 'note' }),
+      ]);
+    });
+
     it('reads a markdown-wrapped Studio link as its label in the excerpt', async () => {
       members.find.mockResolvedValue([
         {

@@ -111,7 +111,7 @@ describe('EarlyAccessAdminService', () => {
     it.each([
       ['an unknown key', 'not-a-feature'],
       ['a launched key', 'events'],
-      ['an unlaunched key without early access', 'cinema'],
+      ['an unlaunched key without early access', 'companies'],
     ])('answers 404 for %s', (_label, featureKey) => {
       expect(() => service.assertFeatureInEarlyAccess(featureKey)).toThrow(
         new NotFoundException('Early access feature not found.'),
@@ -130,7 +130,7 @@ describe('EarlyAccessAdminService', () => {
         service.grant(STAFF_ID, MEMBER_ID, 'events'),
       ).rejects.toBeInstanceOf(NotFoundException);
       await expect(
-        service.revoke(STAFF_ID, MEMBER_ID, 'cinema'),
+        service.revoke(STAFF_ID, MEMBER_ID, 'companies'),
       ).rejects.toBeInstanceOf(NotFoundException);
       await expect(service.roster('not-a-feature')).rejects.toBeInstanceOf(
         NotFoundException,

@@ -203,6 +203,7 @@ function makeProfile(overrides: Partial<Profile> = {}): Profile {
     bioPt: null,
     location: null,
     avatarUrl: null,
+    photoFraming: null,
     visibility: ProfileVisibility.Open,
     openTo: [],
     notHereFor: null,

@@ -19,7 +19,12 @@ import {
 } from 'typeorm';
 import { handleFormatError, normalizeHandle } from '../common/handles';
 import { AmbassadorStatusService } from '../ambassadors/ambassador-status.service';
-import { toImageUrl, toImageUrlByReference } from '../common/image-url';
+import { codedErrorBody } from '../common/coded-error';
+import {
+  storageKeyFromImageUrl,
+  toImageUrl,
+  toImageUrlByReference,
+} from '../common/image-url';
 import { ConnectionsService } from '../connections/connections.service';
 import { ConnectionStatus } from '../connections/entities/connection.entity';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
@@ -49,6 +54,13 @@ import { topLevelOnly } from '../communities/subcommunity-rules';
 import { ListMembersQuery, MemberSort } from './dto/list-members.query';
 import { SocialLinkDto } from './dto/replace-socials.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
+import { UpdateMemberPhotoFramingDto } from './dto/update-member-photo-framing.dto';
+import {
+  MEMBER_PHOTO_FRAMING_ERROR_CODE,
+  isSameMemberPhotoFraming,
+  normalizeMemberPhotoFraming,
+  type MemberPhotoFraming,
+} from './member-photo-framing';
 import { WorkItemDto } from './dto/replace-work.dto';
 import { normalizeWorkLinks } from './work-links';
 import {
@@ -151,6 +163,21 @@ const BOARD_ITEM_LIFESPAN_DAYS: Record<BoardKind, number> = {
 // How many times a post can be renewed before a member has to rewrite it.
 // Three renewals give a looking post four months and an offering post a year.
 export const BOARD_RENEW_LIMIT = 3;
+
+/** What `PATCH /profiles/me/photo-framing` answers: the stored framing. */
+export interface MemberPhotoFramingResult {
+  photoFraming: MemberPhotoFraming;
+}
+
+/** The 409 for a framing whose photo is no longer the stored avatar. */
+function photoFramingPhotoChanged(): ConflictException {
+  return new ConflictException(
+    codedErrorBody(
+      MEMBER_PHOTO_FRAMING_ERROR_CODE.PHOTO_CHANGED,
+      'Your photo changed after you started repositioning it, so nothing was saved.',
+    ),
+  );
+}
 
 @Injectable()
 export class ProfilesService {
@@ -1236,6 +1263,14 @@ export class ProfilesService {
         ? await this.resolveFeaturedCommunityIds(userId, featuredCommunities)
         : undefined;
     Object.assign(profile, rest);
+    // A new photo never inherits the old photo's framing. The reset rides this
+    // same save and an explicit UPDATE in the same transaction (see the save
+    // below), so a changed or removed avatar and its cleared framing commit
+    // together. A re-sent unchanged avatar (the upload interceptor
+    // collapses its `/files` URL to the stored key) compares equal and keeps
+    // the framing.
+    const hasAvatarChanged = profile.avatarUrl !== previousAvatarUrl;
+    if (hasAvatarChanged) profile.photoFraming = null;
     if (openTo !== undefined) {
       profile.openTo = normalizeOpenTo(openTo);
     }
@@ -1306,13 +1341,47 @@ export class ProfilesService {
       profile.discoverableIdentities ?? [],
       profile.identities ?? [],
     );
-    if (archivedStatus) {
-      await this.dataSource.transaction(async (manager) => {
-        await manager.save(profile);
-        await manager.save(archivedStatus);
-      });
-    } else {
-      await this.profiles.save(profile);
+    // Stale framing guard. `save` re-reads the row and writes every column
+    // whose value differs from that fresh read, so the framing loaded at the
+    // top of this method would overwrite one `updatePhotoFraming` committed in
+    // the meantime. When the avatar is unchanged this save has nothing to say
+    // about the framing: the property leaves the entity for the write
+    // (TypeORM skips `undefined` properties) and is put back afterwards.
+    const loadedPhotoFraming = profile.photoFraming;
+    const shouldLeavePhotoFramingOut =
+      profile.avatarUrl === previousAvatarUrl &&
+      loadedPhotoFraming !== undefined;
+    if (shouldLeavePhotoFramingOut) {
+      Reflect.deleteProperty(profile, 'photoFraming');
+    }
+    try {
+      // A changed avatar always saves inside a transaction, so the explicit
+      // framing reset below commits atomically with the new avatar. Setting
+      // `photoFraming = null` on the entity is not enough on its own: when
+      // save's internal re-read already sees NULL, TypeORM leaves the column
+      // out of its UPDATE, and a framing for the OLD photo committed between
+      // that re-read and the UPDATE would survive onto the new one. The
+      // explicit UPDATE runs after the save's UPDATE, inside the same
+      // transaction: a framing write that committed earlier is cleared here,
+      // and one that arrives later blocks on this row lock, then matches zero
+      // rows against the new `avatar_url` and answers 409.
+      if (archivedStatus || hasAvatarChanged) {
+        await this.dataSource.transaction(async (manager) => {
+          await manager.save(profile);
+          if (archivedStatus) {
+            await manager.save(archivedStatus);
+          }
+          if (hasAvatarChanged) {
+            await manager.update(Profile, { userId }, { photoFraming: null });
+          }
+        });
+      } else {
+        await this.profiles.save(profile);
+      }
+    } finally {
+      if (shouldLeavePhotoFramingOut) {
+        profile.photoFraming = loadedPhotoFraming;
+      }
     }
     if (featuredCommunityIds !== undefined) {
       await this.writeFeaturedCommunities(userId, featuredCommunityIds);
@@ -1335,6 +1404,71 @@ export class ProfilesService {
     }
     const vouchCount = await this.vouchService.getVouchCount(userId);
     return this.buildFullProfile(profile, vouchCount, userId);
+  }
+
+  /**
+   * `PATCH /profiles/me/photo-framing`: save where the member's own photo sits
+   * inside the tall portrait and how far it is zoomed.
+   *
+   * The body names the photo the member framed. It must still be the stored
+   * avatar, checked twice: once against the row read here, and again by the
+   * write itself, an `UPDATE ... WHERE user_id = $1 AND avatar_url = <stored>`.
+   * A photo that changed in between (a new pick in another tab) updates zero
+   * rows and answers 409 `PHOTO_FRAMING_PHOTO_CHANGED`, so a framing never
+   * lands on a photo it was not made for.
+   *
+   * Only `photo_framing` is written. Every other column, the profile's
+   * visibility, its review state and the avatar object in storage are left
+   * alone; `updated_at` still bumps with the write. A framing equal to the
+   * stored one writes nothing.
+   */
+  async updatePhotoFraming(
+    userId: string,
+    dto: UpdateMemberPhotoFramingDto,
+  ): Promise<MemberPhotoFramingResult> {
+    const profile = await this.profiles.findOne({
+      where: { userId },
+      select: { userId: true, avatarUrl: true, photoFraming: true },
+    });
+    if (!profile) {
+      throw new NotFoundException(
+        codedErrorBody(
+          MEMBER_PHOTO_FRAMING_ERROR_CODE.PROFILE_NOT_FOUND,
+          'You have no profile to frame a photo on.',
+        ),
+      );
+    }
+    const storedAvatarUrl = profile.avatarUrl;
+    if (!storedAvatarUrl || !toImageUrl(storedAvatarUrl)) {
+      throw new ConflictException(
+        codedErrorBody(
+          MEMBER_PHOTO_FRAMING_ERROR_CODE.NO_PHOTO,
+          'Your profile has no photo to reposition.',
+        ),
+      );
+    }
+    // Both sides collapse to the bare key: the interceptor already collapsed
+    // the body, and a legacy avatar stored as a full `<api>/files/<key>` URL
+    // must still match it. The conditional write below keeps the RAW stored
+    // value, since that is what the column holds.
+    if (
+      storageKeyFromImageUrl(dto.avatarUrl) !==
+      storageKeyFromImageUrl(storedAvatarUrl)
+    ) {
+      throw photoFramingPhotoChanged();
+    }
+    const nextPhotoFraming = normalizeMemberPhotoFraming(dto.framing);
+    if (isSameMemberPhotoFraming(nextPhotoFraming, profile.photoFraming)) {
+      return { photoFraming: nextPhotoFraming };
+    }
+    const result = await this.profiles.update(
+      { userId, avatarUrl: storedAvatarUrl },
+      { photoFraming: nextPhotoFraming },
+    );
+    if (result.affected === 0) {
+      throw photoFramingPhotoChanged();
+    }
+    return { photoFraming: nextPhotoFraming };
   }
 
   /**

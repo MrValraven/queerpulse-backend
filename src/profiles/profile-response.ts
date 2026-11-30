@@ -18,6 +18,10 @@ import { RespondsWithin } from './now-insights.service';
 import { OpenToEntry } from './open-to';
 import type { RelatedCloseness } from './related-closeness';
 import { facetsForLabels } from './identities';
+import {
+  photoFramingBeside,
+  type MemberPhotoFraming,
+} from './member-photo-framing';
 import { matchNeighbourhood } from './neighbourhoods';
 import { withoutUnlistedWork } from './professions';
 
@@ -389,6 +393,10 @@ export interface MemberCard extends ProfileCard {
   // member has held no session since the signal existed, and this build simply
   // did not ask for it. See ./last-active.ts.
   activityBand: ActivityBand | null;
+  // The member's own framing of their photo inside the tall portrait. Emitted
+  // only beside an avatar this card emits (`gatePhotoFraming`), so it never
+  // reveals a hidden photo or that one exists.
+  photoFraming: MemberPhotoFraming | null;
 }
 
 export const SHAPING_KIND_ORDER: ShapingKind[] = [
@@ -496,6 +504,20 @@ export function gateAvatarUrl(p: Profile, isOwner: boolean): string | null {
 }
 
 /**
+ * The member's photo framing gated exactly like `gateAvatarUrl`: it is
+ * non-null only when the avatar this card emits is non-null. A photo hidden
+ * from a non-owner, a stored value `toImageUrl` refuses, and a member with no
+ * photo all answer `null`, so the framing can never leak the photo or its
+ * existence. Shared by every card surface that already uses `gateAvatarUrl`.
+ */
+export function gatePhotoFraming(
+  p: Profile,
+  isOwner: boolean,
+): MemberPhotoFraming | null {
+  return photoFramingBeside(gateAvatarUrl(p, isOwner), p.photoFraming);
+}
+
+/**
  * `location` gated by the member's `hoodVisible` toggle — same shape as
  * `gateAvatarUrl` above, shared for the same reason.
  */
@@ -552,6 +574,7 @@ export function toMemberCard(
     // is what the profile editor's card preview promises.
     tagline: directoryBlurb(p.tagline, open ? p.bio : null),
     avatarUrl: gateAvatarUrl(p, isOwner),
+    photoFraming: gatePhotoFraming(p, isOwner),
     location: locationVisible ? p.location : null,
     openTo: open ? p.openTo : [],
     hood: locationVisible ? matchNeighbourhood(p.location) : null,

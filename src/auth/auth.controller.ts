@@ -66,6 +66,7 @@ import {
 } from './safe-redirect';
 import { LockdownExempt } from '../common/lockdown-exempt.decorator';
 import { toImageUrl } from '../common/image-url';
+import { photoFramingBeside } from '../profiles/member-photo-framing';
 import {
   CURRENT_GUIDELINES_VERSION,
   CURRENT_TERMS_VERSION,
@@ -574,16 +575,24 @@ export class AuthController {
             // member — including `verifiedBy` (the verifying admin's internal
             // user id), `hiddenUntil`, `privateNetwork`, `featuredConsent`,
             // `discoverableIdentities` — and silently added any column a
-            // future migration introduces. These six fields are the whole
+            // future migration introduces. These seven fields are the whole
             // `AuthUser['profile']` contract the SPA declares
-            // (`features/auth/api/auth.api.ts`); richer profile data has its
-            // own endpoint (`GET /profiles/:slug` -> `toFullProfile`).
+            // (`features/auth/api/auth.api.ts`, and
+            // `AuthUser['profile'].photoFraming` for the portrait framing);
+            // richer profile data has its own endpoint
+            // (`GET /profiles/:slug` -> `toFullProfile`).
             slug: user.profile.slug,
             firstName: user.profile.firstName,
             lastName: user.profile.lastName,
             pronouns: user.profile.pronouns,
             avatarUrl: toImageUrl(user.profile.avatarUrl),
             avatarCrop: cropFor(user.profile.avatarUrl, avatarCrops),
+            // Framing rides only beside a photo that renders; the owner always
+            // sees their own, and a stored value `toImageUrl` refuses answers null.
+            photoFraming: photoFramingBeside(
+              toImageUrl(user.profile.avatarUrl),
+              user.profile.photoFraming,
+            ),
           }
         : null,
       staffRoles,

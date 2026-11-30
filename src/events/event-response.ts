@@ -258,6 +258,14 @@ export interface EventDetail extends EventSummary {
    */
   paymentInstructions: string | null;
   /**
+   * The host's https link to RSVP on another site (Shotgun, Eventbrite and
+   * the like), or null when the host gave none. Every reader of the detail
+   * gets it. Display only: the platform never learns whether anyone RSVP'd
+   * there. An event with a link has a null `capacity`. Detail only, so cards
+   * never carry it.
+   */
+  externalRsvpUrl: string | null;
+  /**
    * When the gathering was last edited. Organiser-facing: the manage
    * dashboard's "last edited N days ago" line used to be computed from a MOCK
    * constant (`LAST_EDITED_AT`), so every real host read a fabricated edit age

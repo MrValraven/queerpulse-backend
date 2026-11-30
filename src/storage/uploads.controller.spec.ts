@@ -1,4 +1,5 @@
 import { BadRequestException, HttpException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Repository } from 'typeorm';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
@@ -59,7 +60,9 @@ describe('UploadsController', () => {
   let personaImageKeys: { isMemberOfKeyPersona: jest.Mock };
   // The staff grants each user id holds, read by the VJ kinds.
   let grantsByUserId: Map<string, string[]>;
-  let staffRoles: { exists: jest.Mock };
+  let staffRoles: { exists: jest.Mock; manager: { query: jest.Mock } };
+  // Cinema v1: whether the caller holds a Cinema access grant (one SQL read).
+  let cinemaGrantQuery: jest.Mock;
   let presignQuota: PresignByteQuotaService;
 
   beforeEach(() => {
@@ -79,7 +82,9 @@ describe('UploadsController', () => {
     };
     // Default: nobody holds a staff grant.
     grantsByUserId = new Map();
+    cinemaGrantQuery = jest.fn().mockResolvedValue([]);
     staffRoles = {
+      manager: { query: cinemaGrantQuery },
       exists: jest.fn(
         (options: { where: { userId: string; role: string }[] }) =>
           Promise.resolve(
@@ -561,6 +566,15 @@ describe('UploadsController', () => {
       );
     });
 
+    it('accepts a cinema-captions body with the text/vtt type', async () => {
+      const dto = plainToInstance(PresignRequestDto, {
+        kind: 'cinema-captions',
+        contentType: 'text/vtt',
+        byteSize: 1,
+      });
+      expect(await validate(dto)).toHaveLength(0);
+    });
+
     it('accepts a studio_audio body with a persona id and an audio type', async () => {
       const dto = plainToInstance(PresignRequestDto, {
         kind: 'studio_audio',
@@ -767,6 +781,167 @@ describe('UploadsController', () => {
         }),
       ).toThrow(BadRequestException);
       expect(storage.presignVjUpload).not.toHaveBeenCalled();
+    });
+  });
+
+  // Cinema v1: posters and caption files follow the Cinema rule before the
+  // ordinary image presign. A real StorageService signs offline with the fake
+  // credentials below, so the content-type tables are the ones production uses.
+  describe('Cinema presign and confirm', () => {
+    const OWNER_ID = '11111111-2222-4333-8444-555555555555';
+    const FILE_ID = '66666666-7777-4888-9999-000000000000';
+    const cinemaMember: CurrentUserData = { ...user, userId: OWNER_ID };
+    const cinemaModerator: CurrentUserData = {
+      ...cinemaMember,
+      role: 'moderator',
+    };
+    let realStorageController: UploadsController;
+    let inspectStoredObject: jest.Mock;
+
+    beforeEach(() => {
+      const configValues: Record<string, string> = {
+        'storage.endpoint': 'https://storage.railway.app',
+        'storage.region': 'auto',
+        'storage.bucket': 'queerpulse-prod',
+        'storage.accessKey': 'test-access-key',
+        'storage.secretKey': 'test-secret-key',
+      };
+      const realStorage = new StorageService({
+        get: (key: string) => configValues[key],
+      } as unknown as ConfigService);
+      realStorageController = new UploadsController(
+        realStorage,
+        mediaCropService as unknown as MediaCropService,
+        personaImageKeys as unknown as PersonaImageKeysService,
+        studioAudioUploads as unknown as StudioAudioUploadsService,
+        staffRoles as unknown as Repository<UserStaffRole>,
+        presignQuota,
+      );
+      inspectStoredObject = jest.fn().mockResolvedValue('valid');
+      (
+        storage as unknown as { inspectStoredObject: jest.Mock }
+      ).inspectStoredObject = inspectStoredObject;
+    });
+
+    it('asks the Cinema rule before presigning a poster and accepts image/webp from the three image types', async () => {
+      cinemaGrantQuery.mockResolvedValue([{ '?column?': 1 }]);
+      const result = await controller.presign(cinemaMember, {
+        kind: 'cinema-poster',
+        contentType: 'image/webp',
+        byteSize: 4096,
+      });
+      expect(cinemaGrantQuery).toHaveBeenCalledWith(
+        expect.stringContaining('cinema_access_grants'),
+        [OWNER_ID],
+      );
+      expect(storage.presignImageUpload).toHaveBeenCalledWith({
+        kind: 'cinema-poster',
+        userId: OWNER_ID,
+        contentType: 'image/webp',
+        byteSize: 4096,
+      });
+      expect(result).toBe(PRESIGNED);
+      for (const contentType of ['image/jpeg', 'image/png', 'image/webp']) {
+        const presigned = await realStorageController.presign(cinemaModerator, {
+          kind: 'cinema-poster',
+          contentType,
+          byteSize: 4096,
+        });
+        expect(presigned.key).toMatch(
+          new RegExp(`^cinema-posters/${OWNER_ID}/[0-9a-f-]{36}\\.`),
+        );
+      }
+    });
+
+    it('refuses a poster presign with no Cinema grant and no staff rights', async () => {
+      await expect(
+        controller.presign(cinemaMember, {
+          kind: 'cinema-poster',
+          contentType: 'image/png',
+          byteSize: 4096,
+        }),
+      ).rejects.toMatchObject({
+        response: { code: 'cinema_access_required', statusCode: 403 },
+      });
+      expect(storage.presignImageUpload).not.toHaveBeenCalled();
+    });
+
+    it('refuses image/gif for cinema-poster with the unsupported content type error', async () => {
+      await expect(
+        realStorageController.presign(cinemaModerator, {
+          kind: 'cinema-poster',
+          contentType: 'image/gif',
+          byteSize: 4096,
+        }),
+      ).rejects.toThrow('Unsupported content type: image/gif');
+    });
+
+    it('presigns text/vtt for cinema-captions under cinema-captions/<userId>/', async () => {
+      const presigned = await realStorageController.presign(cinemaModerator, {
+        kind: 'cinema-captions',
+        contentType: 'text/vtt',
+        byteSize: 4096,
+      });
+      expect(presigned.key).toMatch(
+        new RegExp(`^cinema-captions/${OWNER_ID}/[0-9a-f-]{36}\\.vtt$`),
+      );
+    });
+
+    it('refuses a caption presign to a member who maintains nothing', async () => {
+      cinemaGrantQuery.mockResolvedValue([{ '?column?': 1 }]);
+      await expect(
+        controller.presign(cinemaMember, {
+          kind: 'cinema-captions',
+          contentType: 'text/vtt',
+          byteSize: 4096,
+        }),
+      ).rejects.toMatchObject({
+        response: {
+          code: 'cinema_captions_upload_not_maintainer',
+          statusCode: 403,
+        },
+      });
+      expect(storage.presignImageUpload).not.toHaveBeenCalled();
+    });
+
+    it('confirms a cinema-poster key through the ordinary image check', async () => {
+      const posterKey = `cinema-posters/${OWNER_ID}/${FILE_ID}.webp`;
+      await expect(
+        controller.confirm(cinemaMember, { key: posterKey }),
+      ).resolves.toBeUndefined();
+      expect(inspectStoredObject).toHaveBeenCalledWith(posterKey);
+    });
+
+    it('refuses to confirm a poster key another member uploaded', async () => {
+      const otherMember: CurrentUserData = {
+        ...cinemaMember,
+        userId: '99999999-2222-4333-8444-555555555555',
+      };
+      await expect(
+        controller.confirm(otherMember, {
+          key: `cinema-posters/${OWNER_ID}/${FILE_ID}.webp`,
+        }),
+      ).rejects.toMatchObject({
+        response: { code: 'UPLOAD_NOT_YOURS' },
+      });
+      expect(inspectStoredObject).not.toHaveBeenCalled();
+    });
+
+    it('answers 400 UPLOAD_KEY_NOT_CONFIRMABLE for a cinema-captions key, so captions skip confirm', async () => {
+      const captionKey = `cinema-captions/${OWNER_ID}/${FILE_ID}.vtt`;
+      for (const caller of [cinemaMember, cinemaModerator]) {
+        await expect(
+          controller.confirm(caller, { key: captionKey }),
+        ).rejects.toMatchObject({
+          status: 400,
+          response: {
+            code: 'UPLOAD_KEY_NOT_CONFIRMABLE',
+            message:
+              'Caption files are checked when they are attached to a film',
+          },
+        });
+      }
+      expect(inspectStoredObject).not.toHaveBeenCalled();
     });
   });
 

@@ -389,6 +389,11 @@ export class ReportSubjectResolverService {
       // `COMMUNITY_GIFT_SQL`.
       case ReportSubjectType.CommunityGift:
         return this.queryByUuid(COMMUNITY_GIFT_SQL, subjectIds);
+
+      // Cinema: one film, keyed by its uuid. Films are staff-owned, so the
+      // author stays null. See `CINEMA_TITLE_SUBJECT_SQL`.
+      case ReportSubjectType.CinemaTitle:
+        return this.queryByUuid(CINEMA_TITLE_SUBJECT_SQL, subjectIds);
     }
   }
 
@@ -1043,6 +1048,21 @@ const COMMUNITY_GIFT_SQL = `
   SELECT "g"."id"::text AS key, "g"."sender_id" AS author_user_id,
          COALESCE(NULLIF(btrim("g"."note"), ''), "g"."gift_key") AS excerpt, NULL::uuid AS community_id
   FROM "community_gifts" "g" WHERE "g"."id" = ANY($1::uuid[])
+`;
+
+/**
+ * Cinema: ONE film, resolved to no author and the film title as the excerpt.
+ * Films are staff-owned, so a sanction must never land on a staff member
+ * through a film report. A taken-down or unpublished film still resolves so a
+ * moderator can read what was reported.
+ */
+export const CINEMA_TITLE_SUBJECT_SQL = `
+  SELECT t.id::text AS key,
+         NULL::uuid AS author_user_id,
+         NULLIF(btrim(t.title), '') AS excerpt,
+         NULL::uuid AS community_id
+  FROM cinema_titles t
+  WHERE t.id = ANY($1::uuid[])
 `;
 
 /**

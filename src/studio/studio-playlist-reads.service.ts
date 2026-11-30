@@ -22,6 +22,11 @@ import {
 import { StudioTrack } from './entities/studio-track.entity';
 import { StudioAccessService } from './studio-access.service';
 import { StudioCatalogService } from './studio-catalog.service';
+import { StudioLinkParam } from './studio-link-param';
+import {
+  findStudioLinkCandidateIds,
+  readByStudioLinkParam,
+} from './studio-link-reads';
 import {
   decodePlaylistCursor,
   encodePlaylistCursor,
@@ -171,6 +176,23 @@ export class StudioPlaylistReadsService {
     @InjectRepository(StudioPlaylistEditor)
     private readonly editors: Repository<StudioPlaylistEditor>,
   ) {}
+
+  /** Studio readable links: `GET /studio/playlists/:id` with a uuid, a bare
+   *  code or `<name>-<code>`. Every candidate is read through `getPlaylist`,
+   *  which writes nothing, so a link answers what the uuid would. */
+  getPlaylistByLink(
+    viewerId: string,
+    linkParam: StudioLinkParam,
+  ): Promise<StudioPlaylistResponse> {
+    return readByStudioLinkParam({
+      linkParam,
+      findCandidateIds: (code) =>
+        findStudioLinkCandidateIds(this.playlists, code),
+      readById: (playlistId) => this.getPlaylist(viewerId, playlistId),
+      nameOf: (playlist) => playlist.name,
+      notFound: () => studioError('studio_playlist_not_found'),
+    });
+  }
 
   async getPlaylist(
     viewerId: string,

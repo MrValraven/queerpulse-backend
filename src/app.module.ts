@@ -59,6 +59,10 @@ import { isVjRequest, redactVjPath } from './vj/vj-request-log';
 import { redactQuizshowJoinCodePath } from './quizshow/quizshow-request-log';
 import { isLandingVisitBeacon } from './landing/landing-visit-request-log';
 import { isStudioLandingPublicRequest } from './studio/studio-landing-request-log';
+import {
+  isCinemaMemberRequest,
+  redactCinemaStaffQuery,
+} from './cinema/cinema-request-log';
 import { CommunitiesModule } from './communities/communities.module';
 import { CommunityBadgesModule } from './community-badges/community-badges.module';
 import { ReadingGroupProposalsModule } from './reading-group-proposals/reading-group-proposals.module';
@@ -212,7 +216,9 @@ import { redactSensitiveQueryParameters } from './common/redact-url';
               // The landing visit beacon is an anonymous counter.
               isLandingVisitBeacon(req.url, req.method) ||
               // The Studio page reads are served to strangers and record nothing.
-              isStudioLandingPublicRequest(req.url, req.method),
+              isStudioLandingPublicRequest(req.url, req.method) ||
+              // Cinema records nothing about what a member watches or searches.
+              isCinemaMemberRequest(req.url),
           },
           // Correlate every request with an id (honour an inbound one behind a proxy).
           genReqId: (req: IncomingMessage, res: ServerResponse) => {
@@ -264,13 +270,16 @@ import { redactSensitiveQueryParameters } from './common/redact-url';
               // creator draft path names a draft kind, id or listing ref, and a
               // leads path names a lead or a search, and a VJ path names a pack or
               // a clip. The Pulse Live join preview path carries a join code.
+              // A staff Cinema submission or title URL loses its search query.
               url: redactSensitiveQueryParameters(
-                redactVjPath(
-                  redactCulturalProductionPath(
-                    redactLeadsPath(
-                      redactCreatorDraftPath(
-                        redactStudioPreviewToken(
-                          redactQuizshowJoinCodePath(req.url),
+                redactCinemaStaffQuery(
+                  redactVjPath(
+                    redactCulturalProductionPath(
+                      redactLeadsPath(
+                        redactCreatorDraftPath(
+                          redactStudioPreviewToken(
+                            redactQuizshowJoinCodePath(req.url),
+                          ),
                         ),
                       ),
                     ),

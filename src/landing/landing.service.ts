@@ -6,7 +6,13 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Repository, SelectQueryBuilder } from 'typeorm';
+import {
+  DataSource,
+  In,
+  MoreThanOrEqual,
+  Repository,
+  SelectQueryBuilder,
+} from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
 import { toImageUrl } from '../common/image-url';
 import { escapeLikeTerm } from '../common/like-escape';
@@ -37,7 +43,7 @@ import { hasEnded } from '../events/event-timing';
 import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
-import { UserStatus } from '../users/entities/user.entity';
+import { User, UserStatus } from '../users/entities/user.entity';
 import { CreateLandingFeatureDto } from './dto/create-landing-feature.dto';
 import { ReorderLandingFeaturesDto } from './dto/reorder-landing-features.dto';
 import { UpdateLandingFeatureDto } from './dto/update-landing-feature.dto';
@@ -74,6 +80,10 @@ const LANDING_COMMUNITY_FACE_LIMIT = 5;
  *  `search` first. Mirrors the logger-only truncation precedent in
  *  `AdminCommunitiesService` (`MAX_LISTED_COMMUNITIES`). */
 const MAX_ELIGIBLE_RESULTS = 30;
+
+/** The window behind the public `joinedThisMonth` number. */
+const JOINED_THIS_MONTH_WINDOW_DAYS = 30;
+const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
 
 /** The `content_moderation.subject_type` a gathering is reported and taken
  *  down under: the same value `EventsService.SUBJECT_TYPE` (private there) and
@@ -312,6 +322,8 @@ export class LandingService {
     private readonly authors: Repository<MagazineAuthor>,
     @InjectRepository(ContentModeration)
     private readonly contentModeration: Repository<ContentModeration>,
+    @InjectRepository(User)
+    private readonly users: Repository<User>,
     private readonly dataSource: DataSource,
   ) {}
 
@@ -356,6 +368,7 @@ export class LandingService {
       gatheringsById,
       takenDownGatheringIds,
       storiesById,
+      joinedThisMonth,
     ] = await Promise.all([
       this.getProfilesByIds(memberFeatures.map((feature) => feature.targetId)),
       this.getCommunitiesByIds(communityTargetIds),
@@ -367,6 +380,7 @@ export class LandingService {
       this.getGatheringsByIds(gatheringTargetIds),
       this.getTakenDownGatheringIds(gatheringTargetIds),
       this.getStoriesByIds(storyFeatures.map((feature) => feature.targetId)),
+      this.countJoinedThisMonth(),
     ]);
 
     // Two lookups that depend on the wave above, run together so they cost a
@@ -446,7 +460,30 @@ export class LandingService {
       return [toLandingStoryFeatureDTO(feature, article, author)];
     });
 
-    return { members, communities, changemakers, gatherings, stories };
+    return {
+      members,
+      communities,
+      changemakers,
+      gatherings,
+      stories,
+      joinedThisMonth,
+    };
+  }
+
+  /** Active human accounts created in the last 30 days. The house account
+   *  (`isSystem`) is left out, and suspended or deactivated accounts do not
+   *  count as people who joined. */
+  private async countJoinedThisMonth(): Promise<number> {
+    const windowStart = new Date(
+      Date.now() - JOINED_THIS_MONTH_WINDOW_DAYS * MILLISECONDS_PER_DAY,
+    );
+    return this.users.count({
+      where: {
+        status: UserStatus.Active,
+        isSystem: false,
+        createdAt: MoreThanOrEqual(windowStart),
+      },
+    });
   }
 
   /** One section's ACTIVE features in `position` order: what the public page

@@ -21,6 +21,7 @@ import {
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { isAdminOrHoldsStaffRole } from '../auth/staff-grant-access';
 import { codedErrorBody, PLATFORM_ERROR_CODE } from '../common/coded-error';
+import { assertCinemaPresignAllowed } from '../cinema/cinema-upload-access';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { ConfirmUploadDto } from './dto/confirm-upload.dto';
 import { PresignRequestDto } from './dto/presign-request.dto';
@@ -30,6 +31,7 @@ import {
   isPersonaScopedKey,
   isStudioAudioKey,
   isVjKey,
+  parseStorageKey,
   storageKeyOwnerId,
 } from './storage-key';
 import { PersonaImageKeysService } from './persona-image-keys.service';
@@ -39,6 +41,7 @@ import {
 } from './presign-byte-quota.service';
 import { StorageService, PresignedUpload } from './storage.service';
 import { UPLOAD_ERROR_CODE } from './upload-error-codes';
+import { UPLOAD_KIND_SPECS } from './upload-kinds';
 import { StudioAudioUploadsService } from './studio-audio-uploads.service';
 import { UserPresignThrottlerGuard } from './user-presign-throttler.guard';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
@@ -220,7 +223,7 @@ export class UploadsController {
   })
   @ApiForbiddenResponse({
     description:
-      'A sticker upload by a caller who is not an admin, or a VJ upload (vj_clip, vj_thumbnail and vj_preview) by a caller with no VJ access: neither the Admin role nor the vj_operator staff grant (code VJ_UPLOAD_NOT_ADMIN).',
+      'A sticker upload by a caller who is not an admin, or a VJ upload (vj_clip, vj_thumbnail and vj_preview) by a caller with no VJ access: neither the Admin role nor the vj_operator staff grant (code VJ_UPLOAD_NOT_ADMIN), or a cinema-poster upload by a caller with no Cinema access grant and no Cinema staff rights (code cinema_access_required), or a cinema-captions upload by a caller who does not maintain Cinema (code cinema_captions_upload_not_maintainer).',
   })
   @ApiTooManyRequestsResponse({
     description:
@@ -298,11 +301,41 @@ export class UploadsController {
         'subprofileId is accepted for studio_audio uploads only',
       );
     }
+    // Cinema v1: a poster is presigned by a Cinema grant holder or Cinema
+    // staff, a caption file by a Cinema maintainer only.
+    if (dto.kind === 'cinema-poster' || dto.kind === 'cinema-captions') {
+      return this.presignCinemaUpload(user, {
+        kind: dto.kind,
+        contentType: dto.contentType,
+        byteSize: dto.byteSize,
+      });
+    }
     return this.storage.presignImageUpload({
       kind: dto.kind,
       userId: user.userId,
       contentType: dto.contentType,
       byteSize: dto.byteSize,
+    });
+  }
+
+  /** A Cinema presign once the request is known to carry no persona id:
+   *  checks the Cinema rule for the kind, then presigns like any image. A
+   *  separate async method keeps `presignForKind` throwing its other
+   *  refusals synchronously, as it always has. */
+  private async presignCinemaUpload(
+    user: CurrentUserData,
+    request: {
+      kind: 'cinema-poster' | 'cinema-captions';
+      contentType: string;
+      byteSize: number;
+    },
+  ): Promise<PresignedUpload> {
+    await assertCinemaPresignAllowed(this.staffRoles, user, request.kind);
+    return this.storage.presignImageUpload({
+      kind: request.kind,
+      userId: user.userId,
+      contentType: request.contentType,
+      byteSize: request.byteSize,
     });
   }
 
@@ -366,7 +399,7 @@ export class UploadsController {
   })
   @ApiBadRequestResponse({
     description:
-      'The key names no member, Studio audio or VJ upload (code UPLOAD_KEY_NOT_CONFIRMABLE).',
+      'The key names no member, Studio audio or VJ upload, or names a Cinema caption file, which is checked when it is attached to a film (code UPLOAD_KEY_NOT_CONFIRMABLE).',
   })
   @ApiServiceUnavailableResponse({
     description:
@@ -446,6 +479,21 @@ export class UploadsController {
         throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
       }
       return;
+    }
+    // Cinema v1: a caption file is checked when it is attached to a film (the
+    // WEBVTT check runs in the caption track write), and nothing serves a
+    // `.vtt` through `GET /files/*`, so there is nothing to confirm here. A
+    // cinema-poster key falls through to the ordinary uploader-only rule.
+    if (
+      parseStorageKey(key)?.prefix ===
+      UPLOAD_KIND_SPECS['cinema-captions'].prefix
+    ) {
+      throw new BadRequestException(
+        codedErrorBody(
+          UPLOAD_ERROR_CODE.UPLOAD_KEY_NOT_CONFIRMABLE,
+          'Caption files are checked when they are attached to a film',
+        ),
+      );
     }
     const ownerId = storageKeyOwnerId(key);
     if (ownerId === null) {

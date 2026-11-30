@@ -34,6 +34,7 @@ afterAll(() => {
 describe('LinkPreviewService Studio refusal (Studio rich cards)', () => {
   it.each([
     `${OWN_ORIGIN}/studio/track?id=${STUDIO_ID}`,
+    `${OWN_ORIGIN}/studio/album/dyke-bar-standards-1f9e04ab`,
     `${OWN_ORIGIN}/studio/preview/${'b'.repeat(43)}`,
     `${OWN_ORIGIN}/studio/artist?id=${STUDIO_ID}`,
     `${OWN_ORIGIN}/studio`,

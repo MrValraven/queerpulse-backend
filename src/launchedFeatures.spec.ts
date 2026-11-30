@@ -28,8 +28,15 @@ describe('launchedFeatures registry', () => {
     expect(isFeatureLaunched('studio')).toBe(true);
   });
 
-  it('ships cinema disabled (its Mux env is not provisioned by default)', () => {
-    expect(isFeatureLaunched('cinema')).toBe(false);
+  it('ships cinema launched with the five Mux variables required', () => {
+    expect(isFeatureLaunched('cinema')).toBe(true);
+    expect(launchedFeatures.cinema.requiredEnv).toEqual([
+      'MUX_TOKEN_ID',
+      'MUX_TOKEN_SECRET',
+      'MUX_WEBHOOK_SECRET',
+      'MUX_SIGNING_KEY_ID',
+      'MUX_SIGNING_PRIVATE_KEY',
+    ]);
   });
 
   it('ships Pulse Live hidden until the user flips it', () => {
@@ -62,8 +69,8 @@ describe('early access helpers', () => {
   });
 
   it('leaves an unlaunched feature without the flag out of early access', () => {
-    expect(isEarlyAccessFeature('cinema')).toBe(false);
-    expect(isInEarlyAccess('cinema')).toBe(false);
+    expect(isEarlyAccessFeature('companies')).toBe(false);
+    expect(isInEarlyAccess('companies')).toBe(false);
   });
 
   // The frontend mirrors this list in `shared/contracts/earlyAccess.ts`
@@ -163,9 +170,12 @@ describe('missingLaunchedFeatureEnv', () => {
     expect(missingLaunchedFeatureEnv({}, closedFeatures)).toEqual([]);
   });
 
-  it('is a no-op against the real registry when no launched feature needs env', () => {
-    // cinema (the only requiredEnv feature) ships disabled, so an env with no
-    // Mux vars must validate clean.
-    expect(missingLaunchedFeatureEnv({})).toEqual([]);
+  it('names every missing Mux variable against the real registry', () => {
+    // cinema (the only requiredEnv feature) is launched, so an env with no
+    // Mux vars reports all five.
+    expect(missingLaunchedFeatureEnv({})).toHaveLength(5);
+    expect(missingLaunchedFeatureEnv({})[0]).toContain(
+      'MUX_TOKEN_ID is required because the "cinema" feature is launched',
+    );
   });
 });

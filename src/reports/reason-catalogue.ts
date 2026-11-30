@@ -527,6 +527,20 @@ const SUBJECT_REASONS: Record<ReportSubjectType, ReasonCode[]> = {
     'spam',
     'other',
   ],
+  // Cinema films: the film, its credits and its notes, filed by a member who
+  // holds a Cinema grant.
+  [ReportSubjectType.CinemaTitle]: [
+    'outing',
+    'doxxing',
+    'harassment',
+    'hate_speech',
+    'impersonation',
+    'copyright',
+    'discrimination',
+    'untagged_explicit',
+    'spam',
+    'other',
+  ],
 };
 
 /** The reason options a given subject type should offer, as `{code, label}`. */

@@ -340,6 +340,9 @@ export function toEventBatchTemplateView(
     costKind,
     paymentUrl: isFree ? null : template.paymentUrl,
     paymentInstructions: isFree ? null : template.paymentInstructions,
+    // The outside RSVP link carries over whatever the cost kind, since a free
+    // event can still RSVP on another site.
+    externalRsvpUrl: template.externalRsvpUrl,
     accessibility: {
       // Every question slug filled in, as the detail page reads it and as
       // `create` stores it on every batch event.

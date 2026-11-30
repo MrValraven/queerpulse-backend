@@ -923,3 +923,58 @@ describe('profile-response mappers', () => {
     ]);
   });
 });
+
+describe('member card photo framing', () => {
+  const framing = { focusX: 0.2, focusY: 0.35, zoom: 1.6 };
+
+  it('carries the framing next to a visible photo', () => {
+    const card = toMemberCard(
+      profile({
+        avatarUrl: 'https://x/a.png',
+        photoVisible: true,
+        photoFraming: framing,
+      }),
+      1,
+    );
+    expect(card.photoFraming).toEqual(framing);
+  });
+
+  it('withholds the framing from a non-owner when the photo is hidden', () => {
+    const card = toMemberCard(
+      profile({
+        avatarUrl: 'https://x/a.png',
+        photoVisible: false,
+        photoFraming: framing,
+      }),
+      1,
+    );
+    expect(card.photoFraming).toBeNull();
+  });
+
+  it("keeps it on the owner's own row with the photo hidden", () => {
+    const card = toMemberCard(
+      profile({
+        avatarUrl: 'https://x/a.png',
+        photoVisible: false,
+        photoFraming: framing,
+      }),
+      1,
+      true,
+    );
+    expect(card.photoFraming).toEqual(framing);
+  });
+
+  it('answers null when there is no photo to frame', () => {
+    const card = toMemberCard(
+      profile({ avatarUrl: null, photoFraming: framing }),
+      1,
+      true,
+    );
+    expect(card.photoFraming).toBeNull();
+  });
+
+  it('answers null for a photo never framed', () => {
+    const card = toMemberCard(profile({ avatarUrl: 'https://x/a.png' }), 1);
+    expect(card.photoFraming).toBeNull();
+  });
+});

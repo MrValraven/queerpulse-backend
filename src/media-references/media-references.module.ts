@@ -16,6 +16,9 @@ import { SubprofileFeed } from '../subprofiles/entities/subprofile-feed.entity';
 import { CommunityPost } from '../communities/entities/community-post.entity';
 import { Community } from '../communities/entities/community.entity';
 import { CommunityCard } from '../membership-cards/entities/community-card.entity';
+import { CinemaCaptionTrack } from '../cinema/entities/cinema-caption-track.entity';
+import { CinemaCollection } from '../cinema/entities/cinema-collection.entity';
+import { CinemaSubmission } from '../cinema/entities/cinema-submission.entity';
 import { CinemaTitle } from '../cinema/entities/cinema-title.entity';
 import { Landlord } from '../landlords/entities/landlord.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
@@ -50,6 +53,9 @@ import { HousingListing } from '../housing-listings/entities/housing-listing.ent
       Community,
       CommunityCard,
       CinemaTitle,
+      CinemaCollection,
+      CinemaSubmission,
+      CinemaCaptionTrack,
       Landlord,
       MagazineAuthor,
       Changemaker,

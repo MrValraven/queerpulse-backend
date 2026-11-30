@@ -25,7 +25,10 @@ export type MediaReferenceType =
   | 'community-avatar' // Community.avatarImageUrl
   | 'card-crest' // CommunityCard.crestMediaKey
   | 'card-background' // CommunityCard.backgroundMediaKey
-  | 'cinema-cover' // CinemaTitle.coverImageUrl
+  | 'cinema-cover' // CinemaTitle.coverImageUrl (the reference carries the title slug)
+  | 'cinema-collection-cover' // CinemaCollection.coverImageUrl (the reference carries the collection slug)
+  | 'cinema-submission-poster' // CinemaSubmission.posterKey
+  | 'cinema-caption' // CinemaCaptionTrack.vttKey (entityId is the title id, label is the track label)
   | 'landlord' // Landlord.photo
   | 'company-work' // Company.work[].imageUrl
   | 'housing' // HousingListing.gallery[]
