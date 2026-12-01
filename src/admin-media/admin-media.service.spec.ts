@@ -565,7 +565,7 @@ describe('AdminMediaService.delete', () => {
       expect((error as ConflictException).getResponse()).toMatchObject({
         code: 'media_live_cover',
         message:
-          'This image is the cover of a live scene, release or Studio page photo. Re-send with force=true to delete anyway.',
+          'This image is the cover of a live scene, release, Studio page photo or homepage member photo. Re-send with force=true to delete anyway.',
         coverHolders: [
           {
             kind: 'studio-landing-photo',
@@ -575,6 +575,52 @@ describe('AdminMediaService.delete', () => {
         ],
       });
       expect(storage.deleteObjectByKey).not.toHaveBeenCalled();
+    });
+
+    it('refuses an unforced delete of a live homepage landing photo with media_live_cover', async () => {
+      const homepageLandingKey =
+        'homepage-landing/f1000000-0000-4000-8000-000000000003/f1000000-0000-4000-8000-000000000004.jpg';
+      const landingFeatureId = 'e9000000-0000-4000-8000-000000000021';
+      const { service, storage, modAudit, dataSource } = await makeService(
+        {},
+        {},
+        [
+          {
+            kind: 'homepage-landing-photo',
+            id: landingFeatureId,
+            label: 'Homepage member photo',
+          },
+        ],
+      );
+
+      const error = await service
+        .delete(homepageLandingKey, actorId, false)
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(ConflictException);
+      expect((error as ConflictException).getResponse()).toMatchObject({
+        code: 'media_live_cover',
+        coverHolders: [
+          {
+            kind: 'homepage-landing-photo',
+            entityId: landingFeatureId,
+            label: 'Homepage member photo',
+          },
+        ],
+      });
+      const [sql, parameters] = dataSource.query.mock.calls[0] as [
+        string,
+        string[],
+      ];
+      expect(sql).toContain(
+        `SELECT 'homepage-landing-photo' AS "kind", "id"::text AS "id"`,
+      );
+      expect(sql).toContain(
+        `FROM "landing_feature" WHERE "section" = 'member' AND "copy"->>'photoKey' = $1`,
+      );
+      expect(parameters).toEqual([homepageLandingKey]);
+      expect(storage.deleteObjectByKey).not.toHaveBeenCalled();
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
     });
 
     it('looks the key up in the scenes, releases and landing photos tables', async () => {

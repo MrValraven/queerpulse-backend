@@ -42,7 +42,7 @@ import { LandingService } from './landing.service';
  * section (active AND inactive, with a live eligibility flag), the
  * eligible-target picker, and create/update/reorder/delete.
  *
- * Deliberately NOT `@LockdownExempt()` — mirrors `AdminCommunitiesController`
+ * Deliberately NOT `@LockdownExempt()`, mirroring `AdminCommunitiesController`
  * / `AdminMembersController`: nothing here can lift a lockdown, so this
  * surface should go dark with everything else.
  */
@@ -106,7 +106,7 @@ export class AdminLandingController {
     return this.landing.createFeature(currentUser.userId, dto);
   }
 
-  // Declared before ':id' so 'reorder' is not captured as an id param — same
+  // Declared before ':id' so 'reorder' is not captured as an id param; same
   // precedent as 'flagged' in `AdminMembersController`.
   @ApiOperation({
     summary: 'Rewrite the position of every feature in a section.',
@@ -122,17 +122,28 @@ export class AdminLandingController {
   }
 
   @ApiOperation({
-    summary: "Update a feature's copy and/or active flag.",
+    summary:
+      "Update a feature's copy and active flag, and a member slot's homepage photo and framing.",
   })
   @ApiOkResponse({ description: 'The updated feature.' })
-  @ApiBadRequestResponse({ description: 'Malformed copy.' })
-  @ApiNotFoundResponse({ description: 'Landing feature not found.' })
+  @ApiBadRequestResponse({
+    description:
+      'Malformed copy (`landing_quote_required`, `landing_subtitle_too_long`, ...), a photo without consent (`landing_photo_consent_required`), a missing upload (`landing_photo_upload_missing`), or a photo or framing on a non-member slot (`landing_override_member_only`).',
+  })
+  @ApiForbiddenResponse({
+    description:
+      'The photo is not a work image the caller uploaded (`landing_photo_not_yours`).',
+  })
+  @ApiNotFoundResponse({
+    description: 'Landing feature not found (`landing_feature_not_found`).',
+  })
   @Patch('features/:id')
   updateFeature(
+    @CurrentUser() currentUser: CurrentUserData,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateLandingFeatureDto,
   ) {
-    return this.landing.updateFeature(id, dto);
+    return this.landing.updateFeature(id, dto, currentUser.userId);
   }
 
   @ApiOperation({ summary: 'Delete a landing feature.' })

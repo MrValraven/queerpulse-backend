@@ -1610,6 +1610,73 @@ describe('FilesController', () => {
     });
   });
 
+  // Homepage landing: a homepage-landing-scoped key names nobody, and is
+  // served only while a member `landing_feature` row stores it as
+  // `copy.photoKey` and that member still shows their photo.
+  describe('homepage-landing-scoped keys', () => {
+    const HOMEPAGE_LANDING_KEY = `homepage-landing/${USER_SEGMENT}/${FILE_SEGMENT}.jpg`;
+    const ADMIN_VIEWER = { ...OTHER_MEMBER, role: 'admin' };
+    let query: jest.Mock;
+
+    beforeEach(() => {
+      query = jest.fn();
+      (users as unknown as { query: jest.Mock }).query = query;
+    });
+
+    // One recorded `users.query` call, as SQL text and parameters.
+    const queryCallAt = (callIndex: number): [string, unknown[]] | undefined =>
+      (query.mock.calls as [string, unknown[]][])[callIndex];
+
+    // The one SQL the serving rule runs, with whitespace collapsed.
+    const servingSqlOf = (callIndex: number): string =>
+      String(queryCallAt(callIndex)?.[0]).replace(/\s+/g, ' ').trim();
+
+    it('serves a homepage-landing key a member landing slot stores', async () => {
+      query.mockResolvedValueOnce([{ found: 1 }]);
+      await serve(HOMEPAGE_LANDING_KEY, null);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(queryCallAt(0)?.[1]).toEqual([HOMEPAGE_LANDING_KEY]);
+      const servingSql = servingSqlOf(0);
+      expect(servingSql).toContain('FROM "landing_feature" lf');
+      expect(servingSql).toContain(`lf."section" = 'member'`);
+      expect(servingSql).toContain(`lf."copy"->>'photoKey' = $1`);
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      // The key names nobody, so no uploader status is looked up.
+      expect(users.findOne).not.toHaveBeenCalled();
+    });
+
+    it('404s a homepage-landing key whose member turned photoVisible off', async () => {
+      // The query filters on the member's photo, consent, visibility, hide
+      // and account status, so a member who hid their photo yields no row.
+      query.mockResolvedValue([]);
+      await expect(serve(HOMEPAGE_LANDING_KEY, null)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      const servingSql = servingSqlOf(0);
+      expect(servingSql).toContain('p."photo_visible" = true');
+      expect(servingSql).toContain('p."featured_consent" = true');
+      expect(servingSql).toContain(`p."visibility" = 'open'`);
+      expect(servingSql).toContain(
+        '(p."hidden_until" IS NULL OR p."hidden_until" <= now())',
+      );
+      expect(servingSql).toContain(`u."status" = 'active'`);
+      // Staff viewers are held to the same rule.
+      await expect(
+        serve(HOMEPAGE_LANDING_KEY, ADMIN_VIEWER),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(response.redirect).not.toHaveBeenCalled();
+    });
+
+    it('404s a homepage-landing key no row stores', async () => {
+      query.mockResolvedValueOnce([]);
+      await expect(
+        serve(HOMEPAGE_LANDING_KEY, LOGGED_IN),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(queryCallAt(0)?.[1]).toEqual([HOMEPAGE_LANDING_KEY]);
+      expect(response.redirect).not.toHaveBeenCalled();
+    });
+  });
+
   // VJ keys name nobody and are served to an admin and to a holder of the
   // vj_operator grant, as a 404 to everyone else so the route never reveals
   // which keys exist.

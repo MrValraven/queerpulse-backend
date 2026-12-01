@@ -37,7 +37,10 @@ import { ContentOwnerErasureService } from './content-owner-erasure.service';
 import { forumThreadVisibleSql } from '../forum/forum-threads.service';
 import { User } from '../users/entities/user.entity';
 import { PersonaStorageKey } from '../storage/entities/persona-storage-key.entity';
-import { isPersonaScopedKey } from '../storage/storage-key';
+import {
+  isHomepageLandingScopedKey,
+  isPersonaScopedKey,
+} from '../storage/storage-key';
 import {
   EmailSuppression,
   suppressionKeyForNewRow,
@@ -53,6 +56,27 @@ import {
 // same reason: the resolver's array sources run a `LIKE ANY` per candidate key,
 // so an unbounded batch would build a pathological query.
 const REFERENCE_CHECK_BATCH_SIZE = 200;
+
+/**
+ * Step 2j: deletes the erased member's homepage member slots (`$1` is the
+ * member) and returns the homepage photo key each one stored. `landing_feature`
+ * has no FK to `users` (its `target_id` names a different table per section),
+ * so nothing cascades it; without this the slot and its staff-uploaded
+ * homepage photo of the member would outlive the account.
+ */
+export const DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL = `DELETE FROM "landing_feature"
+  WHERE "section" = 'member' AND "target_id" = $1
+  RETURNING "copy"->>'photoKey' AS "photo_key"`;
+
+/**
+ * Step 2k: removes the erased member's id from every homepage slot where they
+ * ticked the photo consent as staff (`$1` is the member). The slot and its
+ * photo stay, since they belong to the member pictured; only the staff id
+ * that names the erased member goes.
+ */
+export const CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL = `UPDATE "landing_feature"
+  SET "copy" = "copy" - 'photoConsentedBy'
+  WHERE "copy"->>'photoConsentedBy' = $1`;
 
 /**
  * Step 2i: empties the identity tags on every Cinema credit of a persona the
@@ -289,7 +313,8 @@ export class AccountDeletionProcessorService {
    * members depend on (step 0) — see the calls below.
    * Step 0c hands over the shared personas the member created.
    * Step 2f reads the member's Studio audio keys, and step 4b deletes those
-   * objects after commit.
+   * objects after commit. Step 2j deletes the member's homepage slots, and
+   * step 4c deletes their homepage photo copies after commit.
    */
   private async eraseAccount(userId: string): Promise<void> {
     // 0. Resolve any community ownership BEFORE the user row is deleted.
@@ -370,6 +395,9 @@ export class AccountDeletionProcessorService {
     // Step 2f fills this inside the transaction; step 4b deletes the objects
     // after commit.
     let studioAudioKeys: string[] = [];
+    // Step 2j fills this inside the transaction; step 4c deletes the objects
+    // after commit.
+    let homepageLandingPhotoKeys: string[] = [];
 
     await this.dataSource.transaction(async (manager) => {
       // `addSelect('user.email')` re-includes the `select: false` email column:
@@ -511,6 +539,22 @@ export class AccountDeletionProcessorService {
       //     `removed_by_id`, `decided_by_id`); objects a surviving row still
       //     references survive through the media reference resolver in step 4.
       await manager.query(CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL, [userId]);
+
+      // 2j. Homepage member slots (admin landing editor). `landing_feature`
+      //     carries no FK to `users`, so step 3 cascades nothing there: the
+      //     member's slot, its quote and subtitle, and the homepage photo a
+      //     staff member uploaded of them would all outlive the account. The
+      //     rows go here; the photo copies (`homepage-landing/<uuid>/<uuid>`,
+      //     naming nobody, so step 4 cannot find them) go in step 4c.
+      homepageLandingPhotoKeys = await this.deleteErasedMemberLandingSlots(
+        manager,
+        userId,
+      );
+
+      // 2k. Homepage photo consent given as staff. A slot of another member
+      //     whose photo this member confirmed consent for keeps its photo and
+      //     its consent instant; the stored staff id naming this member goes.
+      await manager.query(CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL, [userId]);
 
       // 3. Hard-delete the user. Every other member-owned table carries an
       //    `ON DELETE CASCADE` FK to `users("id")` and goes with it — 70+ FKs
@@ -668,14 +712,68 @@ export class AccountDeletionProcessorService {
     //     left out every key a surviving track holds. `deleteObjectsAndForget`
     //     logs each failure itself, so the committed erasure stays committed.
     //     A key a pending kept copy still reads (contract 4.7) stays: the
-    //     orphan sweep reclaims it once the copy lands.
+    //     orphan sweep reclaims it once the copy lands. Wrapped like step 4,
+    //     so a failure here (the kept-copy read, say) is logged and step 4c
+    //     still runs.
     if (studioAudioKeys.length > 0) {
-      const deletableKeys = await withoutKeysHeldByKeptCopies(
-        this.dataSource,
-        studioAudioKeys,
-      );
-      await this.studioAudioUploads.deleteObjectsAndForget(deletableKeys);
+      try {
+        const deletableKeys = await withoutKeysHeldByKeptCopies(
+          this.dataSource,
+          studioAudioKeys,
+        );
+        await this.studioAudioUploads.deleteObjectsAndForget(deletableKeys);
+      } catch (err) {
+        this.logger.error(
+          `Studio audio object erasure failed for account ${userId} (DB erasure already committed): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+        );
+      }
     }
+
+    // 4c. Delete the homepage photo copies step 2j read, after commit for the
+    //     reason step 4 gives. Each copy belonged to the one slot step 2j
+    //     deleted, so nothing else references it. Best effort: a failure is
+    //     logged and the committed erasure stays committed; the orphan sweep
+    //     reclaims a copy no slot stores.
+    for (const photoKey of homepageLandingPhotoKeys) {
+      try {
+        await this.storage.deleteObjectByKey(photoKey);
+      } catch (err) {
+        this.logger.error(
+          `Homepage photo copy deletion failed for account ${userId} (DB erasure already committed): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Step 2j of `eraseAccount`: deletes the member's homepage member slots
+   * inside the erasure transaction and returns the homepage-landing photo
+   * keys they stored, for step 4c to delete after commit. Any other stored
+   * value is left alone.
+   */
+  private async deleteErasedMemberLandingSlots(
+    manager: EntityManager,
+    userId: string,
+  ): Promise<string[]> {
+    const rows: unknown = await manager.query(
+      DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL,
+      [userId],
+    );
+    // TypeORM's Postgres runner answers a `DELETE ... RETURNING` through
+    // `manager.query` as `[rows, affectedCount]`; a bare rows array is read
+    // too, so a driver change cannot silently drop the keys.
+    const returnedRows: unknown[] = Array.isArray(rows)
+      ? Array.isArray(rows[0])
+        ? (rows[0] as unknown[])
+        : rows
+      : [];
+    return returnedRows.flatMap((row) => {
+      const photoKey = (row as { photo_key?: unknown } | null)?.photo_key;
+      return typeof photoKey === 'string' &&
+        isHomepageLandingScopedKey(photoKey)
+        ? [photoKey]
+        : [];
+    });
   }
 
   /**

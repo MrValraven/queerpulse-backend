@@ -303,4 +303,65 @@ describe('StorageMaintenanceService.sweepOrphanedObjects', () => {
       ]);
     });
   });
+
+  describe('homepage landing photos', () => {
+    const LIVE_PHOTO_KEY =
+      'homepage-landing/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
+    const REPLACED_PHOTO_KEY =
+      'homepage-landing/11111111-2222-4333-8444-555555555555/88888888-7777-4888-9999-000000000000.webp';
+    const STAFF_UPLOAD_KEY =
+      'work/11111111-2222-4333-8444-555555555555/99999999-7777-4888-9999-000000000000.jpg';
+
+    it('orphan sweep keeps a homepage-landing key a member landing slot stores', async () => {
+      storage.listObjects.mockResolvedValue({
+        objects: [
+          object(LIVE_PHOTO_KEY, OLD),
+          object(REPLACED_PHOTO_KEY, OLD),
+          object(STAFF_UPLOAD_KEY, OLD),
+        ],
+        nextContinuationToken: null,
+      });
+      dataSource.query.mockImplementation((sql: string) => {
+        if (sql.includes('"landing_feature"')) {
+          return Promise.resolve([{ photo_key: LIVE_PHOTO_KEY }]);
+        }
+        return Promise.resolve([]);
+      });
+
+      await service.sweepOrphanedObjects();
+
+      // Only the homepage-landing-scoped keys are asked about.
+      expect(dataSource.query).toHaveBeenCalledWith(
+        `SELECT lf."copy"->>'photoKey' AS "photo_key" FROM "landing_feature" lf JOIN "profiles" p ON p."user_id" = lf."target_id" WHERE lf."section" = 'member' AND lf."copy"->>'photoKey' = ANY($1)`,
+        [[LIVE_PHOTO_KEY, REPLACED_PHOTO_KEY]],
+      );
+      // The live copy stays; the replaced copy and the staff upload it was
+      // copied from are reclaimed.
+      expect(storage.deleteObjectByKey.mock.calls).toEqual([
+        [REPLACED_PHOTO_KEY],
+        [STAFF_UPLOAD_KEY],
+      ]);
+    });
+
+    it("orphan sweep lets a deleted member's homepage-landing photo go", async () => {
+      storage.listObjects.mockResolvedValue({
+        objects: [object(LIVE_PHOTO_KEY, OLD)],
+        nextContinuationToken: null,
+      });
+      // The slot row still stores the key, but the member's profile is gone,
+      // so the inner join on "profiles" returns no row.
+      dataSource.query.mockResolvedValue([]);
+
+      await service.sweepOrphanedObjects();
+
+      const [keepSql, keepParameters] = dataSource.query.mock.calls.find(
+        ([sql]) => String(sql).includes('"landing_feature"'),
+      ) as [string, unknown[]];
+      expect(keepSql).toContain(
+        `JOIN "profiles" p ON p."user_id" = lf."target_id"`,
+      );
+      expect(keepParameters).toEqual([[LIVE_PHOTO_KEY]]);
+      expect(storage.deleteObjectByKey.mock.calls).toEqual([[LIVE_PHOTO_KEY]]);
+    });
+  });
 });

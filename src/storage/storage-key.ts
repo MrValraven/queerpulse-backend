@@ -195,6 +195,42 @@ export function isStudioLandingScopedKey(value: string): boolean {
   );
 }
 
+/**
+ * Homepage landing: the prefix of a HOMEPAGE-LANDING-SCOPED key:
+ * `homepage-landing/<uuid>/<uuid><ext>`.
+ *
+ * Staff upload a homepage photo for a featured member as a `work-image`,
+ * whose key names the staff member, and the homepage is public. So
+ * `LandingService` copies that upload under this prefix, where both segments
+ * are random, and stores the copy as a member slot's `copy.photoKey`. Nothing
+ * presigns under it. `GET /files/*` serves one only while a member
+ * `landing_feature` row stores it and that member still shows their photo
+ * (see `FilesController`), and the orphan sweep keeps exactly the keys a
+ * member slot stores, so a copy whose write rolled back is never served and
+ * is reclaimed.
+ */
+export const HOMEPAGE_LANDING_SCOPED_PREFIX = 'homepage-landing';
+
+/** The read policy of a homepage-landing-scoped key: public like the
+ *  `work-image` it is copied from, with the same 10 MB cap. */
+export const HOMEPAGE_LANDING_SCOPED_KIND_SPEC: UploadKindSpec = {
+  prefix: HOMEPAGE_LANDING_SCOPED_PREFIX,
+  maxBytes: 10 * 1024 * 1024,
+  requiresSession: false,
+};
+
+const HOMEPAGE_LANDING_SCOPED_KEY_PATTERN = new RegExp(
+  `^${escapeForRegex(HOMEPAGE_LANDING_SCOPED_PREFIX)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${IMAGE_EXTENSIONS.map(escapeForRegex).join('|')})$`,
+);
+
+/** Whether a value is a homepage-landing-scoped key
+ *  (`homepage-landing/<uuid>/<uuid><ext>`). */
+export function isHomepageLandingScopedKey(value: string): boolean {
+  return (
+    typeof value === 'string' && HOMEPAGE_LANDING_SCOPED_KEY_PATTERN.test(value)
+  );
+}
+
 const VJ_CLIP_EXTENSIONS = Object.values(VJ_CLIP_UPLOAD_TYPES).map(
   (spec) => spec.extension,
 );
@@ -289,6 +325,9 @@ export function parseStorageKey(value: string): UploadKindSpec | null {
   if (STUDIO_LANDING_SCOPED_KEY_PATTERN.test(value)) {
     return STUDIO_LANDING_SCOPED_KIND_SPEC;
   }
+  if (HOMEPAGE_LANDING_SCOPED_KEY_PATTERN.test(value)) {
+    return HOMEPAGE_LANDING_SCOPED_KIND_SPEC;
+  }
   if (VJ_CLIP_KEY_PATTERN.test(value)) {
     return UPLOAD_KIND_SPECS.vj_clip;
   }
@@ -324,8 +363,9 @@ export function isStorageKey(value: string): boolean {
  * A persona-scoped key has no owner segment and resolves to `null` here.
  * A caller doing an ownership check must therefore test
  * `isPersonaScopedKey` first: `null` alone reads as "not one of our keys".
- * The same holds for a scene-scoped key (`isStudioSceneScopedKey`) and a
- * landing-scoped key (`isStudioLandingScopedKey`).
+ * The same holds for a scene-scoped key (`isStudioSceneScopedKey`), a
+ * landing-scoped key (`isStudioLandingScopedKey`) and a
+ * homepage-landing-scoped key (`isHomepageLandingScopedKey`).
  */
 export function storageKeyOwnerId(value: string): string | null {
   if (typeof value !== 'string') {

@@ -141,6 +141,10 @@ const DTO_FIELD_TO_SOURCE_FIELD: Record<string, string> = {
   'CreateAdminStudioSceneDto.coverKey': 'StudioScene.coverKey',
   'UpdateAdminStudioSceneDto.coverKey': 'StudioScene.coverKey',
   'PutStudioLandingPhotoDto.imageKey': 'StudioLandingPhoto.imageKey',
+  // Homepage member photos: the body names a staff upload, and the slot's
+  // `copy.photoKey` stores a scoped copy of it, kept alive by the storage
+  // sweep's own `landing_feature` lookup (see `RULED_OUT_IMAGE_FIELDS`).
+  'LandingFeaturePhotoDto.imageKey': 'LandingFeature.copy.photoKey',
   // Studio v3 persona posts: the create and the edit body both write the
   // one photo column.
   'CreatePersonaPostDto.imageKey': 'SubprofilePost.imageKey',

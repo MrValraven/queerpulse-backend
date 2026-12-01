@@ -18,6 +18,7 @@ import {
   VJ_CLIP_KEY_PATTERN,
   VJ_PREVIEW_KEY_PATTERN,
   VJ_THUMBNAIL_KEY_PATTERN,
+  isHomepageLandingScopedKey,
   isStudioLandingScopedKey,
 } from './storage-key';
 import { UPLOAD_KIND_SPECS, UploadKind } from './upload-kinds';
@@ -849,6 +850,79 @@ describe('StorageService', () => {
         ),
       ).rejects.toThrow(new BadRequestException('Invalid storage key'));
       expect(send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('copyObjectToHomepageLandingScope', () => {
+    // A `work-image` upload lands under its kind's `work` prefix.
+    const STAFF_UPLOAD_KEY =
+      'work/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
+    let send: jest.SpiedFunction<S3Client['send']>;
+
+    beforeEach(() => {
+      send = jest
+        .spyOn(S3Client.prototype, 'send')
+        .mockResolvedValue({} as never);
+    });
+
+    afterEach(() => {
+      send.mockRestore();
+    });
+
+    it('copyObjectToHomepageLandingScope copies to homepage-landing/<uuid>/<uuid><ext> and rejects a key without an owner', async () => {
+      const key =
+        await buildService().copyObjectToHomepageLandingScope(STAFF_UPLOAD_KEY);
+      expect(isHomepageLandingScopedKey(key)).toBe(true);
+      expect(key).toMatch(
+        /^homepage-landing\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.jpg$/,
+      );
+      expect(key).not.toContain('11111111-2222-4333-8444-555555555555');
+      const [command] = send.mock.calls[0] as unknown as [CopyObjectCommand];
+      expect(command).toBeInstanceOf(CopyObjectCommand);
+      expect(command.input).toEqual({
+        Bucket: 'queerpulse-prod',
+        CopySource: `queerpulse-prod/${STAFF_UPLOAD_KEY}`,
+        Key: key,
+      });
+
+      send.mockClear();
+      const keysWithoutAnOwner = [
+        'persona/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+        'studio-landing/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+        'homepage-landing/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+      ];
+      for (const keyWithoutAnOwner of keysWithoutAnOwner) {
+        await expect(
+          buildService().copyObjectToHomepageLandingScope(keyWithoutAnOwner),
+        ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      }
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('refuses a session-gated source so its bytes never reach a public prefix', async () => {
+      const sessionGatedKeys = [
+        'message-images/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+        'gathering-photos/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+      ];
+      for (const sessionGatedKey of sessionGatedKeys) {
+        await expect(
+          buildService().copyObjectToHomepageLandingScope(sessionGatedKey),
+        ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      }
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('surfaces a missing source as a missing-object error', async () => {
+      send.mockRejectedValue(
+        Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' }) as never,
+      );
+      const error: unknown = await buildService()
+        .copyObjectToHomepageLandingScope(STAFF_UPLOAD_KEY)
+        .then(
+          () => undefined,
+          (rejection: unknown) => rejection,
+        );
+      expect(StorageService.isMissingObjectError(error)).toBe(true);
     });
   });
 

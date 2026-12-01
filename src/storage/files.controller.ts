@@ -31,6 +31,7 @@ import { isAdminOrHoldsStaffRole } from '../auth/staff-grant-access';
 import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { PRESIGN_EXPIRY_SECONDS, StorageService } from './storage.service';
 import {
+  HOMEPAGE_LANDING_SCOPED_KIND_SPEC,
   PERSONA_SCOPED_KIND_SPEC,
   STUDIO_LANDING_SCOPED_KIND_SPEC,
   STUDIO_SCENE_SCOPED_KIND_SPEC,
@@ -358,6 +359,39 @@ export class FilesController {
   ): Promise<void> {
     const rows: unknown[] = await this.users.query(
       `SELECT 1 AS "found" FROM "studio_landing_photos" WHERE "image_key" = $1 LIMIT 1`,
+      [storageKey],
+    );
+    if (!rows.length) {
+      throw new NotFoundException();
+    }
+  }
+
+  // Homepage landing: a homepage-landing-scoped key
+  // (`homepage-landing/<uuid>/<uuid><ext>`) is served only while a member
+  // `landing_feature` row stores it as `copy.photoKey` AND that member still
+  // shows their photo and could be featured (consent, open profile, not
+  // hidden, active account). The rule applies to staff viewers too, so a
+  // member who turns `photoVisible` off stops serving the photo on the next
+  // request.
+  // A copy whose write rolled back, or a replaced photo, 404s like an unknown
+  // key. Read through the `User` repository's connection, as the scene check
+  // does, so the route needs no landing import.
+  private async assertServableHomepageLandingPhotoKey(
+    storageKey: string,
+  ): Promise<void> {
+    const rows: unknown[] = await this.users.query(
+      `SELECT 1 AS "found"
+         FROM "landing_feature" lf
+         JOIN "profiles" p ON p."user_id" = lf."target_id"
+         JOIN "users" u ON u."id" = p."user_id"
+        WHERE lf."section" = 'member'
+          AND lf."copy"->>'photoKey' = $1
+          AND p."photo_visible" = true
+          AND p."featured_consent" = true
+          AND p."visibility" = 'open'
+          AND (p."hidden_until" IS NULL OR p."hidden_until" <= now())
+          AND u."status" = 'active'
+        LIMIT 1`,
       [storageKey],
     );
     if (!rows.length) {
@@ -1017,6 +1051,11 @@ export class FilesController {
     // while a landing photo row stores it.
     if (kindSpec === STUDIO_LANDING_SCOPED_KIND_SPEC) {
       await this.assertServableLandingPhotoKey(storageKey);
+    }
+    // Homepage landing: a homepage-landing-scoped key names nobody, and is
+    // served only while a member slot stores it and the member shows photos.
+    if (kindSpec === HOMEPAGE_LANDING_SCOPED_KIND_SPEC) {
+      await this.assertServableHomepageLandingPhotoKey(storageKey);
     }
     // Suspension media safety: a suspended/banned member's media must not keep
     // serving to ordinary viewers. Every key embeds its owner's userId

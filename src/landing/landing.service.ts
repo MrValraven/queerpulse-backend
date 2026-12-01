@@ -1,10 +1,4 @@
-import {
-  BadRequestException,
-  ConflictException,
-  Injectable,
-  Logger,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
   DataSource,
@@ -48,10 +42,18 @@ import { CreateLandingFeatureDto } from './dto/create-landing-feature.dto';
 import { ReorderLandingFeaturesDto } from './dto/reorder-landing-features.dto';
 import { UpdateLandingFeatureDto } from './dto/update-landing-feature.dto';
 import {
+  LandingCopy,
   LandingFeature,
+  LandingMemberCopy,
   LandingSection,
 } from './entities/landing-feature.entity';
 import { validateLandingCopy } from './landing-copy.validator';
+import { landingError } from './landing-errors';
+import { LandingMemberPhotoService } from './landing-member-photo.service';
+import {
+  LandingMemberPhotoChange,
+  nextMemberCopy,
+} from './landing-member-overrides';
 import {
   AdminEligibleEntityDTO,
   AdminLandingFeatureDTO,
@@ -98,7 +100,18 @@ interface TargetState {
   eligible: boolean;
   hiddenReason: LandingHiddenReason;
   summary: AdminTargetSummary | null;
+  /** The featured member's profile, for a member target that resolved; it
+   *  fills the admin DTO's `memberOverrides`. Null for every other section. */
+  memberProfile: Profile | null;
 }
+
+/** The state of a target whose row no longer exists. */
+const DELETED_TARGET_STATE: TargetState = Object.freeze({
+  eligible: false,
+  hiddenReason: 'deleted',
+  summary: null,
+  memberProfile: null,
+});
 
 // ---- Canonical eligibility (Global Constraints): the ONLY place these
 // rules are expressed. `getPublicFeatures`, `listEligible`, `createFeature`,
@@ -248,11 +261,24 @@ function storyHiddenReason(
   return null;
 }
 
+/** `toVisibleAvatarUrl` honours the member's own "Show your photo" toggle, so
+ *  a staff roster or picker shows the same face the public would. */
 function memberSummary(profile: Profile): AdminTargetSummary {
   return {
     slug: profile.slug,
     name: `${profile.firstName} ${profile.lastName}`,
-    avatarUrl: toImageUrl(profile.avatarUrl),
+    avatarUrl: toVisibleAvatarUrl(profile),
+  };
+}
+
+/** The target state of a member slot from an already-loaded profile. */
+function memberTargetState(profile: Profile | null): TargetState {
+  if (!profile) return DELETED_TARGET_STATE;
+  return {
+    eligible: isMemberEligible(profile),
+    hiddenReason: memberHiddenReason(profile),
+    summary: memberSummary(profile),
+    memberProfile: profile,
   };
 }
 
@@ -325,6 +351,7 @@ export class LandingService {
     @InjectRepository(User)
     private readonly users: Repository<User>,
     private readonly dataSource: DataSource,
+    private readonly memberPhotos: LandingMemberPhotoService,
   ) {}
 
   /**
@@ -522,6 +549,7 @@ export class LandingService {
           memberSummary(profile),
           isMemberEligible(profile),
           memberHiddenReason(profile),
+          profile,
         );
       });
     }
@@ -639,7 +667,8 @@ export class LandingService {
           profile.userId,
           profile.slug,
           `${profile.firstName} ${profile.lastName}`,
-          profile.avatarUrl,
+          // The picker honours "Show your photo" like `memberSummary`.
+          profile.photoVisible ? profile.avatarUrl : null,
         ),
       );
     }
@@ -871,11 +900,9 @@ export class LandingService {
     const copy = validateLandingCopy(dto.section, dto.copy);
     const targetState = await this.loadTargetState(dto.section, dto.targetId);
     if (!targetState.eligible) {
-      throw new BadRequestException(
-        `This target cannot be featured right now (${
-          targetState.hiddenReason ?? 'ineligible'
-        }).`,
-      );
+      throw landingError('landing_target_ineligible', {
+        hiddenReason: targetState.hiddenReason,
+      });
     }
 
     try {
@@ -916,47 +943,146 @@ export class LandingService {
           }),
         );
       });
-      return toAdminLandingFeatureDTO(saved, targetState.summary, true, null);
+      return toAdminLandingFeatureDTO(
+        saved,
+        targetState.summary,
+        true,
+        null,
+        targetState.memberProfile,
+      );
     } catch (error) {
       if (isUniqueViolation(error, 'UQ_landing_feature_section_target')) {
-        throw new ConflictException(
-          'This target is already featured in this section.',
-        );
+        throw landingError('landing_target_already_featured');
       }
       throw error;
     }
   }
 
-  /** Re-validates `copy` against the feature's own (immutable) section when
-   *  present, and patches `active`. Neither `section` nor `targetId` can be
-   *  changed via update: delete and recreate to change either. */
+  /**
+   * Patches a slot's text, its `active` flag and, on a member slot, the
+   * homepage photo and framing overrides. Neither `section` nor `targetId`
+   * can be changed via update: delete and recreate to change either.
+   *
+   * Order: a missing slot, then a photo or framing on a non-member slot, then
+   * the copy, then the photo checks. The photo copy is minted before the
+   * transaction; inside it the row is re-read under a row lock and the next
+   * copy is computed against that stored value. A failed write deletes the
+   * fresh copy; after commit the copy the save replaced or cleared goes.
+   */
   async updateFeature(
     id: string,
     dto: UpdateLandingFeatureDto,
+    staffUserId: string,
   ): Promise<AdminLandingFeatureDTO> {
     const feature = await this.landingFeatures.findOne({ where: { id } });
     if (!feature) {
-      throw new NotFoundException('Landing feature not found.');
+      throw landingError('landing_feature_not_found');
+    }
+    const isMemberSlot = feature.section === LandingSection.Member;
+    const hasPhotoOverride =
+      dto.photo !== undefined || dto.photoFraming !== undefined;
+    if (!isMemberSlot && hasPhotoOverride) {
+      throw landingError('landing_override_member_only');
     }
 
-    if (dto.copy !== undefined) {
-      feature.copy = validateLandingCopy(feature.section, dto.copy);
+    const validatedCopy: LandingCopy | undefined =
+      dto.copy !== undefined
+        ? validateLandingCopy(feature.section, dto.copy)
+        : undefined;
+    if (dto.photo) {
+      this.memberPhotos.assertOwnUpload(
+        staffUserId,
+        dto.photo.imageKey,
+        dto.photo.consent,
+      );
     }
-    if (dto.active !== undefined) {
-      feature.active = dto.active;
-    }
-    const saved = await this.landingFeatures.save(feature);
 
-    const targetState = await this.loadTargetState(
-      saved.section,
-      saved.targetId,
-    );
+    // The framing is stored against the photo the slot shows, which is the
+    // profile avatar while no landing photo is stored.
+    const memberProfile = isMemberSlot
+      ? await this.profiles.findOne({
+          where: { userId: feature.targetId },
+          relations: { user: true },
+        })
+      : null;
+    const freshCopyKey = dto.photo
+      ? await this.memberPhotos.copyUpload(dto.photo.imageKey)
+      : null;
+
+    let replacedKey: string | null = null;
+    let saved: LandingFeature;
+    try {
+      saved = await this.dataSource.transaction(async (manager) => {
+        const lockedFeature = await manager
+          .createQueryBuilder(LandingFeature, 'feature')
+          .where('feature.id = :id', { id })
+          .setLock('pessimistic_write')
+          .getOne();
+        if (!lockedFeature) {
+          throw landingError('landing_feature_not_found');
+        }
+
+        if (isMemberSlot) {
+          const storedCopy = lockedFeature.copy as LandingMemberCopy;
+          const nextCopy = nextMemberCopy(storedCopy, {
+            text: validatedCopy as LandingMemberCopy | undefined,
+            photo: this.photoChangeOf(dto, freshCopyKey, staffUserId),
+            framing: dto.photoFraming,
+            profileAvatarValue: memberProfile?.avatarUrl ?? null,
+          });
+          // The copy the write replaced is the one the locked row held, so a
+          // live copy is never the one deleted.
+          if (
+            storedCopy.photoKey &&
+            storedCopy.photoKey !== nextCopy.photoKey
+          ) {
+            replacedKey = storedCopy.photoKey;
+          }
+          lockedFeature.copy = nextCopy;
+        } else if (validatedCopy !== undefined) {
+          lockedFeature.copy = validatedCopy;
+        }
+        if (dto.active !== undefined) {
+          lockedFeature.active = dto.active;
+        }
+        return manager.save(lockedFeature);
+      });
+    } catch (error) {
+      await this.memberPhotos.discardUnusedCopy(freshCopyKey);
+      throw error;
+    }
+    await this.memberPhotos.deleteLandingCopy(replacedKey);
+
+    // A member slot reuses the profile read above: the PATCH writes only the
+    // slot, never the profile, so that read is still the current state.
+    const targetState = isMemberSlot
+      ? memberTargetState(memberProfile)
+      : await this.loadTargetState(saved.section, saved.targetId);
     return toAdminLandingFeatureDTO(
       saved,
       targetState.summary,
       targetState.eligible,
       targetState.hiddenReason,
+      targetState.memberProfile,
     );
+  }
+
+  /** The photo change a PATCH asks for: a replace with the fresh copy, a
+   *  clear for `photo: null`, or none when `photo` is absent. */
+  private photoChangeOf(
+    dto: UpdateLandingFeatureDto,
+    freshCopyKey: string | null,
+    staffUserId: string,
+  ): LandingMemberPhotoChange | undefined {
+    if (freshCopyKey !== null) {
+      return {
+        kind: 'replace',
+        key: freshCopyKey,
+        staffUserId,
+        now: new Date(),
+      };
+    }
+    return dto.photo === null ? { kind: 'clear' } : undefined;
   }
 
   /**
@@ -990,9 +1116,7 @@ export class LandingService {
         dto.orderedIds.every((id) => existingIds.has(id)) &&
         existingFeatures.every((feature) => orderedIdsSet.has(feature.id));
       if (!isExactSameSet) {
-        throw new BadRequestException(
-          'orderedIds must be exactly the current feature ids for this section.',
-        );
+        throw landingError('landing_order_mismatch');
       }
 
       // Sequential: these updates share one transactional connection, and
@@ -1009,11 +1133,31 @@ export class LandingService {
     return this.listAdminFeatures(dto.section);
   }
 
+  /** Deletes a slot, then after commit its homepage photo copy (best effort,
+   *  logged): the files route stops serving the copy the moment no slot
+   *  stores it. */
   async deleteFeature(id: string): Promise<void> {
-    const result = await this.landingFeatures.delete({ id });
-    if (!result.affected) {
-      throw new NotFoundException('Landing feature not found.');
-    }
+    // The row is read under the same row lock `updateFeature` takes, so a
+    // PATCH racing this delete either commits first (and the photo key read
+    // here is the one it stored) or waits and then finds no row (and discards
+    // its fresh copy). Either way no copy is left behind unnamed.
+    const deletedPhotoKey = await this.dataSource.transaction(
+      async (manager) => {
+        const lockedFeature = await manager
+          .createQueryBuilder(LandingFeature, 'feature')
+          .where('feature.id = :id', { id })
+          .setLock('pessimistic_write')
+          .getOne();
+        if (!lockedFeature) {
+          throw landingError('landing_feature_not_found');
+        }
+        await manager.delete(LandingFeature, { id });
+        return lockedFeature.section === LandingSection.Member
+          ? ((lockedFeature.copy as LandingMemberCopy).photoKey ?? null)
+          : null;
+      },
+    );
+    await this.memberPhotos.deleteLandingCopy(deletedPhotoKey);
   }
 
   // ---- batch loaders (a fixed one query per entity type) -------------------
@@ -1203,25 +1347,19 @@ export class LandingService {
         // `isMemberEligible` reads `profile.user?.status`.
         relations: { user: true },
       });
-      if (!profile)
-        return { eligible: false, hiddenReason: 'deleted', summary: null };
-      return {
-        eligible: isMemberEligible(profile),
-        hiddenReason: memberHiddenReason(profile),
-        summary: memberSummary(profile),
-      };
+      return memberTargetState(profile);
     }
 
     if (section === LandingSection.Community) {
       const community = await this.communities.findOne({
         where: { id: targetId },
       });
-      if (!community)
-        return { eligible: false, hiddenReason: 'deleted', summary: null };
+      if (!community) return DELETED_TARGET_STATE;
       return {
         eligible: isCommunityEligible(community),
         hiddenReason: communityHiddenReason(community),
         summary: communitySummary(community),
+        memberProfile: null,
       };
     }
 
@@ -1230,38 +1368,38 @@ export class LandingService {
         this.events.findOne({ where: { id: targetId } }),
         this.getTakenDownGatheringIds([targetId]),
       ]);
-      if (!event)
-        return { eligible: false, hiddenReason: 'deleted', summary: null };
+      if (!event) return DELETED_TARGET_STATE;
       const isTakenDown = takenDownGatheringIds.has(event.id);
       const now = new Date();
       return {
         eligible: isGatheringEligible(event, isTakenDown, now),
         hiddenReason: gatheringHiddenReason(event, isTakenDown, now),
         summary: gatheringSummary(event),
+        memberProfile: null,
       };
     }
 
     if (section === LandingSection.Story) {
       const article = await this.articles.findOne({ where: { id: targetId } });
-      if (!article)
-        return { eligible: false, hiddenReason: 'deleted', summary: null };
+      if (!article) return DELETED_TARGET_STATE;
       const now = new Date();
       return {
         eligible: isStoryEligible(article, now),
         hiddenReason: storyHiddenReason(article, now),
         summary: storySummary(article),
+        memberProfile: null,
       };
     }
 
     const changemaker = await this.changemakers.findOne({
       where: { id: targetId },
     });
-    if (!changemaker)
-      return { eligible: false, hiddenReason: 'deleted', summary: null };
+    if (!changemaker) return DELETED_TARGET_STATE;
     return {
       eligible: isChangemakerEligible(changemaker),
       hiddenReason: changemakerHiddenReason(changemaker),
       summary: changemakerSummary(changemaker),
+      memberProfile: null,
     };
   }
 }

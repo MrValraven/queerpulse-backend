@@ -3,6 +3,8 @@ import { DataSource, Repository } from 'typeorm';
 import {
   AccountDeletionProcessorService,
   CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL,
+  CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL,
+  DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL,
 } from './account-deletion-processor.service';
 import { ContentOwnerErasureService } from './content-owner-erasure.service';
 import {
@@ -504,6 +506,137 @@ describe('AccountDeletionProcessorService storage erasure', () => {
 
       expect(studioAudioQueryIndex()).toBeGreaterThanOrEqual(0);
       expect(studioAudioUploads.deleteObjectsAndForget).not.toHaveBeenCalled();
+    });
+  });
+
+  // Step 2j and 4c: `landing_feature` has no FK to `users`, so the member's
+  // homepage slot and the homepage photo staff uploaded of them go here.
+  describe('homepage member slots', () => {
+    const HOMEPAGE_PHOTO_KEY =
+      'homepage-landing/5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d/6b7c8d9e-0f1a-4b2c-9d3e-4f5a6b7c8d9e.webp';
+
+    it("erasure removes the member's homepage landing slot and deletes its photo copy after commit", async () => {
+      manager.query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          sql === DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL
+            ? // TypeORM's Postgres runner shape for a DELETE ... RETURNING.
+              [
+                [
+                  { photo_key: HOMEPAGE_PHOTO_KEY },
+                  { photo_key: null },
+                  { photo_key: AVATAR_KEY },
+                ],
+                3,
+              ]
+            : [],
+        ),
+      );
+      const commit = jest.fn();
+      dataSource.transaction.mockImplementation(
+        async (run: (entityManager: unknown) => Promise<unknown>) => {
+          const result = await run(manager);
+          commit();
+          return result;
+        },
+      );
+
+      await service.processDueDeletions();
+
+      const queryCalls = manager.query.mock.calls as Array<[string, unknown[]]>;
+      const slotIndex = queryCalls.findIndex(
+        ([sql]) => sql === DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL,
+      );
+      expect(slotIndex).toBeGreaterThanOrEqual(0);
+      expect(queryCalls[slotIndex]![1]).toEqual([USER_ID]);
+      expect(DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL).toContain(
+        `"section" = 'member' AND "target_id" = $1`,
+      );
+      // Inside the transaction, before the user row goes.
+      expect(manager.query.mock.invocationCallOrder[slotIndex]).toBeLessThan(
+        firstCallOrder(manager.delete),
+      );
+
+      // Only the homepage-landing copy is deleted by this step, after commit.
+      const photoDeleteIndex = deletedKeys().indexOf(HOMEPAGE_PHOTO_KEY);
+      expect(photoDeleteIndex).toBeGreaterThanOrEqual(0);
+      expect(
+        deletedKeys().filter((key) => key === HOMEPAGE_PHOTO_KEY),
+      ).toHaveLength(1);
+      expect(firstCallOrder(commit)).toBeLessThan(
+        storage.deleteObjectByKey.mock.invocationCallOrder[photoDeleteIndex]!,
+      );
+    });
+
+    it('keeps the erasure committed when the homepage photo copy fails to delete', async () => {
+      manager.query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          sql === DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL
+            ? [[{ photo_key: HOMEPAGE_PHOTO_KEY }], 1]
+            : [],
+        ),
+      );
+      storage.deleteObjectByKey.mockImplementation((key: string) =>
+        key === HOMEPAGE_PHOTO_KEY
+          ? Promise.reject(new Error('bucket unavailable'))
+          : Promise.resolve(undefined),
+      );
+
+      await service.processDueDeletions();
+
+      expect(deletedKeys()).toContain(HOMEPAGE_PHOTO_KEY);
+      expect(deletionRequests.update).toHaveBeenCalledWith(
+        { id: REQUEST_ID },
+        expect.objectContaining({ status: DeletionRequestStatus.Erased }),
+      );
+    });
+
+    it('still deletes the homepage photo copy when the Studio audio step fails', async () => {
+      manager.query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          sql === DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL
+            ? [[{ photo_key: HOMEPAGE_PHOTO_KEY }], 1]
+            : sql.includes('FROM "studio_audio_uploads" "upload"')
+              ? [
+                  {
+                    storage_key:
+                      'studio-audio/1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f/2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a.mp3',
+                  },
+                ]
+              : [],
+        ),
+      );
+      studioAudioUploads.deleteObjectsAndForget.mockRejectedValue(
+        new Error('bucket unavailable'),
+      );
+
+      await service.processDueDeletions();
+
+      expect(studioAudioUploads.deleteObjectsAndForget).toHaveBeenCalled();
+      expect(deletedKeys()).toContain(HOMEPAGE_PHOTO_KEY);
+      expect(deletionRequests.update).toHaveBeenCalledWith(
+        { id: REQUEST_ID },
+        expect.objectContaining({ status: DeletionRequestStatus.Erased }),
+      );
+    });
+
+    it("removes the erased member as the staff consenter of other members' homepage photos, before the user row goes", async () => {
+      await service.processDueDeletions();
+
+      const queryCalls = manager.query.mock.calls as Array<[string, unknown[]]>;
+      const consentIndex = queryCalls.findIndex(
+        ([sql]) => sql === CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL,
+      );
+      expect(consentIndex).toBeGreaterThanOrEqual(0);
+      expect(queryCalls[consentIndex]![1]).toEqual([USER_ID]);
+      expect(CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL).toContain(
+        `SET "copy" = "copy" - 'photoConsentedBy'`,
+      );
+      expect(CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL).toContain(
+        `WHERE "copy"->>'photoConsentedBy' = $1`,
+      );
+      expect(manager.query.mock.invocationCallOrder[consentIndex]).toBeLessThan(
+        firstCallOrder(manager.delete),
+      );
     });
   });
 

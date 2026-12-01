@@ -13,11 +13,18 @@ import { toVisibleAvatarUrl } from '../common/member-ref';
 import { Event } from '../events/entities/event.entity';
 import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
+import { MemberPhotoFraming } from '../profiles/member-photo-framing';
 import { Profile } from '../users/entities/profile.entity';
 import {
   LandingFeature,
+  LandingMemberCopy,
   LandingSection,
 } from './entities/landing-feature.entity';
+import {
+  memberTextCopy,
+  resolveMemberPhoto,
+  toAdminMemberOverrides,
+} from './landing-member-overrides';
 
 // ---- Public shapes (eligibility already applied by the caller) ------------
 
@@ -25,13 +32,19 @@ export interface LandingMemberFeatureDTO {
   id: string;
   slug: string;
   name: string;
+  /** The slot's subtitle override, else the profile tagline. */
   tagline: string | null;
+  /** Null while the member hides their photo. Else the slot's landing photo,
+   *  else the profile avatar. */
   avatarUrl: string | null;
   quote: string;
   /** The member's own public profile tags: the same set shown on their card
    *  and in directory search, surfaced here so the homepage spotlight can
    *  mirror the richer profile-preview layout without any extra curation. */
   tags: string[];
+  /** The slot's framing while it was made on the photo emitted in
+   *  `avatarUrl`; null when none, or when no photo is emitted. */
+  photoFraming: MemberPhotoFraming | null;
 }
 
 /** A single roster face on a featured-community card: the community's owner
@@ -152,16 +165,41 @@ export interface AdminTargetSummary {
   avatarUrl?: string | null;
 }
 
+/** What the admin editor needs to render a member slot's homepage overrides
+ *  beside the profile values they stand in for. */
+export interface AdminLandingMemberOverridesDTO {
+  /** The member's own profile tagline. */
+  profileTagline: string | null;
+  /** `toVisibleAvatarUrl(profile)`: null when the member hid their photo. */
+  profileAvatarUrl: string | null;
+  /** `!profile.photoVisible`. */
+  isProfilePhotoHidden: boolean;
+  /** The homepage-only subtitle, or null. */
+  subtitle: string | null;
+  /** A landing photo is stored (true even while the member hides photos). */
+  hasLandingPhoto: boolean;
+  /** `toImageUrl(photoKey)`; null when none or while the member hides their
+   *  photo. */
+  landingPhotoUrl: string | null;
+  /** Effective framing (null when none, when its photoFramedKey no longer
+   *  matches, or when no photo renders). */
+  photoFraming: MemberPhotoFraming | null;
+}
+
 export interface AdminLandingFeatureDTO {
   id: string;
   section: LandingSection;
   targetId: string;
   position: number;
   active: boolean;
-  copy: LandingFeature['copy'];
+  /** Text fields only. Member: { quote, subtitle? }. Never a server-managed
+   *  field. */
+  copy: Record<string, unknown>;
   target: AdminTargetSummary | null;
   eligible: boolean;
   hiddenReason: LandingHiddenReason;
+  /** Member slots with a resolved profile; null otherwise. */
+  memberOverrides: AdminLandingMemberOverridesDTO | null;
 }
 
 export interface AdminEligibleEntityDTO {
@@ -181,20 +219,22 @@ export function toLandingMemberFeatureDTO(
   feature: LandingFeature,
   profile: Profile,
 ): LandingMemberFeatureDTO {
-  const copy = feature.copy as { quote: string };
+  const copy = feature.copy as LandingMemberCopy;
+  // The landing photo wins over the stored avatar (a private storage key for
+  // uploaded photos, an absolute URL for Google avatars), each resolved into
+  // a fetchable URL. The member's own `photoVisible` toggle gates both, so a
+  // spotlighted member who has turned their photo off ships a null avatar
+  // and a null framing here, even with a landing photo stored.
+  const resolvedPhoto = resolveMemberPhoto(copy, profile);
   return {
     id: feature.id,
     slug: profile.slug,
     name: `${profile.firstName} ${profile.lastName}`,
-    tagline: profile.tagline,
-    // Resolve the stored avatar (a private storage key for uploaded photos, an
-    // absolute URL for Google avatars) into a fetchable `/files/*` URL, the
-    // same as every other avatar-bearing response. `toVisibleAvatarUrl` also
-    // honours the member's own `photoVisible` toggle, so a spotlighted member
-    // who has turned their photo off still ships with a null avatar here.
-    avatarUrl: toVisibleAvatarUrl(profile),
+    tagline: copy.subtitle ?? profile.tagline,
+    avatarUrl: resolvedPhoto.avatarUrl,
     quote: copy.quote,
     tags: profile.tags,
+    photoFraming: resolvedPhoto.photoFraming,
   };
 }
 
@@ -297,22 +337,37 @@ export function toLandingStoryFeatureDTO(
   };
 }
 
+/** `memberProfile` is the featured member's profile, given for a member slot
+ *  whose profile resolved; it fills `memberOverrides`, where `eligible` also
+ *  gates the landing photo URL (the files route serves it only to an
+ *  eligible member's slot). A member slot's `copy`
+ *  is its text alone, so the server-managed photo fields never reach the
+ *  editor and never come back on a save. */
 export function toAdminLandingFeatureDTO(
   feature: LandingFeature,
   target: AdminTargetSummary | null,
   eligible: boolean,
   hiddenReason: LandingHiddenReason,
+  memberProfile: Profile | null = null,
 ): AdminLandingFeatureDTO {
+  const isMemberSlot = feature.section === LandingSection.Member;
+  const memberCopy = feature.copy as LandingMemberCopy;
   return {
     id: feature.id,
     section: feature.section,
     targetId: feature.targetId,
     position: feature.position,
     active: feature.active,
-    copy: feature.copy,
+    copy: isMemberSlot
+      ? memberTextCopy(memberCopy)
+      : (feature.copy as Record<string, unknown>),
     target,
     eligible,
     hiddenReason,
+    memberOverrides:
+      isMemberSlot && memberProfile
+        ? toAdminMemberOverrides(memberCopy, memberProfile, eligible)
+        : null,
   };
 }
 

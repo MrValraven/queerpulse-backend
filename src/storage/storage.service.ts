@@ -32,11 +32,13 @@ import {
 } from './upload-content-types';
 import { UPLOAD_KIND_SPECS, UploadKind } from './upload-kinds';
 import {
+  HOMEPAGE_LANDING_SCOPED_PREFIX,
   PERSONA_SCOPED_PREFIX,
   STUDIO_LANDING_SCOPED_PREFIX,
   STUDIO_SCENE_SCOPED_PREFIX,
   isPersonaScopedExtension,
   isPersonaScopedKey,
+  isHomepageLandingScopedKey,
   isStorageKey,
   STUDIO_KEPT_AUDIO_PREFIX,
   isStudioAudioKey,
@@ -590,12 +592,14 @@ export class StorageService {
     // from it would put a member's id under the one prefix that must never
     // carry one.
     // A scene-scoped key names no owner either (Studio discovery), nor does a
-    // landing-scoped key (Studio page photos).
+    // landing-scoped key (Studio page photos), nor a homepage-landing-scoped
+    // key (homepage member photos).
     if (
       !kindSpec ||
       isPersonaScopedKey(sourceKey) ||
       isStudioSceneScopedKey(sourceKey) ||
-      isStudioLandingScopedKey(sourceKey)
+      isStudioLandingScopedKey(sourceKey) ||
+      isHomepageLandingScopedKey(sourceKey)
     ) {
       throw new BadRequestException('Invalid storage key');
     }
@@ -705,6 +709,40 @@ export class StorageService {
       throw new BadRequestException('Invalid storage key');
     }
     const key = `${STUDIO_LANDING_SCOPED_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
+    const bucket = this.requireConfig('storage.bucket');
+    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
+    // `CopySource` needs no URL encoding.
+    await this.storageClient().send(
+      new CopyObjectCommand({
+        Bucket: bucket,
+        CopySource: `${bucket}/${sourceKey}`,
+        Key: key,
+      }),
+    );
+    return key;
+  }
+
+  /**
+   * Homepage landing: copies a member-scoped image upload (a staff member's
+   * `work-image` homepage photo for a featured member) to a fresh
+   * HOMEPAGE-LANDING-SCOPED key (`homepage-landing/<uuid>/<uuid><ext>`, see
+   * `HOMEPAGE_LANDING_SCOPED_PREFIX`) inside the bucket and returns the new
+   * key, so the public homepage never publishes the uploader's user id. The
+   * source object is left in place for the orphan sweep. Throws when the
+   * source object is missing (`NoSuchKey`), which `isMissingObjectError`
+   * recognises. A session-gated source (a DM image, an event photo) is
+   * refused as well: its bytes must never land under a public prefix.
+   */
+  async copyObjectToHomepageLandingScope(sourceKey: string): Promise<string> {
+    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
+    if (
+      storageKeyOwnerId(sourceKey) === null ||
+      parseStorageKey(sourceKey)?.requiresSession === true ||
+      !isPersonaScopedExtension(extension)
+    ) {
+      throw new BadRequestException('Invalid storage key');
+    }
+    const key = `${HOMEPAGE_LANDING_SCOPED_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
     const bucket = this.requireConfig('storage.bucket');
     // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
     // `CopySource` needs no URL encoding.

@@ -128,7 +128,8 @@ const CONTENT_TYPE_BY_EXTENSION: Record<string, string> = Object.fromEntries(
 /** `$1` a storage key. The scenes and the Studio releases that name it as
  *  their cover, whatever their status: an archived scene or a draft release
  *  shows the cover again on restore or publish. The Studio page photos that
- *  store it come last, labelled by their slot. */
+ *  store it follow, labelled by their slot, and the homepage member slots
+ *  that store it as their homepage photo come last, named by the slot id. */
 const LIVE_COVER_HOLDERS_SQL = `SELECT 'studio-scene' AS "kind", "id"::text AS "id", "name" AS "label"
   FROM "studio_scenes" WHERE "cover_key" = $1
  UNION ALL
@@ -137,6 +138,9 @@ const LIVE_COVER_HOLDERS_SQL = `SELECT 'studio-scene' AS "kind", "id"::text AS "
  UNION ALL
  SELECT 'studio-landing-photo' AS "kind", "slot"::text AS "id", 'Studio page ' || "slot"::text || ' photo' AS "label"
   FROM "studio_landing_photos" WHERE "image_key" = $1
+ UNION ALL
+ SELECT 'homepage-landing-photo' AS "kind", "id"::text AS "id", 'Homepage member photo' AS "label"
+  FROM "landing_feature" WHERE "section" = 'member' AND "copy"->>'photoKey' = $1
  LIMIT 5`;
 
 @Injectable()
@@ -416,7 +420,8 @@ export class AdminMediaService {
    * audit trail naming the acting admin, BEFORE the object is removed: if the
    * audit write fails, the irreversible delete does not happen. Private
    * message keys 404 in `assertKnownKey`, forced or not; a key that is the
-   * cover of a live scene or Studio release 409s as `media_live_cover` unless
+   * cover of a live scene, Studio release, Studio page photo or homepage
+   * member photo 409s as `media_live_cover` unless
    * forced, and the forced audit row then names those holders; moderating a DM
    * attachment goes through its report.
    */
@@ -473,7 +478,8 @@ export class AdminMediaService {
   }
 
   /**
-   * The scenes and Studio releases that still name this key as their cover.
+   * The scenes, Studio releases, Studio page photos and homepage member
+   * photos that still name this key as their cover.
    * An unforced delete of such a key is refused (`media_live_cover`, with the
    * holders) because the page would show a broken image until someone uploads
    * again. A forced delete goes through: staff may need to remove a live cover
@@ -491,7 +497,7 @@ export class AdminMediaService {
     return new ConflictException({
       code: 'media_live_cover',
       message:
-        'This image is the cover of a live scene, release or Studio page photo. Re-send with force=true to delete anyway.',
+        'This image is the cover of a live scene, release, Studio page photo or homepage member photo. Re-send with force=true to delete anyway.',
       coverHolders: holders.map((holder) => ({
         kind: holder.kind,
         entityId: holder.id,

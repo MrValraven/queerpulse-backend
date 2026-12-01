@@ -1176,4 +1176,12 @@ export const RULED_OUT_IMAGE_FIELDS: string[] = [
   // resolver carries no source for either column.
   'StudioScene.coverKey',
   'StudioLandingPhoto.imageKey',
+  // A homepage member photo stores a SCOPED COPY of the staff upload
+  // (`homepage-landing/...`, minted by
+  // `StorageService.copyObjectToHomepageLandingScope`) as a member slot's
+  // `landing_feature.copy.photoKey`, and the staff upload itself is left for
+  // the orphan sweep to reclaim. `StorageMaintenanceService` keeps a live copy
+  // through its own `landing_feature` lookup, so the resolver carries no
+  // source for it.
+  'LandingFeature.copy.photoKey',
 ];

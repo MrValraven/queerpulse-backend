@@ -30,6 +30,7 @@ import {
   allowsVjKeys,
 } from './shared-upload-handlers';
 import {
+  isHomepageLandingScopedKey,
   isPersonaScopedKey,
   isStudioLandingScopedKey,
   isStudioSceneScopedKey,
@@ -424,6 +425,13 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
       if (requesterUserId && allowances.studioLandingScopedKeys) {
         return normalized;
       }
+      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+    }
+    // Homepage landing: a homepage-landing-scoped key names no uploader
+    // either. The server mints and stores it itself (`LandingService` copies
+    // the staff upload), and no client ever sends one back, so it is refused
+    // on every route with no handler allowance. Bare and URL forms alike.
+    if (isHomepageLandingScopedKey(normalized)) {
       throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
     }
     // VJ: a clip or thumbnail key names no uploader either. It is refused on

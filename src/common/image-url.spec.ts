@@ -23,6 +23,14 @@ describe('toImageUrl', () => {
     );
   });
 
+  it('toImageUrl serves a homepage-landing key under /files', () => {
+    const homepageLandingKey =
+      'homepage-landing/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5d1e7c90-2a3b-4c4d-8e5f-6a7b8c9d0e1f.webp';
+    expect(toImageUrl(homepageLandingKey)).toBe(
+      `https://api.queerpulse.app/files/${homepageLandingKey}`,
+    );
+  });
+
   it('passes an external https URL through untouched', () => {
     const googleAvatar = 'https://lh3.googleusercontent.com/a/photo=s96-c';
     expect(toImageUrl(googleAvatar)).toBe(googleAvatar);

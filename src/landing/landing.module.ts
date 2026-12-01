@@ -8,11 +8,13 @@ import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { Community } from '../communities/entities/community.entity';
+import { StorageModule } from '../storage/storage.module';
 import { Profile } from '../users/entities/profile.entity';
 import { User } from '../users/entities/user.entity';
 import { AdminLandingController } from './admin-landing.controller';
 import { LandingFeature } from './entities/landing-feature.entity';
 import { LandingController } from './landing.controller';
+import { LandingMemberPhotoService } from './landing-member-photo.service';
 import { LandingService } from './landing.service';
 import { AdminLandingVisitsController } from './admin-landing-visits.controller';
 import { LandingVisitDaily } from './entities/landing-visit-daily.entity';
@@ -47,12 +49,15 @@ import { LandingVisitsService } from './landing-visits.service';
       // Read-only: the public `joinedThisMonth` count.
       User,
     ]),
+    // `StorageService` for a member slot's homepage photo: the scoped copy
+    // of a staff upload and the deletion of a replaced copy.
+    StorageModule,
   ],
   controllers: [
     LandingController,
     AdminLandingController,
     AdminLandingVisitsController,
   ],
-  providers: [LandingService, LandingVisitsService],
+  providers: [LandingService, LandingVisitsService, LandingMemberPhotoService],
 })
 export class LandingModule {}

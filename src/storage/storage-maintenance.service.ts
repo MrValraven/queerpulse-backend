@@ -7,6 +7,7 @@ import { MediaReferenceResolver } from '../media-references/media-reference.reso
 import { Message } from '../messaging/entities/message.entity';
 import { toBareKey } from './bare-key';
 import {
+  isHomepageLandingScopedKey,
   isStudioAudioKey,
   isStudioKeptAudioKey,
   isStudioLandingScopedKey,
@@ -196,6 +197,8 @@ export class StorageMaintenanceService {
       await this.keysReferencedByStudioScenes(bareKeys);
     const landingPhotoReferencedKeys =
       await this.keysReferencedByStudioLandingPhotos(bareKeys);
+    const homepageLandingPhotoReferencedKeys =
+      await this.keysReferencedByHomepageLandingPhotos(bareKeys);
     const orphans: string[] = [];
     for (const object of batch) {
       const bareKey = toBareKey(object.key);
@@ -212,6 +215,9 @@ export class StorageMaintenanceService {
         continue;
       }
       if (landingPhotoReferencedKeys.has(bareKey)) {
+        continue;
+      }
+      if (homepageLandingPhotoReferencedKeys.has(bareKey)) {
         continue;
       }
       orphans.push(object.key);
@@ -329,6 +335,30 @@ export class StorageMaintenanceService {
       [landingScopedKeys],
     );
     return new Set(rows.map((row) => row.image_key));
+  }
+
+  // Homepage landing: a member slot's homepage photo is a
+  // homepage-landing-scoped copy stored inside `landing_feature.copy` jsonb
+  // with no `MediaReferenceSource`, so without this check the sweep would
+  // delete a live photo. Only homepage-landing-scoped keys are asked about;
+  // the staff upload each one was copied from, and a photo a later save
+  // replaced or cleared, are left unreferenced and reclaimed. A slot keeps
+  // its photo only while the featured member's profile still exists, so a
+  // deleted member's homepage photo is reclaimed as well.
+  private async keysReferencedByHomepageLandingPhotos(
+    bareKeys: string[],
+  ): Promise<Set<string>> {
+    const homepageLandingScopedKeys = bareKeys.filter((bareKey) =>
+      isHomepageLandingScopedKey(bareKey),
+    );
+    if (homepageLandingScopedKeys.length === 0) {
+      return new Set();
+    }
+    const rows: { photo_key: string }[] = await this.dataSource.query(
+      `SELECT lf."copy"->>'photoKey' AS "photo_key" FROM "landing_feature" lf JOIN "profiles" p ON p."user_id" = lf."target_id" WHERE lf."section" = 'member' AND lf."copy"->>'photoKey' = ANY($1)`,
+      [homepageLandingScopedKeys],
+    );
+    return new Set(rows.map((row) => row.photo_key));
   }
 
   private logSummary(

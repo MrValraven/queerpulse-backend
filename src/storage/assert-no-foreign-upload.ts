@@ -1,5 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
 import {
+  isHomepageLandingScopedKey,
   isPersonaScopedKey,
   isStudioLandingScopedKey,
   isStudioSceneScopedKey,
@@ -36,10 +37,12 @@ export function assertNoForeignUploadIntroduced(
   // T17: a persona-scoped key names no uploader (`storageKeyOwnerId` is null
   // for it), so it is allowed only where it is already stored. Studio
   // discovery: so is a scene-scoped key, and so is a landing-scoped key.
+  // Homepage landing: so is a homepage-landing-scoped key.
   if (
     isPersonaScopedKey(incoming) ||
     isStudioSceneScopedKey(incoming) ||
-    isStudioLandingScopedKey(incoming)
+    isStudioLandingScopedKey(incoming) ||
+    isHomepageLandingScopedKey(incoming)
   ) {
     if (alreadyStored.includes(incoming)) {
       return;

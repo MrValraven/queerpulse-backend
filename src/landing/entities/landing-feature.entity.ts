@@ -6,6 +6,7 @@ import {
   PrimaryGeneratedColumn,
   UpdateDateColumn,
 } from 'typeorm';
+import type { MemberPhotoFraming } from '../../profiles/member-photo-framing';
 
 export enum LandingSection {
   Member = 'member',
@@ -18,13 +19,47 @@ export enum LandingSection {
   Story = 'story',
 }
 
+/**
+ * A member slot's stored copy: the admin-authored text plus the homepage-only
+ * photo override. The override fields are written by the server alone and
+ * never come back out on an admin read (`memberTextCopy`). The member's own
+ * profile tagline, avatar and framing are never touched by any of them.
+ */
+export interface LandingMemberCopy {
+  quote: string;
+  /** Homepage-only subtitle. Absent means "use the profile tagline". */
+  subtitle?: string;
+  // ---- server-managed: never accepted from a request, never emitted ----
+  /** homepage-landing scoped copy of the staff upload. */
+  photoKey?: string;
+  /** ISO instant the consent tick was given for `photoKey`. */
+  photoConsentedAt?: string;
+  /** Staff user id who confirmed consent for `photoKey`. */
+  photoConsentedBy?: string;
+  /** Framing of the photo the homepage shows. */
+  photoFraming?: MemberPhotoFraming;
+  /** The stored photo value (`photoKey`, or the profile's stored `avatarUrl`)
+   *  the framing was made on. Framing is emitted only while it still matches. */
+  photoFramedKey?: string;
+}
+
 export type LandingCopy =
-  | { quote: string }
+  | LandingMemberCopy
   | { blurb?: string }
   | { cause: string; blurb: string; tags?: string[] };
 
+/** The member copy keys the server owns. A request carrying any of them has
+ *  it stripped; an admin read never emits them. */
+export const LANDING_MEMBER_SERVER_FIELDS = [
+  'photoKey',
+  'photoConsentedAt',
+  'photoConsentedBy',
+  'photoFraming',
+  'photoFramedKey',
+] as const;
+
 /**
- * An admin-curated feature slot on the live landing page — a member quote, a
+ * An admin-curated feature slot on the live landing page: a member quote, a
  * community blurb, a changemaker highlight, or a gathering or story with an
  * optional short kicker line. `targetId` points at the
  * featured entity's id (its meaning depends on `section`); `copy` is the

@@ -507,6 +507,73 @@ describe('StorageKeyOwnershipInterceptor', () => {
     });
   });
 
+  // Homepage landing: a homepage-landing-scoped key names no uploader, and
+  // only the server mints and stores one, so no route may carry it.
+  describe('homepage-landing-scoped keys', () => {
+    const HOMEPAGE_LANDING_KEY = `homepage-landing/${FILE_SEGMENT}/${FILE_SEGMENT}.jpg`;
+    const BASE = 'https://api.test';
+    const EVERY_ROUTE = [
+      { controller: 'ProfilesController', method: 'update' },
+      { controller: 'AdminLandingController', method: 'updateFeature' },
+      { controller: 'AdminStudioLandingController', method: 'putPhoto' },
+      { controller: 'AdminStudioScenesController', method: 'update' },
+      { controller: 'SubprofilesController', method: 'replaceSection' },
+      { controller: 'CommunitiesController', method: 'update' },
+      { controller: 'AdminVjController', method: 'createClip' },
+      { controller: 'UploadsController', method: 'confirm' },
+      { controller: 'UploadsController', method: 'saveCrop' },
+    ];
+
+    beforeEach(() => setImageUrlBase(BASE));
+    afterEach(() => resetImageUrlBaseForTesting());
+
+    // The refusal one request draws, or undefined when it passes.
+    const refusalOf = (context: ExecutionContext): unknown => {
+      try {
+        interceptor.intercept(context, nextHandler());
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    };
+
+    it('refuses a homepage-landing key on every route', () => {
+      const bodies = [
+        { avatarUrl: HOMEPAGE_LANDING_KEY },
+        { avatarUrl: `${BASE}/files/${HOMEPAGE_LANDING_KEY}` },
+        { photo: { imageKey: HOMEPAGE_LANDING_KEY, consent: true } },
+        { copy: { quote: 'hello', photoKey: HOMEPAGE_LANDING_KEY } },
+        { items: [{ imageUrl: HOMEPAGE_LANDING_KEY }] },
+      ];
+      for (const route of EVERY_ROUTE) {
+        for (const body of bodies) {
+          for (const user of [{ userId: OWN_USER_ID }, undefined]) {
+            const refusal = refusalOf(
+              httpContext('PATCH', structuredClone(body), user, route),
+            );
+            expect(refusal).toBeInstanceOf(ForbiddenException);
+            expect((refusal as ForbiddenException).getResponse()).toEqual({
+              code: 'UPLOAD_NOT_YOURS',
+              message: 'Referenced upload does not belong to you',
+            });
+          }
+        }
+      }
+    });
+
+    // assert-no-foreign-upload.ts has no spec of its own.
+    it('accepts a homepage-landing key in a service write only when it is already stored', () => {
+      expect(() =>
+        assertNoForeignUploadIntroduced(OWN_USER_ID, HOMEPAGE_LANDING_KEY, [
+          HOMEPAGE_LANDING_KEY,
+        ]),
+      ).not.toThrow();
+      expect(() =>
+        assertNoForeignUploadIntroduced(OWN_USER_ID, HOMEPAGE_LANDING_KEY, []),
+      ).toThrow(ForbiddenException);
+    });
+  });
+
   // VJ: a clip or thumbnail key names no uploader, so it is refused
   // everywhere but the clip create.
   describe('VJ keys', () => {

@@ -4,9 +4,11 @@ import {
   toImageUrl,
 } from '../common/image-url';
 import {
+  HOMEPAGE_LANDING_SCOPED_KIND_SPEC,
   PERSONA_SCOPED_KIND_SPEC,
   STUDIO_AUDIO_KEY_PATTERN,
   STUDIO_LANDING_SCOPED_KIND_SPEC,
+  isHomepageLandingScopedKey,
   isPersonaScopedKey,
   isStorageKey,
   isStudioAudioKey,
@@ -263,6 +265,56 @@ describe('landing-scoped keys', () => {
     `studio-landing/${UUID}/${UUID}.JPG`,
   ])('refuses %s', (value) => {
     expect(isStudioLandingScopedKey(value)).toBe(false);
+  });
+});
+
+// Homepage landing: a homepage member photo lives under
+// `homepage-landing/<uuid>/<uuid><ext>`, where neither segment names anyone.
+describe('homepage-landing-scoped keys', () => {
+  const FIRST_UUID = '0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b';
+  const SECOND_UUID = '5d1e7c90-2a3b-4c4d-8e5f-6a7b8c9d0e1f';
+  const HOMEPAGE_LANDING_KEY = `homepage-landing/${FIRST_UUID}/${SECOND_UUID}.jpg`;
+
+  it('parseStorageKey recognises homepage-landing keys', () => {
+    expect(parseStorageKey(HOMEPAGE_LANDING_KEY)).toBe(
+      HOMEPAGE_LANDING_SCOPED_KIND_SPEC,
+    );
+    expect(HOMEPAGE_LANDING_SCOPED_KIND_SPEC).toEqual({
+      prefix: 'homepage-landing',
+      maxBytes: 10 * 1024 * 1024,
+      requiresSession: false,
+    });
+    expect(isStorageKey(HOMEPAGE_LANDING_KEY)).toBe(true);
+    expect(isHomepageLandingScopedKey(HOMEPAGE_LANDING_KEY)).toBe(true);
+    for (const extension of ['.png', '.webp', '.gif']) {
+      expect(
+        parseStorageKey(
+          `homepage-landing/${FIRST_UUID}/${SECOND_UUID}${extension}`,
+        ),
+      ).toBe(HOMEPAGE_LANDING_SCOPED_KIND_SPEC);
+    }
+  });
+
+  it('isHomepageLandingScopedKey rejects a member key, a studio-landing key and a traversal string', () => {
+    const rejectedValues = [
+      `work-images/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `avatars/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `studio-landing/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `homepage-landing/../${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `homepage-landing/${FIRST_UUID}/../${SECOND_UUID}.jpg`,
+      `../homepage-landing/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      'homepage-landing/not-a-uuid/x.jpg',
+      `homepage-landing/${FIRST_UUID}/${SECOND_UUID}.pdf`,
+      `homepage-landing/${FIRST_UUID}/${SECOND_UUID}.JPG`,
+      `homepage-landing/${FIRST_UUID}/${SECOND_UUID}.jpg/extra`,
+    ];
+    for (const value of rejectedValues) {
+      expect(isHomepageLandingScopedKey(value)).toBe(false);
+    }
+  });
+
+  it('storageKeyOwnerId is null for a homepage-landing key', () => {
+    expect(storageKeyOwnerId(HOMEPAGE_LANDING_KEY)).toBeNull();
   });
 });
 

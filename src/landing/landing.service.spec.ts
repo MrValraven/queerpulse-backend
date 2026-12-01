@@ -1,7 +1,17 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, FindOperator } from 'typeorm';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
 import {
   AccessTier,
   Community,
@@ -21,13 +31,48 @@ import {
 } from '../events/entities/event.entity';
 import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
+import { StorageService } from '../storage/storage.service';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import { User, UserStatus } from '../users/entities/user.entity';
 import {
   LandingFeature,
+  LandingMemberCopy,
   LandingSection,
 } from './entities/landing-feature.entity';
+import { LandingMemberPhotoService } from './landing-member-photo.service';
 import { LandingService } from './landing.service';
+
+const API_BASE_URL = 'https://api.test';
+const STAFF_USER_ID = '33333333-3333-4333-8333-333333333333';
+const OTHER_USER_ID = '55555555-5555-4555-8555-555555555555';
+/** The staff member's own work-image upload. */
+const STAFF_UPLOAD_KEY = `work/${STAFF_USER_ID}/44444444-4444-4444-8444-444444444444.webp`;
+/** Someone else's work-image upload. */
+const OTHER_UPLOAD_KEY = `work/${OTHER_USER_ID}/66666666-6666-4666-8666-666666666666.webp`;
+/** The homepage-landing copy a slot stores before the PATCH. */
+const STORED_LANDING_KEY =
+  'homepage-landing/77777777-7777-4777-8777-777777777777/88888888-8888-4888-8888-888888888888.webp';
+/** The fresh homepage-landing copy the storage mock mints. */
+const FRESH_LANDING_KEY =
+  'homepage-landing/99999999-9999-4999-8999-999999999999/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.webp';
+const PROFILE_AVATAR_KEY =
+  'avatars/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/cccccccc-cccc-4ccc-8ccc-cccccccccccc.webp';
+const STORED_FRAMING = { focusX: 0.2, focusY: 0.3, zoom: 2 };
+
+/** Awaits `promise`, expects it to reject with `exceptionClass`, and returns
+ *  the reason code its body carries. */
+async function refusalOf(
+  promise: Promise<unknown>,
+  exceptionClass: new (...args: never[]) => HttpException,
+): Promise<Record<string, unknown>> {
+  try {
+    await promise;
+  } catch (error) {
+    expect(error).toBeInstanceOf(exceptionClass);
+    return (error as HttpException).getResponse() as Record<string, unknown>;
+  }
+  throw new Error('Expected the call to reject');
+}
 
 // A chainable query-builder stub whose terminal methods resolve to empty
 // results by default, mirroring `companies.service.spec.ts`'s `qbStub`.
@@ -47,6 +92,7 @@ function qbStub() {
     qb[method] = jest.fn().mockReturnValue(qb);
   }
   qb.getMany = jest.fn().mockResolvedValue([]);
+  qb.getOne = jest.fn().mockResolvedValue(null);
   qb.getRawMany = jest.fn().mockResolvedValue([]);
   qb.getRawOne = jest.fn().mockResolvedValue(undefined);
   return qb;
@@ -223,10 +269,34 @@ describe('LandingService', () => {
     createQueryBuilder: jest.Mock;
     save: jest.Mock;
     update: jest.Mock;
+    delete: jest.Mock;
   };
   let dataSource: { transaction: jest.Mock; query: jest.Mock };
+  // Called by the transaction mock once a callback resolves: the "committed"
+  // marker the post-commit deletions are ordered against.
+  let transactionCommitted: jest.Mock;
+  // The two bucket calls a member slot's homepage photo makes. The real
+  // `LandingMemberPhotoService` runs on top of this mock.
+  let storage: {
+    copyObjectToHomepageLandingScope: jest.Mock;
+    deleteObjectByKey: jest.Mock;
+  };
+
+  beforeAll(() => {
+    setImageUrlBase(API_BASE_URL);
+  });
+
+  afterAll(() => {
+    resetImageUrlBaseForTesting();
+  });
 
   beforeEach(async () => {
+    storage = {
+      copyObjectToHomepageLandingScope: jest
+        .fn()
+        .mockResolvedValue(FRESH_LANDING_KEY),
+      deleteObjectByKey: jest.fn().mockResolvedValue(undefined),
+    };
     landingFeatures = {
       find: jest.fn().mockResolvedValue([]),
       findOne: jest.fn().mockResolvedValue(null),
@@ -270,11 +340,16 @@ describe('LandingService', () => {
       createQueryBuilder: jest.fn(() => qbStub()),
       save: jest.fn((value: unknown) => Promise.resolve(value)),
       update: jest.fn().mockResolvedValue(undefined),
+      delete: jest.fn().mockResolvedValue({ affected: 1 }),
     };
+    transactionCommitted = jest.fn();
     dataSource = {
       transaction: jest.fn(
-        async (callback: (manager: unknown) => Promise<unknown>) =>
-          callback(manager),
+        async (callback: (manager: unknown) => Promise<unknown>) => {
+          const result = await callback(manager);
+          transactionCommitted();
+          return result;
+        },
       ),
       // The community roster strip picks its faces with one window-function
       // query across the whole batch. Default: no faces.
@@ -304,6 +379,8 @@ describe('LandingService', () => {
         },
         { provide: getRepositoryToken(User), useValue: users },
         { provide: DataSource, useValue: dataSource },
+        LandingMemberPhotoService,
+        { provide: StorageService, useValue: storage },
       ],
     }).compile();
     service = module.get(LandingService);
@@ -936,13 +1013,18 @@ describe('LandingService', () => {
         makeProfile({ userId: 'p-1', visibility: ProfileVisibility.Network }),
       );
 
-      await expect(
+      const refusal = await refusalOf(
         service.createFeature('admin-1', {
           section: LandingSection.Member,
           targetId: 'p-1',
           copy: { quote: 'Hello' },
         }),
-      ).rejects.toBeInstanceOf(BadRequestException);
+        BadRequestException,
+      );
+      expect(refusal).toMatchObject({
+        code: 'landing_target_ineligible',
+        hiddenReason: 'went_private',
+      });
       // Ineligibility is caught before the position-assigning transaction is
       // ever opened.
       expect(dataSource.transaction).not.toHaveBeenCalled();
@@ -959,13 +1041,15 @@ describe('LandingService', () => {
         }),
       );
 
-      await expect(
+      const refusal = await refusalOf(
         service.createFeature('admin-1', {
           section: LandingSection.Community,
           targetId: 'c-book-club',
           copy: {},
         }),
-      ).rejects.toBeInstanceOf(BadRequestException);
+        BadRequestException,
+      );
+      expect(refusal.code).toBe('landing_target_ineligible');
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
@@ -979,13 +1063,15 @@ describe('LandingService', () => {
       });
       manager.save.mockRejectedValue(uniqueViolation);
 
-      await expect(
+      const refusal = await refusalOf(
         service.createFeature('admin-1', {
           section: LandingSection.Member,
           targetId: 'p-1',
           copy: { quote: 'Hello' },
         }),
-      ).rejects.toBeInstanceOf(ConflictException);
+        ConflictException,
+      );
+      expect(refusal.code).toBe('landing_target_already_featured');
     });
 
     it('assigns position = current max + 1 within the section', async () => {
@@ -1034,13 +1120,15 @@ describe('LandingService', () => {
           makeEvent({ id: 'e-1', ...overrides }),
         );
 
-        await expect(
+        const refusal = await refusalOf(
           service.createFeature('admin-1', {
             section: LandingSection.Gathering,
             targetId: 'e-1',
             copy: {},
           }),
-        ).rejects.toBeInstanceOf(BadRequestException);
+          BadRequestException,
+        );
+        expect(refusal.code).toBe('landing_target_ineligible');
         expect(dataSource.transaction).not.toHaveBeenCalled();
       },
     );
@@ -1051,13 +1139,18 @@ describe('LandingService', () => {
         { subjectId: 'e-1', hiddenAt: null, removedAt: new Date() },
       ]);
 
-      await expect(
+      const refusal = await refusalOf(
         service.createFeature('admin-1', {
           section: LandingSection.Gathering,
           targetId: 'e-1',
           copy: {},
         }),
-      ).rejects.toBeInstanceOf(BadRequestException);
+        BadRequestException,
+      );
+      expect(refusal).toMatchObject({
+        code: 'landing_target_ineligible',
+        hiddenReason: 'not_public',
+      });
     });
 
     it('creates a feature for a public upcoming gathering', async () => {
@@ -1080,13 +1173,18 @@ describe('LandingService', () => {
         makeArticle({ id: 'a-1', publishedAt: null }),
       );
 
-      await expect(
+      const refusal = await refusalOf(
         service.createFeature('admin-1', {
           section: LandingSection.Story,
           targetId: 'a-1',
           copy: {},
         }),
-      ).rejects.toBeInstanceOf(BadRequestException);
+        BadRequestException,
+      );
+      expect(refusal).toMatchObject({
+        code: 'landing_target_ineligible',
+        hiddenReason: 'unpublished',
+      });
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
@@ -1095,13 +1193,15 @@ describe('LandingService', () => {
         makeArticle({ id: 'a-pt', translationOfArticleId: 'a-en' }),
       );
 
-      await expect(
+      const refusal = await refusalOf(
         service.createFeature('admin-1', {
           section: LandingSection.Story,
           targetId: 'a-pt',
           copy: {},
         }),
-      ).rejects.toBeInstanceOf(BadRequestException);
+        BadRequestException,
+      );
+      expect(refusal.code).toBe('landing_target_ineligible');
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
   });
@@ -1179,6 +1279,33 @@ describe('LandingService', () => {
 
       expect(storyQuery.andWhere).toHaveBeenCalledWith(
         '"story"."translation_of_article_id" IS NULL',
+      );
+    });
+
+    it('listEligible for the member section returns a null avatarUrl for a member with photoVisible false', async () => {
+      const memberQuery = qbStub();
+      memberQuery.getMany!.mockResolvedValue([
+        makeProfile({
+          userId: 'p-hidden',
+          slug: 'hidden-photo',
+          avatarUrl: PROFILE_AVATAR_KEY,
+          photoVisible: false,
+        }),
+        makeProfile({
+          userId: 'p-shown',
+          slug: 'shown-photo',
+          avatarUrl: PROFILE_AVATAR_KEY,
+        }),
+      ]);
+      profiles.createQueryBuilder.mockReturnValue(memberQuery);
+
+      const eligible = await service.listEligible(LandingSection.Member);
+
+      expect(eligible.map((entity) => [entity.slug, entity.avatarUrl])).toEqual(
+        [
+          ['hidden-photo', null],
+          ['shown-photo', `${API_BASE_URL}/files/${PROFILE_AVATAR_KEY}`],
+        ],
       );
     });
   });
@@ -1320,16 +1447,492 @@ describe('LandingService', () => {
         return qb;
       });
 
-      await expect(
+      const refusal = await refusalOf(
         service.reorderFeatures({
           section: LandingSection.Community,
           orderedIds: ['f-a'], // missing f-b
         }),
-      ).rejects.toBeInstanceOf(BadRequestException);
+        BadRequestException,
+      );
+      expect(refusal.code).toBe('landing_order_mismatch');
       // The transaction DOES open (the lock+validate read happens inside it),
       // it just never reaches the position-rewrite loop.
       expect(dataSource.transaction).toHaveBeenCalled();
       expect(manager.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('member slot homepage overrides (public read)', () => {
+    function featureMember(copy: LandingMemberCopy, profile: Profile) {
+      landingFeatures.find.mockImplementation(
+        ({ where }: { where: { section: LandingSection } }) => {
+          if (where.section !== LandingSection.Member) return [];
+          return [makeFeature({ id: 'f-1', targetId: 'p-1', copy })];
+        },
+      );
+      profiles.find.mockResolvedValue([profile]);
+    }
+
+    it('getPublicFeatures returns the subtitle override as the tagline', async () => {
+      featureMember(
+        { quote: 'Real words', subtitle: 'Poet and dinner host' },
+        makeProfile({ userId: 'p-1', tagline: 'Profile tagline' }),
+      );
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.members[0]?.tagline).toBe('Poet and dinner host');
+    });
+
+    it('getPublicFeatures returns the landing photo URL and its framing', async () => {
+      featureMember(
+        {
+          quote: 'Real words',
+          photoKey: STORED_LANDING_KEY,
+          photoFraming: STORED_FRAMING,
+          photoFramedKey: STORED_LANDING_KEY,
+        },
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      );
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.members[0]?.avatarUrl).toBe(
+        `${API_BASE_URL}/files/${STORED_LANDING_KEY}`,
+      );
+      expect(result.members[0]?.photoFraming).toEqual(STORED_FRAMING);
+    });
+
+    it('getPublicFeatures returns a null avatarUrl and null photoFraming when the member hid their photo, even with a landing photo', async () => {
+      featureMember(
+        {
+          quote: 'Real words',
+          photoKey: STORED_LANDING_KEY,
+          photoFraming: STORED_FRAMING,
+          photoFramedKey: STORED_LANDING_KEY,
+        },
+        makeProfile({
+          userId: 'p-1',
+          avatarUrl: PROFILE_AVATAR_KEY,
+          photoVisible: false,
+        }),
+      );
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.members).toHaveLength(1);
+      expect(result.members[0]?.avatarUrl).toBeNull();
+      expect(result.members[0]?.photoFraming).toBeNull();
+    });
+
+    it('getPublicFeatures drops a framing whose photoFramedKey no longer matches the profile avatar', async () => {
+      featureMember(
+        {
+          quote: 'Real words',
+          photoFraming: STORED_FRAMING,
+          photoFramedKey:
+            'avatars/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/dddddddd-dddd-4ddd-8ddd-dddddddddddd.webp',
+        },
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      );
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.members[0]?.avatarUrl).toBe(
+        `${API_BASE_URL}/files/${PROFILE_AVATAR_KEY}`,
+      );
+      expect(result.members[0]?.photoFraming).toBeNull();
+    });
+  });
+
+  describe('member slot homepage overrides (admin read)', () => {
+    const storedCopy: LandingMemberCopy = {
+      quote: 'Real words',
+      subtitle: 'Poet and dinner host',
+      photoKey: STORED_LANDING_KEY,
+      photoConsentedAt: '2026-12-01T10:00:00.000Z',
+      photoConsentedBy: STAFF_USER_ID,
+      photoFraming: STORED_FRAMING,
+      photoFramedKey: STORED_LANDING_KEY,
+    };
+
+    it('listAdminFeatures returns member copy with only quote and subtitle', async () => {
+      landingFeatures.find.mockResolvedValue([
+        makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }),
+      ]);
+      profiles.find.mockResolvedValue([makeProfile({ userId: 'p-1' })]);
+
+      const [row] = await service.listAdminFeatures(LandingSection.Member);
+
+      expect(row?.copy).toEqual({
+        quote: 'Real words',
+        subtitle: 'Poet and dinner host',
+      });
+      for (const serverField of [
+        'photoKey',
+        'photoConsentedAt',
+        'photoConsentedBy',
+        'photoFraming',
+        'photoFramedKey',
+      ]) {
+        expect(row?.copy).not.toHaveProperty(serverField);
+      }
+      expect(row?.memberOverrides).toMatchObject({
+        subtitle: 'Poet and dinner host',
+        hasLandingPhoto: true,
+        landingPhotoUrl: `${API_BASE_URL}/files/${STORED_LANDING_KEY}`,
+        photoFraming: STORED_FRAMING,
+      });
+    });
+
+    it('listAdminFeatures fills memberOverrides with isProfilePhotoHidden and a null landingPhotoUrl for a hidden photo', async () => {
+      landingFeatures.find.mockResolvedValue([
+        makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }),
+      ]);
+      profiles.find.mockResolvedValue([
+        makeProfile({
+          userId: 'p-1',
+          tagline: 'Profile tagline',
+          avatarUrl: PROFILE_AVATAR_KEY,
+          photoVisible: false,
+        }),
+      ]);
+
+      const [row] = await service.listAdminFeatures(LandingSection.Member);
+
+      expect(row?.memberOverrides).toEqual({
+        profileTagline: 'Profile tagline',
+        profileAvatarUrl: null,
+        isProfilePhotoHidden: true,
+        subtitle: 'Poet and dinner host',
+        hasLandingPhoto: true,
+        landingPhotoUrl: null,
+        photoFraming: null,
+      });
+      // The staff roster honours "Show your photo" too.
+      expect(row?.target?.avatarUrl).toBeNull();
+    });
+
+    it('listAdminFeatures returns a null landingPhotoUrl while the member is ineligible', async () => {
+      landingFeatures.find.mockResolvedValue([
+        makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }),
+      ]);
+      profiles.find.mockResolvedValue([
+        makeProfile({
+          userId: 'p-1',
+          avatarUrl: PROFILE_AVATAR_KEY,
+          featuredConsent: false,
+        }),
+      ]);
+
+      const [row] = await service.listAdminFeatures(LandingSection.Member);
+
+      expect(row?.eligible).toBe(false);
+      expect(row?.memberOverrides).toMatchObject({
+        profileAvatarUrl: `${API_BASE_URL}/files/${PROFILE_AVATAR_KEY}`,
+        hasLandingPhoto: true,
+        landingPhotoUrl: null,
+        photoFraming: null,
+      });
+    });
+  });
+
+  describe('updateFeature (member slot overrides)', () => {
+    const storedCopy: LandingMemberCopy = {
+      quote: 'Real words',
+      photoKey: STORED_LANDING_KEY,
+      photoConsentedAt: '2026-12-01T10:00:00.000Z',
+      photoConsentedBy: STAFF_USER_ID,
+      photoFraming: STORED_FRAMING,
+      photoFramedKey: STORED_LANDING_KEY,
+    };
+
+    /** The slot both the outer read and the locked read inside the
+     *  transaction return, and the profile both member reads resolve. */
+    function storeSlot(feature: LandingFeature, profile?: Profile): void {
+      landingFeatures.findOne.mockResolvedValue(feature);
+      manager.createQueryBuilder.mockImplementation(() => {
+        const qb = qbStub();
+        qb.getOne = jest.fn().mockResolvedValue({ ...feature });
+        return qb;
+      });
+      profiles.findOne.mockResolvedValue(
+        profile ?? makeProfile({ userId: feature.targetId }),
+      );
+    }
+
+    function savedCopy(): LandingMemberCopy {
+      const [savedFeature] = manager.save.mock.calls.at(-1) as [LandingFeature];
+      return savedFeature.copy as LandingMemberCopy;
+    }
+
+    it('answers landing_feature_not_found for a missing slot', async () => {
+      const refusal = await refusalOf(
+        service.updateFeature('missing', { active: false }, STAFF_USER_ID),
+        NotFoundException,
+      );
+      expect(refusal.code).toBe('landing_feature_not_found');
+    });
+
+    it('a copy-only PATCH keeps photoKey, photoFraming and photoFramedKey', async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+
+      await service.updateFeature(
+        'f-1',
+        {
+          copy: {
+            quote: 'New words',
+            subtitle: 'Poet',
+            photoKey: 'homepage-landing/forged.webp',
+          },
+        },
+        STAFF_USER_ID,
+      );
+
+      expect(savedCopy()).toEqual({
+        ...storedCopy,
+        quote: 'New words',
+        subtitle: 'Poet',
+      });
+      expect(storage.copyObjectToHomepageLandingScope).not.toHaveBeenCalled();
+      expect(storage.deleteObjectByKey).not.toHaveBeenCalled();
+    });
+
+    it('replacing a photo requires consent', async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+
+      const refusal = await refusalOf(
+        service.updateFeature(
+          'f-1',
+          { photo: { imageKey: STAFF_UPLOAD_KEY, consent: false } },
+          STAFF_USER_ID,
+        ),
+        BadRequestException,
+      );
+
+      expect(refusal.code).toBe('landing_photo_consent_required');
+      expect(storage.copyObjectToHomepageLandingScope).not.toHaveBeenCalled();
+    });
+
+    it("refuses another member's upload", async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+
+      const refusal = await refusalOf(
+        service.updateFeature(
+          'f-1',
+          { photo: { imageKey: OTHER_UPLOAD_KEY, consent: true } },
+          STAFF_USER_ID,
+        ),
+        ForbiddenException,
+      );
+
+      expect(refusal.code).toBe('landing_photo_not_yours');
+      expect(storage.copyObjectToHomepageLandingScope).not.toHaveBeenCalled();
+    });
+
+    it('refuses a work upload of the caller that is not an image', async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+
+      const refusal = await refusalOf(
+        service.updateFeature(
+          'f-1',
+          {
+            photo: {
+              imageKey: `work/${STAFF_USER_ID}/44444444-4444-4444-8444-444444444444.pdf`,
+              consent: true,
+            },
+          },
+          STAFF_USER_ID,
+        ),
+        ForbiddenException,
+      );
+
+      expect(refusal.code).toBe('landing_photo_not_yours');
+      expect(storage.copyObjectToHomepageLandingScope).not.toHaveBeenCalled();
+    });
+
+    it('answers landing_photo_upload_missing when the upload is gone', async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+      storage.copyObjectToHomepageLandingScope.mockRejectedValue(
+        Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' }),
+      );
+
+      const refusal = await refusalOf(
+        service.updateFeature(
+          'f-1',
+          { photo: { imageKey: STAFF_UPLOAD_KEY, consent: true } },
+          STAFF_USER_ID,
+        ),
+        BadRequestException,
+      );
+
+      expect(refusal.code).toBe('landing_photo_upload_missing');
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('copies the upload, stores the new key and resets framing', async () => {
+      storeSlot(
+        makeFeature({
+          id: 'f-1',
+          targetId: 'p-1',
+          copy: {
+            quote: 'Real words',
+            photoFraming: STORED_FRAMING,
+            photoFramedKey: PROFILE_AVATAR_KEY,
+          },
+        }),
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      );
+
+      const updated = await service.updateFeature(
+        'f-1',
+        { photo: { imageKey: STAFF_UPLOAD_KEY, consent: true } },
+        STAFF_USER_ID,
+      );
+
+      expect(storage.copyObjectToHomepageLandingScope).toHaveBeenCalledWith(
+        STAFF_UPLOAD_KEY,
+      );
+      const copy = savedCopy();
+      expect(copy).toEqual({
+        quote: 'Real words',
+        photoKey: FRESH_LANDING_KEY,
+        photoConsentedAt: copy.photoConsentedAt,
+        photoConsentedBy: STAFF_USER_ID,
+      });
+      expect(Number.isNaN(Date.parse(copy.photoConsentedAt ?? ''))).toBe(false);
+      expect(updated.copy).toEqual({ quote: 'Real words' });
+      expect(updated.memberOverrides).toMatchObject({
+        hasLandingPhoto: true,
+        landingPhotoUrl: `${API_BASE_URL}/files/${FRESH_LANDING_KEY}`,
+        photoFraming: null,
+      });
+    });
+
+    it('stores a framing sent with the photo against the fresh copy', async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+
+      await service.updateFeature(
+        'f-1',
+        {
+          photo: { imageKey: STAFF_UPLOAD_KEY, consent: true },
+          photoFraming: { focusX: 0.6, focusY: 0.4, zoom: 1.5 },
+        },
+        STAFF_USER_ID,
+      );
+
+      expect(savedCopy()).toMatchObject({
+        photoKey: FRESH_LANDING_KEY,
+        photoFraming: { focusX: 0.6, focusY: 0.4, zoom: 1.5 },
+        photoFramedKey: FRESH_LANDING_KEY,
+      });
+    });
+
+    it('replacing a photo deletes the previous copy after commit', async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+
+      await service.updateFeature(
+        'f-1',
+        { photo: { imageKey: STAFF_UPLOAD_KEY, consent: true } },
+        STAFF_USER_ID,
+      );
+
+      expect(storage.deleteObjectByKey).toHaveBeenCalledTimes(1);
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith(
+        STORED_LANDING_KEY,
+      );
+      expect(transactionCommitted).toHaveBeenCalledTimes(1);
+      const [commitOrder] = transactionCommitted.mock.invocationCallOrder;
+      const [deleteOrder] = storage.deleteObjectByKey.mock.invocationCallOrder;
+      expect(deleteOrder).toBeGreaterThan(commitOrder ?? Infinity);
+    });
+
+    it('a failed write discards the fresh copy', async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+      manager.save.mockRejectedValue(new Error('connection reset'));
+
+      await expect(
+        service.updateFeature(
+          'f-1',
+          { photo: { imageKey: STAFF_UPLOAD_KEY, consent: true } },
+          STAFF_USER_ID,
+        ),
+      ).rejects.toThrow('connection reset');
+
+      expect(storage.deleteObjectByKey).toHaveBeenCalledTimes(1);
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith(FRESH_LANDING_KEY);
+    });
+
+    it('photo: null clears the photo and deletes the stored copy', async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+
+      await service.updateFeature('f-1', { photo: null }, STAFF_USER_ID);
+
+      expect(savedCopy()).toEqual({ quote: 'Real words' });
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith(
+        STORED_LANDING_KEY,
+      );
+    });
+
+    it('photoFraming on a community slot is landing_override_member_only', async () => {
+      storeSlot(
+        makeFeature({
+          id: 'f-c',
+          section: LandingSection.Community,
+          targetId: 'c-1',
+          copy: {},
+        }),
+      );
+
+      const refusal = await refusalOf(
+        service.updateFeature(
+          'f-c',
+          { photoFraming: { focusX: 0.5, focusY: 0.5, zoom: 1 } },
+          STAFF_USER_ID,
+        ),
+        BadRequestException,
+      );
+
+      expect(refusal.code).toBe('landing_override_member_only');
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('deleteFeature', () => {
+    it("deleteFeature deletes the slot's landing photo copy", async () => {
+      const lockQuery = qbStub();
+      lockQuery.getOne = jest.fn().mockResolvedValue(
+        makeFeature({
+          id: 'f-1',
+          targetId: 'p-1',
+          copy: { quote: 'Real words', photoKey: STORED_LANDING_KEY },
+        }),
+      );
+      manager.createQueryBuilder.mockReturnValue(lockQuery);
+
+      await service.deleteFeature('f-1');
+
+      expect(lockQuery.setLock).toHaveBeenCalledWith('pessimistic_write');
+      expect(manager.delete).toHaveBeenCalledWith(LandingFeature, {
+        id: 'f-1',
+      });
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith(
+        STORED_LANDING_KEY,
+      );
+      const [commitOrder] = transactionCommitted.mock.invocationCallOrder;
+      const [deleteOrder] = storage.deleteObjectByKey.mock.invocationCallOrder;
+      expect(deleteOrder).toBeGreaterThan(commitOrder ?? Infinity);
+    });
+
+    it('answers landing_feature_not_found for a missing slot', async () => {
+      const refusal = await refusalOf(
+        service.deleteFeature('missing'),
+        NotFoundException,
+      );
+
+      expect(refusal.code).toBe('landing_feature_not_found');
+      expect(manager.delete).not.toHaveBeenCalled();
+      expect(storage.deleteObjectByKey).not.toHaveBeenCalled();
     });
   });
 });
