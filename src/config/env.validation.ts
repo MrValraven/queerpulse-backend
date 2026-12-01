@@ -650,9 +650,19 @@ export function validate(
 
   // Every launched feature's required env vars must be present (see
   // src/launchedFeatures.ts). Currently only cinema declares any (the five Mux
-  // variables), and it is launched, so this check is live: boot fails until all
-  // five are set.
-  problems.push(...missingLaunchedFeatureEnv(config));
+  // variables). Production refuses to boot without them. Local dev only warns:
+  // MuxService reads its config lazily, so everything except Cinema video
+  // upload, playback and webhooks works without a Mux account.
+  const missingFeatureEnv = missingLaunchedFeatureEnv(config);
+  if (validated.NODE_ENV === NodeEnv.Production) {
+    problems.push(...missingFeatureEnv);
+  } else {
+    for (const problem of missingFeatureEnv) {
+      warnings.push(
+        `${problem}. Booting anyway because NODE_ENV is not production; calls to Mux fail until it is set`,
+      );
+    }
+  }
 
   // Survivable findings are printed before the fatal check, so they are visible
   // even on a boot that is about to abort for an unrelated reason. `console` is

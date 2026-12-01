@@ -105,8 +105,8 @@ export const launchedFeatures = {
   personaFeedImport: { launched: true },
   // Cinema v1 is live for members holding a Cinema access grant
   // (`CinemaAccessGuard` checks the grant per request). Launching it makes all
-  // five Mux variables below mandatory at boot in every environment (see
-  // env.validation.ts): boot fails until they are set.
+  // five Mux variables below mandatory for a production boot (see
+  // env.validation.ts). Local dev boots without them and prints a warning.
   cinema: {
     launched: true,
     requiredEnv: [

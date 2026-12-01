@@ -15,7 +15,7 @@ describe('env validate()', () => {
     GOOGLE_CLIENT_ID: 'client-id',
     GOOGLE_CLIENT_SECRET: 'client-secret',
     GOOGLE_CALLBACK_URL: 'http://localhost:3000/auth/google/callback',
-    // Cinema is launched, so boot requires all five Mux variables.
+    // Cinema is launched, so a production boot requires all five Mux variables.
     MUX_TOKEN_ID: 'token-id',
     MUX_TOKEN_SECRET: 'token-secret',
     MUX_WEBHOOK_SECRET: 'webhook-secret',
@@ -52,8 +52,25 @@ describe('env validate()', () => {
     expect(() => validate({ ...base, SOME_FUTURE_VAR: 'x' })).not.toThrow();
   });
 
-  it('refuses env without the Mux variables while cinema is launched', () => {
+  it('boots local dev without the Mux variables and warns for each one', () => {
     const rest: Record<string, string> = { ...base };
+    for (const name of muxVariableNames) {
+      delete rest[name];
+    }
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(() => validate(rest)).not.toThrow();
+      const printed = warn.mock.calls.map((call) => String(call[0])).join('\n');
+      for (const name of muxVariableNames) {
+        expect(printed).toContain(name);
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('refuses production env without the Mux variables while cinema is launched', () => {
+    const rest: Record<string, string> = { ...base, NODE_ENV: 'production' };
     for (const name of muxVariableNames) {
       delete rest[name];
     }
@@ -62,8 +79,8 @@ describe('env validate()', () => {
     );
   });
 
-  it('refuses env missing a single Mux variable by name', () => {
-    const rest: Record<string, string> = { ...base };
+  it('refuses production env missing a single Mux variable by name', () => {
+    const rest: Record<string, string> = { ...base, NODE_ENV: 'production' };
     delete rest.MUX_SIGNING_KEY_ID;
     expect(() => validate(rest)).toThrow(/MUX_SIGNING_KEY_ID/);
   });
