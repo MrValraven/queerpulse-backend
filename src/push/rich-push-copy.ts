@@ -276,6 +276,27 @@ export const RICH_PUSH_COPY_PT: Readonly<Record<string, string>> = {
     '{name} mencionou-te e partilhou um marco do Studio',
   'push:messages.group.mention.studio.milestoneWithNote':
     '{name} mencionou-te e partilhou um marco do Studio: {note}',
+  'push:messages.cinema.film': 'Partilhou um filme do Cinema',
+  'push:messages.cinema.filmWithNote': 'Partilhou um filme do Cinema: {note}',
+  'push:messages.group.cinema.film': '{name} partilhou um filme do Cinema',
+  'push:messages.group.cinema.filmWithNote':
+    '{name} partilhou um filme do Cinema: {note}',
+  'push:messages.group.mention.cinema.film':
+    '{name} mencionou-te e partilhou um filme do Cinema',
+  'push:messages.group.mention.cinema.filmWithNote':
+    '{name} mencionou-te e partilhou um filme do Cinema: {note}',
+  // SEC-121: a Studio preview link is named by kind, its token never shown.
+  'push:messages.studio.preview': 'Partilhou uma pré-visualização do Studio',
+  'push:messages.studio.previewWithNote':
+    'Partilhou uma pré-visualização do Studio: {note}',
+  'push:messages.group.studio.preview':
+    '{name} partilhou uma pré-visualização do Studio',
+  'push:messages.group.studio.previewWithNote':
+    '{name} partilhou uma pré-visualização do Studio: {note}',
+  'push:messages.group.mention.studio.preview':
+    '{name} mencionou-te e partilhou uma pré-visualização do Studio',
+  'push:messages.group.mention.studio.previewWithNote':
+    '{name} mencionou-te e partilhou uma pré-visualização do Studio: {note}',
   // Pulse Live
   'push:quizshow.starting.title': 'O Pulse Live está a começar',
   'push:quizshow.starting.body':

@@ -1,4 +1,3 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 export class AddCommunitySpaceRequests1821700200000 implements MigrationInterface {

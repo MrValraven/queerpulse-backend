@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
+import { reportBackgroundError } from '../common/report-background-error';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { NotificationType } from '../notifications/entities/notification.entity';
@@ -126,12 +127,10 @@ export class ModerationQueueAlertService {
     try {
       await this.checkQueues();
     } catch (error) {
-      this.logger.error(
-        `Moderation queue health sweep failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
+      reportBackgroundError(
+        this.logger,
+        'moderation-queue-health-sweep',
+        error,
       );
     }
   }

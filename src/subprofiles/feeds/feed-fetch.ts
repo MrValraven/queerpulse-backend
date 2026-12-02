@@ -29,19 +29,36 @@ export class FeedFetchError extends Error {
   }
 }
 
-/** A `safeFetch` failure in the feed's error vocabulary. A refused private
- *  address reads as `unreachable`: from the owner's side it is a URL we could
- *  not reach, and naming the SSRF rule helps nobody. */
+/**
+ * A `safeFetch` failure in the feed's error vocabulary.
+ *
+ * SEC-126: every "we did not get a feed body" outcome reads as one code,
+ * `unreachable`: a refused private address or port, a name that does not
+ * resolve, a refused connection, a timeout, an HTTP error status and a
+ * redirect loop. Telling a timeout from a refused connection from an error
+ * status is exactly what turns an importer into a port scanner run from our
+ * server's address, and the member's next step is the same for all of them
+ * (check the link and try again).
+ *
+ * `not_a_feed` and `too_large` stay distinct. They need a public host on port
+ * 80 or 443 that answered with a body, and every fetch here is held to those
+ * two ports (`shouldRestrictToDefaultPorts`), so all they reveal is that a
+ * public web server answered, which anyone learns from their own browser.
+ * They are also the answers a member can act on: a pasted show page reads as
+ * `not_a_feed`, so they know to look for the RSS link.
+ *
+ * `timeout` and `http_error` stay in `FeedErrorCode` because rows checked
+ * before this change may still carry them in `last_error`; nothing emits them
+ * any more.
+ */
 export function feedErrorCodeFor(failure: SafeFetchFailure): FeedErrorCode {
   switch (failure) {
-    case 'timeout':
-      return 'timeout';
-    case 'http_error':
-      return 'http_error';
     case 'too_large':
       return 'too_large';
     case 'unsupported_type':
       return 'not_a_feed';
+    case 'timeout':
+    case 'http_error':
     case 'blocked':
     case 'unreachable':
     case 'too_many_redirects':
@@ -90,6 +107,9 @@ export async function fetchFeedXml(
     timeoutMs: FEED_TIMEOUT_MS,
     maxRedirects: FEED_MAX_REDIRECTS,
     headers,
+    // SEC-126: every hop (the feed URL and each redirect) stays on port 80 or
+    // 443, the same rule SEC-45 set for link previews.
+    shouldRestrictToDefaultPorts: true,
   });
   if (!result.ok) throw new FeedFetchError(feedErrorCodeFor(result.failure));
   if (result.notModified) {
@@ -175,6 +195,9 @@ export async function fetchFeedImage(
     maxRedirects: FEED_MAX_REDIRECTS,
     acceptsContentType: (contentType) =>
       !contentType || PLAUSIBLE_IMAGE_CONTENT_TYPE.test(contentType.trim()),
+    // SEC-126: the art URL comes from the feed, so it is held to ports 80 and
+    // 443 on every hop like the feed itself.
+    shouldRestrictToDefaultPorts: true,
   });
   if (!result.ok || result.notModified || result.body.byteLength === 0) {
     return null;

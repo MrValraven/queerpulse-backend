@@ -181,6 +181,19 @@ export interface CinemaFilmmaker {
   filmography: { title: CinemaTitleCard; roles: CinemaCreditRole[] }[];
 }
 
+/** One film in a filmmaker's filmography, with the roles they held on it. */
+export type CinemaFilmographyEntry = CinemaFilmmaker['filmography'][number];
+
+/** The films a member's persona carries, for the viewer's own Cinema access. */
+export interface CinemaPersonaFilms {
+  films: CinemaFilmographyEntry[];
+  filmmakerPagePath: string | null;
+}
+
+/** The answer when a persona has no films the viewer may see. */
+export const EMPTY_CINEMA_PERSONA_FILMS: Readonly<CinemaPersonaFilms> =
+  Object.freeze({ films: [], filmmakerPagePath: null });
+
 export interface CinemaCurator {
   persona: CinemaPersonaProfile;
   collections: CinemaCollectionCard[];

@@ -2,6 +2,7 @@ import { ExecutionContext, Injectable } from '@nestjs/common';
 import { seconds } from '@nestjs/throttler';
 import type { ThrottlerRequest } from '@nestjs/throttler';
 import { createHash } from 'node:crypto';
+import { requestClientIpThrottleKey } from '../../common/client-ip-key';
 import { HttpThrottlerGuard } from '../../security/http-throttler.guard';
 
 /** Outbound feed fetches (preview, connect, manual sync) one member may start
@@ -30,7 +31,7 @@ export class FeedImportThrottlerGuard extends HttpThrottlerGuard {
     }
     return Promise.resolve(
       typeof req.ip === 'string'
-        ? `feed-import-ip:${req.ip}`
+        ? `feed-import-ip:${requestClientIpThrottleKey(req)}`
         : 'feed-import-unknown',
     );
   }

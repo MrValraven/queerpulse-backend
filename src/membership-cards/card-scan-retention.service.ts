@@ -4,6 +4,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { deleteInBatches } from '../common/batched-delete';
+import { reportBackgroundError } from '../common/report-background-error';
 import { MembershipCardScan } from './entities/membership-card-scan.entity';
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -60,8 +61,10 @@ export class CardScanRetentionService {
         );
       }
     } catch (error) {
-      this.logger.error(
-        `Card verification retention failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'membership-card-scan-retention',
+        error,
       );
     }
   }

@@ -1,5 +1,7 @@
 import {
+  isCinemaUrlQueryParameter,
   isSensitiveQueryParameter,
+  isStudioUrlQueryParameter,
   REDACTED_QUERY_VALUE,
   redactSensitiveQueryParameters,
   redactSensitiveQueryString,
@@ -287,5 +289,28 @@ describe('isSensitiveQueryParameter', () => {
     );
     expect(isSensitiveQueryParameter('page', '/studio/track')).toBe(false);
     expect(isSensitiveQueryParameter('url', undefined)).toBe(false);
+  });
+});
+
+describe('Cinema url values', () => {
+  it('redacts a link-preview url that points at Cinema', () => {
+    expect(
+      redactSensitiveQueryParameters(
+        '/link-preview?url=https%3A%2F%2Fqueerpulse.com%2Fcinema%2Ffilms%2Fnight-swim',
+      ),
+    ).not.toContain('night-swim');
+    expect(isCinemaUrlQueryParameter('url', '/cinema/films/night-swim')).toBe(
+      true,
+    );
+    expect(
+      isCinemaUrlQueryParameter('url', 'https://example.com/cinemas-of-lisbon'),
+    ).toBe(false);
+    expect(
+      isSensitiveQueryParameter('url', ['https://queerpulse.com/cinema']),
+    ).toBe(true);
+  });
+
+  it('keeps the Studio rule as it was', () => {
+    expect(isStudioUrlQueryParameter('url', '/cinema/films/a')).toBe(false);
   });
 });

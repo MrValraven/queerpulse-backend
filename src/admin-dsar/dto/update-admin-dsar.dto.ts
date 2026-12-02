@@ -1,5 +1,5 @@
 import { Transform } from 'class-transformer';
-import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsEnum, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
 import { DsarStatus } from '../../account/entities/dsar-request.entity';
 
 /** The statuses an operator can move a DSAR INTO. `received` is the intake
@@ -15,6 +15,16 @@ export type AdminDsarTargetStatus = (typeof ADMIN_DSAR_TARGET_STATUSES)[number];
 export class UpdateAdminDsarDto {
   @IsIn(ADMIN_DSAR_TARGET_STATUSES)
   status!: AdminDsarTargetStatus;
+
+  /**
+   * The status the operator's pane showed when they acted. Optional, so a
+   * client that never sends it keeps working; when sent and the row has moved
+   * since, the move is refused with 409 `DSAR_STATUS_CHANGED` and nothing is
+   * written (ENG-712).
+   */
+  @IsOptional()
+  @IsEnum(DsarStatus)
+  expectedStatus?: DsarStatus;
 
   /**
    * The operator-authored outcome: what was done about the request, in their

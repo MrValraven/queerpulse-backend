@@ -135,7 +135,7 @@ describe('ChatSessionEnforcementService', () => {
 
       expect(eventEmitter.emit).not.toHaveBeenCalled();
       expect(errorSpy).toHaveBeenCalledWith(
-        expect.stringContaining('Live-session revalidation failed'),
+        expect.stringContaining('chat-session-revalidation failed'),
       );
       errorSpy.mockRestore();
     });

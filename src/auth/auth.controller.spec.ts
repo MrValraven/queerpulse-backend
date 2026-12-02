@@ -1,4 +1,8 @@
-import { UnauthorizedException } from '@nestjs/common';
+import {
+  Logger,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Request, Response } from 'express';
 import { AuthController, signedOutPushEndpoint } from './auth.controller';
@@ -644,12 +648,8 @@ describe('AuthController sign-out clears the trusted email-code cookie', () => {
     );
   });
 
-  it('logout-all clears email_code_trusted even when the revoke fails', async () => {
-    const { controller, authService } = build(
-      'production',
-      'queerpulse.example',
-    );
-    authService.revokeAllForUser.mockRejectedValue(new Error('db down'));
+  it('logout-all clears email_code_trusted when the revoke succeeds', async () => {
+    const { controller } = build('production', 'queerpulse.example');
     const res = makeRes();
 
     await controller.logoutAll(
@@ -718,19 +718,30 @@ describe('AuthController.logoutAll', () => {
     expect(out).toEqual({ ok: true });
   });
 
-  it('swallows a revoke error and still clears cookies', async () => {
+  it('answers 503 SESSIONS_NOT_REVOKED and clears no cookie when the revoke fails (SEC-155)', async () => {
     const { controller, authService } = build();
     authService.revokeAllForUser.mockRejectedValue(new Error('db down'));
+    const loggerError = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
     const res = makeRes();
-    const out = await controller.logoutAll(
+
+    const outcome = controller.logoutAll(
       { userId: 'u1', email: 'a@b.c', status: 'active', role: 'member' },
       res as unknown as Response,
     );
-    expect(out).toEqual({ ok: true });
-    expect(res.clearCookie).toHaveBeenCalledWith(
-      'access_token',
-      expect.anything(),
-    );
+
+    await expect(outcome).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await outcome.catch((error: ServiceUnavailableException) => {
+      expect(error.getStatus()).toBe(503);
+      expect(error.getResponse()).toEqual(
+        expect.objectContaining({ code: 'SESSIONS_NOT_REVOKED' }),
+      );
+    });
+    // The member stays signed in on this device so they can retry.
+    expect(res.clearCookie).not.toHaveBeenCalled();
+    expect(loggerError).toHaveBeenCalled();
+    loggerError.mockRestore();
   });
 });
 

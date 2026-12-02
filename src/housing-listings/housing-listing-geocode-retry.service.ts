@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { And, In, IsNull, LessThan, Not, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { GeocodeService } from '../geocode/geocode.service';
 import {
   HousingListing,
@@ -99,12 +100,10 @@ export class HousingListingGeocodeRetryService {
         );
       }
     } catch (error) {
-      this.logger.error(
-        `Housing listing geocode retry failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
+      reportBackgroundError(
+        this.logger,
+        'housing-listing-geocode-retry',
+        error,
       );
     }
   }

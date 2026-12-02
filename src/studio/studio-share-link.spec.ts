@@ -1,12 +1,15 @@
 import {
+  findStudioPreviewLinkMatch,
   findStudioShareLink,
   findStudioShareLinkMatch,
   isOwnOriginStudioUrl,
+  isStudioPreviewUrl,
   parseStudioShareLink,
   postTextWithoutStudioShareLink,
   STUDIO_SHARE_MAX_LINE_INDEX,
   STUDIO_SHARE_MAX_START_SECONDS,
   studioShareOrigins,
+  textWithoutEveryStudioPreviewLink,
   textWithoutFirstStudioShareLink,
   textWithoutStudioShareLink,
 } from './studio-share-link';
@@ -704,5 +707,63 @@ describe('readable link parity rows', () => {
         READABLE_ORIGINS,
       ),
     ).toBe('listen tonight');
+  });
+});
+
+describe('Studio preview links (SEC-121)', () => {
+  const PREVIEW_URL = 'https://queerpulse.test/studio/preview/s3cretT0ken';
+
+  it.each([
+    ['an absolute link on a configured origin', PREVIEW_URL],
+    [
+      'the second configured origin',
+      'https://www.queerpulse.test/studio/preview/s3cretT0ken',
+    ],
+    ['a root-relative path', '/studio/preview/s3cretT0ken'],
+    ['a mixed-case path', 'https://queerpulse.test/Studio/Preview/s3cretT0ken'],
+    [
+      'a percent-encoded path',
+      'https://queerpulse.test/studio/%70review/s3cretT0ken',
+    ],
+    [
+      'repeated slashes',
+      'https://queerpulse.test//studio//preview/s3cretT0ken',
+    ],
+    ['userinfo on the host', 'https://guest@queerpulse.test/studio/preview/x'],
+  ])('reads %s as a preview link', (_label, url) => {
+    expect(isStudioPreviewUrl(url, ORIGINS)).toBe(true);
+  });
+
+  it.each([
+    ['another host', 'https://elsewhere.test/studio/preview/s3cretT0ken'],
+    ['a track link', TRACK_URL],
+    ['a path that only starts like preview', '/studio/previews/s3cretT0ken'],
+  ])('answers false for %s', (_label, url) => {
+    expect(isStudioPreviewUrl(url, ORIGINS)).toBe(false);
+  });
+
+  it('finds a preview link in free text, trailing punctuation trimmed', () => {
+    expect(
+      findStudioPreviewLinkMatch(`first listen (${PREVIEW_URL}).`, ORIGINS),
+    ).toEqual({ url: PREVIEW_URL, index: 14 });
+  });
+
+  it('never reads a preview link as a share link', () => {
+    expect(findStudioShareLinkMatch(PREVIEW_URL, ORIGINS)).toBeNull();
+  });
+
+  it('takes every preview link out of a note', () => {
+    expect(
+      textWithoutEveryStudioPreviewLink(
+        `one ${PREVIEW_URL} two /studio/preview/other three`,
+        ORIGINS,
+      ),
+    ).toBe('one two three');
+  });
+
+  it('leaves text without a preview link as it is', () => {
+    expect(
+      textWithoutEveryStudioPreviewLink(`listen ${TRACK_URL} `, ORIGINS),
+    ).toBe(`listen ${TRACK_URL} `);
   });
 });

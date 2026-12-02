@@ -1,4 +1,9 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { plainToInstance } from 'class-transformer';
@@ -20,6 +25,11 @@ import {
 import { ListingModerationEvent } from './entities/listing-moderation-event.entity';
 import { ListingEditSuggestionsService } from './listing-edit-suggestions.service';
 import { Profile } from '../users/entities/profile.entity';
+import { UserRole } from '../users/entities/user.entity';
+import {
+  ListingCoManager,
+  ListingCoManagerStatus,
+} from './entities/listing-co-manager.entity';
 
 describe('ListingEditSuggestionsService', () => {
   let service: ListingEditSuggestionsService;
@@ -34,8 +44,10 @@ describe('ListingEditSuggestionsService', () => {
     create: jest.Mock;
     save: jest.Mock;
     findOne: jest.Mock;
+    update: jest.Mock;
     createQueryBuilder: jest.Mock;
   };
+  let coManagers: { find: jest.Mock };
   let profiles: { find: jest.Mock };
   let notifications: { create: jest.Mock };
   let adminQueueNotifications: { announce: jest.Mock };
@@ -63,8 +75,12 @@ describe('ListingEditSuggestionsService', () => {
       create: jest.fn((input: Partial<ListingEditSuggestion>) => input),
       save: jest.fn(),
       findOne: jest.fn(),
+      // `resolve` decides a row with a conditional UPDATE on
+      // `status = 'pending'`; one affected row means this reviewer won.
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
       createQueryBuilder: jest.fn(),
     };
+    coManagers = { find: jest.fn().mockResolvedValue([]) };
     profiles = { find: jest.fn() };
     notifications = { create: jest.fn() };
     adminQueueNotifications = {
@@ -83,6 +99,10 @@ describe('ListingEditSuggestionsService', () => {
         {
           provide: getRepositoryToken(ListingModerationEvent),
           useValue: moderationEvents,
+        },
+        {
+          provide: getRepositoryToken(ListingCoManager),
+          useValue: coManagers,
         },
         { provide: NotificationsService, useValue: notifications },
         {
@@ -463,6 +483,178 @@ describe('ListingEditSuggestionsService', () => {
   });
 
   describe('resolve', () => {
+    describe('who decides (SEC-143)', () => {
+      const pendingAddressSuggestion = () => ({
+        id: 'sugg-guard',
+        listingId: 'listing-1',
+        suggestedByUserId: 'member-1',
+        field: 'address',
+        message: '123 New Street',
+        proposedValue: null,
+        status: ListingEditSuggestionStatus.Pending,
+        resolvedAt: null,
+        resolvedByUserId: null,
+      });
+
+      beforeEach(() => {
+        listings.findOne.mockResolvedValue({
+          id: 'listing-1',
+          ownerId: 'owner-1',
+          slug: 'galeria-lume',
+          online: false,
+          address: 'old address',
+          social: { phone: '', website: '', email: '', instagram: '' },
+        });
+      });
+
+      it('refuses the member who filed the suggestion', async () => {
+        suggestions.findOne.mockResolvedValue({
+          ...pendingAddressSuggestion(),
+          suggestedByUserId: 'mod-1',
+        });
+
+        await expect(
+          service.resolve(
+            'sugg-guard',
+            'mod-1',
+            { status: 'accepted' },
+            UserRole.Moderator,
+          ),
+        ).rejects.toMatchObject({
+          response: { code: 'EDIT_SUGGESTION_SELF_REVIEW' },
+        });
+        expect(suggestions.update).not.toHaveBeenCalled();
+      });
+
+      it('refuses the listing owner', async () => {
+        suggestions.findOne.mockResolvedValue(pendingAddressSuggestion());
+
+        await expect(
+          service.resolve(
+            'sugg-guard',
+            'owner-1',
+            { status: 'accepted' },
+            UserRole.Moderator,
+          ),
+        ).rejects.toMatchObject({
+          response: { code: 'EDIT_SUGGESTION_OWN_LISTING' },
+        });
+        expect(suggestions.update).not.toHaveBeenCalled();
+      });
+
+      it('refuses an active co-manager of the listing', async () => {
+        suggestions.findOne.mockResolvedValue(pendingAddressSuggestion());
+        coManagers.find.mockResolvedValue([{ userId: 'mod-1' }]);
+
+        await expect(
+          service.resolve(
+            'sugg-guard',
+            'mod-1',
+            { status: 'dismissed' },
+            UserRole.Moderator,
+          ),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(coManagers.find).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: {
+              listingId: 'listing-1',
+              status: ListingCoManagerStatus.Active,
+            },
+          }),
+        );
+        expect(suggestions.update).not.toHaveBeenCalled();
+      });
+
+      it('answers 409 for a suggestion already decided', async () => {
+        suggestions.findOne.mockResolvedValue({
+          ...pendingAddressSuggestion(),
+          status: ListingEditSuggestionStatus.Accepted,
+        });
+
+        await expect(
+          service.resolve(
+            'sugg-guard',
+            'mod-1',
+            { status: 'accepted', value: '9 Other Street' },
+            UserRole.Admin,
+          ),
+        ).rejects.toMatchObject({
+          response: { code: 'EDIT_SUGGESTION_ALREADY_DECIDED' },
+        });
+        expect(suggestions.update).not.toHaveBeenCalled();
+        expect(listings.save).not.toHaveBeenCalled();
+      });
+
+      it('answers 409 when another reviewer decided it between the read and the write', async () => {
+        suggestions.findOne.mockResolvedValue(pendingAddressSuggestion());
+        suggestions.update.mockResolvedValue({ affected: 0 });
+
+        await expect(
+          service.resolve(
+            'sugg-guard',
+            'mod-1',
+            { status: 'accepted' },
+            UserRole.Moderator,
+          ),
+        ).rejects.toBeInstanceOf(ConflictException);
+        expect(suggestions.update).toHaveBeenCalledWith(
+          { id: 'sugg-guard', status: ListingEditSuggestionStatus.Pending },
+          expect.objectContaining({
+            status: ListingEditSuggestionStatus.Accepted,
+            resolvedByUserId: 'mod-1',
+          }),
+        );
+        expect(listings.save).not.toHaveBeenCalled();
+        expect(notifications.create).not.toHaveBeenCalled();
+      });
+
+      it('refuses a typed replacement value from a moderator below Admin', async () => {
+        suggestions.findOne.mockResolvedValue(pendingAddressSuggestion());
+
+        await expect(
+          service.resolve(
+            'sugg-guard',
+            'mod-1',
+            { status: 'accepted', value: '9 Other Street' },
+            UserRole.Moderator,
+          ),
+        ).rejects.toMatchObject({
+          response: { code: 'EDIT_SUGGESTION_OVERRIDE_NEEDS_ADMIN' },
+        });
+        expect(suggestions.update).not.toHaveBeenCalled();
+        expect(listings.save).not.toHaveBeenCalled();
+      });
+
+      it('refuses a typed replacement value from a directory_moderator grant holder', async () => {
+        suggestions.findOne.mockResolvedValue(pendingAddressSuggestion());
+
+        await expect(
+          service.resolve(
+            'sugg-guard',
+            'mod-1',
+            { status: 'accepted', value: '9 Other Street' },
+            UserRole.Member,
+          ),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+      });
+
+      it('lets a moderator below Admin accept the suggestion as filed', async () => {
+        suggestions.findOne.mockResolvedValue(pendingAddressSuggestion());
+
+        const result = await service.resolve(
+          'sugg-guard',
+          'mod-1',
+          { status: 'accepted' },
+          UserRole.Moderator,
+        );
+
+        expect(result.status).toBe(ListingEditSuggestionStatus.Accepted);
+        expect(listings.save).toHaveBeenCalledWith(
+          expect.objectContaining({ address: '123 New Street' }),
+        );
+      });
+    });
+
     it('accepts a pending suggestion and stamps the moderator/timestamp', async () => {
       const suggestion = {
         id: 'sugg-1',
@@ -474,7 +666,6 @@ describe('ListingEditSuggestionsService', () => {
         resolvedByUserId: null,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -484,7 +675,12 @@ describe('ListingEditSuggestionsService', () => {
       });
 
       const dto: ResolveEditSuggestionDto = { status: 'accepted' };
-      const result = await service.resolve('sugg-1', 'mod-1', dto);
+      const result = await service.resolve(
+        'sugg-1',
+        'mod-1',
+        dto,
+        UserRole.Moderator,
+      );
 
       expect(suggestion.status).toBe(ListingEditSuggestionStatus.Accepted);
       expect(suggestion.resolvedByUserId).toBe('mod-1');
@@ -506,7 +702,6 @@ describe('ListingEditSuggestionsService', () => {
         resolvedByUserId: null,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -515,7 +710,12 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      await service.resolve('sugg-1', 'mod-1', { status: 'accepted' });
+      await service.resolve(
+        'sugg-1',
+        'mod-1',
+        { status: 'accepted' },
+        UserRole.Moderator,
+      );
 
       expect(listings.save).toHaveBeenCalledWith(
         expect.objectContaining({ address: '123 New Street' }),
@@ -536,7 +736,6 @@ describe('ListingEditSuggestionsService', () => {
         status: ListingEditSuggestionStatus.Pending,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -549,7 +748,12 @@ describe('ListingEditSuggestionsService', () => {
         },
       });
 
-      await service.resolve('sugg-2', 'mod-1', { status: 'accepted' });
+      await service.resolve(
+        'sugg-2',
+        'mod-1',
+        { status: 'accepted' },
+        UserRole.Moderator,
+      );
 
       expect(listings.save).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -570,7 +774,6 @@ describe('ListingEditSuggestionsService', () => {
         message: correction,
         status: ListingEditSuggestionStatus.Pending,
       });
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -583,9 +786,14 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      await service.resolve('sugg-online-hours', 'mod-1', {
-        status: 'accepted',
-      });
+      await service.resolve(
+        'sugg-online-hours',
+        'mod-1',
+        {
+          status: 'accepted',
+        },
+        UserRole.Moderator,
+      );
 
       const [savedListing] = listings.save.mock.calls[0] as [Listing];
       expect(savedListing.hoursNote).toBe('Old note');
@@ -613,7 +821,6 @@ describe('ListingEditSuggestionsService', () => {
         message: 'Closed on Mondays',
         status: ListingEditSuggestionStatus.Pending,
       });
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -623,9 +830,14 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      await service.resolve('sugg-place-hours', 'mod-1', {
-        status: 'accepted',
-      });
+      await service.resolve(
+        'sugg-place-hours',
+        'mod-1',
+        {
+          status: 'accepted',
+        },
+        UserRole.Moderator,
+      );
 
       expect(listings.save).toHaveBeenCalledWith(
         expect.objectContaining({ hoursNote: 'Closed on Mondays' }),
@@ -643,7 +855,6 @@ describe('ListingEditSuggestionsService', () => {
         message: '123 New Street',
         status: ListingEditSuggestionStatus.Pending,
       });
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -653,9 +864,14 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      const result = await service.resolve('sugg-online-address', 'mod-1', {
-        status: 'accepted',
-      });
+      const result = await service.resolve(
+        'sugg-online-address',
+        'mod-1',
+        {
+          status: 'accepted',
+        },
+        UserRole.Moderator,
+      );
 
       expect(result.status).toBe(ListingEditSuggestionStatus.Accepted);
       expect(listings.save).not.toHaveBeenCalled();
@@ -685,14 +901,19 @@ describe('ListingEditSuggestionsService', () => {
       });
 
       await expect(
-        service.resolve('sugg-online-address-value', 'mod-1', {
-          status: 'accepted',
-          value: '123 New Street',
-        }),
+        service.resolve(
+          'sugg-online-address-value',
+          'mod-1',
+          {
+            status: 'accepted',
+            value: '123 New Street',
+          },
+          UserRole.Admin,
+        ),
       ).rejects.toThrow(
         'This business is online only, so it has no address to correct.',
       );
-      expect(suggestions.save).not.toHaveBeenCalled();
+      expect(suggestions.update).not.toHaveBeenCalled();
       expect(suggestion.status).toBe(ListingEditSuggestionStatus.Pending);
       expect(listings.save).not.toHaveBeenCalled();
     });
@@ -705,7 +926,6 @@ describe('ListingEditSuggestionsService', () => {
         message: '123 New Street',
         status: ListingEditSuggestionStatus.Pending,
       });
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ref: 'QPL-2026-0042',
@@ -718,9 +938,14 @@ describe('ListingEditSuggestionsService', () => {
         address: '',
       });
 
-      const result = await service.resolve('sugg-mobile-address', 'mod-1', {
-        status: 'accepted',
-      });
+      const result = await service.resolve(
+        'sugg-mobile-address',
+        'mod-1',
+        {
+          status: 'accepted',
+        },
+        UserRole.Moderator,
+      );
 
       expect(result.status).toBe(ListingEditSuggestionStatus.Accepted);
       expect(listings.save).not.toHaveBeenCalled();
@@ -753,14 +978,19 @@ describe('ListingEditSuggestionsService', () => {
       });
 
       await expect(
-        service.resolve('sugg-mobile-address-value', 'mod-1', {
-          status: 'accepted',
-          value: '123 New Street',
-        }),
+        service.resolve(
+          'sugg-mobile-address-value',
+          'mod-1',
+          {
+            status: 'accepted',
+            value: '123 New Street',
+          },
+          UserRole.Admin,
+        ),
       ).rejects.toThrow(
         'This business works out and about with no meeting point, so it has no address to correct.',
       );
-      expect(suggestions.save).not.toHaveBeenCalled();
+      expect(suggestions.update).not.toHaveBeenCalled();
       expect(suggestion.status).toBe(ListingEditSuggestionStatus.Pending);
     });
 
@@ -772,7 +1002,6 @@ describe('ListingEditSuggestionsService', () => {
         message: 'Arco da Rua Augusta',
         status: ListingEditSuggestionStatus.Pending,
       });
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -785,9 +1014,14 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      await service.resolve('sugg-meeting-point', 'mod-1', {
-        status: 'accepted',
-      });
+      await service.resolve(
+        'sugg-meeting-point',
+        'mod-1',
+        {
+          status: 'accepted',
+        },
+        UserRole.Moderator,
+      );
 
       expect(listings.save).toHaveBeenCalledWith(
         expect.objectContaining({ address: 'Arco da Rua Augusta' }),
@@ -803,7 +1037,6 @@ describe('ListingEditSuggestionsService', () => {
         proposedValue: 'fiorosa.shop',
         status: ListingEditSuggestionStatus.Pending,
       });
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -821,9 +1054,14 @@ describe('ListingEditSuggestionsService', () => {
         },
       });
 
-      await service.resolve('sugg-online-website', 'mod-1', {
-        status: 'accepted',
-      });
+      await service.resolve(
+        'sugg-online-website',
+        'mod-1',
+        {
+          status: 'accepted',
+        },
+        UserRole.Moderator,
+      );
 
       const [savedListing] = listings.save.mock.calls[0] as [Listing];
       expect(savedListing.onlineDetails.mainLink).toEqual({
@@ -856,7 +1094,6 @@ describe('ListingEditSuggestionsService', () => {
         message: 'https://fiorosa.pt',
         status: ListingEditSuggestionStatus.Pending,
       });
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -866,9 +1103,14 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      await service.resolve('sugg-online-website-new', 'mod-1', {
-        status: 'accepted',
-      });
+      await service.resolve(
+        'sugg-online-website-new',
+        'mod-1',
+        {
+          status: 'accepted',
+        },
+        UserRole.Moderator,
+      );
 
       const [savedListing] = listings.save.mock.calls[0] as [Listing];
       expect(savedListing.onlineDetails.mainLink).toEqual({
@@ -886,7 +1128,6 @@ describe('ListingEditSuggestionsService', () => {
         proposedValue: 'fiorosa',
         status: ListingEditSuggestionStatus.Pending,
       });
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -898,9 +1139,14 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      const result = await service.resolve('sugg-online-website-bad', 'mod-1', {
-        status: 'accepted',
-      });
+      const result = await service.resolve(
+        'sugg-online-website-bad',
+        'mod-1',
+        {
+          status: 'accepted',
+        },
+        UserRole.Moderator,
+      );
 
       expect(result.status).toBe(ListingEditSuggestionStatus.Accepted);
       expect(listings.save).not.toHaveBeenCalled();
@@ -929,12 +1175,17 @@ describe('ListingEditSuggestionsService', () => {
       });
 
       await expect(
-        service.resolve('sugg-online-website-value', 'mod-1', {
-          status: 'accepted',
-          value: 'fiorosa',
-        }),
+        service.resolve(
+          'sugg-online-website-value',
+          'mod-1',
+          {
+            status: 'accepted',
+            value: 'fiorosa',
+          },
+          UserRole.Admin,
+        ),
       ).rejects.toThrow(BadRequestException);
-      expect(suggestions.save).not.toHaveBeenCalled();
+      expect(suggestions.update).not.toHaveBeenCalled();
       expect(suggestion.status).toBe(ListingEditSuggestionStatus.Pending);
       expect(listings.save).not.toHaveBeenCalled();
     });
@@ -956,14 +1207,19 @@ describe('ListingEditSuggestionsService', () => {
       });
 
       await expect(
-        service.resolve('sugg-online-hours-value', 'mod-1', {
-          status: 'accepted',
-          value: 'é'.repeat(141),
-        }),
+        service.resolve(
+          'sugg-online-hours-value',
+          'mod-1',
+          {
+            status: 'accepted',
+            value: 'é'.repeat(141),
+          },
+          UserRole.Admin,
+        ),
       ).rejects.toThrow(
         'This business is online only, so an hours correction becomes its reply and dispatch note, which holds at most 140 characters.',
       );
-      expect(suggestions.save).not.toHaveBeenCalled();
+      expect(suggestions.update).not.toHaveBeenCalled();
       expect(suggestion.status).toBe(ListingEditSuggestionStatus.Pending);
       expect(listings.save).not.toHaveBeenCalled();
     });
@@ -977,7 +1233,6 @@ describe('ListingEditSuggestionsService', () => {
         status: ListingEditSuggestionStatus.Pending,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -988,10 +1243,15 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      await service.resolve('sugg-online-hours-fits', 'mod-1', {
-        status: 'accepted',
-        value: 'é'.repeat(140),
-      });
+      await service.resolve(
+        'sugg-online-hours-fits',
+        'mod-1',
+        {
+          status: 'accepted',
+          value: 'é'.repeat(140),
+        },
+        UserRole.Admin,
+      );
 
       const [savedListing] = listings.save.mock.calls[0] as [Listing];
       expect(savedListing.onlineDetails.replyNote).toBe('é'.repeat(140));
@@ -1006,14 +1266,18 @@ describe('ListingEditSuggestionsService', () => {
         status: ListingEditSuggestionStatus.Pending,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
         slug: 'galeria-lume',
       });
 
-      await service.resolve('sugg-3', 'mod-1', { status: 'accepted' });
+      await service.resolve(
+        'sugg-3',
+        'mod-1',
+        { status: 'accepted' },
+        UserRole.Moderator,
+      );
 
       expect(listings.save).not.toHaveBeenCalled();
       expect(notifications.create).toHaveBeenCalledWith(
@@ -1034,11 +1298,15 @@ describe('ListingEditSuggestionsService', () => {
         resolvedByUserId: null,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
 
-      const result = await service.resolve('sugg-4', 'mod-1', {
-        status: 'dismissed',
-      });
+      const result = await service.resolve(
+        'sugg-4',
+        'mod-1',
+        {
+          status: 'dismissed',
+        },
+        UserRole.Moderator,
+      );
 
       expect(result.status).toBe(ListingEditSuggestionStatus.Dismissed);
       expect(listings.findOne).not.toHaveBeenCalled();
@@ -1049,7 +1317,12 @@ describe('ListingEditSuggestionsService', () => {
       suggestions.findOne.mockResolvedValue(null);
 
       await expect(
-        service.resolve('missing', 'mod-1', { status: 'accepted' }),
+        service.resolve(
+          'missing',
+          'mod-1',
+          { status: 'accepted' },
+          UserRole.Moderator,
+        ),
       ).rejects.toThrow(NotFoundException);
     });
 
@@ -1063,7 +1336,6 @@ describe('ListingEditSuggestionsService', () => {
         status: ListingEditSuggestionStatus.Pending,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -1076,7 +1348,12 @@ describe('ListingEditSuggestionsService', () => {
         },
       });
 
-      await service.resolve('sugg-6', 'mod-1', { status: 'accepted' });
+      await service.resolve(
+        'sugg-6',
+        'mod-1',
+        { status: 'accepted' },
+        UserRole.Moderator,
+      );
 
       expect(listings.save).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1097,7 +1374,6 @@ describe('ListingEditSuggestionsService', () => {
         status: ListingEditSuggestionStatus.Pending,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -1106,10 +1382,15 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      await service.resolve('sugg-7', 'mod-1', {
-        status: 'accepted',
-        value: '123 New Street, Floor 2',
-      });
+      await service.resolve(
+        'sugg-7',
+        'mod-1',
+        {
+          status: 'accepted',
+          value: '123 New Street, Floor 2',
+        },
+        UserRole.Admin,
+      );
 
       expect(listings.save).toHaveBeenCalledWith(
         expect.objectContaining({ address: '123 New Street, Floor 2' }),
@@ -1126,7 +1407,6 @@ describe('ListingEditSuggestionsService', () => {
         status: ListingEditSuggestionStatus.Pending,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue({
         id: 'listing-1',
         ownerId: 'owner-1',
@@ -1135,7 +1415,12 @@ describe('ListingEditSuggestionsService', () => {
         social: { phone: '', website: '', email: '', instagram: '' },
       });
 
-      await service.resolve('sugg-8', 'mod-1', { status: 'accepted' });
+      await service.resolve(
+        'sugg-8',
+        'mod-1',
+        { status: 'accepted' },
+        UserRole.Moderator,
+      );
 
       expect(listings.save).toHaveBeenCalledWith(
         expect.objectContaining({ address: '123 New Street' }),
@@ -1156,12 +1441,17 @@ describe('ListingEditSuggestionsService', () => {
       suggestions.findOne.mockResolvedValue(suggestion);
 
       await expect(
-        service.resolve('sugg-9', 'mod-1', {
-          status: 'accepted',
-          value: 'javascript:alert(1)',
-        }),
+        service.resolve(
+          'sugg-9',
+          'mod-1',
+          {
+            status: 'accepted',
+            value: 'javascript:alert(1)',
+          },
+          UserRole.Admin,
+        ),
       ).rejects.toThrow(BadRequestException);
-      expect(suggestions.save).not.toHaveBeenCalled();
+      expect(suggestions.update).not.toHaveBeenCalled();
       expect(suggestion.status).toBe(ListingEditSuggestionStatus.Pending);
     });
 
@@ -1177,12 +1467,17 @@ describe('ListingEditSuggestionsService', () => {
       suggestions.findOne.mockResolvedValue(suggestion);
 
       await expect(
-        service.resolve('sugg-10', 'mod-1', {
-          status: 'accepted',
-          value: 'Someone else runs it now',
-        }),
+        service.resolve(
+          'sugg-10',
+          'mod-1',
+          {
+            status: 'accepted',
+            value: 'Someone else runs it now',
+          },
+          UserRole.Admin,
+        ),
       ).rejects.toThrow(BadRequestException);
-      expect(suggestions.save).not.toHaveBeenCalled();
+      expect(suggestions.update).not.toHaveBeenCalled();
     });
 
     it('rejects a moderator value on a dismissal, which writes nothing', async () => {
@@ -1197,12 +1492,17 @@ describe('ListingEditSuggestionsService', () => {
       suggestions.findOne.mockResolvedValue(suggestion);
 
       await expect(
-        service.resolve('sugg-11', 'mod-1', {
-          status: 'dismissed',
-          value: '123 New Street',
-        }),
+        service.resolve(
+          'sugg-11',
+          'mod-1',
+          {
+            status: 'dismissed',
+            value: '123 New Street',
+          },
+          UserRole.Admin,
+        ),
       ).rejects.toThrow(BadRequestException);
-      expect(suggestions.save).not.toHaveBeenCalled();
+      expect(suggestions.update).not.toHaveBeenCalled();
     });
 
     it('never throws out of resolve() when the listing was hard-deleted since', async () => {
@@ -1214,12 +1514,16 @@ describe('ListingEditSuggestionsService', () => {
         status: ListingEditSuggestionStatus.Pending,
       };
       suggestions.findOne.mockResolvedValue(suggestion);
-      suggestions.save.mockImplementation((row) => Promise.resolve(row));
       listings.findOne.mockResolvedValue(null);
 
-      const result = await service.resolve('sugg-5', 'mod-1', {
-        status: 'accepted',
-      });
+      const result = await service.resolve(
+        'sugg-5',
+        'mod-1',
+        {
+          status: 'accepted',
+        },
+        UserRole.Moderator,
+      );
 
       expect(result.status).toBe(ListingEditSuggestionStatus.Accepted);
       expect(listings.save).not.toHaveBeenCalled();

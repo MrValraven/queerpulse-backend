@@ -1,5 +1,6 @@
 import type { Repository } from 'typeorm';
 import type { Message } from '../messaging/entities/message.entity';
+import type { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import type { PersonaImageKeysService } from '../storage/persona-image-keys.service';
 import type { StorageService } from '../storage/storage.service';
 import type { StudioAudioUploadsService } from '../storage/studio-audio-uploads.service';
@@ -8,6 +9,7 @@ import {
   PERSONA_EXPORT_FOLDER,
   mediaEntryNameForKey,
   planExportMedia,
+  uploadKindForStorageKey,
 } from './export-media';
 
 // T17: images a member uploaded to an unlinked persona live under
@@ -17,6 +19,52 @@ const USER_ID = '11111111-2222-4333-8444-555555555555';
 const PERSONA_KEY =
   'persona/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.jpg';
 const AVATAR_KEY = `avatars/${USER_ID}/6b5c4d3e-2f1a-4b0c-9d8e-7f6a5b4c3d2e.png`;
+// SEC-136: an owner-free member avatar key names nobody either.
+const MEMBER_AVATAR_KEY =
+  'member-avatars/7c6d5e4f-3a2b-4c1d-8e0f-9a8b7c6d5e4f/8d7e6f5a-4b3c-4d2e-9f1a-0b9c8d7e6f5a.jpg';
+
+/** The owner-free avatar registry, holding none of the member's keys. */
+const noMemberAvatars = (): MemberStorageKeysService =>
+  ({
+    listObjectsOf: jest.fn().mockResolvedValue([]),
+  }) as unknown as MemberStorageKeysService;
+
+describe('owner-free member avatars in the media export (SEC-136)', () => {
+  it('files a member avatar key under the avatars folder, by its basename', () => {
+    expect(mediaEntryNameForKey(MEMBER_AVATAR_KEY)).toBe(
+      'avatars/8d7e6f5a-4b3c-4d2e-9f1a-0b9c8d7e6f5a.jpg',
+    );
+  });
+
+  it('reads a member avatar key as an avatar upload', () => {
+    expect(uploadKindForStorageKey(MEMBER_AVATAR_KEY)).toBe('avatar');
+  });
+
+  it('keeps reading a legacy avatar key as an avatar upload', () => {
+    expect(uploadKindForStorageKey(AVATAR_KEY)).toBe('avatar');
+    expect(mediaEntryNameForKey(AVATAR_KEY)).toBe(
+      'avatars/6b5c4d3e-2f1a-4b0c-9d8e-7f6a5b4c3d2e.png',
+    );
+  });
+
+  it('labels a planned member avatar as an avatar with no user id in its name', () => {
+    const plan = planExportMedia([
+      {
+        key: MEMBER_AVATAR_KEY,
+        size: 10,
+        lastModified: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+
+    expect(plan.files).toEqual([
+      expect.objectContaining({
+        name: 'avatars/8d7e6f5a-4b3c-4d2e-9f1a-0b9c8d7e6f5a.jpg',
+        storageKey: MEMBER_AVATAR_KEY,
+        uploadKind: 'avatar',
+      }),
+    ]);
+  });
+});
 
 describe('persona-scoped images in the media export (T17)', () => {
   it('files a persona-scoped key under its own folder', () => {
@@ -71,6 +119,7 @@ describe('persona-scoped images in the media export (T17)', () => {
       {} as Repository<Message>,
       personaImageKeys as unknown as PersonaImageKeysService,
       studioAudioUploads as unknown as StudioAudioUploadsService,
+      noMemberAvatars(),
     );
 
     const result = await contributor.buildContribution(USER_ID);
@@ -106,6 +155,7 @@ describe('persona-scoped images in the media export (T17)', () => {
           },
         ]),
       } as unknown as StudioAudioUploadsService,
+      noMemberAvatars(),
     );
 
     const result = await contributor.buildContribution(USER_ID);

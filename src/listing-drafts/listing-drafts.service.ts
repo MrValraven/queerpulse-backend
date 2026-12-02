@@ -1,24 +1,37 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomBytes } from 'node:crypto';
 import { Repository } from 'typeorm';
+import { codedErrorBody } from '../common/coded-error';
 import { SaveListingDraftDto } from './dto/save-listing-draft.dto';
 import { ListingDraft } from './entities/listing-draft.entity';
 import {
   ListingDraftDetailDTO,
   ListingDraftSummaryDTO,
+  ListingDraftSummaryRow,
   toListingDraftDetailDTO,
-  toListingDraftSummaryDTO,
+  toListingDraftSummaryFromRow,
 } from './listing-draft-response';
+import {
+  LISTING_DRAFTS_MAX_PER_MEMBER,
+  LISTING_DRAFT_ERROR_CODE,
+  LISTING_DRAFT_MAX_PAYLOAD_BYTES,
+} from './listing-drafts.constants';
 
-// Coarse guard against a runaway autosave payload — a listing wizard draft is
-// a few KB of form state, never megabytes. Rejected as a 400 rather than
-// silently truncated so the frontend surfaces the failure.
-const MAX_PAYLOAD_BYTES = 256 * 1024;
+/**
+ * The display name the summary needs, read in SQL with the same rule as
+ * `readWizardState`: the wizard saves `{ draft, step }`, so the name is
+ * `payload.draft.name`, and a payload whose `draft` is no object is read flat.
+ */
+const SUMMARY_NAME_SQL = `CASE WHEN jsonb_typeof("listingDraft"."payload" -> 'draft') = 'object'
+  THEN "listingDraft"."payload" -> 'draft' -> 'name'
+  ELSE "listingDraft"."payload" -> 'name' END`;
+const SUMMARY_STEP_SQL = `"listingDraft"."payload" -> 'step'`;
 
 @Injectable()
 export class ListingDraftsService {
@@ -27,13 +40,23 @@ export class ListingDraftsService {
     private readonly listingDrafts: Repository<ListingDraft>,
   ) {}
 
-  /** `GET /listing-drafts` — the caller's own drafts, newest-edited first. */
+  /**
+   * `GET /listing-drafts`: the caller's own drafts, newest-edited first. A
+   * summary query (ENG-719): Postgres hands back the id, the edit time and
+   * the two json values the row shows, so a list of drafts never loads every
+   * full payload into memory.
+   */
   async list(userId: string): Promise<ListingDraftSummaryDTO[]> {
-    const drafts = await this.listingDrafts.find({
-      where: { userId },
-      order: { updatedAt: 'DESC' },
-    });
-    return drafts.map(toListingDraftSummaryDTO);
+    const rows = await this.listingDrafts
+      .createQueryBuilder('listingDraft')
+      .select('listingDraft.id', 'id')
+      .addSelect('listingDraft.updatedAt', 'updatedAt')
+      .addSelect(SUMMARY_NAME_SQL, 'wizardName')
+      .addSelect(SUMMARY_STEP_SQL, 'wizardStep')
+      .where('listingDraft.userId = :userId', { userId })
+      .orderBy('listingDraft.updatedAt', 'DESC')
+      .getRawMany<ListingDraftSummaryRow>();
+    return rows.map(toListingDraftSummaryFromRow);
   }
 
   /**
@@ -48,6 +71,12 @@ export class ListingDraftsService {
    * - `id` resolves to the caller's own draft: its payload is replaced in
    *   place (the resume token is deliberately kept stable so a resume link the
    *   member already carries for this draft keeps working).
+   *
+   * A NEW draft is refused with 409 `LISTING_DRAFT_LIMIT_REACHED` once the
+   * member keeps `LISTING_DRAFTS_MAX_PER_MEMBER` (ENG-719). The count and the
+   * insert run under a per-member advisory lock, so two tabs autosaving at
+   * once cannot both slip past the cap. Saving over an existing draft is
+   * never counted.
    */
   async save(
     userId: string,
@@ -67,12 +96,30 @@ export class ListingDraftsService {
       return { id: updated.id };
     }
 
-    const created = await this.listingDrafts.save(
-      this.listingDrafts.create({
-        userId,
-        payload: dto.payload,
-        resumeToken: this.mintResumeToken(),
-      }),
+    const created = await this.listingDrafts.manager.transaction(
+      async (manager) => {
+        await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `listing_drafts_create:${userId}`,
+        ]);
+        const draftRepository = manager.getRepository(ListingDraft);
+        const draftCount = await draftRepository.count({ where: { userId } });
+        if (draftCount >= LISTING_DRAFTS_MAX_PER_MEMBER) {
+          throw new ConflictException(
+            codedErrorBody(
+              LISTING_DRAFT_ERROR_CODE.LIMIT_REACHED,
+              `You can keep up to ${LISTING_DRAFTS_MAX_PER_MEMBER} listing drafts. Delete one to start another.`,
+              { maxDrafts: LISTING_DRAFTS_MAX_PER_MEMBER },
+            ),
+          );
+        }
+        return draftRepository.save(
+          draftRepository.create({
+            userId,
+            payload: dto.payload,
+            resumeToken: this.mintResumeToken(),
+          }),
+        );
+      },
     );
     return { id: created.id };
   }
@@ -108,7 +155,7 @@ export class ListingDraftsService {
       where: { resumeToken: token, userId },
     });
     if (!draft) {
-      throw new NotFoundException('Draft not found');
+      throw ListingDraftsService.notFoundError();
     }
     return toListingDraftDetailDTO(draft);
   }
@@ -117,11 +164,25 @@ export class ListingDraftsService {
     return randomBytes(32).toString('hex');
   }
 
+  /** Rejected as a 400 with its code, never silently truncated, so the
+   *  frontend surfaces the failure. */
   private assertPayloadSize(payload: Record<string, unknown>): void {
     const byteLength = Buffer.byteLength(JSON.stringify(payload), 'utf8');
-    if (byteLength > MAX_PAYLOAD_BYTES) {
-      throw new BadRequestException('Draft payload is too large.');
+    if (byteLength > LISTING_DRAFT_MAX_PAYLOAD_BYTES) {
+      throw new BadRequestException(
+        codedErrorBody(
+          LISTING_DRAFT_ERROR_CODE.PAYLOAD_TOO_LARGE,
+          'Draft payload is too large.',
+          { maxBytes: LISTING_DRAFT_MAX_PAYLOAD_BYTES },
+        ),
+      );
     }
+  }
+
+  private static notFoundError(): NotFoundException {
+    return new NotFoundException(
+      codedErrorBody(LISTING_DRAFT_ERROR_CODE.NOT_FOUND, 'Draft not found'),
+    );
   }
 
   private async loadOwnedOr404(
@@ -132,7 +193,7 @@ export class ListingDraftsService {
       where: { id, userId },
     });
     if (!draft) {
-      throw new NotFoundException('Draft not found');
+      throw ListingDraftsService.notFoundError();
     }
     return draft;
   }

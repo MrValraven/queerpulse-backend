@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { MEMBER_BLOCKED, MemberBlockedEvent } from '../social/social.events';
 import {
   HousingViewing,
@@ -61,8 +62,10 @@ export class HousingViewingsBlockListener {
         { status: HousingViewingStatus.Cancelled },
       );
     } catch (error) {
-      this.logger.warn(
-        `Cancelling housing viewings after a block failed: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'housing-viewings-on-member-blocked',
+        error,
       );
     }
   }

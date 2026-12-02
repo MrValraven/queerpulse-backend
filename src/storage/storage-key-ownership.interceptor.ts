@@ -21,6 +21,8 @@ import {
   parsePublicMediaReference,
 } from './public-media-reference';
 import { findPublicMediaReferenceValues } from './public-media-reference-route';
+import { findMemberKeyOwners } from './member-storage-keys.service';
+import { rememberMemberKeyOwners } from './member-storage-key-owners';
 import { UPLOAD_ERROR_CODE } from './upload-error-codes';
 import {
   allowsPersonaScopedKeys,
@@ -31,6 +33,8 @@ import {
 } from './shared-upload-handlers';
 import {
   isHomepageLandingScopedKey,
+  isMemberAvatarKey,
+  isMemberScopedKey,
   isPersonaScopedKey,
   isStudioLandingScopedKey,
   isStudioSceneScopedKey,
@@ -97,6 +101,19 @@ const UPLOAD_NOT_YOURS_BODY = codedErrorBody(
 //    nothing is refused like a foreign key. A body that carries no reference
 //    costs no query and is checked synchronously, exactly as before.
 //
+// 4. RESOLVE owner-free member avatar keys (SEC-136). A new avatar is keyed
+//    `member-avatars/<uuid>/<uuid><ext>`, which names nobody, so its owner
+//    lives in `member_storage_keys`. Before the walk, every such key in the
+//    body (bare or `/files/<key>`, and every key a public media reference
+//    resolved to) is looked up in ONE batched read (`findMemberKeyOwners`),
+//    on every request that carries one, so a cold owner memo after a restart
+//    never refuses a member's own avatar. The owners found are remembered
+//    (`rememberMemberKeyOwners`) for the synchronous service backstop
+//    `assertNoForeignUploadIntroduced`, and the walk then holds each key to
+//    the same rule as a legacy key with the owner the registry named. A key
+//    no row registers is refused on every route. A body that carries no such
+//    key costs no query and is checked synchronously, exactly as before.
+//
 // Guards run before interceptors (see `app.module.ts`), so `request.user` is
 // already populated here when a route is authenticated.
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -105,6 +122,18 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 // carries at most a listing gallery (12) plus its cover and shop items, so 32
 // is headroom; past it the body is refused with a code before any lookup.
 export const MAX_PUBLIC_MEDIA_REFERENCES_PER_BODY = 32;
+
+// SEC-136: the most owner-free member avatar keys one body may carry. A real
+// write carries one or two (a profile avatar, a persona avatar), so 32 is
+// headroom; past it the body is refused with the same code before any lookup.
+export const MAX_MEMBER_AVATAR_KEYS_PER_BODY = 32;
+
+// The owners a request resolved, by bare member avatar key. A key absent
+// from the map has no registry row; a key mapped to null has a row whose
+// owner was erased.
+type MemberKeyOwners = ReadonlyMap<string, string | null>;
+
+const NO_MEMBER_KEY_OWNERS: MemberKeyOwners = new Map();
 
 const TOO_MANY_REFERENCES_BODY = codedErrorBody(
   UPLOAD_ERROR_CODE.UPLOAD_TOO_MANY_REFERENCES,
@@ -157,7 +186,8 @@ interface UploadAllowances {
 @Injectable()
 export class StorageKeyOwnershipInterceptor implements NestInterceptor {
   // Optional so a spec can build the interceptor bare; without it a body that
-  // carries a public media reference is refused (nothing can resolve it).
+  // carries a public media reference or an owner-free member avatar key is
+  // refused (nothing can resolve it).
   constructor(@Optional() private readonly dataSource?: DataSource) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
@@ -204,18 +234,19 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
       vjKeys: allowsVjKeys(controllerName, handlerName),
     };
 
-    const walkBody = (): void => {
+    const walkBody = (memberKeyOwners: MemberKeyOwners): void => {
       if (typeof body === 'string') {
         // A top-level string body can't be rewritten in place (nothing owns
         // the reference), but it is still ownership-checked.
         // `inspectString`'s normalized result is discarded here: a foreign
         // key throws in either form.
-        this.inspectString(body, requesterUserId, allowances);
+        this.inspectString(body, requesterUserId, allowances, memberKeyOwners);
       } else if (typeof body === 'object') {
         this.normalizeAndAssert(
           body as BodyContainer,
           requesterUserId,
           allowances,
+          memberKeyOwners,
           new Set(),
         );
       }
@@ -227,21 +258,38 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
       typeof body === 'object'
         ? this.collectPublicMediaReferences(body as BodyContainer)
         : new Set<string>();
-    if (references.size === 0) {
-      walkBody();
+    const memberAvatarKeys = this.collectMemberAvatarKeys(body);
+    if (references.size === 0 && memberAvatarKeys.size === 0) {
+      walkBody(NO_MEMBER_KEY_OWNERS);
       return next.handle();
     }
-    // Nobody can own an upload without a session, so a reference from a
-    // signed-out caller is refused before any lookup runs.
-    if (!requesterUserId) {
-      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+    if (references.size > 0) {
+      // Nobody can own an upload without a session, so a reference from a
+      // signed-out caller is refused before any lookup runs.
+      if (!requesterUserId) {
+        throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+      }
+      if (references.size > MAX_PUBLIC_MEDIA_REFERENCES_PER_BODY) {
+        throw new BadRequestException(TOO_MANY_REFERENCES_BODY);
+      }
     }
-    if (references.size > MAX_PUBLIC_MEDIA_REFERENCES_PER_BODY) {
-      throw new BadRequestException(TOO_MANY_REFERENCES_BODY);
+    if (memberAvatarKeys.size > 0) {
+      // A signed-out caller owns no avatar, and outside a shared-upload route
+      // the walk would refuse the key whatever its owner, so no lookup runs.
+      if (!requesterUserId && !allowances.sharedUploads) {
+        throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+      }
+      if (memberAvatarKeys.size > MAX_MEMBER_AVATAR_KEYS_PER_BODY) {
+        throw new BadRequestException(TOO_MANY_REFERENCES_BODY);
+      }
+      // Without the registry no owner can be read, so the key is refused.
+      if (!this.dataSource) {
+        throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+      }
     }
     return from(
-      this.resolvePublicMediaReferences(
-        body as BodyContainer,
+      this.resolveBodyKeys(
+        body,
         references,
         controllerName !== undefined &&
           handlerName !== undefined &&
@@ -250,11 +298,79 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
           ),
       ),
     ).pipe(
-      mergeMap(() => {
-        walkBody();
+      mergeMap((memberKeyOwners) => {
+        walkBody(memberKeyOwners);
         return next.handle();
       }),
     );
+  }
+
+  // Resolves the body's public media references (when it carries any), then
+  // reads the owner of every owner-free member avatar key the body holds
+  // AFTER that rewrite (a reference may have resolved to one) in one batched
+  // registry read, and remembers them for the synchronous service backstop.
+  private async resolveBodyKeys(
+    body: unknown,
+    references: Set<string>,
+    isFramingRoute: boolean,
+  ): Promise<MemberKeyOwners> {
+    if (references.size > 0) {
+      await this.resolvePublicMediaReferences(
+        body as BodyContainer,
+        references,
+        isFramingRoute,
+      );
+    }
+    const memberAvatarKeys = this.collectMemberAvatarKeys(body);
+    if (memberAvatarKeys.size === 0) {
+      return NO_MEMBER_KEY_OWNERS;
+    }
+    if (memberAvatarKeys.size > MAX_MEMBER_AVATAR_KEYS_PER_BODY) {
+      throw new BadRequestException(TOO_MANY_REFERENCES_BODY);
+    }
+    if (!this.dataSource) {
+      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+    }
+    const ownerIdByKey = await findMemberKeyOwners(this.dataSource, [
+      ...memberAvatarKeys,
+    ]);
+    rememberMemberKeyOwners(ownerIdByKey);
+    return ownerIdByKey;
+  }
+
+  // Every owner-free member avatar key in the body, bare, whichever form it
+  // arrived in (bare key or our own `/files/<key>` URL). Bounded by the same
+  // depth cap as the walk; anything deeper is left for that walk, which
+  // refuses the body outright. Collection stops one past the per-body cap,
+  // which is enough for the caller to refuse the body.
+  private collectMemberAvatarKeys(
+    value: unknown,
+    found = new Set<string>(),
+    visited = new Set<object>(),
+    depth = 0,
+  ): Set<string> {
+    if (typeof value === 'string') {
+      const normalized = storageKeyFromImageUrl(value);
+      if (isMemberAvatarKey(normalized)) {
+        found.add(normalized);
+      }
+      return found;
+    }
+    if (value === null || typeof value !== 'object') {
+      return found;
+    }
+    if (depth > MAX_TRAVERSAL_DEPTH || visited.has(value)) {
+      return found;
+    }
+    visited.add(value);
+    const children = Array.isArray(value) ? value : Object.values(value);
+    for (const child of children) {
+      if (found.size > MAX_MEMBER_AVATAR_KEYS_PER_BODY) {
+        return found;
+      }
+      this.collectMemberAvatarKeys(child, found, visited, depth + 1);
+    }
+    return found;
   }
 
   // Every string in the body that is a public media reference, in either
@@ -333,7 +449,9 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
     const storedValueByReference = new Map<string, string>();
     values.forEach((value, index) => {
       const storedValue = storedValues[index];
-      if (!storedValue || storageKeyOwnerId(storedValue) === null) {
+      // SEC-136: an owner-free member avatar key is a member's upload too;
+      // the walk then checks it against the registry like any other.
+      if (!storedValue || !isMemberScopedKey(storedValue)) {
         throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
       }
       const isFramedListingPhoto =
@@ -393,6 +511,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
     value: string,
     requesterUserId: string | undefined,
     allowances: UploadAllowances,
+    memberKeyOwners: MemberKeyOwners,
   ): string {
     const normalized = storageKeyFromImageUrl(value);
     const arrivedAsResolvedUrl = normalized !== value;
@@ -443,6 +562,24 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
       }
       throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
     }
+    // SEC-136: an owner-free member avatar key names nobody either. Its owner
+    // is the one `resolveBodyKeys` read from the registry for this request,
+    // and it then meets the member rule below exactly as a legacy key does,
+    // shared-upload allowance included. A key no row registers was never
+    // issued to anyone, so it is refused on every route, in both forms.
+    if (isMemberAvatarKey(normalized)) {
+      if (!memberKeyOwners.has(normalized)) {
+        throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+      }
+      const registeredOwnerId = memberKeyOwners.get(normalized) ?? null;
+      if (requesterUserId && registeredOwnerId === requesterUserId) {
+        return normalized;
+      }
+      if (arrivedAsResolvedUrl && allowances.sharedUploads) {
+        return normalized;
+      }
+      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+    }
 
     const ownerUserId = storageKeyOwnerId(normalized);
     if (ownerUserId === null) {
@@ -473,6 +610,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
     container: BodyContainer,
     requesterUserId: string | undefined,
     allowances: UploadAllowances,
+    memberKeyOwners: MemberKeyOwners,
     visited: Set<object>,
     depth = 0,
   ): void {
@@ -500,6 +638,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
           container[index],
           requesterUserId,
           allowances,
+          memberKeyOwners,
           visited,
           depth,
         );
@@ -511,6 +650,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
         container[key],
         requesterUserId,
         allowances,
+        memberKeyOwners,
         visited,
         depth,
       );
@@ -523,17 +663,24 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
     value: unknown,
     requesterUserId: string | undefined,
     allowances: UploadAllowances,
+    memberKeyOwners: MemberKeyOwners,
     visited: Set<object>,
     depth: number,
   ): unknown {
     if (typeof value === 'string') {
-      return this.inspectString(value, requesterUserId, allowances);
+      return this.inspectString(
+        value,
+        requesterUserId,
+        allowances,
+        memberKeyOwners,
+      );
     }
     if (value !== null && typeof value === 'object') {
       this.normalizeAndAssert(
         value as BodyContainer,
         requesterUserId,
         allowances,
+        memberKeyOwners,
         visited,
         depth + 1,
       );

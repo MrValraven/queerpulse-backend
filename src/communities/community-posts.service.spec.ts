@@ -253,6 +253,7 @@ describe('CommunityPostsService', () => {
   let blockFilter: {
     excludeHidden: jest.Mock;
     hiddenUserIds: jest.Mock;
+    isBlockedEitherWay: jest.Mock;
   };
   let postEdits: { create: jest.Mock; save: jest.Mock; find: jest.Mock };
   let replyEdits: { create: jest.Mock; save: jest.Mock; find: jest.Mock };
@@ -369,6 +370,8 @@ describe('CommunityPostsService', () => {
     blockFilter = {
       excludeHidden: jest.fn((qb: unknown) => qb),
       hiddenUserIds: jest.fn().mockResolvedValue(new Set<string>()),
+      // `assertCanInteract`'s block check; no block unless a test seeds one.
+      isBlockedEitherWay: jest.fn().mockResolvedValue(false),
     };
     postEdits = {
       create: jest.fn((v: object) => v),
@@ -590,6 +593,30 @@ describe('CommunityPostsService', () => {
       expect(emittedEvent[1].excerpt).toBe(body);
     });
 
+    it('keeps a Cinema film link out of the mention, roster and profile-activity excerpts', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      members.find.mockResolvedValue([{ userId: 'member-2' }]);
+      const body =
+        'watch https://queerpulse.com/cinema/films/night-swim tonight';
+      await service.createPost('queer-devs', 'author-1', { body });
+
+      const [, , mentionPayload] = mentions.notify.mock.calls[0] as [
+        string,
+        string,
+        Record<string, unknown>,
+      ];
+      expect(String(mentionPayload.excerpt)).not.toContain('night-swim');
+      const [, , rosterPayload] = notifications.createForRecipients.mock
+        .calls[0] as [string[], unknown, Record<string, unknown>, string];
+      expect(String(rosterPayload.excerpt)).not.toContain('night-swim');
+      const emittedEvent = eventEmitter.emit.mock.calls[0] as [
+        string,
+        Record<string, unknown>,
+      ];
+      expect(String(emittedEvent[1].excerpt)).not.toContain('night-swim');
+      expect(String(emittedEvent[1].excerpt)).toContain('watch');
+    });
+
     it('404s an unknown community slug', async () => {
       communities.findOne.mockResolvedValue(null);
       await expect(
@@ -670,6 +697,56 @@ describe('CommunityPostsService', () => {
       expect(heart?.count).toBe(1);
       expect(heart?.mine).toBe(true);
     });
+
+    // SEC-114: a block either way, a takedown and a tombstone all answer the
+    // exact 404 a missing post gets, and nothing is written.
+    it('404s a reaction across a block, exactly like a missing post', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      const qb = insertQbStub();
+      reactions.createQueryBuilder.mockReturnValue(qb);
+
+      const blocked = service.addReaction(
+        'queer-devs',
+        'p1',
+        'u1',
+        ReactionKey.Heart,
+      );
+
+      await expect(blocked).rejects.toBeInstanceOf(NotFoundException);
+      await expect(blocked).rejects.toThrow('Post not found');
+      expect(blockFilter.isBlockedEitherWay).toHaveBeenCalledWith(
+        'u1',
+        'author-1',
+      );
+      expect(qb.insert).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['moderator-hidden', { hidden: true, removed: false }],
+      ['moderator-removed', { hidden: true, removed: true }],
+    ])('404s a reaction on a %s post', async (_label, state) => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['p1', state]]),
+      );
+      const qb = insertQbStub();
+      reactions.createQueryBuilder.mockReturnValue(qb);
+
+      await expect(
+        service.addReaction('queer-devs', 'p1', 'u1', ReactionKey.Heart),
+      ).rejects.toThrow('Post not found');
+      expect(qb.insert).not.toHaveBeenCalled();
+    });
+
+    it('404s a reaction on a tombstoned post', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      posts.findOne.mockResolvedValue({ ...POST, deletedAt: new Date() });
+
+      await expect(
+        service.addReaction('queer-devs', 'p1', 'u1', ReactionKey.Heart),
+      ).rejects.toThrow('Post not found');
+    });
   });
 
   describe('reaction summary', () => {
@@ -738,6 +815,17 @@ describe('CommunityPostsService', () => {
         userId: 'u1',
         key: ReactionKey.Fire,
       });
+    });
+
+    // The echo is the whole post DTO, so the block gate covers it too.
+    it('404s across a block and echoes nothing', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+
+      await expect(
+        service.removeReaction('queer-devs', 'p1', 'u1', ReactionKey.Fire),
+      ).rejects.toThrow('Post not found');
+      expect(reactions.delete).not.toHaveBeenCalled();
     });
   });
 
@@ -1254,6 +1342,54 @@ describe('CommunityPostsService', () => {
       expect(nameMarks.marksFor).toHaveBeenCalledWith('c1', ['u1']);
       expect(res.authorFlair).toEqual(FLAIR_MARKS.flair);
       expect(res.authorHasRecentGift).toBe(true);
+    });
+
+    // SEC-114: replying under the post of someone you blocked, or who blocked
+    // you, is the same 404 a missing post gets, with no row, no notification
+    // and no event.
+    it('404s a reply across a block and writes nothing', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+
+      await expect(
+        service.addReply('queer-devs', 'p1', 'u1', 'hi'),
+      ).rejects.toThrow('Post not found');
+      expect(replies.save).not.toHaveBeenCalled();
+      expect(mentions.notifyPostReply).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('404s a reply under a moderator-removed post', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['p1', { hidden: true, removed: true }]]),
+      );
+
+      await expect(
+        service.addReply('queer-devs', 'p1', 'u1', 'hi'),
+      ).rejects.toThrow('Post not found');
+      expect(replies.save).not.toHaveBeenCalled();
+    });
+
+    it('404s a reply under a tombstoned post, for staff too', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Owner });
+      posts.findOne.mockResolvedValue({ ...POST, deletedAt: new Date() });
+
+      await expect(
+        service.addReply('queer-devs', 'p1', 'u1', 'hi'),
+      ).rejects.toThrow('Post not found');
+      expect(replies.save).not.toHaveBeenCalled();
+    });
+
+    it('lets a member reply under a post whose author they muted', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      // A mute shows up in `hiddenUserIds`, which the interaction gate does
+      // not consult: only a block bars a reply.
+      blockFilter.hiddenUserIds.mockResolvedValue(new Set(['author-1']));
+
+      await service.addReply('queer-devs', 'p1', 'u1', 'hi!');
+
+      expect(replies.save).toHaveBeenCalled();
     });
   });
 
@@ -2293,6 +2429,58 @@ describe('CommunityPostsService', () => {
 
       expect(page.items).toEqual([]);
     });
+
+    // SEC-115: the thread answers exactly what the post's permalink answers.
+    it('404s the thread of a post whose author is blocked or muted, like getPost', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      blockFilter.hiddenUserIds.mockResolvedValue(new Set(['author-1']));
+      const qb = qbStub();
+      replies.createQueryBuilder.mockReturnValue(qb);
+
+      await expect(
+        service.listReplies('queer-devs', 'p1', 'member-1'),
+      ).rejects.toThrow('Post not found');
+      await expect(
+        service.getPost('queer-devs', 'p1', 'member-1'),
+      ).rejects.toThrow('Post not found');
+      expect(qb.getManyAndCount).not.toHaveBeenCalled();
+    });
+
+    it('404s the thread of a moderator-hidden post for a plain member', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['p1', { hidden: true, removed: false }]]),
+      );
+      replies.createQueryBuilder.mockReturnValue(qbStub());
+
+      await expect(
+        service.listReplies('queer-devs', 'p1', 'member-1'),
+      ).rejects.toThrow('Post not found');
+    });
+
+    it('serves the thread of a moderator-hidden post to staff', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Mod });
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['p1', { hidden: true, removed: false }]]),
+      );
+      replies.createQueryBuilder.mockReturnValue(qbStub());
+
+      const page = await service.listReplies('queer-devs', 'p1', 'mod-1');
+
+      expect(page.items).toEqual([]);
+    });
+
+    // `getPost` still answers a tombstoned post with its tombstone DTO, so
+    // the thread under it stays readable on the same terms.
+    it('serves the thread of a tombstoned post, matching getPost', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      posts.findOne.mockResolvedValue({ ...POST, deletedAt: new Date() });
+      replies.createQueryBuilder.mockReturnValue(qbStub());
+
+      const page = await service.listReplies('queer-devs', 'p1', 'member-1');
+
+      expect(page.items).toEqual([]);
+    });
   });
 
   // --- flat aliases (`POST /community-posts*`) ---
@@ -2471,6 +2659,32 @@ describe('CommunityPostsService', () => {
         service.likeFlatPost('missing', 'u1', true),
       ).rejects.toBeInstanceOf(NotFoundException);
     });
+
+    // SEC-114, in both directions: the answer carries the like count.
+    it.each([true, false])(
+      '404s a like toggle (liked=%s) across a block, exactly like an unknown id',
+      async (liked) => {
+        members.findOne.mockResolvedValue({ role: RosterRole.Member });
+        blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+
+        await expect(service.likeFlatPost('p1', 'u1', liked)).rejects.toThrow(
+          'Post not found',
+        );
+        expect(reactions.delete).not.toHaveBeenCalled();
+        expect(reactions.count).not.toHaveBeenCalled();
+      },
+    );
+
+    it('404s a like on a moderator-hidden post', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['p1', { hidden: true, removed: false }]]),
+      );
+
+      await expect(service.likeFlatPost('p1', 'u1', true)).rejects.toThrow(
+        'Post not found',
+      );
+    });
   });
 
   describe('addFlatReply', () => {
@@ -2532,6 +2746,30 @@ describe('CommunityPostsService', () => {
       await expect(
         service.addFlatReply('missing', 'u1', 'hi'),
       ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('404s a flat reply across a block and writes nothing', async () => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+
+      await expect(service.addFlatReply('p1', 'u1', 'hi')).rejects.toThrow(
+        'Post not found',
+      );
+      expect(replies.save).not.toHaveBeenCalled();
+      expect(mentions.notifyPostReply).not.toHaveBeenCalled();
+    });
+
+    it('404s a flat reply under a tombstoned global post', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        communityId: null,
+        deletedAt: new Date(),
+      });
+
+      await expect(service.addFlatReply('p1', 'u1', 'hi')).rejects.toThrow(
+        'Post not found',
+      );
+      expect(replies.save).not.toHaveBeenCalled();
     });
 
     // Same `assertFlatWriteAllowed` gate as `createFlatPost` (BE-COM-02) —

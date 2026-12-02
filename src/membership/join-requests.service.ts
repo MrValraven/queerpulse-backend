@@ -207,6 +207,13 @@ export class JoinRequestsService {
    * its name nor learn from these answers whether it already applied: the
    * cooldown 403 and the pending 409 below reach only the person holding the
    * inbox.
+   *
+   * SEC-157. Because the caller proved the address, every row filed here is
+   * stamped `emailVerifiedAt`. Rows filed before SEC-10 carry NULL there, and
+   * such a row never stands in the real owner's way: an unverified decline
+   * starts no cooldown, and an unverified pending row is closed as
+   * `superseded` in the same transaction that inserts this filing. The 403 and
+   * 409 keep answering exactly as before for verified rows.
    */
   async submit(
     dto: CreateMembershipJoinRequestDto,
@@ -226,6 +233,9 @@ export class JoinRequestsService {
     // of inviting an instant resubmission loop. Checked before the
     // duplicate-pending pre-check below: for a returning applicant, the
     // cooldown is the more specific and more informative rejection reason.
+    // SEC-157: only a decline on a VERIFIED row counts. An unverified row was
+    // filed by whoever typed the address, so its decline is no answer to the
+    // person who holds the inbox.
     const REAPPLICATION_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
     const lastDeclined = await this.joinRequests
       .createQueryBuilder('jr')
@@ -233,6 +243,7 @@ export class JoinRequestsService {
       .andWhere('jr.status = :status', {
         status: PlatformJoinRequestStatus.Declined,
       })
+      .andWhere('jr.emailVerifiedAt IS NOT NULL')
       .orderBy('jr.reviewedAt', 'DESC')
       .getOne();
     if (
@@ -257,9 +268,12 @@ export class JoinRequestsService {
         status: PlatformJoinRequestStatus.Pending,
       })
       .getOne();
-    if (existing) {
+    if (existing?.emailVerifiedAt) {
       throw new ConflictException(duplicateJoinRequestBody());
     }
+    // SEC-157: a pending row nobody proved the address for is squatting it.
+    // It is closed below, in the transaction that inserts this filing.
+    const squattedRequestId = existing ? existing.id : null;
 
     const mutualMemberEmail =
       dto.mutualMemberEmail?.trim().toLowerCase() || null;
@@ -309,9 +323,14 @@ export class JoinRequestsService {
       // the queue never renders an empty row.
       socialProfile: dto.socialProfile?.trim() || null,
       statusTokenHash: hashStatusToken(statusToken),
+      // SEC-157. The caller contract above: the address was just proved.
+      emailVerifiedAt: new Date(),
     });
     try {
-      const savedRequest = await this.joinRequests.save(request);
+      const savedRequest =
+        squattedRequestId === null
+          ? await this.joinRequests.save(request)
+          : await this.supersedeAndSave(squattedRequestId, request);
       // Tell whoever is on the join-request rota that somebody is waiting.
       // Awaited rather than fired and forgotten so a slow bell shows up in
       // this request's own latency instead of as an unhandled rejection, and
@@ -331,6 +350,40 @@ export class JoinRequestsService {
       }
       throw err;
     }
+  }
+
+  /**
+   * SEC-157. Closes the unverified pending row squatting this address as
+   * `superseded` and inserts the verified filing, in one transaction. The
+   * close comes first, so `UQ_join_requests_pending_email` (pending rows only)
+   * no longer covers it when the insert lands.
+   *
+   * The close is conditional on the row still being pending and unverified.
+   * When it matches nothing (a reviewer decided the row a moment ago, or a
+   * concurrent verified filing closed it first), the insert goes ahead alone,
+   * and a concurrent filing's new pending row meets the unique index, which
+   * `submit` answers with its usual 409.
+   */
+  private async supersedeAndSave(
+    squattedRequestId: string,
+    request: PlatformJoinRequest,
+  ): Promise<PlatformJoinRequest> {
+    const savedRequest = await this.dataSource.transaction(async (manager) => {
+      const transactionRepository = manager.getRepository(PlatformJoinRequest);
+      await transactionRepository.update(
+        {
+          id: squattedRequestId,
+          status: PlatformJoinRequestStatus.Pending,
+          emailVerifiedAt: IsNull(),
+        },
+        { status: PlatformJoinRequestStatus.Superseded },
+      );
+      return transactionRepository.save(request);
+    });
+    this.logger.log(
+      `Join request ${savedRequest.id} filed with a verified address superseded unverified pending request ${squattedRequestId}`,
+    );
+    return savedRequest;
   }
 
   /**

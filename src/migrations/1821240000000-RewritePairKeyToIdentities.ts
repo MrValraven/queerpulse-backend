@@ -1,6 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 /**
  * Moves `conversations.pair_key` from a sorted pair of user ids to a sorted
  * pair of identity ids. Every existing one-to-one thread is between two people

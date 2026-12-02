@@ -25,6 +25,10 @@ import {
   isCreatorBlockConsulted,
   memberShownOnPeopleListSql,
 } from './persona-creator-gates';
+import {
+  memberNotHiddenFromViewerSql,
+  memberNotTakenDownSql,
+} from './subprofile-owner-member-gates';
 import { EndorserView } from './subprofile-response';
 import { isSubprofileUnderTakedown } from './subprofile-takedown';
 import {
@@ -235,7 +239,17 @@ export class SubprofileEndorsementsService {
       .createQueryBuilder('se')
       .where('se.subprofileId = :id', { id })
       .andWhere('se.withdrawnAt IS NULL')
-      .andWhere(memberShownOnPeopleListSql('"se"."endorser_id"'));
+      .andWhere(memberShownOnPeopleListSql('"se"."endorser_id"'))
+      // SEC-139: so does an endorser who hid their profile from this viewer
+      // or is under a member takedown: their name, photo and note stay off.
+      .andWhere(
+        memberNotHiddenFromViewerSql(
+          '"se"."endorser_id"',
+          ':endorsersListViewerId',
+        ),
+        { endorsersListViewerId: viewerId },
+      )
+      .andWhere(memberNotTakenDownSql('"se"."endorser_id"'));
     this.blockFilter.excludeBlocked(qb, viewerId, '"se"."endorser_id"');
     qb.orderBy('se.createdAt', 'DESC');
 

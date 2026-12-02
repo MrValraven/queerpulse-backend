@@ -9,7 +9,7 @@ import { SearchResultType } from './dto/search.query';
  * The launch-registry key that owns each search result type's data.
  *
  * `GET /search` carries no `@Feature(...)` tag of its own (it is one endpoint
- * federating twelve resources, and it stays reachable as long as any of them
+ * federating thirteen resources, and it stays reachable as long as any of them
  * is launched), so `LaunchedFeaturesGuard` never sees it. Without this map a
  * closed feature kept feeding the palette: with `jobs` flipped to
  * `launched: false`, search still returned job rows whose link lands on a
@@ -50,6 +50,9 @@ export const RESULT_TYPE_FEATURE: Record<SearchResultType, FeatureKey | null> =
     [SearchResultType.Subprofile]: null,
     // Topics are served by `TopicsController` under `@Feature('content')`.
     [SearchResultType.Topic]: 'content',
+    // `CinemaSearchService` answers only members holding a Cinema grant, and
+    // the Cinema controllers sit under `@Feature('cinema')`.
+    [SearchResultType.Film]: 'cinema',
   };
 
 /**
@@ -70,8 +73,30 @@ export function isResultTypeLaunched(
 }
 
 /**
+ * The display order of the result types, the same order `SearchService`'s
+ * `TYPE_ORDER` lists: `film` sits right after `subprofile`, `topic` last.
+ * Kept here so this module reads it without importing `SearchService`.
+ */
+export const SEARCH_RESULT_TYPE_ORDER: readonly SearchResultType[] = [
+  SearchResultType.Member,
+  SearchResultType.Community,
+  SearchResultType.Event,
+  SearchResultType.Forum,
+  SearchResultType.ForumPost,
+  SearchResultType.Business,
+  SearchResultType.Magazine,
+  SearchResultType.Job,
+  SearchResultType.Housing,
+  SearchResultType.Resource,
+  SearchResultType.Subprofile,
+  SearchResultType.Film,
+  SearchResultType.Topic,
+];
+
+/**
  * Every result type `GET /search` will actually query and return right now,
- * in the enum's declaration order.
+ * in `SEARCH_RESULT_TYPE_ORDER` (the display order `SearchService` sorts its
+ * results by), so the tabs a client draws follow the same order as the rows.
  *
  * Derived from `isResultTypeLaunched` — the very predicate `SearchService`'s
  * `wants()` calls — so the answer cannot drift from what a search does. This
@@ -88,7 +113,7 @@ export function isResultTypeLaunched(
 export function launchedResultTypes(
   features: Record<string, FeatureConfig> = launchedFeatures,
 ): SearchResultType[] {
-  return Object.values(SearchResultType).filter((resultType) =>
+  return SEARCH_RESULT_TYPE_ORDER.filter((resultType) =>
     isResultTypeLaunched(resultType, features),
   );
 }

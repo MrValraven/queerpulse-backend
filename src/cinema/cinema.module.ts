@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { ModerationModule } from '../moderation/moderation.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { StorageModule } from '../storage/storage.module';
+import { SubprofilesModule } from '../subprofiles/subprofiles.module';
 import { Profile } from '../users/entities/profile.entity';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { User } from '../users/entities/user.entity';
@@ -39,10 +40,15 @@ import { CinemaCreditsController } from './cinema-credits.controller';
 import { CinemaCreditsService } from './cinema-credits.service';
 import { CinemaHomeService } from './cinema-home.service';
 import { CinemaMeController } from './cinema-me.controller';
+import { CinemaFeedSourceService } from './cinema-feed-source.service';
 import { CinemaPeopleService } from './cinema-people.service';
+import { CinemaPersonaFilmsController } from './cinema-persona-films.controller';
+import { CinemaPersonaFilmsService } from './cinema-persona-films.service';
 import { CinemaPlaybackService } from './cinema-playback.service';
 import { CinemaReadsController } from './cinema-reads.controller';
 import { CinemaReconciliationService } from './cinema-reconciliation.service';
+import { CinemaSearchService } from './cinema-search.service';
+import { CinemaSubmissionVideoService } from './cinema-submission-video.service';
 import { CinemaSubmissionAlertsListener } from './cinema-submission-alerts.listener';
 import { CinemaSubmissionsController } from './cinema-submissions.controller';
 import { CinemaSubmissionsService } from './cinema-submissions.service';
@@ -70,10 +76,14 @@ import { CinemaWebhooksController } from './webhooks.controller';
  * then the Granted reads and submissions), staff routes under
  * `/admin/cinema/*`, then the Mux webhook. The wiring spec pins this order.
  *
- * Imports stay acyclic: `ModerationModule`, `NotificationsModule` and
- * `StorageModule` never import `CinemaModule` (only `AppModule` does), so no
- * `forwardRef` is needed. `ScheduleModule` (the reconciliation sweep) and
- * `EventEmitterModule` (the three listeners) are registered globally in
+ * Imports stay acyclic: `ModerationModule`, `NotificationsModule`,
+ * `StorageModule` and `SubprofilesModule` never import `CinemaModule`, so no
+ * `forwardRef` is needed. `SubprofilesModule` supplies
+ * `SubprofilePublicReadService` (the persona read rule) and imports nothing
+ * Cinema-side. `AppModule`, `SearchModule` and `FeedModule` import this module:
+ * `SearchModule` and `FeedModule` take the two exported services, and this
+ * module imports neither of them. `ScheduleModule` (the reconciliation sweep)
+ * and `EventEmitterModule` (the three listeners) are registered globally in
  * `AppModule`, and `ConfigService` is global.
  */
 @Module({
@@ -111,6 +121,8 @@ import { CinemaWebhooksController } from './webhooks.controller';
     // `StorageService`: caption signed GETs, prefix reads, poster copies and
     // object deletes.
     StorageModule,
+    // `SubprofilePublicReadService` for the persona films read.
+    SubprofilesModule,
   ],
   controllers: [
     CinemaMeController,
@@ -118,6 +130,7 @@ import { CinemaWebhooksController } from './webhooks.controller';
     CinemaCreditsController,
     CinemaTitlesController,
     CinemaReadsController,
+    CinemaPersonaFilmsController,
     CinemaSubmissionsController,
     AdminCinemaAccessController,
     AdminCinemaAccessRequestsController,
@@ -136,6 +149,7 @@ import { CinemaWebhooksController } from './webhooks.controller';
     MuxService,
     CinemaReconciliationService,
     CinemaCaptionAttachService,
+    CinemaSubmissionVideoService,
     // Access.
     CinemaAccessService,
     CinemaAccessGuard,
@@ -151,6 +165,10 @@ import { CinemaWebhooksController } from './webhooks.controller';
     CinemaHomeService,
     CinemaCollectionsReadService,
     CinemaPeopleService,
+    CinemaPersonaFilmsService,
+    // Read by other modules (exported below).
+    CinemaSearchService,
+    CinemaFeedSourceService,
     // Staff writes.
     AdminCinemaTitlesService,
     AdminCinemaTakedownService,
@@ -168,5 +186,8 @@ import { CinemaWebhooksController } from './webhooks.controller';
     // Staff console.
     AdminCinemaConsoleService,
   ],
+  // Read by `SearchModule` (title and people search) and `FeedModule` (the
+  // Cinema feed source).
+  exports: [CinemaSearchService, CinemaFeedSourceService],
 })
 export class CinemaModule {}

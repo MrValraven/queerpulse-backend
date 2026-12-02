@@ -28,12 +28,14 @@ import { PresignRequestDto } from './dto/presign-request.dto';
 import { PresignUploadDto } from './dto/presign-upload.dto';
 import { SaveCropDto } from './dto/save-crop.dto';
 import {
+  isMemberAvatarKey,
   isPersonaScopedKey,
   isStudioAudioKey,
   isVjKey,
   parseStorageKey,
   storageKeyOwnerId,
 } from './storage-key';
+import { MemberStorageKeysService } from './member-storage-keys.service';
 import { PersonaImageKeysService } from './persona-image-keys.service';
 import {
   DAILY_PRESIGN_BYTE_LIMIT,
@@ -101,6 +103,9 @@ export class UploadsController {
     private readonly staffRoles: Repository<UserStaffRole>,
     // SEC-44: the per-member daily presign byte allowance.
     private readonly presignQuota: PresignByteQuotaService,
+    // SEC-136: mints member avatars under owner-free keys and records whose
+    // each one is.
+    private readonly memberStorageKeys: MemberStorageKeysService,
   ) {}
 
   // SEC-44: charges a presign's declared byte size to the caller's daily
@@ -152,6 +157,11 @@ export class UploadsController {
   // pending-ok: avatar upload supports editing your own draft profile.
   // Legacy per-surface route — kept working for compatibility, delegates to
   // the same kind-keyed core as POST /uploads/presign.
+  //
+  // SEC-136: the key is owner-free (`member-avatars/<uuid>/<uuid><ext>`) and
+  // registered to the caller by `MemberStorageKeysService.presignAvatar`,
+  // inside the daily allowance: a failed presign or registry insert refunds
+  // the charge.
   @Post('avatar')
   @ApiOperation({
     summary: 'Presign an avatar image upload (legacy per-surface route)',
@@ -170,9 +180,7 @@ export class UploadsController {
     @Body() dto: PresignUploadDto,
   ): Promise<PresignedUpload> {
     return this.withinDailyQuota(user, dto.byteSize, () =>
-      this.storage.presignImageUpload({
-        kind: 'avatar',
-        userId: user.userId,
+      this.memberStorageKeys.presignAvatar(user.userId, {
         contentType: dto.contentType,
         byteSize: dto.byteSize,
       }),
@@ -310,6 +318,14 @@ export class UploadsController {
         byteSize: dto.byteSize,
       });
     }
+    // SEC-136: a member avatar goes under an owner-free key registered to
+    // the caller, as on `POST /uploads/avatar`.
+    if (dto.kind === 'avatar') {
+      return this.memberStorageKeys.presignAvatar(user.userId, {
+        contentType: dto.contentType,
+        byteSize: dto.byteSize,
+      });
+    }
     return this.storage.presignImageUpload({
       kind: dto.kind,
       userId: user.userId,
@@ -379,8 +395,9 @@ export class UploadsController {
   // object on its own as well, so a client that skips this call gains
   // nothing.
   //
-  // Who may confirm a key is who may presign it: a member key's uploader; for
-  // a Studio audio key, any member who passes the Studio presign checks for
+  // Who may confirm a key is who may presign it: a member key's uploader
+  // (SEC-136: for an owner-free member avatar key, the member its
+  // `member_storage_keys` row names); for a Studio audio key, any member who passes the Studio presign checks for
   // the persona its registry row names (`confirmUploadRefusal`: an ended
   // Studio grant answers `studio_access_required` and a persona kind that
   // cannot upload `studio_persona_kind_not_allowed`, as the presign does);
@@ -495,6 +512,16 @@ export class UploadsController {
         ),
       );
     }
+    // SEC-136: an owner-free member avatar key belongs to the member its
+    // registry row names. An unregistered key answers like a foreign one,
+    // so the refusal never says whether a key exists.
+    if (isMemberAvatarKey(key)) {
+      const registeredOwnerId = await this.memberStorageKeys.ownerOf(key);
+      if (registeredOwnerId !== user.userId) {
+        throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+      }
+      return;
+    }
     const ownerId = storageKeyOwnerId(key);
     if (ownerId === null) {
       // A malformed key, or one that names nobody (persona and other
@@ -541,6 +568,17 @@ export class UploadsController {
       );
       if (!isMember) {
         throw new ForbiddenException();
+      }
+      await this.mediaCropService.upsert(body.key, user.userId, body.crop);
+      return;
+    }
+    // SEC-136: an owner-free member avatar key names no uploader either. Its
+    // `member_storage_keys` row says whose it is, and only that member may
+    // reframe it.
+    if (isMemberAvatarKey(body.key)) {
+      const registeredOwnerId = await this.memberStorageKeys.ownerOf(body.key);
+      if (registeredOwnerId !== user.userId) {
+        throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
       }
       await this.mediaCropService.upsert(body.key, user.userId, body.crop);
       return;

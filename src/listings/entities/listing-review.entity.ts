@@ -31,6 +31,8 @@ import { User } from '../../users/entities/user.entity';
   unique: true,
   where: `"reviewer_id" IS NOT NULL`,
 })
+// Finds the review holding a photo key (`1841530000000-AddPhotoKeyHolderIndexes`).
+@Index('IDX_listing_reviews_photo', ['photo'], { where: `"photo" <> ''` })
 @Entity('listing_reviews')
 export class ListingReview {
   @PrimaryGeneratedColumn('uuid')

@@ -22,6 +22,8 @@ import {
   ListingModerationAction,
   ListingModerationEvent,
 } from './entities/listing-moderation-event.entity';
+import { UserRole } from '../users/entities/user.entity';
+import { ListingCoManager } from './entities/listing-co-manager.entity';
 import { ListingQuestion } from './entities/listing-question.entity';
 import { ListingReview } from './entities/listing-review.entity';
 import {
@@ -160,7 +162,7 @@ describe('listing history write paths', () => {
     let moderationEvents: { save: jest.Mock };
     let transactionalListings: { save: jest.Mock };
     let transactionalModerationEvents: { save: jest.Mock };
-    let suggestions: { findOne: jest.Mock; save: jest.Mock };
+    let suggestions: { findOne: jest.Mock; save: jest.Mock; update: jest.Mock };
 
     const pendingSuggestion = (
       overrides: Partial<ListingEditSuggestion> = {},
@@ -211,12 +213,18 @@ describe('listing history write paths', () => {
       suggestions = {
         findOne: jest.fn(),
         save: jest.fn((row: object) => Promise.resolve(row)),
+        // `resolve` claims the row with a conditional UPDATE (SEC-143).
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
       };
 
       const module: TestingModule = await Test.createTestingModule({
         providers: [
           ListingEditSuggestionsService,
           { provide: getRepositoryToken(Listing), useValue: listings },
+          {
+            provide: getRepositoryToken(ListingCoManager),
+            useValue: { find: jest.fn().mockResolvedValue([]) },
+          },
           {
             provide: getRepositoryToken(ListingEditSuggestion),
             useValue: suggestions,
@@ -245,9 +253,12 @@ describe('listing history write paths', () => {
     it('records an applied phone correction as a moderator change to social, naming the field without the value', async () => {
       suggestions.findOne.mockResolvedValue(pendingSuggestion());
 
-      await service.resolve('suggestion-1', MODERATOR_ID, {
-        status: 'accepted',
-      });
+      await service.resolve(
+        'suggestion-1',
+        MODERATOR_ID,
+        { status: 'accepted' },
+        UserRole.Moderator,
+      );
 
       expect(listings.manager.transaction).toHaveBeenCalledTimes(1);
       // Both writes ride the transaction: nothing reaches the plain mocks.
@@ -286,9 +297,12 @@ describe('listing history write paths', () => {
         }),
       );
 
-      await service.resolve('suggestion-1', MODERATOR_ID, {
-        status: 'accepted',
-      });
+      await service.resolve(
+        'suggestion-1',
+        MODERATOR_ID,
+        { status: 'accepted' },
+        UserRole.Moderator,
+      );
 
       expect(listings.save).not.toHaveBeenCalled();
       expect(listings.manager.transaction).not.toHaveBeenCalled();
@@ -304,9 +318,12 @@ describe('listing history write paths', () => {
         }),
       );
 
-      await service.resolve('suggestion-1', MODERATOR_ID, {
-        status: 'accepted',
-      });
+      await service.resolve(
+        'suggestion-1',
+        MODERATOR_ID,
+        { status: 'accepted' },
+        UserRole.Moderator,
+      );
 
       expect(listings.save).not.toHaveBeenCalled();
       expect(listings.manager.transaction).not.toHaveBeenCalled();

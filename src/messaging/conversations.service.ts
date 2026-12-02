@@ -14,6 +14,7 @@ import { DEFAULT_LIST_LIMIT } from '../common/pagination';
 import { decodeCursor, encodeCursor } from '../common/cursor-pagination';
 import { toImageUrl } from '../common/image-url';
 import { truncateCharacters } from '../common/text-characters';
+import { reportBackgroundError } from '../common/report-background-error';
 import { ConnectionsService } from '../connections/connections.service';
 import { Identity, IdentityKind } from '../identities/entities/identity.entity';
 import { IdentityAttributionService } from '../identities/identity-attribution.service';
@@ -111,6 +112,12 @@ export const CONVERSATION_REQUIRES_CONNECTION_CODE =
  * however the service was constructed.
  */
 const claimRelayLogger = new Logger('ConversationsService');
+
+/**
+ * ENG-729: reports a block or unblock listener that threw. Module-level for
+ * the same reason as `claimRelayLogger`.
+ */
+const blockListenerLogger = new Logger('ConversationsService');
 
 /**
  * Conversations concern of the split `MessagingService`: the inbox
@@ -2061,21 +2068,29 @@ export class ConversationsService {
    */
   @OnEvent(MEMBER_BLOCKED)
   async handleMemberBlocked(payload: MemberBlockedEvent): Promise<void> {
-    const conversationIds = await this.directConversationIdsBetween(
-      payload.blockerId,
-      payload.blockedId,
-    );
-    if (conversationIds.length === 0) return;
-    await this.conversations
-      .createQueryBuilder()
-      .update(Conversation)
-      .set({
-        openedAtBeforeBlock: () =>
-          'COALESCE("opened_at", "opened_at_before_block")',
-        openedAt: null,
-      })
-      .where('"id" IN (:...conversationIds)', { conversationIds })
-      .execute();
+    try {
+      const conversationIds = await this.directConversationIdsBetween(
+        payload.blockerId,
+        payload.blockedId,
+      );
+      if (conversationIds.length === 0) return;
+      await this.conversations
+        .createQueryBuilder()
+        .update(Conversation)
+        .set({
+          openedAtBeforeBlock: () =>
+            'COALESCE("opened_at", "opened_at_before_block")',
+          openedAt: null,
+        })
+        .where('"id" IN (:...conversationIds)', { conversationIds })
+        .execute();
+    } catch (error) {
+      reportBackgroundError(
+        blockListenerLogger,
+        'conversations-void-opened-on-block',
+        error,
+      );
+    }
   }
 
   /**
@@ -2087,25 +2102,33 @@ export class ConversationsService {
    */
   @OnEvent(MEMBER_UNBLOCKED)
   async handleMemberUnblocked(payload: MemberUnblockedEvent): Promise<void> {
-    const { unblockerId, unblockedId } = payload;
-    if (await this.blockFilter.isBlockedEitherWay(unblockerId, unblockedId)) {
-      return;
+    try {
+      const { unblockerId, unblockedId } = payload;
+      if (await this.blockFilter.isBlockedEitherWay(unblockerId, unblockedId)) {
+        return;
+      }
+      const conversationIds = await this.directConversationIdsBetween(
+        unblockerId,
+        unblockedId,
+      );
+      if (conversationIds.length === 0) return;
+      await this.conversations
+        .createQueryBuilder()
+        .update(Conversation)
+        .set({
+          openedAt: () => 'COALESCE("opened_at", "opened_at_before_block")',
+          openedAtBeforeBlock: null,
+        })
+        .where('"id" IN (:...conversationIds)', { conversationIds })
+        .andWhere('"opened_at_before_block" IS NOT NULL')
+        .execute();
+    } catch (error) {
+      reportBackgroundError(
+        blockListenerLogger,
+        'conversations-restore-opened-on-unblock',
+        error,
+      );
     }
-    const conversationIds = await this.directConversationIdsBetween(
-      unblockerId,
-      unblockedId,
-    );
-    if (conversationIds.length === 0) return;
-    await this.conversations
-      .createQueryBuilder()
-      .update(Conversation)
-      .set({
-        openedAt: () => 'COALESCE("opened_at", "opened_at_before_block")',
-        openedAtBeforeBlock: null,
-      })
-      .where('"id" IN (:...conversationIds)', { conversationIds })
-      .andWhere('"opened_at_before_block" IS NOT NULL')
-      .execute();
   }
 
   /**

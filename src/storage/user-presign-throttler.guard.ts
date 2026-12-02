@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { requestClientIpThrottleKey } from '../common/client-ip-key';
 import { HttpThrottlerGuard } from '../security/http-throttler.guard';
 
 /**
@@ -21,7 +22,10 @@ export class UserPresignThrottlerGuard extends HttpThrottlerGuard {
       return Promise.resolve(`presign-user:${user.userId}`);
     }
     return Promise.resolve(
-      typeof req.ip === 'string' ? req.ip : 'presign-unknown',
+      // SEC-106: an IPv6 client keys by its /64, an IPv4-mapped one by its IPv4.
+      typeof req.ip === 'string'
+        ? requestClientIpThrottleKey(req)
+        : 'presign-unknown',
     );
   }
 }

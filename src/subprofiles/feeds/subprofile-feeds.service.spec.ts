@@ -707,7 +707,8 @@ describe('SubprofileFeedsService', () => {
     });
 
     it('records a failure with exponential backoff and the error code', async () => {
-      fetcher.fetchFeed.mockRejectedValue(new FeedFetchError('timeout'));
+      // SEC-126: a timeout reaches the service as `unreachable`.
+      fetcher.fetchFeed.mockRejectedValue(new FeedFetchError('unreachable'));
       await service.syncFeed(
         makeFeed({ consecutiveFailures: 2 }),
         { kind: 'scheduled' },
@@ -718,7 +719,7 @@ describe('SubprofileFeedsService', () => {
         {
           lastAttemptAt: NOW,
           consecutiveFailures: 3,
-          lastError: 'timeout',
+          lastError: 'unreachable',
           nextCheckAt: new Date(NOW.getTime() + 12 * 60 * 60 * 1000),
         },
       );
@@ -1245,6 +1246,36 @@ describe('SubprofileFeedsService', () => {
       ]);
       expect(preview.alreadyConnected).toBe(true);
       expect(JSON.stringify(preview)).not.toContain('cdn.example');
+    });
+
+    it.each([
+      ['https://feeds.example:8080/show', 'FEED_URL_PORT_NOT_ALLOWED'],
+      ['http://10.0.0.1:6379/', 'FEED_URL_PORT_NOT_ALLOWED'],
+      ['ftp://feeds.example/show', 'FEED_URL_INVALID'],
+      ['https://user:secret@feeds.example/show', 'FEED_URL_INVALID'],
+    ])(
+      'refuses %s with a 400 carrying %s before fetching (SEC-126)',
+      async (url, code) => {
+        const error: unknown = await service
+          .preview(OWNER_ID, url)
+          .catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(BadRequestException);
+        expect((error as HttpException).getResponse()).toEqual(
+          expect.objectContaining({ code }),
+        );
+        expect(fetcher.fetchFeed).not.toHaveBeenCalled();
+      },
+    );
+
+    it('answers a feed that could not be reached with a 422 unreachable (SEC-126)', async () => {
+      fetcher.fetchFeed.mockRejectedValue(new FeedFetchError('unreachable'));
+      const error: unknown = await service
+        .preview(OWNER_ID, 'https://feeds.example/show')
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(UnprocessableEntityException);
+      expect((error as HttpException).getResponse()).toEqual(
+        expect.objectContaining({ code: 'unreachable' }),
+      );
     });
   });
 

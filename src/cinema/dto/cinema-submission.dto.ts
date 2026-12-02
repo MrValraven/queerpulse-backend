@@ -25,10 +25,12 @@ import {
   CINEMA_CAPTION_AVAILABILITY,
   CINEMA_CAPTION_LANGUAGE_PATTERN,
   CINEMA_COUNTRY_PATTERN,
+  CINEMA_FILM_DELIVERIES,
   CINEMA_FORMATS,
   CINEMA_LANGUAGE_PATTERN,
   CINEMA_LIMITS,
   type CinemaCaptionAvailability,
+  type CinemaFilmDelivery,
   type CinemaFormat,
 } from '../cinema.constants';
 import { IsCinemaYear } from './admin-cinema-title.dto';
@@ -183,11 +185,21 @@ export class CreateCinemaSubmissionDto {
   @IsImageReference()
   posterKey?: string | null;
 
-  /** Private to the submitter and staff; https links only. */
+  /** How the film reaches our team: `upload` sends the file through
+   *  `POST /cinema/submissions/:id/video-upload`, `link` a screener link.
+   *  Missing reads as `link`, so a v1 client keeps working. */
+  @IsOptional()
+  @IsIn(CINEMA_FILM_DELIVERIES)
+  filmDelivery?: CinemaFilmDelivery;
+
+  /** Private to the submitter and staff; https links only. Required by the
+   *  service for `link` (422 `cinema_screener_url_required`) and stored when
+   *  sent with `upload`. */
+  @IsOptional()
   @Transform(trimStringValue)
   @IsUrl({ protocols: ['https'], require_protocol: true, require_tld: true })
   @MaxLength(CINEMA_LIMITS.screenerUrlMaxLength)
-  screenerUrl!: string;
+  screenerUrl?: string | null;
 
   @IsOptional()
   @Transform(trimStringValue)
@@ -202,4 +214,27 @@ export class CreateCinemaSubmissionDto {
   @IsString()
   @MaxLength(64)
   termsVersion!: string;
+}
+
+/** `POST /cinema/submissions/:id/video-upload`. The service answers 422
+ *  `cinema_video_wrong_type` for a type outside `video/*` and 422
+ *  `cinema_video_too_large` past `CINEMA_LIMITS.submissionVideoMaxBytes`. */
+export class CinemaSubmissionVideoUploadDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  byteSize!: number;
+
+  @IsString()
+  @MaxLength(100)
+  contentType!: string;
+}
+
+/** `PATCH /cinema/submissions/:id/screener`: the create body's screener rules,
+ *  required. */
+export class UpdateCinemaSubmissionScreenerDto {
+  @Transform(trimStringValue)
+  @IsUrl({ protocols: ['https'], require_protocol: true, require_tld: true })
+  @MaxLength(CINEMA_LIMITS.screenerUrlMaxLength)
+  screenerUrl!: string;
 }

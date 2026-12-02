@@ -6,7 +6,12 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { AuthService } from '../auth/auth.service';
 import { Profile } from '../users/entities/profile.entity';
 import { UserStatus } from '../users/entities/user.entity';
+import { refuseSelfReview } from '../common/refuse-self-review';
 import { AccountEnforcementService } from './account-enforcement.service';
+import {
+  MEMBER_VERIFY_SELF_CODE,
+  MEMBER_VERIFY_SELF_MESSAGE,
+} from './enforcement-refusals';
 import { ModAuditLog } from './entities/mod-audit-log.entity';
 import { ModAuditService } from './mod-audit.service';
 import { LiftRestrictionDto } from './dto/lift-restriction.dto';
@@ -75,6 +80,11 @@ export class AdminMemberModerationService {
    * Verify a member. Idempotent — verifying an already-verified member is a
    * no-op (matching this codebase's promotion/RSVP/vouch convention), not a
    * 409, and does not stamp a second `verified_at`/`verified_by`.
+   *
+   * SEC-142: a staff member can never verify their own profile
+   * (`MEMBER_VERIFY_SELF`, 403), and the audit row names the verified member
+   * in `targetUserId`, so the feed and the member's drawer timeline both show
+   * who received the badge.
    */
   async verifyMember(
     actorId: string,
@@ -86,14 +96,30 @@ export class AdminMemberModerationService {
     if (!profile) {
       throw new NotFoundException('Member not found.');
     }
+    refuseSelfReview(
+      actorId,
+      [profile.userId],
+      MEMBER_VERIFY_SELF_CODE,
+      MEMBER_VERIFY_SELF_MESSAGE,
+    );
 
     if (!profile.verified) {
       profile.verified = true;
       profile.verifiedAt = new Date();
       profile.verifiedBy = actorId;
       await this.profiles.save(profile);
-      // Report-less audit row so the action is traceable in `GET /mod/audit`.
-      await this.audit.writeAuditLog(null, actorId, 'member_verified');
+      // Report-less audit row so the action is traceable in `GET /mod/audit`,
+      // carrying the member it landed on like `citeMember`'s row does.
+      await this.audit.writeAuditLog(
+        null,
+        actorId,
+        'member_verified',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        profile.userId,
+      );
     }
 
     return {

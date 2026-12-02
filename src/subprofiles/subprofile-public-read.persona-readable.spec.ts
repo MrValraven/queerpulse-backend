@@ -27,7 +27,12 @@ const VIEWER: CurrentUserData = {
 describe('SubprofilePublicReadService.resolveReadablePersona', () => {
   let persona: Partial<Subprofile> | null;
   // `exists` is the SEC-33 creator-active read. Active by default.
-  let subprofiles: { findOne: jest.Mock; exists: jest.Mock };
+  // `manager.query` answers the SEC-135 creator gates of a linked persona.
+  let subprofiles: {
+    findOne: jest.Mock;
+    exists: jest.Mock;
+    manager: { query: jest.Mock };
+  };
   let membership: { isMember: jest.Mock };
   let contentModeration: { stateFor: jest.Mock };
   let blockFilter: { isBlockedEitherWay: jest.Mock };
@@ -46,6 +51,7 @@ describe('SubprofilePublicReadService.resolveReadablePersona', () => {
     subprofiles = {
       findOne: jest.fn(() => Promise.resolve(persona)),
       exists: jest.fn().mockResolvedValue(true),
+      manager: { query: jest.fn().mockResolvedValue([]) },
     };
     membership = { isMember: jest.fn().mockResolvedValue(false) };
     contentModeration = {
@@ -138,6 +144,19 @@ describe('SubprofilePublicReadService.resolveReadablePersona', () => {
     ).rejects.toEqual(notFound);
     persona = { ...persona, linkVisibility: SubprofileLinkVisibility.Linked };
     blockFilter.isBlockedEitherWay.mockResolvedValueOnce(true);
+    await expect(
+      service.resolveReadablePersona(PERSONA_ID, VIEWER),
+    ).rejects.toEqual(notFound);
+  });
+
+  // SEC-135: a linked persona whose creator hid from the viewer, self-hid or
+  // is taken down answers the same plain 404 as a block.
+  it('answers a plain 404 for a linked persona whose creator is withheld', async () => {
+    persona = { ...persona, linkVisibility: SubprofileLinkVisibility.Linked };
+    subprofiles.manager.query.mockResolvedValue([
+      { id: 'e5000000-0000-4000-8000-000000000009' },
+    ]);
+
     await expect(
       service.resolveReadablePersona(PERSONA_ID, VIEWER),
     ).rejects.toEqual(notFound);

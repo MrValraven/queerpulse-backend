@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { CommunityMembershipService } from '../communities/community-membership.service';
 import {
   CommunityMember,
@@ -145,9 +146,7 @@ export class ReportNotificationsListener {
     } catch (error) {
       // Best-effort by the event's contract: a notification failure must never
       // surface to the reporter or fail the filing that produced this event.
-      this.logger.warn(
-        `report notification fan-out failed for report ${event.reportId}: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'report-notifications-fan-out', error);
     }
   }
 
@@ -161,9 +160,7 @@ export class ReportNotificationsListener {
     try {
       return await this.reports.findOne({ where: { id: reportId } });
     } catch (error) {
-      this.logger.warn(
-        `report notification lookup failed for report ${reportId}: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'report-notifications-lookup', error);
       return null;
     }
   }
@@ -216,9 +213,7 @@ export class ReportNotificationsListener {
         },
       );
     } catch (error) {
-      this.logger.warn(
-        `report receipt failed for report ${report.id}: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'report-notifications-receipt', error);
     }
   }
 
@@ -252,8 +247,10 @@ export class ReportNotificationsListener {
     try {
       businessStaffUserIds = await this.resolveReportedBusinessStaffIds(event);
     } catch (error) {
-      this.logger.warn(
-        `reported business staff lookup failed for report ${event.reportId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'report-notifications-business-staff-lookup',
+        error,
       );
     }
     for (const staffUserId of businessStaffUserIds) {

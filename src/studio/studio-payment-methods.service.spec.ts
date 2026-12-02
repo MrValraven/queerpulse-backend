@@ -6,6 +6,7 @@ import {
   PERSONA_HAS_ITEMS_FOR_SALE_SQL,
 } from './studio-payment-method-lock';
 import {
+  PERSONA_IS_UNLINKED_SQL,
   PERSONA_KIND_SQL,
   PERSONA_PAYMENT_METHODS_SQL,
   StudioPaymentMethodsService,
@@ -57,6 +58,7 @@ describe('StudioPaymentMethodsService', () => {
   let storedRows: StoredRow[];
   let personaKind: string;
   let hasItemsForSale: boolean;
+  let isPersonaUnlinked: boolean;
   let runQuery: jest.Mock;
   let dataSource: { query: jest.Mock; transaction: jest.Mock };
   let service: StudioPaymentMethodsService;
@@ -68,6 +70,7 @@ describe('StudioPaymentMethodsService', () => {
     storedRows = [];
     personaKind = 'musician';
     hasItemsForSale = false;
+    isPersonaUnlinked = false;
     runQuery = jest.fn((sql: string, parameters?: unknown[]) => {
       queryLog.push(sql.split(' ')[0] ?? '');
       queryParameters.set(sql, parameters ?? []);
@@ -79,6 +82,9 @@ describe('StudioPaymentMethodsService', () => {
       }
       if (sql === PERSONA_KIND_SQL) {
         return Promise.resolve([{ kind: personaKind }]);
+      }
+      if (sql === PERSONA_IS_UNLINKED_SQL) {
+        return Promise.resolve([{ is_unlinked: isPersonaUnlinked }]);
       }
       return Promise.resolve([]);
     });
@@ -156,6 +162,7 @@ describe('StudioPaymentMethodsService', () => {
       ],
       hasItemsForSale: true,
       updatedAt: '2026-10-22T08:30:00.000Z',
+      isPersonaUnlinked: false,
     });
     expect(queryParameters.get(PERSONA_PAYMENT_METHODS_SQL)).toEqual([
       PERSONA_ID,
@@ -171,7 +178,24 @@ describe('StudioPaymentMethodsService', () => {
       methods: [],
       hasItemsForSale: false,
       updatedAt: null,
+      isPersonaUnlinked: false,
     });
+  });
+
+  it('says when the persona is unlinked so the editor can warn about MB WAY and IBAN', async () => {
+    isPersonaUnlinked = true;
+    const result = await service.getMethods(USER_ID, PERSONA_ID);
+    expect(result.isPersonaUnlinked).toBe(true);
+    expect(queryParameters.get(PERSONA_IS_UNLINKED_SQL)).toEqual([PERSONA_ID]);
+    expect(PERSONA_IS_UNLINKED_SQL).toContain(`= 'unlinked'`);
+  });
+
+  it('carries the unlinked flag on the saved list', async () => {
+    isPersonaUnlinked = true;
+    const result = await service.replaceMethods(USER_ID, PERSONA_ID, {
+      methods: [LINK_ROW],
+    });
+    expect(result.isPersonaUnlinked).toBe(true);
   });
 
   it('refuses a persona of another kind on the write with studio_persona_kind_not_allowed', async () => {

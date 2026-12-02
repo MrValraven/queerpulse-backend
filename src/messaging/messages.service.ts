@@ -125,6 +125,22 @@ export const SYSTEM_MESSAGE_IMMUTABLE_CODE = 'SYSTEM_MESSAGE_IMMUTABLE';
 export const MESSAGE_KIND_NOT_EDITABLE_CODE = 'MESSAGE_KIND_NOT_EDITABLE';
 
 /**
+ * ENG-706: the three remaining edit refusals, each with its own reason code
+ * so the client can name the cause in the member's language (same coded
+ * 403 convention as `MESSAGE_KIND_NOT_EDITABLE_CODE` above).
+ *  - `MESSAGE_EDIT_NOT_AUTHOR`: the caller did not write the message.
+ *  - `MESSAGE_EDIT_WINDOW_EXPIRED`: the 15-minute window from `createdAt`
+ *    closed (opening the editor at minute 14 and saving at 16 lands here).
+ *  - `MESSAGE_EDIT_UNAVAILABLE`: a moderator takedown holds the message.
+ *    Deliberately names no moderation cause: reads already show the same
+ *    tombstone for a takedown as for an author's own delete, so this code
+ *    reveals nothing the reader does not already see.
+ */
+export const MESSAGE_EDIT_NOT_AUTHOR_CODE = 'MESSAGE_EDIT_NOT_AUTHOR';
+export const MESSAGE_EDIT_WINDOW_EXPIRED_CODE = 'MESSAGE_EDIT_WINDOW_EXPIRED';
+export const MESSAGE_EDIT_UNAVAILABLE_CODE = 'MESSAGE_EDIT_UNAVAILABLE';
+
+/**
  * PRD-372: the refusal for a send into an official thread from a seat that
  * may not write there.
  *
@@ -1649,7 +1665,11 @@ export class MessagesService {
       });
     }
     if (message.senderId !== userId) {
-      throw new ForbiddenException('You can only edit your own messages');
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'You can only edit your own messages',
+        code: MESSAGE_EDIT_NOT_AUTHOR_CODE,
+      });
     }
     if (message.senderIdentityId) {
       // Task 7: the author must still be entitled to act as the identity
@@ -1663,7 +1683,11 @@ export class MessagesService {
       );
     }
     if (Date.now() - message.createdAt.getTime() > EDIT_WINDOW_MS) {
-      throw new ForbiddenException('The edit window has expired');
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'The edit window has expired',
+        code: MESSAGE_EDIT_WINDOW_EXPIRED_CODE,
+      });
     }
     // A moderator takedown outranks the author's edit window. Reads already
     // tombstone a hidden/removed message, but editing it was still permitted:
@@ -1672,7 +1696,11 @@ export class MessagesService {
     // `message:updated` frame carried the new body to every connected
     // participant — defeating the takedown on live clients.
     if (await this.core.isMessageTakenDown(messageId)) {
-      throw new ForbiddenException('This message can no longer be edited');
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'This message can no longer be edited',
+        code: MESSAGE_EDIT_UNAVAILABLE_CODE,
+      });
     }
     // ENG-405: a photo, document or GIF bubble renders its caption, and its
     // `body` is only the send-time "Photo"/"Document"/"GIF" fallback. The edit

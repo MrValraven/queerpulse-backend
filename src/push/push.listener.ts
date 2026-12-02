@@ -3,7 +3,12 @@ import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
 import { PresenceService } from '../chat/presence.service';
+import {
+  findCinemaShareLinkMatch,
+  textWithoutCinemaShareLink,
+} from '../cinema/cinema-share-link';
 import { storageKeyFromImageUrl } from '../common/image-url';
+import { reportBackgroundError } from '../common/report-background-error';
 import { MemberLookup } from '../common/member-ref';
 import { extractMentions, messageMentionText } from '../common/mentions';
 import { countCharacters, truncateCharacters } from '../common/text-characters';
@@ -50,6 +55,7 @@ import { NotificationDeliveryService } from '../notifications/notification-deliv
 import { BlockFilterService } from '../social/block-filter.service';
 import { isStorageKey } from '../storage/storage-key';
 import {
+  findStudioPreviewLinkMatch,
   findStudioShareLinkMatch,
   studioShareOrigins,
   textWithoutStudioShareLink,
@@ -58,6 +64,7 @@ import {
 import { Profile } from '../users/entities/profile.entity';
 import { GENERIC_PUSH_COPY } from './generic-push-copy';
 import { PushPreviewPrivacyService } from './push-preview-privacy.service';
+import { pushSafeMessageText } from './push-text-redaction';
 import type { PushPayload } from './push.service';
 
 const PREVIEW_MAX = 120;
@@ -157,6 +164,18 @@ function attachmentCaptionText(message: MessageView): string {
 }
 
 /**
+ * SEC-119: the member-typed text a push may preview, for every kind: an
+ * attachment kind's caption (its `body` is only the sender's placeholder, see
+ * `buildMessagePushCopy`), any other kind's body. Every push text path reads
+ * the text through this, so a new kind cannot skip the link redaction.
+ */
+function messagePushSourceText(message: MessageView): string {
+  return isAttachmentMessageKind(message.kind)
+    ? attachmentCaptionText(message)
+    : message.body;
+}
+
+/**
  * Studio rich cards: the copy for a member message whose text carries a
  * Studio link. The push says what kind of thing was shared and shows the
  * note around it. The track, release or playlist title stays out of every
@@ -222,28 +241,101 @@ const STUDIO_SHARE_PUSH_COPY: Record<StudioShareKind, StudioSharePushCopy> = {
   },
 };
 
-/** The two things a Studio share push reads off a message. */
-interface StudioShareInMessage {
-  kind: StudioShareKind;
+/**
+ * Cinema links: the copy for a member message whose text carries a film
+ * link. The push says a film was shared and shows the note around it. The
+ * film title and slug stay out of every push, because each reader's own
+ * Cinema access decides what their card shows. The keys pair with the
+ * service worker catalog and the Portuguese table in rich-push-copy.ts.
+ */
+const CINEMA_SHARE_PUSH_COPY: StudioSharePushCopy = {
+  directPhrase: 'Shared a film from Cinema',
+  groupPhrase: 'shared a film from Cinema',
+  directBodyKey: 'push:messages.cinema.film',
+  directNoteBodyKey: 'push:messages.cinema.filmWithNote',
+  groupBodyKey: 'push:messages.group.cinema.film',
+  groupNoteBodyKey: 'push:messages.group.cinema.filmWithNote',
+  mentionBodyKey: 'push:messages.group.mention.cinema.film',
+  mentionNoteBodyKey: 'push:messages.group.mention.cinema.filmWithNote',
+};
+
+/**
+ * SEC-121: the copy for a member message whose text carries a Studio preview
+ * link. The token is a bearer secret, so the push says a preview was shared
+ * and shows only the note around it. The keys pair with the service worker
+ * catalog (queerpulse/src/pushMessages.ts).
+ */
+const STUDIO_PREVIEW_PUSH_COPY: StudioSharePushCopy = {
+  directPhrase: 'Shared a preview from Studio',
+  groupPhrase: 'shared a preview from Studio',
+  directBodyKey: 'push:messages.studio.preview',
+  directNoteBodyKey: 'push:messages.studio.previewWithNote',
+  groupBodyKey: 'push:messages.group.studio.preview',
+  groupNoteBodyKey: 'push:messages.group.studio.previewWithNote',
+  mentionBodyKey: 'push:messages.group.mention.studio.preview',
+  mentionNoteBodyKey: 'push:messages.group.mention.studio.previewWithNote',
+};
+
+/** The two things a Studio or Cinema share push reads off a message. */
+interface SharePushInMessage {
+  copy: StudioSharePushCopy;
   /** The text with the link taken out, cut for the lock screen; '' when the link stood alone. */
   note: string;
 }
 
-function studioShareInMessage(
+/**
+ * A Studio share link wins over a Cinema link, and a Cinema link over a
+ * Studio preview link, in the same text. The note drops the matched link,
+ * then every other Studio share, film and preview link
+ * (`pushSafeMessageText`), then is cut. SEC-119: this reads the text of every
+ * kind through `messagePushSourceText`, so a caption holding a film link
+ * pushes the same share line a plain message does.
+ */
+function sharePushInMessage(
   message: MessageView,
-  studioOrigins: readonly string[],
-): StudioShareInMessage | null {
-  if (message.kind !== MessageKind.User) {
+  origins: readonly string[],
+): SharePushInMessage | null {
+  const text = messagePushSourceText(message);
+  if (text.trim() === '') {
     return null;
   }
-  const match = findStudioShareLinkMatch(message.body, studioOrigins);
-  if (!match) {
-    return null;
+  const studioMatch = findStudioShareLinkMatch(text, origins);
+  if (studioMatch) {
+    return {
+      copy: STUDIO_SHARE_PUSH_COPY[studioMatch.link.kind],
+      note: preview(
+        pushSafeMessageText(
+          textWithoutStudioShareLink(text, studioMatch),
+          origins,
+        ),
+      ),
+    };
   }
-  return {
-    kind: match.link.kind,
-    note: preview(textWithoutStudioShareLink(message.body, match)),
-  };
+  const cinemaMatch = findCinemaShareLinkMatch(text, origins);
+  if (cinemaMatch) {
+    return {
+      copy: CINEMA_SHARE_PUSH_COPY,
+      note: preview(
+        pushSafeMessageText(
+          textWithoutCinemaShareLink(text, cinemaMatch),
+          origins,
+        ),
+      ),
+    };
+  }
+  const previewMatch = findStudioPreviewLinkMatch(text, origins);
+  if (previewMatch) {
+    return {
+      copy: STUDIO_PREVIEW_PUSH_COPY,
+      note: preview(
+        pushSafeMessageText(
+          textWithoutStudioShareLink(text, previewMatch),
+          origins,
+        ),
+      ),
+    };
+  }
+  return null;
 }
 
 function withNote(phrase: string, note: string): string {
@@ -251,59 +343,56 @@ function withNote(phrase: string, note: string): string {
 }
 
 /** The DM and group shapes of a Studio share push, for `buildMessagePushCopy`. */
-function buildStudioSharePushCopy(
-  studioShare: StudioShareInMessage,
+function buildSharePushCopy(
+  sharePush: SharePushInMessage,
   title: string,
   senderName: string,
   isGroup: boolean,
 ): MessagePushCopy {
-  const studioCopy = STUDIO_SHARE_PUSH_COPY[studioShare.kind];
-  const { note } = studioShare;
+  const copy = sharePush.copy;
+  const { note } = sharePush;
   const hasNote = note !== '';
   if (isGroup) {
     return {
       title,
-      body: withNote(`${senderName} ${studioCopy.groupPhrase}`, note),
+      body: withNote(`${senderName} ${copy.groupPhrase}`, note),
       l10n: hasNote
         ? {
-            bodyKey: studioCopy.groupNoteBodyKey,
+            bodyKey: copy.groupNoteBodyKey,
             params: { name: senderName, note },
           }
-        : { bodyKey: studioCopy.groupBodyKey, params: { name: senderName } },
+        : { bodyKey: copy.groupBodyKey, params: { name: senderName } },
       isGroup,
     };
   }
   return {
     title,
-    body: withNote(studioCopy.directPhrase, note),
+    body: withNote(copy.directPhrase, note),
     l10n: hasNote
-      ? { bodyKey: studioCopy.directNoteBodyKey, params: { note } }
-      : { bodyKey: studioCopy.directBodyKey },
+      ? { bodyKey: copy.directNoteBodyKey, params: { note } }
+      : { bodyKey: copy.directBodyKey },
     isGroup,
   };
 }
 
 /** The mention-aware Studio share push, for `buildGroupMentionPushCopy`. */
-function buildStudioShareMentionPushCopy(
-  studioShare: StudioShareInMessage,
+function buildShareMentionPushCopy(
+  sharePush: SharePushInMessage,
   groupTitle: string,
   senderName: string,
 ): MessagePushCopy {
-  const studioCopy = STUDIO_SHARE_PUSH_COPY[studioShare.kind];
-  const { note } = studioShare;
+  const copy = sharePush.copy;
+  const { note } = sharePush;
   const hasNote = note !== '';
   return {
     title: groupTitle,
-    body: withNote(
-      `${senderName} mentioned you and ${studioCopy.groupPhrase}`,
-      note,
-    ),
+    body: withNote(`${senderName} mentioned you and ${copy.groupPhrase}`, note),
     l10n: hasNote
       ? {
-          bodyKey: studioCopy.mentionNoteBodyKey,
+          bodyKey: copy.mentionNoteBodyKey,
           params: { name: senderName, note },
         }
-      : { bodyKey: studioCopy.mentionBodyKey, params: { name: senderName } },
+      : { bodyKey: copy.mentionBodyKey, params: { name: senderName } },
     isGroup: true,
   };
 }
@@ -372,13 +461,13 @@ function buildMessagePushCopy(
         };
   }
 
-  const studioShare = studioShareInMessage(message, studioOrigins);
-  if (studioShare) {
-    return buildStudioSharePushCopy(studioShare, title, senderName, isGroup);
+  const sharePush = sharePushInMessage(message, studioOrigins);
+  if (sharePush) {
+    return buildSharePushCopy(sharePush, title, senderName, isGroup);
   }
 
   const previewText = preview(
-    isAttachmentMessageKind(message.kind) ? captionText : message.body,
+    pushSafeMessageText(messagePushSourceText(message), studioOrigins),
   );
   return {
     title,
@@ -431,12 +520,12 @@ function buildGroupMentionPushCopy(
       isGroup: true,
     };
   }
-  const studioShare = studioShareInMessage(message, studioOrigins);
-  if (studioShare) {
-    return buildStudioShareMentionPushCopy(studioShare, groupTitle, senderName);
+  const sharePush = sharePushInMessage(message, studioOrigins);
+  if (sharePush) {
+    return buildShareMentionPushCopy(sharePush, groupTitle, senderName);
   }
   const previewText = preview(
-    isAttachmentMessageKind(message.kind) ? captionText : message.body,
+    pushSafeMessageText(messagePushSourceText(message), studioOrigins),
   );
   return {
     title: groupTitle,
@@ -863,12 +952,16 @@ export class PushMessageListener {
             conversationId,
             pacedRecipients.reservedAt,
           );
-          this.logger.warn(`Push on new message failed: ${String(error)}`);
+          reportBackgroundError(
+            this.logger,
+            'push-on-message-created-batch',
+            error,
+          );
         }
       }
     } catch (error) {
       // Push is best-effort and must never affect message delivery.
-      this.logger.warn(`Push on new message failed: ${String(error)}`);
+      reportBackgroundError(this.logger, 'push-on-message-created', error);
     }
   }
 

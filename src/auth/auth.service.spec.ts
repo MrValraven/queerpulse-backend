@@ -33,6 +33,7 @@ import { EmailCodeRefusedError } from './email-code/email-code-refusal';
 import { EMAIL_CODE_UNKNOWN_CHALLENGE_ATTEMPTS_LEFT } from './email-code/email-code.constants';
 import { SECURITY_NEW_SIGN_IN } from './security.events';
 import { fileStudioAccessRequestForInvite } from '../studio/studio-access-request-filing';
+import { fileCinemaAccessRequestForInvite } from '../cinema/cinema-access-request-filing';
 
 // The Studio access request filing runs its own SQL on the signup
 // transaction manager; its statement is pinned in its own spec, so every
@@ -42,6 +43,15 @@ jest.mock('../studio/studio-access-request-filing', () => ({
 }));
 const fileStudioAccessRequestSpy = jest.mocked(
   fileStudioAccessRequestForInvite,
+);
+
+// The Cinema access request filing runs its own SQL on the signup
+// transaction manager; its statement is pinned in its own spec.
+jest.mock('../cinema/cinema-access-request-filing', () => ({
+  fileCinemaAccessRequestForInvite: jest.fn().mockResolvedValue(undefined),
+}));
+const fileCinemaAccessRequestSpy = jest.mocked(
+  fileCinemaAccessRequestForInvite,
 );
 
 const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
@@ -861,15 +871,37 @@ describe('AuthService.revokeRefreshToken / revokeAllForUser', () => {
     expect(mocks.events.emit).not.toHaveBeenCalled();
   });
 
-  it('revokeRefreshToken is a no-op when the token was already revoked', async () => {
+  it('revokeRefreshToken ends the live successor when the presented row was already rotated (SEC-156)', async () => {
+    // Logout carried the pre-rotation cookie while a refresh was in flight:
+    // the presented parent is revoked, its child in the same family is live.
     mocks.repo.findOne.mockResolvedValue({
       id: 'r1',
       userId: 'u1',
       familyId: 'fam-1',
       revokedAt: new Date(),
     });
+    mocks.repo.update.mockResolvedValue({ affected: 1 });
+
+    await expect(service.revokeRefreshToken('raw-token')).resolves.toBe('u1');
+    expect(mocks.repo.update).toHaveBeenCalledWith(
+      expect.objectContaining({ familyId: 'fam-1' }),
+      expect.objectContaining({ revokedAt: expect.any(Date) as unknown }),
+    );
+    expect(mocks.events.emit).toHaveBeenCalledWith('user.session.revoked', {
+      userId: 'u1',
+    });
+  });
+
+  it('revokeRefreshToken returns null and drops no sockets when the whole family was already dead', async () => {
+    mocks.repo.findOne.mockResolvedValue({
+      id: 'r1',
+      userId: 'u1',
+      familyId: 'fam-1',
+      revokedAt: new Date(),
+    });
+    mocks.repo.update.mockResolvedValue({ affected: 0 });
+
     await expect(service.revokeRefreshToken('raw-token')).resolves.toBeNull();
-    expect(mocks.repo.update).not.toHaveBeenCalled();
     expect(mocks.events.emit).not.toHaveBeenCalled();
   });
 
@@ -1145,6 +1177,74 @@ describe('AuthService.validateOrCreateGoogleUser', () => {
     expect(mocks.invites.claimInvite.mock.invocationCallOrder[0]).toBeLessThan(
       fileStudioAccessRequestSpy.mock.invocationCallOrder[0]!,
     );
+  });
+
+  it('files the Cinema access request in the signup transaction, after the Studio filing', async () => {
+    const transactionManager = {
+      getRepository: () => mocks.repo,
+      update: mocks.managerUpdate,
+    };
+    mocks.dataSource.transaction.mockImplementation(
+      (callback: (manager: unknown) => unknown) => callback(transactionManager),
+    );
+    fileStudioAccessRequestSpy.mockClear();
+    fileCinemaAccessRequestSpy.mockClear();
+    mocks.users.findByGoogleId.mockResolvedValue(null);
+    mocks.invites.validateInviteForSignup.mockResolvedValue({
+      inviteId: 'inv-1',
+      inviterId: 'admin-1',
+      personal: false,
+      vouch: null,
+    });
+    mocks.users.createGoogleUser.mockResolvedValue({
+      id: 'new-user',
+      status: UserStatus.Active,
+    });
+
+    await service.validateOrCreateGoogleUser(profile, 'CODE', attested);
+
+    expect(fileCinemaAccessRequestSpy).toHaveBeenCalledWith(
+      transactionManager,
+      'inv-1',
+      'new-user',
+    );
+    expect(fileCinemaAccessRequestSpy).toHaveBeenCalledTimes(1);
+    expect(
+      fileCinemaAccessRequestSpy.mock.invocationCallOrder[0]!,
+    ).toBeGreaterThan(fileStudioAccessRequestSpy.mock.invocationCallOrder[0]!);
+  });
+
+  it('files nothing when the signup transaction fails before the claim', async () => {
+    const transactionManager = {
+      getRepository: () => mocks.repo,
+      update: mocks.managerUpdate,
+    };
+    mocks.dataSource.transaction.mockImplementation(
+      (callback: (manager: unknown) => unknown) => callback(transactionManager),
+    );
+    fileStudioAccessRequestSpy.mockClear();
+    fileCinemaAccessRequestSpy.mockClear();
+    mocks.users.findByGoogleId.mockResolvedValue(null);
+    mocks.invites.validateInviteForSignup.mockResolvedValue({
+      inviteId: 'inv-1',
+      inviterId: 'admin-1',
+      personal: false,
+      vouch: null,
+    });
+    mocks.users.createGoogleUser.mockResolvedValue({
+      id: 'new-user',
+      status: UserStatus.Active,
+    });
+    mocks.invites.claimInvite.mockRejectedValueOnce(
+      new Error('invite already claimed'),
+    );
+
+    await expect(
+      service.validateOrCreateGoogleUser(profile, 'CODE', attested),
+    ).rejects.toThrow('invite already claimed');
+
+    expect(fileStudioAccessRequestSpy).not.toHaveBeenCalled();
+    expect(fileCinemaAccessRequestSpy).not.toHaveBeenCalled();
   });
 
   it('auto-vouches the inviter for the new member on a personal invite', async () => {

@@ -18,12 +18,14 @@ import {
 } from '../storage/upload-kinds';
 import { IMAGE_UPLOAD_TYPES } from '../storage/upload-content-types';
 import {
+  MEMBER_AVATAR_PREFIX,
   PERSONA_SCOPED_PREFIX,
   isVjKey,
   parseStorageKey,
   storageKeyOwnerId,
 } from '../storage/storage-key';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { toImageUrl } from '../common/image-url';
 import { escapeLikeTerm } from '../common/like-escape';
 import {
@@ -108,6 +110,9 @@ const KNOWN_PREFIXES: ReadonlySet<string> = new Set([
   // upload kind (nothing presigns under it), but staff browse and moderate
   // it like the rest.
   PERSONA_SCOPED_PREFIX,
+  // SEC-136: owner-free member avatars (`member-avatars/<uuid>/<uuid><ext>`).
+  // Avatar uploads mint them; the owner lives in `member_storage_keys`.
+  MEMBER_AVATAR_PREFIX,
 ]);
 
 /** `KNOWN_PREFIXES` in lexical order: the order the "All" browse walks them,
@@ -156,6 +161,9 @@ export class AdminMediaService {
     // T17: a persona-scoped key names no uploader; its registry row does.
     private readonly personaImageKeys: PersonaImageKeysService,
     private readonly dataSource: DataSource,
+    // SEC-136: an owner-free member avatar key names no owner either; its
+    // `member_storage_keys` row does.
+    private readonly memberStorageKeys: MemberStorageKeysService,
   ) {}
 
   /** Resolve a kind name to its storage prefix (with trailing slash), or
@@ -321,10 +329,14 @@ export class AdminMediaService {
     nextContinuationToken: string | null;
   }> {
     // T17: plus the persona-scoped images the registry records as theirs,
-    // which no per-member prefix reaches.
+    // which no per-member prefix reaches. SEC-136: plus their owner-free
+    // avatars, recorded in `member_storage_keys`.
     const objects: StoredObject[] = [
       ...(await this.storage.listUserObjects(uploaderId)),
       ...(await this.personaImageKeys.listObjectsUploadedBy(uploaderId)).map(
+        ({ key, size, lastModified }) => ({ key, size, lastModified }),
+      ),
+      ...(await this.memberStorageKeys.listObjectsOf(uploaderId)).map(
         ({ key, size, lastModified }) => ({ key, size, lastModified }),
       ),
     ];
@@ -455,6 +467,7 @@ export class AdminMediaService {
       );
       await this.storage.deleteObjectByKey(key);
       await this.personaImageKeys.forgetDeletedKeys([key]);
+      await this.memberStorageKeys.forgetDeletedKeys([key]);
       return;
     }
 
@@ -473,8 +486,10 @@ export class AdminMediaService {
 
     await this.storage.deleteObjectByKey(key);
     // T17: a persona-scoped key's registry row (and any crop on it) goes
-    // with the object, so `GET /files/*` 404s it.
+    // with the object, so `GET /files/*` 404s it. SEC-136: the same for an
+    // owner-free member avatar key's `member_storage_keys` row.
     await this.personaImageKeys.forgetDeletedKeys([key]);
+    await this.memberStorageKeys.forgetDeletedKeys([key]);
   }
 
   /**
@@ -508,9 +523,13 @@ export class AdminMediaService {
 
   /** The uploader of each key on this page: the key's own segment for a
    *  member-scoped key, the registry row (one batched read) for a
-   *  persona-scoped one (T17). Keys with no known uploader are absent. */
+   *  persona-scoped one (T17) and for an owner-free member avatar one
+   *  (SEC-136). Keys with no known uploader are absent. */
   private async uploaderIdsFor(keys: string[]): Promise<Map<string, string>> {
     const uploaderIdByKey = await this.personaImageKeys.uploaderIdsFor(keys);
+    for (const [key, ownerId] of await this.memberStorageKeys.ownersOf(keys)) {
+      uploaderIdByKey.set(key, ownerId);
+    }
     for (const key of keys) {
       const ownerId = storageKeyOwnerId(key);
       if (ownerId !== null) {

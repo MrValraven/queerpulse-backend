@@ -9,7 +9,10 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
+import { codedErrorBody } from '../common/coded-error';
 import { isUniqueViolation } from '../common/db-errors';
+import { refuseSelfReview } from '../common/refuse-self-review';
+import { LISTING_ERROR_CODE } from './listings.constants';
 import { storageKeyFromImageUrl } from '../common/image-url';
 import {
   LISTING_CITY,
@@ -2466,6 +2469,7 @@ export class ListingsService {
         listing.movedToListingId = await this.resolveSuccessorListingId(
           listing,
           dto.movedToListingId ?? null,
+          userId,
         );
       } else {
         // A closure is not a move: a forwarding address left over from an
@@ -2489,10 +2493,17 @@ export class ListingsService {
    * and publicly reachable: pointing at a listing still in review, or at one
    * its owner has hidden, would publish a link to a page the public cannot
    * open.
+   *
+   * SEC-148. The successor must also be a listing the caller owns or holds an
+   * active co-manager seat on, so a business cannot announce that it "moved
+   * to" a competitor. A listing that does not exist gets the same answer as
+   * somebody else's (`MOVED_TO_LISTING_NOT_YOURS`), so this route cannot be
+   * used to probe which listing ids exist.
    */
   private async resolveSuccessorListingId(
     listing: Listing,
     successorListingId: string | null,
+    userId: string,
   ): Promise<string | null> {
     if (successorListingId === null) return null;
     if (successorListingId === listing.id) {
@@ -2500,16 +2511,27 @@ export class ListingsService {
         'A listing cannot point at itself as the place it moved to',
       );
     }
-    const successorExists = await this.listings.exists({
-      where: {
-        id: successorListingId,
-        status: ListingStatus.Live,
-        isHiddenByOwner: false,
-      },
+    const successor = await this.listings.findOne({
+      where: { id: successorListingId },
     });
-    if (!successorExists) {
+    const isCallerSuccessorManager =
+      successor !== null &&
+      (successor.ownerId === userId ||
+        (await this.coManagers.isActiveCoManager(successor.id, userId)));
+    if (!successor || !isCallerSuccessorManager) {
       throw new BadRequestException(
-        'That listing is not a live listing in the directory',
+        codedErrorBody(
+          LISTING_ERROR_CODE.MOVED_TO_LISTING_NOT_YOURS,
+          'A moved business can only point at another listing you own or co-manage.',
+        ),
+      );
+    }
+    if (successor.status !== ListingStatus.Live || successor.isHiddenByOwner) {
+      throw new BadRequestException(
+        codedErrorBody(
+          LISTING_ERROR_CODE.MOVED_TO_LISTING_NOT_LIVE,
+          'That listing is not a live listing in the directory',
+        ),
       );
     }
     return successorListingId;
@@ -2672,6 +2694,30 @@ export class ListingsService {
       const listingByRef = new Map(
         foundListings.map((listing) => [listing.ref, listing]),
       );
+
+      // SEC-144. The bulk route is the same status decision as `setStatus`,
+      // so a batch holding a listing the actor owns, co-manages or suggested
+      // is refused whole, before any write, naming those refs.
+      const coManagedListingIds = new Set(
+        await this.coManagers.listingIdsCoManagedBy(actorId),
+      );
+      const actorStakeRefs = foundListings
+        .filter(
+          (listing) =>
+            listing.ownerId === actorId ||
+            listing.suggestedByUserId === actorId ||
+            coManagedListingIds.has(listing.id),
+        )
+        .map((listing) => listing.ref);
+      if (actorStakeRefs.length > 0) {
+        throw new ForbiddenException(
+          codedErrorBody(
+            LISTING_ERROR_CODE.LISTING_STATUS_SELF_REVIEW,
+            'You run or suggested some of these listings, so another reviewer has to set their status.',
+            { refs: actorStakeRefs },
+          ),
+        );
+      }
 
       for (const ref of refs) {
         const listing = listingByRef.get(ref);
@@ -3025,6 +3071,14 @@ export class ListingsService {
     reason?: string,
   ): Promise<ListingDTO> {
     const listing = await this.loadOr404(ref);
+    // SEC-144. Whoever owns, co-manages or suggested the listing never sets
+    // its moderation status, in either direction: a second reviewer decides.
+    await this.refuseListingStakeholder(
+      listing,
+      actorId,
+      LISTING_ERROR_CODE.LISTING_STATUS_SELF_REVIEW,
+      'You run or suggested this listing, so another reviewer has to set its status.',
+    );
     const previousStatus = listing.status;
     const wasLive = previousStatus === ListingStatus.Live;
     const statusChanged = previousStatus !== status;
@@ -3086,6 +3140,33 @@ export class ListingsService {
       }
     }
     return this.buildDTO(saved);
+  }
+
+  /**
+   * SEC-144. Refuses a staff decision about a listing the actor has a stake
+   * in: they own it, hold an active co-manager seat on it, or suggested it.
+   * The shared `refuseSelfReview` helper answers the coded 403.
+   */
+  private async refuseListingStakeholder(
+    listing: Listing,
+    actorId: string,
+    code: string,
+    message: string,
+  ): Promise<void> {
+    const isActorCoManager = await this.coManagers.isActiveCoManager(
+      listing.id,
+      actorId,
+    );
+    refuseSelfReview(
+      actorId,
+      [
+        listing.ownerId,
+        listing.suggestedByUserId,
+        isActorCoManager ? actorId : null,
+      ],
+      code,
+      message,
+    );
   }
 
   /** Composes the best-effort DM body for a moderator-initiated status
@@ -3683,6 +3764,14 @@ export class ListingsService {
     dto: UpdateQueerOwnedVerifiedDto,
   ): Promise<ListingDTO> {
     const listing = await this.loadOr404(ref);
+    // SEC-144. The badge is a second person's confirmation, so whoever owns,
+    // co-manages or suggested the listing neither grants nor withdraws it.
+    await this.refuseListingStakeholder(
+      listing,
+      actorId,
+      LISTING_ERROR_CODE.LISTING_BADGE_SELF_REVIEW,
+      'You run or suggested this listing, so another reviewer has to decide its queer-owned badge.',
+    );
     listing.queerOwnedVerified = dto.verified;
 
     if (!dto.verified) {

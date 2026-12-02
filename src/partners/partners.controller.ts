@@ -9,6 +9,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle, seconds } from '@nestjs/throttler';
 import {
   CurrentUser,
   CurrentUserData,
@@ -26,6 +27,10 @@ import { ListPartnerApplicationsQuery } from './dto/list-partner-applications.qu
 import { ListPartnersQuery } from './dto/list-partners.query';
 import { TriagePartnerApplicationDto } from './dto/triage-partner-application.dto';
 import { UpdatePartnerAdminDto } from './dto/update-partner-admin.dto';
+import {
+  PARTNER_APPLICATION_THROTTLE_LIMIT,
+  PARTNER_APPLICATION_THROTTLE_TTL_SECONDS,
+} from './partners.constants';
 import { PartnersService } from './partners.service';
 import {
   ApiConflictResponse,
@@ -103,12 +108,21 @@ export class PartnerApplicationsController {
   constructor(private readonly partnersService: PartnersService) {}
 
   @Post()
+  // ENG-720: the global 120 a minute let one member fill the partnerships
+  // queue; see `PARTNER_APPLICATION_THROTTLE_LIMIT` for the number.
+  @Throttle({
+    default: {
+      limit: PARTNER_APPLICATION_THROTTLE_LIMIT,
+      ttl: seconds(PARTNER_APPLICATION_THROTTLE_TTL_SECONDS),
+    },
+  })
   @ApiOperation({ summary: 'Submit a partner application' })
   @ApiCreatedResponse({ description: 'The submitted partner application.' })
   @ApiUnauthorizedResponse({ description: 'Authentication is required.' })
   @ApiForbiddenResponse({ description: 'Requires an active member account.' })
   @ApiConflictResponse({
-    description: 'Could not allocate a unique partner slug.',
+    description:
+      'PARTNER_APPLICATION_ALREADY_PENDING when the member already has a pending application for an organisation of that name, or a unique partner slug could not be allocated.',
   })
   submit(
     @CurrentUser() user: CurrentUserData,
@@ -239,7 +253,8 @@ export class AdminPartnersController {
   @ApiOkResponse({ description: 'The triaged partner application.' })
   @ApiUnauthorizedResponse({ description: 'Authentication is required.' })
   @ApiForbiddenResponse({
-    description: 'Requires the admin role, or the `partnerships` staff role.',
+    description:
+      'Requires the admin role, or the `partnerships` staff role. PARTNER_SELF_REVIEW when the caller filed the application or maintains the partner page.',
   })
   @ApiNotFoundResponse({
     description: 'The partner application does not exist.',
@@ -249,8 +264,8 @@ export class AdminPartnersController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: TriagePartnerApplicationDto,
   ) {
-    // The actor rides along only so the decision notification can skip an
-    // admin who decided their own organisation's application (PRD-37).
+    // The actor rides along for the self-review refusal (SEC-144) and so the
+    // decision notification can skip the person who decided (PRD-37).
     return this.partnersService.triage(id, dto.action, dto.note, user.userId);
   }
 

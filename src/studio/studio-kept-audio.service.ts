@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { StorageService } from '../storage/storage.service';
 import { KEPT_COPY_MAX_ATTEMPTS } from './studio-kept-tracks';
 import { STUDIO_KEPT_AUDIO_PENDING } from './studio-purchase.events';
@@ -116,12 +117,12 @@ export class StudioKeptAudioService {
   /** The unlink service's signal that kept rows are waiting for their copy. */
   @OnEvent(STUDIO_KEPT_AUDIO_PENDING)
   async copyPending(): Promise<void> {
-    await this.copyPendingRows();
+    await this.copyPendingRows('studio-kept-audio-copy-pending');
   }
 
   /** The daily cron's retry of rows with fewer than ten failed tries. */
   async retryPendingCopies(): Promise<void> {
-    await this.copyPendingRows();
+    await this.copyPendingRows('studio-kept-audio-copy-retry');
   }
 
   /**
@@ -139,8 +140,11 @@ export class StudioKeptAudioService {
         await this.deleteOrphan(orphanRow);
       }
     } catch (error) {
-      this.logger.warn(
-        `studio kept audio sweep failed: ${describePlayErrorWithoutIds(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-kept-audio-sweep-orphans',
+        error,
+        { logErrorClassOnly: true },
       );
     }
   }
@@ -158,7 +162,7 @@ export class StudioKeptAudioService {
     }
   }
 
-  private async copyPendingRows(): Promise<void> {
+  private async copyPendingRows(job: string): Promise<void> {
     try {
       let cursorCreatedAt: string | null = null;
       let cursorId: string | null = null;
@@ -179,9 +183,9 @@ export class StudioKeptAudioService {
         cursorId = lastRow?.id ?? null;
       }
     } catch (error) {
-      this.logger.warn(
-        `studio kept audio copy failed: ${describePlayErrorWithoutIds(error)}`,
-      );
+      reportBackgroundError(this.logger, job, error, {
+        logErrorClassOnly: true,
+      });
     }
   }
 

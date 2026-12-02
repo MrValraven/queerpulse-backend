@@ -82,6 +82,25 @@ export const CINEMA_SUBMISSION_STATUSES = [
   'declined',
   'withdrawn',
 ] as const;
+/** Where a submission's own film file stands (follow-ups). */
+export const CINEMA_SUBMISSION_VIDEO_STATUSES = [
+  'none',
+  'awaiting_upload',
+  'processing',
+  'ready',
+  'failed',
+] as const;
+/** How a submitted film reaches us: an uploaded file or a screener link. */
+export const CINEMA_FILM_DELIVERIES = ['upload', 'link'] as const;
+/** Stored in `video_failure_reason`; each is also a Cinema error code the
+ *  frontend maps to copy, and none is ever thrown. */
+export const CINEMA_VIDEO_FAILURE_REASONS = [
+  'cinema_video_too_long',
+  'cinema_video_upload_expired',
+  'cinema_video_upload_failed',
+  'cinema_video_processing_failed',
+] as const;
+export const CINEMA_LANDING_JOIN_SOURCE = 'cinema_landing';
 export const CINEMA_SUBMISSION_OPEN_STATUSES = [
   'received',
   'in_review',
@@ -141,6 +160,11 @@ export type CinemaMood = (typeof CINEMA_MOODS)[number];
 export type CinemaTakedownReason = (typeof CINEMA_TAKEDOWN_REASONS)[number];
 export type CinemaSubmissionStatus =
   (typeof CINEMA_SUBMISSION_STATUSES)[number];
+export type CinemaSubmissionVideoStatus =
+  (typeof CINEMA_SUBMISSION_VIDEO_STATUSES)[number];
+export type CinemaFilmDelivery = (typeof CINEMA_FILM_DELIVERIES)[number];
+export type CinemaVideoFailureReason =
+  (typeof CINEMA_VIDEO_FAILURE_REASONS)[number];
 export type CinemaCaptionAvailability =
   (typeof CINEMA_CAPTION_AVAILABILITY)[number];
 export type CinemaOpenCallType = (typeof CINEMA_OPEN_CALL_TYPES)[number];
@@ -217,6 +241,13 @@ export const CINEMA_LIMITS = {
   captionUrlTtlSeconds: 3600,
   captionSweepAfterMs: 30 * 60 * 1000,
   captionGiveUpAfterMs: 24 * 60 * 60 * 1000,
+  submissionVideoMaxBytes: 21474836480,
+  submissionVideoMaxDurationSeconds: 14400,
+  submissionVideoUploadTimeoutSeconds: 86400,
+  submissionVideoUploadExpiryMs: 86400000,
+  submissionVideoStuckAfterMs: 900000,
+  feedNewFilmsMax: 6,
+  personaFilmsMax: 200,
 } as const;
 export const CINEMA_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const CINEMA_COUNTRY_PATTERN = /^[A-Z]{2}$/;
@@ -477,6 +508,72 @@ export const CINEMA_ERRORS = {
     status: HttpStatus.CONFLICT,
     message: 'Our team already handled the report named here.',
   },
+  cinema_screener_url_required: {
+    status: HttpStatus.UNPROCESSABLE_ENTITY,
+    message:
+      'Add a screener link to your film, or choose to upload the film file.',
+  },
+  cinema_video_wrong_type: {
+    status: HttpStatus.UNPROCESSABLE_ENTITY,
+    message:
+      'Only video files can be uploaded here. Choose the video file of your film.',
+  },
+  cinema_video_too_large: {
+    status: HttpStatus.UNPROCESSABLE_ENTITY,
+    message:
+      'This film file is larger than 20 GB. Export a smaller file and upload it again.',
+  },
+  cinema_video_too_long: {
+    status: HttpStatus.UNPROCESSABLE_ENTITY,
+    message:
+      'This film runs longer than 4 hours, so the file was removed. Upload a version of 4 hours or less.',
+  },
+  cinema_video_upload_expired: {
+    status: HttpStatus.CONFLICT,
+    message:
+      'The upload did not finish within 24 hours. Upload the film file again.',
+  },
+  cinema_video_upload_failed: {
+    status: HttpStatus.CONFLICT,
+    message:
+      'The upload stopped before the whole file arrived. Upload the film file again.',
+  },
+  cinema_video_processing_failed: {
+    status: HttpStatus.CONFLICT,
+    message:
+      'Our video provider could not read this file. Export it again as an MP4 file and upload it.',
+  },
+  cinema_submission_video_locked: {
+    status: HttpStatus.CONFLICT,
+    message:
+      'This submission already has a decision or was withdrawn, so its film can no longer change.',
+  },
+  cinema_submission_video_processing: {
+    status: HttpStatus.CONFLICT,
+    message:
+      'The film file is still uploading or processing. Decide once it is ready.',
+  },
+  cinema_submission_file_needs_draft: {
+    status: HttpStatus.CONFLICT,
+    message:
+      'This submission has an uploaded film file. Accept it with a draft film so the file moves to that film.',
+  },
+  cinema_submission_no_film: {
+    status: HttpStatus.CONFLICT,
+    message:
+      'This submission has no film yet. It needs a ready film file or a screener link before it can be accepted.',
+  },
+  cinema_submission_video_not_ready: {
+    status: HttpStatus.CONFLICT,
+    message: 'This submission has no ready film file to watch.',
+  },
+  // SEC-145: accepting or declining your own submission is a decision about
+  // your own film, so someone else on the team has to make it.
+  cinema_submission_self_review: {
+    status: HttpStatus.FORBIDDEN,
+    message:
+      'You sent this film, so someone else on our team has to accept or decline it.',
+  },
 } as const satisfies Record<string, { status: HttpStatus; message: string }>;
 
 export type CinemaErrorCode = keyof typeof CINEMA_ERRORS;
@@ -552,6 +649,14 @@ function isOneOf<Value extends string>(
   return (values as readonly string[]).includes(candidate);
 }
 
+export function isCinemaVideoFailureReason(
+  value: string | null,
+): value is CinemaVideoFailureReason {
+  return (
+    value !== null &&
+    (CINEMA_VIDEO_FAILURE_REASONS as readonly string[]).includes(value)
+  );
+}
 export function isCinemaFormat(value: string): value is CinemaFormat {
   return isOneOf(CINEMA_FORMATS, value);
 }

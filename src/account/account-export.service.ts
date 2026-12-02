@@ -23,6 +23,11 @@ import { IdentitiesService } from '../identities/identities.service';
 import { Event } from '../events/entities/event.entity';
 import { ForumPost } from '../forum/entities/forum-post.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
+import {
+  LandingFeature,
+  LandingMemberCopy,
+  LandingSection,
+} from '../landing/entities/landing-feature.entity';
 import { Message } from '../messaging/entities/message.entity';
 import { Activity } from '../profiles/entities/activity.entity';
 import { Profile } from '../users/entities/profile.entity';
@@ -67,6 +72,9 @@ export class AccountExportService {
     @InjectRepository(Vouch) private readonly vouches: Repository<Vouch>,
     @InjectRepository(Activity)
     private readonly activities: Repository<Activity>,
+    // ENG-713: the member's homepage slots, read for `profile`.
+    @InjectRepository(LandingFeature)
+    private readonly landingFeatures: Repository<LandingFeature>,
     // Task 13f: `IdentitiesService.getByIds`/`describeIdentities`, so a
     // business mailbox thread's counterpart and sender export as the
     // business itself, whichever staff member happened to answer.
@@ -233,7 +241,7 @@ export class AccountExportService {
   private async buildProfile(
     userId: string,
   ): Promise<Record<string, unknown> | null> {
-    const [user, profile] = await Promise.all([
+    const [user, profile, homepageFeatures] = await Promise.all([
       // `addSelect('user.email')` re-includes the `select: false` email column —
       // the member's own email is core to the data-export archive they receive.
       // ENG-495b: the inviter is joined for their id alone, so the archive
@@ -246,6 +254,7 @@ export class AccountExportService {
         .where('user.id = :userId', { userId })
         .getOne(),
       this.profiles.findOne({ where: { userId } }),
+      this.buildHomepageFeatures(userId),
     ]);
     if (!user) {
       return null;
@@ -280,9 +289,46 @@ export class AccountExportService {
             openTo: profile.openTo,
             now: profile.now,
             verified: profile.verified,
+            // ENG-713: the member's opt-in to being featured on the homepage.
+            featuredConsent: profile.featuredConsent,
           }
         : {}),
+      homepageFeatures,
     };
+  }
+
+  /**
+   * ENG-713: the member's homepage member slots, found the way erasure finds
+   * them (`DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL`: section `member`, target
+   * the member). Each carries what the homepage publishes about the member
+   * (quote, subtitle, photo, framing) and when consent for the photo was
+   * confirmed. The staff ids on the row (`createdBy`, `photoConsentedBy`)
+   * name another person and stay out, as does `photoFramedKey`, a server
+   * bookkeeping copy of the photo value.
+   */
+  private async buildHomepageFeatures(
+    userId: string,
+  ): Promise<Record<string, unknown>[]> {
+    const rows = await this.landingFeatures.find({
+      where: { section: LandingSection.Member, targetId: userId },
+      order: { createdAt: 'ASC' },
+    });
+    return rows.map((row) => {
+      const copy = row.copy as LandingMemberCopy;
+      return {
+        id: row.id,
+        section: row.section,
+        active: row.active,
+        position: row.position,
+        quote: copy.quote ?? null,
+        subtitle: copy.subtitle ?? null,
+        photoKey: copy.photoKey ?? null,
+        photoConsentedAt: copy.photoConsentedAt ?? null,
+        photoFraming: copy.photoFraming ?? null,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      };
+    });
   }
 
   // `posts` — forum threads the member started plus every reply they wrote.
@@ -369,6 +415,8 @@ export class AccountExportService {
   // `connections` — the member's connection edges (either direction) plus
   // vouches they gave and received. The counterparty is exported as an id only:
   // another member's identity is that member's personal data, not this one's.
+  // An anonymous vouch the member received carries no counterparty at all
+  // (SEC-136, see `toReceivedVouchExport`).
   private async buildConnections(
     userId: string,
   ): Promise<Record<string, unknown>[]> {
@@ -398,16 +446,11 @@ export class AccountExportService {
         id: v.id,
         counterpartyId: v.voucheeId,
         note: v.note,
+        relationships: v.relationships,
+        anonymous: v.anonymous,
         createdAt: v.createdAt.toISOString(),
       })),
-      ...received.map((v) => ({
-        type: 'vouch' as const,
-        direction: 'received' as const,
-        id: v.id,
-        counterpartyId: v.voucherId,
-        note: v.note,
-        createdAt: v.createdAt.toISOString(),
-      })),
+      ...received.map((v) => toReceivedVouchExport(v)),
     ];
   }
 
@@ -428,4 +471,30 @@ export class AccountExportService {
       occurredAt: a.occurredAt.toISOString(),
     }));
   }
+}
+
+/**
+ * SEC-136: one vouch the member received, as the archive carries it.
+ *
+ * An anonymous vouch shields the voucher from the vouchee on every surface
+ * (`VouchService.listVouchers` emits it with empty identity fields,
+ * `getVouchDirections` drops it, the bell payload omits `voucherId`). The
+ * archive goes to the vouchee, so it keeps that promise: no voucher id, and no
+ * vouch row id either, since the row id is a key into the `vouches` table that
+ * names the voucher and nothing else in the archive needs it. What the vouchee
+ * is shown in the app stays: the note (written knowing it would show
+ * unsigned), the relationships and the date. A named vouch exports the
+ * voucher's id as before, because the vouchee is shown who gave it.
+ */
+export function toReceivedVouchExport(vouch: Vouch): Record<string, unknown> {
+  return {
+    type: 'vouch' as const,
+    direction: 'received' as const,
+    id: vouch.anonymous ? null : vouch.id,
+    counterpartyId: vouch.anonymous ? null : vouch.voucherId,
+    note: vouch.note,
+    relationships: vouch.relationships,
+    anonymous: vouch.anonymous,
+    createdAt: vouch.createdAt.toISOString(),
+  };
 }

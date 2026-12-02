@@ -98,6 +98,7 @@ function factsRow(): Record<string, unknown> {
     pending_purchase_id: null,
     is_blocked: false,
     payment_method_count: 1,
+    is_persona_unlinked: false,
   };
 }
 
@@ -383,6 +384,40 @@ describe('StudioPurchasesService', () => {
     expect(owned.viewer.ownedPurchase?.id).toBe(OWNED_PURCHASE_ID);
     expect(owned.paymentMethods).toEqual([]);
     expect(readByIds).toHaveBeenLastCalledWith(USER_ID, [OWNED_PURCHASE_ID]);
+  });
+
+  // SEC-149: an MB WAY number or IBAN holder name shows who runs an unlinked
+  // persona, so its methods wait until the viewer starts a purchase.
+  it('holds an unlinked persona payment methods back until the caller starts a purchase', async () => {
+    query.mockClear();
+    factsRows = [{ ...factsRow(), is_persona_unlinked: true }];
+    const canBuy = await service.releaseOffer(USER_ID, RELEASE_ID);
+    expect(canBuy.viewer.state).toBe('can_buy');
+    expect(canBuy.paymentMethods).toEqual([]);
+    expect(canBuy.hasPaymentMethodsAfterStart).toBe(true);
+    expect(sqlCalled()).not.toContain(PERSONA_PAYMENT_METHODS_SQL);
+
+    factsRows = [
+      {
+        ...factsRow(),
+        is_persona_unlinked: true,
+        pending_purchase_id: PURCHASE_ID,
+      },
+    ];
+    const pending = await service.releaseOffer(USER_ID, RELEASE_ID);
+    expect(pending.viewer.state).toBe('pending');
+    expect(pending.paymentMethods).toHaveLength(1);
+    expect(pending.hasPaymentMethodsAfterStart).toBe(true);
+
+    factsRows = [factsRow()];
+    const linked = await service.releaseOffer(USER_ID, RELEASE_ID);
+    expect(linked.paymentMethods).toHaveLength(1);
+    expect(linked.hasPaymentMethodsAfterStart).toBe(false);
+  });
+
+  it('reads an unlinked persona as any persona that is not linked', () => {
+    expect(OFFER_FACTS_SQL).toContain(`"persona"."link_visibility" = 'linked'`);
+    expect(OFFER_FACTS_SQL).toContain('AS "is_persona_unlinked"');
   });
 
   it('lists priced tracks on a release offer and leaves trackOffers off a track offer', async () => {

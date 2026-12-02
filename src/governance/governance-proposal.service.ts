@@ -50,6 +50,13 @@ import {
  */
 const MAX_GATHERING_MOTIONS_PER_MEMBER = 3;
 
+/**
+ * ENG-704: the per-member transaction lock `createMotion` takes before it
+ * counts the member's gathering motions, so two filings at once queue up and
+ * the second one counts the first. `$1` is the proposer's id.
+ */
+export const MOTION_CAP_LOCK_SQL = `SELECT pg_advisory_xact_lock(hashtext('governance-motion-cap:' || $1::text))`;
+
 /** Rows flipped per UPDATE in `lapseExpiredMotions`, bounding lock/WAL cost
  *  per batch (mirrors `HousingListingExpirySweeperService.SWEEP_BATCH_SIZE`). */
 const LAPSE_BATCH_SIZE = 500;
@@ -74,7 +81,7 @@ export interface CosignatureResult {
 /**
  * Real member-vote proposals backing the Governance page's "two-thirds
  * community vote" (council removal) and "the community will vote on it"
- * (funding-policy change) promises — modeled directly on
+ * (funding-policy change) promises: modeled directly on
  * `RoadmapService`'s member-voting pattern: tallies are computed live from
  * `governance_votes` on every read, never a denormalized counter, and a
  * repeat vote is a silent no-op rather than a 409.
@@ -100,7 +107,7 @@ export class GovernanceProposalService {
     // counting `users` through a local repository: `GovernanceModule` already
     // imports `UsersModule` for the same service (the COM-4 health stat) and
     // `UsersModule` imports nothing from governance, so there is no cycle to
-    // work around — and the service's 60s cache means the list path does not
+    // work around: and the service's 60s cache means the list path does not
     // pay for a `COUNT(*)` over an unindexed `status` on every read.
     private readonly users: UsersService,
     private readonly dataSource: DataSource,
@@ -108,7 +115,7 @@ export class GovernanceProposalService {
 
   // Live for/against counts for a batch of proposals, keyed by proposalId. A
   // proposal with zero votes of a given choice simply has that count absent
-  // from its row (callers `?? 0`) — mirrors `RoadmapService.liveVoteCounts`.
+  // from its row (callers `?? 0`): mirrors `RoadmapService.liveVoteCounts`.
   private async tallyFor(
     proposalIds: string[],
   ): Promise<Map<string, ProposalTally>> {
@@ -133,7 +140,7 @@ export class GovernanceProposalService {
   }
 
   /**
-   * Live co-signature counts for a batch of motions, keyed by proposalId —
+   * Live co-signature counts for a batch of motions, keyed by proposalId:
    * the same shape and the same single grouped query as `tallyFor`, for the
    * same reason: the count is derived from rows on every read rather than kept
    * as a denormalized counter that an erased account would leave wrong.
@@ -183,7 +190,7 @@ export class GovernanceProposalService {
   // one-way transition (open → resolved) is cheap enough to check on every
   // read, unlike the invite-expiry sweep elsewhere in this backend (which
   // exists because *filtering* a large, frequently-queried table by a
-  // transient expiry is expensive) — so this writes directly on read rather
+  // transient expiry is expensive): so this writes directly on read rather
   // than adding a parallel `@Cron` reconciler for one boolean flip.
   //
   // Only an `open` proposal resolves. A motion still `gathering` or in
@@ -201,7 +208,7 @@ export class GovernanceProposalService {
     proposal.status = outcome;
     // Freeze the counts the outcome was decided on, in the same write
     // (BE-COM-31). Without this the displayed for/against keeps tracking live
-    // vote rows, which shrink when a voter erases their account — so a
+    // vote rows, which shrink when a voter erases their account: so a
     // resolved proposal could end up rendering a percentage that contradicts
     // its own recorded outcome.
     //
@@ -226,7 +233,7 @@ export class GovernanceProposalService {
    * the live count while it is still open (BE-COM-31).
    *
    * A resolved proposal from before the snapshot columns existed, and whose
-   * migration backfill found no vote rows, falls back to the live tally — the
+   * migration backfill found no vote rows, falls back to the live tally: the
    * counts were never recorded, so there is nothing better to show.
    */
   private displayTally(
@@ -373,15 +380,15 @@ export class GovernanceProposalService {
     });
   }
 
-  /** Every proposal, open and resolved alike — newest first. The frontend
+  /** Every proposal, open and resolved alike: newest first. The frontend
    *  groups by `status` for the two-shelf "open" / "resolved" layout.
    *
    *  Bounded by `DEFAULT_LIST_LIMIT` (BE-COM-36): this returned the whole
    *  `governance_proposals` table with no `take` at all, and each row then
    *  fans out into a tally, a lazy `resolveIfClosed` write, and a target-ref
    *  lookup. The response shape stays a plain array (no pagination envelope),
-   *  so the cap is invisible to today's callers — the governance page has
-   *  nowhere near 200 proposals — while making the query bounded. Swap for a
+   *  so the cap is invisible to today's callers: the governance page has
+   *  nowhere near 200 proposals: while making the query bounded. Swap for a
    *  cursor page if the archive ever approaches the cap. */
   async listProposals(memberId: string): Promise<GovernanceProposalDTO[]> {
     const rows = await this.proposals.find({
@@ -440,7 +447,7 @@ export class GovernanceProposalService {
     // A member may change their mind while the window is open. The unique
     // violation used to be swallowed instead, which meant a member who voted
     // `for` and then sent `against` got HTTP 201, `myVote: 'for'`, and a tally
-    // that had not moved — the API reporting success for a write it silently
+    // that had not moved: the API reporting success for a write it silently
     // discarded (BE-COM-09). `ON CONFLICT DO UPDATE` on
     // `UQ_governance_votes_proposal_member` makes the second cast REPLACE the
     // first, so the response the caller reads back is always the vote they
@@ -467,31 +474,37 @@ export class GovernanceProposalService {
    * motion whose own proposer is not on it would read as 0/10 and would let
    * the proposer withdraw a signature they never appear to have given, so
    * either both rows land or neither does.
+   *
+   * ENG-704: the cap count runs inside that same transaction, behind a
+   * per-member advisory lock (`MOTION_CAP_LOCK_SQL`). Two simultaneous
+   * filings from one member serialize on the lock, so the second one counts
+   * the first one's committed row and the cap holds.
    */
   async createMotion(
     dto: CreateGovernanceMotionDto,
     proposerId: string,
   ): Promise<GovernanceProposalDTO> {
-    const gatheringMotionCount = await this.proposals.count({
-      where: {
-        proposedByMemberId: proposerId,
-        status: GovernanceProposalStatus.Gathering,
-      },
-    });
-    if (gatheringMotionCount >= MAX_GATHERING_MOTIONS_PER_MEMBER) {
-      throw new HttpException(
-        `You already have ${MAX_GATHERING_MOTIONS_PER_MEMBER} motions gathering ` +
-          'co-signatures. Wait for one of them to be screened, rejected, or to ' +
-          'lapse before filing another.',
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-
     const gatheringClosesAt = new Date(
       Date.now() + GATHERING_WINDOW_DAYS * MILLISECONDS_PER_DAY,
     );
 
     const proposalId = await this.dataSource.transaction(async (manager) => {
+      await manager.query(MOTION_CAP_LOCK_SQL, [proposerId]);
+      const gatheringMotionCount = await manager.count(GovernanceProposal, {
+        where: {
+          proposedByMemberId: proposerId,
+          status: GovernanceProposalStatus.Gathering,
+        },
+      });
+      if (gatheringMotionCount >= MAX_GATHERING_MOTIONS_PER_MEMBER) {
+        throw new HttpException(
+          `You already have ${MAX_GATHERING_MOTIONS_PER_MEMBER} motions gathering ` +
+            'co-signatures. Wait for one of them to be screened, rejected, or to ' +
+            'lapse before filing another.',
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+
       const saved = await manager.save(
         manager.create(GovernanceProposal, {
           type: GovernanceProposalType.MemberMotion,
@@ -567,7 +580,7 @@ export class GovernanceProposalService {
     // `UQ_governance_proposal_cosignatures_proposal_member`, mirroring how
     // `castVote` uses `.orUpdate`: a second tap on an already-signed motion is
     // a silent no-op that reads back the same state, rather than a 409 or a
-    // 500 on the unique violation. There is nothing to update — unlike a vote,
+    // 500 on the unique violation. There is nothing to update: unlike a vote,
     // a co-signature carries no choice that could change.
     await this.cosignatures
       .createQueryBuilder()
@@ -636,8 +649,8 @@ export class GovernanceProposalService {
   // ── Admin screening (GOV-01) ─────────────────────────────────────────────
 
   /**
-   * The staff screening queue. Defaults to `screening` — the motions actually
-   * waiting on a decision — because that is the queue this endpoint exists to
+   * The staff screening queue. Defaults to `screening`: the motions actually
+   * waiting on a decision: because that is the queue this endpoint exists to
    * serve; pass an explicit status to inspect any other shelf (`gathering` to
    * watch drives in flight, `rejected` to review past decisions).
    *
@@ -747,7 +760,7 @@ export class GovernanceProposalService {
    * forgotten ones sitting on the gathering shelf forever, still counting
    * against their proposer's `MAX_GATHERING_MOTIONS_PER_MEMBER` slots.
    *
-   * Deliberately undecorated — `GovernanceMotionSweeperService` owns the
+   * Deliberately undecorated: `GovernanceMotionSweeperService` owns the
    * schedule, so this stays a plain, directly-callable, idempotent method that
    * a test or an admin action can invoke without going through cron. Batched
    * with a primary-key subselect + LIMIT (mirroring

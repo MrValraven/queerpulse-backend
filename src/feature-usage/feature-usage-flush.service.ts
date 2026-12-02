@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { FeatureUsageDaily } from './entities/feature-usage-daily.entity';
 import { FeatureUsageTallyService } from './feature-usage-tally.service';
 
@@ -65,10 +66,10 @@ export class FeatureUsageFlushService {
       }
     } catch (error) {
       this.tally.restore(unwrittenCounts);
-      this.logger.error(
-        `Failed to flush feature usage counts, ${unwrittenCounts.size} keys returned to the tally`,
-        error instanceof Error ? error.stack : String(error),
+      this.logger.warn(
+        `Feature usage flush returned ${unwrittenCounts.size} keys to the tally`,
       );
+      reportBackgroundError(this.logger, 'feature-usage-flush', error);
     }
   }
 }

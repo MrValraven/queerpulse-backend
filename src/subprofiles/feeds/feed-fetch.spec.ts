@@ -69,6 +69,8 @@ describe('fetchFeedXml', () => {
         timeoutMs: 10_000,
         maxRedirects: 3,
         headers: {},
+        // SEC-126: every hop is held to ports 80 and 443.
+        shouldRestrictToDefaultPorts: true,
       }),
     );
     expect(options.accept).toContain('application/rss+xml');
@@ -102,13 +104,16 @@ describe('fetchFeedXml', () => {
     });
   });
 
+  // SEC-126: a timeout, a refused connection and an error status read alike,
+  // so the importer cannot tell a member which ports answer.
   it.each([
     ['blocked', 'unreachable'],
     ['unreachable', 'unreachable'],
     ['too_many_redirects', 'unreachable'],
-    ['timeout', 'timeout'],
-    ['http_error', 'http_error'],
+    ['timeout', 'unreachable'],
+    ['http_error', 'unreachable'],
     ['too_large', 'too_large'],
+    ['unsupported_type', 'not_a_feed'],
   ] as const)('maps a %s failure to %s', async (failure, code) => {
     const fetcher = jest.fn(() =>
       Promise.resolve({ ok: false, failure } as SafeFetchResult),
@@ -184,6 +189,7 @@ describe('fetchFeedImage', () => {
     ).resolves.toEqual({ bytes: PNG, contentType: 'image/png' });
     const [, options] = fetcher.mock.calls[0]!;
     expect(options.maxBytes).toBe(FEED_IMAGE_MAX_BYTES);
+    expect(options.shouldRestrictToDefaultPorts).toBe(true);
     expect(options.overflow).toBe('error');
     expect(options.acceptsContentType?.('image/png')).toBe(true);
     expect(options.acceptsContentType?.('application/octet-stream')).toBe(true);

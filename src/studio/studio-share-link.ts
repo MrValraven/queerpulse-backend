@@ -60,6 +60,16 @@ export interface StudioShareLinkMatch {
   index: number;
 }
 
+/**
+ * A share link found in free text, reduced to what the text-removal functions
+ * read: the exact substring and where it starts. Every `StudioShareLinkMatch`
+ * and the Cinema match satisfy it.
+ */
+export interface ShareLinkTextMatch {
+  url: string;
+  index: number;
+}
+
 /** The largest `t` a track link carries: one day, in seconds. */
 export const STUDIO_SHARE_MAX_START_SECONDS = 86_400;
 
@@ -193,13 +203,18 @@ export function findStudioShareLinkMatch(
 ): StudioShareLinkMatch | null {
   const originSet = toOriginSet(origins);
   for (const candidate of text.matchAll(URL_CANDIDATE_PATTERN)) {
-    const url = trimEndWhile(candidate[0], CLOSING_PUNCTUATION);
+    const url = trimShareLinkCandidate(candidate[0]);
     const link = parseWithOriginSet(url, originSet);
     if (link) {
       return { link, url, index: candidate.index };
     }
   }
   return null;
+}
+
+/** Trims the closing punctuation a note leaves on the end of a URL candidate. */
+export function trimShareLinkCandidate(candidate: string): string {
+  return trimEndWhile(candidate, CLOSING_PUNCTUATION);
 }
 
 export function findStudioShareLink(
@@ -219,7 +234,7 @@ export function findStudioShareLink(
  */
 export function textWithoutStudioShareLink(
   text: string,
-  match: StudioShareLinkMatch,
+  match: ShareLinkTextMatch,
 ): string {
   let before = trimEndWhile(
     toLineFeeds(text.slice(0, match.index)),
@@ -263,7 +278,7 @@ export function textWithoutFirstStudioShareLink(
  */
 export function postTextWithoutStudioShareLink(
   text: string,
-  match: StudioShareLinkMatch,
+  match: ShareLinkTextMatch,
 ): string {
   const markdownLink = markdownLinkAround(text, match);
   if (!markdownLink) {
@@ -271,7 +286,6 @@ export function postTextWithoutStudioShareLink(
   }
   if (markdownLink.label === '') {
     return textWithoutStudioShareLink(text, {
-      link: match.link,
       url: text.slice(markdownLink.startIndex, markdownLink.endIndex),
       index: markdownLink.startIndex,
     });
@@ -285,7 +299,7 @@ export function postTextWithoutStudioShareLink(
 /** Where a markdown link `[label](url)` around the match starts and ends, with its label. */
 function markdownLinkAround(
   text: string,
-  match: StudioShareLinkMatch,
+  match: ShareLinkTextMatch,
 ): { label: string; startIndex: number; endIndex: number } | null {
   const before = text.slice(0, match.index);
   const urlEndIndex = match.index + match.url.length;
@@ -315,13 +329,26 @@ export function isOwnOriginStudioUrl(
   url: string,
   origins: readonly string[],
 ): boolean {
+  return isOwnOriginPathUrl(url, origins, STUDIO_PATH_PATTERN);
+}
+
+/**
+ * The body of {@link isOwnOriginStudioUrl} for any path family: true when
+ * `url` is on one of `origins` and its path, read as that function reads it
+ * (case-blind patterns are the caller's), matches `pathPattern`.
+ */
+export function isOwnOriginPathUrl(
+  url: string,
+  origins: readonly string[],
+  pathPattern: RegExp,
+): boolean {
   const parsed = parsedUrlOrNull(url.trim());
   if (!parsed || !toOriginSet(origins).has(parsed.origin)) {
     return false;
   }
   let path = parsed.pathname;
   for (let pass = 0; pass <= MAX_DECODE_PASSES; pass += 1) {
-    if (STUDIO_PATH_PATTERN.test(path.replace(/\/{2,}/g, '/'))) {
+    if (pathPattern.test(path.replace(/\/{2,}/g, '/'))) {
       return true;
     }
     const decodedPath = decodedOrSelf(path);
@@ -329,6 +356,94 @@ export function isOwnOriginStudioUrl(
       return false;
     }
     path = decodedPath;
+  }
+  return false;
+}
+
+const STUDIO_PREVIEW_PATH_PATTERN = /^\/studio\/preview(?:\/|$)/i;
+
+const RELATIVE_PATH_ORIGIN = new URL(RELATIVE_PATH_BASE).origin;
+
+/**
+ * SEC-121: true for a Studio preview link (`/studio/preview/<token>`), whose
+ * token is a bearer secret. `findStudioShareLinkMatch` never parses one, so a
+ * surface that must keep the token out (a push, a snippet) asks this. An
+ * absolute URL counts on one of `origins` (userinfo on the host included); a
+ * root-relative path counts on its own. The path is read as
+ * {@link isOwnOriginStudioUrl} reads it: case-blind, percent-decoded while
+ * each pass changes it and with repeated slashes collapsed.
+ */
+export function isStudioPreviewUrl(
+  url: string,
+  origins: readonly string[],
+): boolean {
+  const trimmedUrl = url.trim();
+  if (trimmedUrl.startsWith('/') && !trimmedUrl.startsWith('//')) {
+    const parsed = parsedUrlOrNull(trimmedUrl, RELATIVE_PATH_BASE);
+    return (
+      parsed !== null &&
+      parsed.origin === RELATIVE_PATH_ORIGIN &&
+      isDecodedPathMatch(parsed.pathname, STUDIO_PREVIEW_PATH_PATTERN)
+    );
+  }
+  return isOwnOriginPathUrl(trimmedUrl, origins, STUDIO_PREVIEW_PATH_PATTERN);
+}
+
+/**
+ * SEC-121: the first Studio preview link in free text, found by the same
+ * candidate scan and trailing punctuation trim as
+ * {@link findStudioShareLinkMatch}, or null.
+ */
+export function findStudioPreviewLinkMatch(
+  text: string,
+  origins: readonly string[],
+): ShareLinkTextMatch | null {
+  for (const candidate of text.matchAll(URL_CANDIDATE_PATTERN)) {
+    const url = trimShareLinkCandidate(candidate[0]);
+    if (url !== '' && isStudioPreviewUrl(url, origins)) {
+      return { url, index: candidate.index };
+    }
+  }
+  return null;
+}
+
+/**
+ * SEC-121: the text with every Studio preview link taken out, each by the
+ * note rules of {@link textWithoutStudioShareLink}. Text with no preview link
+ * comes back as is. Each pass removes one link and shortens the text, so the
+ * loop ends.
+ */
+export function textWithoutEveryStudioPreviewLink(
+  text: string,
+  origins: readonly string[],
+): string {
+  let remaining = text;
+  for (
+    let match = findStudioPreviewLinkMatch(remaining, origins);
+    match !== null;
+    match = findStudioPreviewLinkMatch(remaining, origins)
+  ) {
+    const shorter = textWithoutStudioShareLink(remaining, match);
+    if (shorter.length >= remaining.length) {
+      break;
+    }
+    remaining = shorter;
+  }
+  return remaining;
+}
+
+/** `pathPattern` against `path`, then each percent-decoded pass of it, slashes collapsed. */
+function isDecodedPathMatch(path: string, pathPattern: RegExp): boolean {
+  let currentPath = path;
+  for (let pass = 0; pass <= MAX_DECODE_PASSES; pass += 1) {
+    if (pathPattern.test(currentPath.replace(/\/{2,}/g, '/'))) {
+      return true;
+    }
+    const decodedPath = decodedOrSelf(currentPath);
+    if (decodedPath === currentPath) {
+      return false;
+    }
+    currentPath = decodedPath;
   }
   return false;
 }

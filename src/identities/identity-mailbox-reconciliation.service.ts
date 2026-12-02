@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   IdentityMailboxSyncService,
   MailboxSweepPageResult,
@@ -87,12 +88,10 @@ export class IdentityMailboxReconciliationService {
     try {
       await this.reconcileUnderClusterLock();
     } catch (error) {
-      this.logger.error(
-        `Mailbox reconciliation failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
+      reportBackgroundError(
+        this.logger,
+        'identity-mailbox-reconciliation',
+        error,
       );
     } finally {
       this.isReconciliationRunning = false;

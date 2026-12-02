@@ -5,6 +5,8 @@ import {
   setImageUrlBase,
 } from '../common/image-url';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import { storageKeyOwnerId } from '../storage/storage-key';
 import { SubprofilePublicReadService } from '../subprofiles/subprofile-public-read.service';
 import { Subprofile } from '../subprofiles/entities/subprofile.entity';
 import { SubprofilePostQuotaEntry } from './entities/subprofile-post-quota-entry.entity';
@@ -27,6 +29,13 @@ const OWN_PERSONA_IMAGE = `persona/${PERSONA_ID}/de000000-0000-4000-8000-0000000
 const OTHER_PERSONA_IMAGE =
   'persona/de000000-0000-4000-8000-0000000000aa/de000000-0000-4000-8000-000000000007.jpg';
 const FRESH_IMAGE = `persona/${PERSONA_ID}/de000000-0000-4000-8000-000000000008.jpg`;
+// SEC-136: owner-free member avatar keys, whose owner only the registry knows.
+const OWN_MEMBER_AVATAR =
+  'member-avatars/de000000-0000-4000-8000-0000000000b1/de000000-0000-4000-8000-0000000000b2.jpg';
+const FOREIGN_MEMBER_AVATAR =
+  'member-avatars/de000000-0000-4000-8000-0000000000c1/de000000-0000-4000-8000-0000000000c2.jpg';
+const UNREGISTERED_MEMBER_AVATAR =
+  'member-avatars/de000000-0000-4000-8000-0000000000d1/de000000-0000-4000-8000-0000000000d2.jpg';
 
 async function codeOf(promise: Promise<unknown>): Promise<string | undefined> {
   try {
@@ -87,6 +96,7 @@ describe('SubprofilePostsService', () => {
     deleteObjects: jest.Mock;
   };
   let alerts: { alertFollowers: jest.Mock };
+  let memberStorageKeys: { resolveOwnerId: jest.Mock };
   let dataSourceQuery: jest.Mock;
   let service: SubprofilePostsService;
 
@@ -139,6 +149,19 @@ describe('SubprofilePostsService', () => {
       deleteObjects: jest.fn().mockResolvedValue(undefined),
     };
     alerts = { alertFollowers: jest.fn().mockResolvedValue(undefined) };
+    // Like the real `resolveOwnerId`: a legacy key's middle segment, else
+    // the registry row of an owner-free member avatar key.
+    memberStorageKeys = {
+      resolveOwnerId: jest.fn((key: string) =>
+        Promise.resolve(
+          key === OWN_MEMBER_AVATAR
+            ? USER_ID
+            : key === FOREIGN_MEMBER_AVATAR
+              ? OTHER_USER_ID
+              : storageKeyOwnerId(key),
+        ),
+      ),
+    };
     dataSourceQuery = jest.fn().mockResolvedValue([]);
     const dataSource = {
       transaction: jest.fn((work: (inner: EntityManager) => unknown) =>
@@ -152,6 +175,7 @@ describe('SubprofilePostsService', () => {
       publicRead as unknown as SubprofilePublicReadService,
       personaImageKeys as unknown as PersonaImageKeysService,
       alerts as unknown as PersonaPostAlertsService,
+      memberStorageKeys as unknown as MemberStorageKeysService,
     );
   });
 
@@ -341,9 +365,24 @@ describe('SubprofilePostsService', () => {
       );
     });
 
+    it('copies an owner-free avatar the registry records as the member own', async () => {
+      await service.createPost(USER_ID, PERSONA_ID, {
+        body: 'New face',
+        imageKey: OWN_MEMBER_AVATAR,
+      });
+      expect(memberStorageKeys.resolveOwnerId).toHaveBeenCalledWith(
+        OWN_MEMBER_AVATAR,
+      );
+      expect(manager.save).toHaveBeenCalledWith(
+        expect.objectContaining({ imageKey: FRESH_IMAGE }),
+      );
+    });
+
     it.each([
       ['a photo of another persona', OTHER_PERSONA_IMAGE],
       ['another member upload', FOREIGN_IMAGE],
+      ['another member owner-free avatar', FOREIGN_MEMBER_AVATAR],
+      ['an unregistered owner-free avatar', UNREGISTERED_MEMBER_AVATAR],
       ['an external image', 'https://images.example/x.jpg'],
     ])('refuses %s with 422', async (_label, imageKey) => {
       expect(

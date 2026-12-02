@@ -148,6 +148,9 @@ const URL_QUERY_PARAMETER_NAME = 'url';
  */
 const STUDIO_PATH_IN_VALUE = /(?:^|[/\\])studio(?:[/\\?#]|$)/i;
 
+/** The same test for a Cinema path in a `url` parameter's value. */
+const CINEMA_PATH_IN_VALUE = /(?:^|[/\\])cinema(?:[/\\?#]|$)/i;
+
 /**
  * The most decoding passes a value gets, so a deep stack of encodings stays
  * cheap. `studio/studio-share-link.ts` reads an own-origin path to the same
@@ -196,6 +199,20 @@ export function isStudioUrlQueryParameter(
   );
 }
 
+/** Whether a `url` parameter's value points at a Cinema path on any host. */
+export function isCinemaUrlQueryParameter(
+  rawName: string,
+  rawValue: string,
+): boolean {
+  if (decodeParameterName(rawName).toLowerCase() !== URL_QUERY_PARAMETER_NAME) {
+    return false;
+  }
+  return (
+    CINEMA_PATH_IN_VALUE.test(rawValue) ||
+    CINEMA_PATH_IN_VALUE.test(decodeQueryValue(rawValue))
+  );
+}
+
 /**
  * The full redaction question for a parameter already parsed into a name and
  * a value (a string, or a list for a repeated parameter): a credential by
@@ -211,7 +228,9 @@ export function isSensitiveQueryParameter(
   const values: unknown[] = Array.isArray(value) ? value : [value];
   return values.some(
     (entry) =>
-      typeof entry === 'string' && isStudioUrlQueryParameter(rawName, entry),
+      typeof entry === 'string' &&
+      (isStudioUrlQueryParameter(rawName, entry) ||
+        isCinemaUrlQueryParameter(rawName, entry)),
   );
 }
 
@@ -276,7 +295,8 @@ export function redactSensitiveQueryParameters(
         separatorIndex === -1 ? '' : pair.slice(separatorIndex + 1);
       if (
         !isSensitiveQueryParameterName(rawName) &&
-        !isStudioUrlQueryParameter(rawName, rawValue)
+        !isStudioUrlQueryParameter(rawName, rawValue) &&
+        !isCinemaUrlQueryParameter(rawName, rawValue)
       ) {
         return pair;
       }

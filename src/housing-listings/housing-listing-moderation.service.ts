@@ -8,6 +8,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
 import { MemberLookup } from '../common/member-ref';
+import { refuseSelfReview } from '../common/refuse-self-review';
 import { actorFromLookup, presentActorIds } from '../common/nullable-actor';
 import { normalizePage, paginate, Paginated } from '../common/pagination';
 import { toStoredPlainText } from '../communities/community-plain-text';
@@ -42,6 +43,7 @@ import {
   HousingListingWentLiveEvent,
 } from './housing-listing.events';
 import { deriveListingVerified } from './housing-verified';
+import { HOUSING_LISTING_ERROR_CODE } from './housing-listings.constants';
 
 /**
  * The status each decision moves a listing INTO, and whether the moderator has
@@ -186,6 +188,16 @@ export class HousingListingModerationService {
     }
 
     const listing = await this.loadOr404(ref);
+    // SEC-144: review exists so a second person decides. A moderator who
+    // posted this home cannot approve, reject or take it down themselves; the
+    // listing has one owner and no co-owners, so the owner is the only person
+    // this decision is about.
+    refuseSelfReview(
+      moderatorId,
+      [listing.ownerId],
+      HOUSING_LISTING_ERROR_CODE.HOUSING_LISTING_SELF_REVIEW,
+      'Someone else has to review a housing listing you posted',
+    );
     const wasLive = listing.status === HousingListingStatus.Live;
 
     if (dto.decision === HousingListingDecision.TakeDown && !wasLive) {

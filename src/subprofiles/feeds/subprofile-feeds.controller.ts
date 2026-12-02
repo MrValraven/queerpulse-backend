@@ -51,8 +51,11 @@ import {
 } from './feed-response';
 import { SubprofileFeedsService } from './subprofile-feeds.service';
 
+// SEC-126: a timeout, a refused connection and an HTTP error status all
+// answer `unreachable`, so the importer cannot be used as a port probe.
+// `timeout` and `http_error` are no longer sent.
 const FEED_ERROR_DESCRIPTION =
-  '`{ code }` where code is one of `unreachable`, `timeout`, `http_error`, `too_large`, `not_a_feed`: the feed could not be read.';
+  '`{ code }` where code is one of `unreachable`, `too_large`, `not_a_feed`: the feed could not be read.';
 const MEMBER_ONLY = 'Not a member (creator or co-owner) of this persona.';
 
 /**

@@ -10,6 +10,7 @@ import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In, IsNull, Repository } from 'typeorm';
 import { toImageUrl } from '../common/image-url';
+import { reportBackgroundError } from '../common/report-background-error';
 import { cropFor } from '../media-crops/crop-response';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -202,10 +203,10 @@ export class GroupInvitesService {
    */
   @OnEvent(MEMBER_BLOCKED)
   async handleMemberBlocked(payload: MemberBlockedEvent): Promise<void> {
-    const { blockerId, blockedId } = payload;
-    if (!blockerId || !blockedId || blockerId === blockedId) return;
-    const respondedAt = new Date();
     try {
+      const { blockerId, blockedId } = payload;
+      if (!blockerId || !blockedId || blockerId === blockedId) return;
+      const respondedAt = new Date();
       await Promise.all([
         this.invites.update(
           {
@@ -225,8 +226,10 @@ export class GroupInvitesService {
         ),
       ]);
     } catch (error) {
-      this.logger.error(
-        `Revoking pending group invites after a block failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'group-invites-revoke-on-block',
+        error,
       );
     }
   }
@@ -551,7 +554,8 @@ export class GroupInvitesService {
    * Idempotent for an already-active member; refuses `REMOVED_FROM_GROUP` for
    * a row an owner/admin removed (a voluntary leave, by contrast, IS
    * reactivable by a link: the member chose to go and the same member is
-   * choosing to come back). Block gate + cap apply exactly like `accept`.
+   * choosing to come back). Block gate + cap apply like `accept`, except that
+   * a block is answered with the preview's 404 `INVITE_LINK_INVALID` (SEC-122).
    */
   async joinByToken(
     token: string,
@@ -621,10 +625,14 @@ export class GroupInvitesService {
       activeMemberUserIds,
     );
     if (blocked.has(userId)) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        message: 'That member cannot be added to this group right now',
-        code: GROUP_ADD_REFUSED_CODE,
+      // SEC-122: answered exactly like `previewByToken` answers a block (same
+      // 404, code and message as an unknown token), so one direct join call
+      // cannot tell a blocked member that someone in the group has a block
+      // with them.
+      throw new NotFoundException({
+        statusCode: 404,
+        message: 'That invite link is no longer valid',
+        code: INVITE_LINK_INVALID_CODE,
       });
     }
     const systemMessage = await this.dataSource.transaction(async (manager) => {

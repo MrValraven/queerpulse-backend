@@ -1,4 +1,3 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 // One row per address shared by more than one account once letter case is

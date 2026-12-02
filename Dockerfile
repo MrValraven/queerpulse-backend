@@ -1,7 +1,11 @@
 # syntax=docker/dockerfile:1
 
 # ---- Base: Node + pnpm (via corepack) --------------------------------------
-FROM node:22-alpine AS base
+# Pinned to a Node 22 patch release that bundles undici 6.29.1, which fixes
+# GHSA-xjj6-f33q-929c (fetch crash on excessive content-encodings). Keep both
+# FROM lines on the same tag, and bump only to a release that still bundles a
+# patched undici (src/undici_version.h in the Node source at that tag).
+FROM node:22.23.5-alpine AS base
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable
@@ -53,7 +57,8 @@ ENTRYPOINT ["/sbin/tini", "--"]
 
 # ---- Runtime: minimal image running the compiled output --------------------
 # The LAST stage on purpose: Railway builds with no target (see `dev` above).
-FROM node:22-alpine AS runtime
+# Same pinned tag as `base` (GHSA-xjj6-f33q-929c, see the note there).
+FROM node:22.23.5-alpine AS runtime
 ENV NODE_ENV=production
 # Silence npm's "new version available" notice. The deploy steps below invoke
 # `npm run ...` (migrate, storage:cors, preflight); npm prints the update notice

@@ -40,7 +40,13 @@ describe('PartnersService', () => {
     create: jest.Mock;
     save: jest.Mock;
     createQueryBuilder: jest.Mock;
+    // ENG-720: `submitApplication` runs lock, dedupe and insert in one
+    // transaction. The stub runs the callback straight through with a manager
+    // whose repository is this same mock, so every existing expectation on
+    // `partners.save` still holds.
+    manager: { transaction: jest.Mock };
   };
+  let transactionManager: { query: jest.Mock; getRepository: jest.Mock };
   let profiles: {
     find: jest.Mock;
   };
@@ -80,7 +86,16 @@ describe('PartnersService', () => {
         }),
       ),
       createQueryBuilder: jest.fn(() => qbStub()),
+      manager: { transaction: jest.fn() },
     };
+    transactionManager = {
+      query: jest.fn().mockResolvedValue([]),
+      getRepository: jest.fn(() => partners),
+    };
+    partners.manager.transaction.mockImplementation(
+      (runInTransaction: (manager: unknown) => Promise<unknown>) =>
+        runInTransaction(transactionManager),
+    );
     profiles = {
       find: jest.fn().mockResolvedValue([]),
     };
@@ -325,6 +340,41 @@ describe('PartnersService', () => {
       );
     });
 
+    it('takes the member lock for this organisation name before checking for a pending application (ENG-720)', async () => {
+      await service.submitApplication('member-1', {
+        ...baseDto,
+        handle: 'ilga-portugal',
+      });
+
+      expect(transactionManager.query).toHaveBeenCalledWith(
+        'SELECT pg_advisory_xact_lock(hashtext($1))',
+        ['partner_application:member-1:ilga portugal'],
+      );
+      expect(partners.exists).toHaveBeenNthCalledWith(1, {
+        where: expect.objectContaining({
+          submittedById: 'member-1',
+          status: PartnerStatus.Pending,
+        }) as unknown,
+      });
+    });
+
+    it('refuses a second pending application for the same organisation with a 409 code (ENG-720)', async () => {
+      // The first `exists` call is the pending-application check.
+      partners.exists.mockResolvedValueOnce(true);
+
+      const submission = service.submitApplication('member-1', {
+        ...baseDto,
+        handle: 'ilga-portugal',
+      });
+
+      await expect(submission).rejects.toThrow(ConflictException);
+      await expect(submission).rejects.toMatchObject({
+        response: { code: 'PARTNER_APPLICATION_ALREADY_PENDING' },
+      });
+      expect(partners.save).not.toHaveBeenCalled();
+      expect(adminQueueNotifications.announce).not.toHaveBeenCalled();
+    });
+
     it('tells nobody when the application is never saved', async () => {
       partners.save.mockRejectedValueOnce(new Error('write failed'));
 
@@ -513,9 +563,9 @@ describe('PartnersService', () => {
   describe('triage', () => {
     it('404s an unknown id', async () => {
       partners.findOne.mockResolvedValue(null);
-      await expect(service.triage('nope', 'approve')).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
+      await expect(
+        service.triage('nope', 'approve', undefined, 'admin-1'),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
 
     it('flips status to approved without touching reviewNote', async () => {
@@ -526,7 +576,12 @@ describe('PartnersService', () => {
         reviewNote: null,
       });
 
-      const res = await service.triage('partner-1', 'approve');
+      const res = await service.triage(
+        'partner-1',
+        'approve',
+        undefined,
+        'admin-1',
+      );
 
       expect(res.status).toBe('approved');
       expect(partners.save).toHaveBeenCalledWith(
@@ -546,6 +601,7 @@ describe('PartnersService', () => {
         'partner-1',
         'reject',
         'Not a fit for the directory',
+        'admin-1',
       );
 
       expect(res.status).toBe('rejected');
@@ -705,14 +761,41 @@ describe('PartnersService', () => {
       expect(submissionDecisions.notifyDecided).not.toHaveBeenCalled();
     });
 
-    it('does not notify an admin who decided their own application', async () => {
+    it('refuses a staff member triaging an application they filed (SEC-144)', async () => {
       partners.findOne.mockResolvedValue(
         pendingRow({ submittedById: 'admin-1' }),
       );
 
-      await service.triage('partner-1', 'approve', undefined, 'admin-1');
+      const decision = service.triage(
+        'partner-1',
+        'approve',
+        undefined,
+        'admin-1',
+      );
 
+      await expect(decision).rejects.toThrow(ForbiddenException);
+      await expect(decision).rejects.toMatchObject({
+        response: { code: 'PARTNER_SELF_REVIEW' },
+      });
+      expect(partners.save).not.toHaveBeenCalled();
       expect(submissionDecisions.notifyDecided).not.toHaveBeenCalled();
+    });
+
+    it('refuses a staff member triaging a partner whose page they maintain (SEC-144)', async () => {
+      partners.findOne.mockResolvedValue(
+        pendingRow({
+          status: PartnerStatus.Rejected,
+          ownerUserId: 'admin-1',
+          decidedAt: new Date('2026-01-09T12:00:00.000Z'),
+        }),
+      );
+
+      await expect(
+        service.triage('partner-1', 'approve', undefined, 'admin-1'),
+      ).rejects.toMatchObject({
+        response: { code: 'PARTNER_SELF_REVIEW' },
+      });
+      expect(partners.save).not.toHaveBeenCalled();
     });
 
     it('still commits the decision when the notification throws', async () => {

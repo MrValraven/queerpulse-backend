@@ -3,11 +3,14 @@ import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { MediaReferenceResolver } from '../media-references/media-reference.resolver';
 import { Message } from '../messaging/entities/message.entity';
 import { toBareKey } from './bare-key';
+import { MemberStorageKeysService } from './member-storage-keys.service';
 import {
   isHomepageLandingScopedKey,
+  isMemberAvatarKey,
   isStudioAudioKey,
   isStudioKeptAudioKey,
   isStudioLandingScopedKey,
@@ -20,6 +23,21 @@ import { StorageService, StoredObject } from './storage.service';
 // would build a pathological query; 200 keeps each pass cheap and the whole
 // sweep incremental.
 const REFERENCE_RESOLVE_BATCH_SIZE = 200;
+
+/**
+ * What `StorageMaintenanceService.areUnreferenced` answers for a set of keys.
+ * - `isDegraded: true`: a reference source could not be read, so nothing can
+ *   be proven unreferenced. `unreferencedKeys` is then EMPTY, and the caller
+ *   must delete nothing (the same rule the orphan sweep follows).
+ * - `isDegraded: false`: `unreferencedKeys` holds the bare form of every
+ *   asked key that nothing references (no image column the resolver reads,
+ *   no message attachment, Studio track, scene cover, Studio landing photo or
+ *   homepage landing photo). A key absent from it is still referenced.
+ */
+export interface UnreferencedKeysResult {
+  isDegraded: boolean;
+  unreferencedKeys: ReadonlySet<string>;
+}
 
 // Read `process.env` at module load so `@Cron` gets a concrete schedule. An
 // operator can override the cadence without a code change; the default is a
@@ -70,6 +88,7 @@ export class StorageMaintenanceService {
     private readonly mediaReferenceResolver: MediaReferenceResolver,
     @InjectRepository(Message) private readonly messages: Repository<Message>,
     private readonly dataSource: DataSource,
+    private readonly memberStorageKeys: MemberStorageKeysService,
   ) {}
 
   private get isEnabled(): boolean {
@@ -107,7 +126,7 @@ export class StorageMaintenanceService {
     try {
       await this.runSweep();
     } catch (error) {
-      this.logger.error(`Orphan sweep failed: ${String(error)}`);
+      reportBackgroundError(this.logger, 'storage-orphan-sweep', error);
     }
   }
 
@@ -168,6 +187,14 @@ export class StorageMaintenanceService {
                 [orphanKey],
               );
             }
+            // SEC-136: an owner-free member avatar key has a registry row
+            // (and maybe a reframe crop) naming its owner; both go with the
+            // object, so `GET /files/*` answers it with a 404 at once.
+            if (isMemberAvatarKey(toBareKey(orphanKey))) {
+              await this.memberStorageKeys.forgetDeletedKeys([
+                toBareKey(orphanKey),
+              ]);
+            }
             deletedCount += 1;
           }
         }
@@ -177,18 +204,70 @@ export class StorageMaintenanceService {
     this.logSummary(examined, orphanCount, deletedCount, dryRun);
   }
 
+  /**
+   * SEC-136: which of `storageKeys` nothing references, by the same checks
+   * the orphan sweep runs before a delete (the reference resolver plus the
+   * message, Studio track, scene cover, Studio landing photo and homepage
+   * landing photo lookups), in batches of `REFERENCE_RESOLVE_BATCH_SIZE`.
+   * Keys may be bare or in `/files/<key>` form; the result holds bare keys.
+   * No grace window and no age check: the caller (the member avatar re-key
+   * CLI's `--delete-old`) decides what it asks about. When the resolver is
+   * degraded for ANY batch the whole answer is degraded and lists no key, so
+   * an incomplete reference set never clears a delete. See
+   * `UnreferencedKeysResult` for the shape.
+   */
+  async areUnreferenced(
+    storageKeys: readonly string[],
+  ): Promise<UnreferencedKeysResult> {
+    const bareKeys = [
+      ...new Set(storageKeys.map((storageKey) => toBareKey(storageKey))),
+    ];
+    const unreferencedKeys = new Set<string>();
+    for (
+      let start = 0;
+      start < bareKeys.length;
+      start += REFERENCE_RESOLVE_BATCH_SIZE
+    ) {
+      const batch = bareKeys.slice(start, start + REFERENCE_RESOLVE_BATCH_SIZE);
+      const referencedKeys = await this.referencedKeysIn(batch);
+      if (referencedKeys === null) {
+        return { isDegraded: true, unreferencedKeys: new Set() };
+      }
+      for (const bareKey of batch) {
+        if (!referencedKeys.has(bareKey)) {
+          unreferencedKeys.add(bareKey);
+        }
+      }
+    }
+    return { isDegraded: false, unreferencedKeys };
+  }
+
   // The keys in `batch` that are referenced by NOTHING: not by any image column
   // (via `MediaReferenceResolver`) and not by any message attachment. Returns an
   // empty list when the resolver is degraded, so an incomplete reference set is
   // never acted on.
   private async orphansInBatch(batch: StoredObject[]): Promise<string[]> {
     const bareKeys = batch.map((object) => toBareKey(object.key));
-    const resolution = await this.mediaReferenceResolver.resolve(bareKeys);
-    if (resolution.degraded) {
+    const referencedKeys = await this.referencedKeysIn(bareKeys);
+    if (referencedKeys === null) {
       this.logger.warn(
         'Media-reference resolution degraded; skipping this batch (no deletions).',
       );
       return [];
+    }
+    return batch
+      .filter((object) => !referencedKeys.has(toBareKey(object.key)))
+      .map((object) => object.key);
+  }
+
+  // Every key among `bareKeys` that something still references, or null when
+  // the resolver is degraded (an incomplete reference set proves nothing).
+  private async referencedKeysIn(
+    bareKeys: string[],
+  ): Promise<Set<string> | null> {
+    const resolution = await this.mediaReferenceResolver.resolve(bareKeys);
+    if (resolution.degraded) {
+      return null;
     }
     const messageReferencedKeys = await this.keysReferencedByMessages(bareKeys);
     const studioTrackReferencedKeys =
@@ -199,30 +278,20 @@ export class StorageMaintenanceService {
       await this.keysReferencedByStudioLandingPhotos(bareKeys);
     const homepageLandingPhotoReferencedKeys =
       await this.keysReferencedByHomepageLandingPhotos(bareKeys);
-    const orphans: string[] = [];
-    for (const object of batch) {
-      const bareKey = toBareKey(object.key);
-      if (resolution.references.has(bareKey)) {
-        continue;
+    const referencedKeys = new Set<string>();
+    for (const bareKey of bareKeys) {
+      if (
+        resolution.references.has(bareKey) ||
+        messageReferencedKeys.has(bareKey) ||
+        studioTrackReferencedKeys.has(bareKey) ||
+        sceneCoverReferencedKeys.has(bareKey) ||
+        landingPhotoReferencedKeys.has(bareKey) ||
+        homepageLandingPhotoReferencedKeys.has(bareKey)
+      ) {
+        referencedKeys.add(bareKey);
       }
-      if (messageReferencedKeys.has(bareKey)) {
-        continue;
-      }
-      if (studioTrackReferencedKeys.has(bareKey)) {
-        continue;
-      }
-      if (sceneCoverReferencedKeys.has(bareKey)) {
-        continue;
-      }
-      if (landingPhotoReferencedKeys.has(bareKey)) {
-        continue;
-      }
-      if (homepageLandingPhotoReferencedKeys.has(bareKey)) {
-        continue;
-      }
-      orphans.push(object.key);
     }
-    return orphans;
+    return referencedKeys;
   }
 
   // Message-image AND message-document attachments have no `MediaReferenceSource`,

@@ -1,4 +1,3 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 import { randomUUID } from 'crypto';
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { CULTURAL_PRODUCTION_GUIDE_SEEDS_1840600000000 } from './data/cultural-production-guides-1840600000000.seed';

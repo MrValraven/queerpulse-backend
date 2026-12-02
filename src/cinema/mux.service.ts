@@ -59,9 +59,23 @@ export class MuxService {
 
   constructor(private readonly config: ConfigService) {}
 
+  /**
+   * Mints a Mux direct upload. `options.timeoutSeconds` is sent to Mux as
+   * `timeout` only when given (a submission's film file passes 24 hours);
+   * without it Mux keeps its own default of 1 hour.
+   *
+   * ENG-724: Mux direct uploads take no byte size limit and Mux never reports
+   * the source file's size, so the 20 GB cap can only be checked against the
+   * declared size. Mux bills a stored asset by minutes and resolution tier,
+   * so the cost of a file is bounded by the 4 hour duration cap (checked when
+   * the asset is ready, `cinema_video_too_long`) and by the resolution tier
+   * pinned here to 1080p, which also holds if the account default changes.
+   */
   async createDirectUpload(
     passthrough: string,
+    options?: { timeoutSeconds?: number },
   ): Promise<{ uploadId: string; uploadUrl: string }> {
+    const timeoutSeconds = options?.timeoutSeconds;
     const upload = await this.mux().video.uploads.create({
       cors_origin: this.config.get<string>(
         'app.frontendUrl',
@@ -70,8 +84,10 @@ export class MuxService {
       new_asset_settings: {
         playback_policy: ['signed'],
         video_quality: 'basic',
+        max_resolution_tier: '1080p',
         passthrough,
       },
+      ...(timeoutSeconds !== undefined ? { timeout: timeoutSeconds } : {}),
     });
     if (!upload.url) {
       throw new InternalServerErrorException(
@@ -98,6 +114,36 @@ export class MuxService {
         ? asset.errors.messages.join('; ')
         : null,
     };
+  }
+
+  /**
+   * Deletes one playback id of an asset, so every token already signed for it
+   * stops working at Mux. Idempotent: an asset or playback id Mux no longer
+   * knows (404) is a no-op. Any other failure is thrown for the caller.
+   */
+  async deletePlaybackId(assetId: string, playbackId: string): Promise<void> {
+    try {
+      await this.mux().video.assets.deletePlaybackId(assetId, playbackId);
+    } catch (err) {
+      if ((err as { status?: number })?.status === 404) {
+        return; // already gone, deletion is idempotent
+      }
+      throw err;
+    }
+  }
+
+  /** Adds a fresh signed playback id to an asset and answers its id. Throws
+   *  the raw SDK error when Mux refuses. */
+  async createSignedPlaybackId(assetId: string): Promise<string> {
+    const playback = await this.mux().video.assets.createPlaybackId(assetId, {
+      policy: 'signed',
+    });
+    if (!playback.id) {
+      throw new InternalServerErrorException(
+        'Mux returned a playback id without an id',
+      );
+    }
+    return playback.id;
   }
 
   async deleteAsset(assetId: string): Promise<void> {

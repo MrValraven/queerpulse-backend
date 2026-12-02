@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
+import { codedErrorBody } from '../common/coded-error';
 import { MemberLookup } from '../common/member-ref';
 import { slugify } from '../common/slug.util';
 import {
@@ -33,6 +34,7 @@ import {
   toAdminReadingGroupProposalDTO,
 } from './admin-reading-group-proposals-response';
 import { ListAdminReadingGroupProposalsQuery } from './dto/list-admin-reading-group-proposals.query';
+import { READING_GROUP_PROPOSAL_ERROR_CODE } from './reading-group-proposals.constants';
 
 /** One page of the admin reading-group-proposal list. */
 export const ADMIN_READING_GROUP_PROPOSALS_PAGE_SIZE = 20;
@@ -153,40 +155,57 @@ export class AdminReadingGroupProposalsService {
    * Approve a proposal: create the member's reading group as a real community
    * they own, record the decision, and tell them where it is.
    *
-   * IDEMPOTENT. A proposal that already carries a `createdCommunitySlug` is
-   * returned unchanged — no second community, no second notification — so a
-   * double-clicked approve, a retried request or a second moderator working
-   * the same queue cannot mint duplicates. The slug column is the guard rather
-   * than the `status`, because `status` alone could not distinguish "approved
-   * and built" from a row approved before approval built anything.
+   * ONE decision per proposal (ENG-711). The proposal row is read under a
+   * `pessimistic_write` lock inside a transaction, and only a row that is
+   * still `pending` with no `createdCommunitySlug` may be approved. Anything
+   * else (declined, archived, already approved) answers 409
+   * `READING_GROUP_PROPOSAL_ALREADY_DECIDED`. A second approve or a decline
+   * racing this one waits on the row lock, then sees the decided row and
+   * gets the same 409, so a double click or two moderators on the same queue
+   * can never mint two communities or overturn a decline.
    *
-   * Ordering is deliberate: the community is created FIRST and the proposal is
-   * only stamped once that has succeeded. A failed create therefore leaves the
-   * proposal `pending` and re-approvable, instead of leaving it "approved"
-   * pointing at nothing.
+   * Ordering inside the lock is deliberate: the community is created FIRST
+   * and the proposal is only stamped once that has succeeded. A failed create
+   * rolls the transaction back and leaves the proposal `pending` and
+   * re-approvable. The proposer is told only after the decision commits.
    */
   async approve(
     id: string,
     adminUserId: string,
     note?: string,
   ): Promise<AdminReadingGroupProposalDTO> {
-    const proposal = await this.loadOr404(id);
+    const { saved, community } = await this.proposals.manager.transaction(
+      async (manager) => {
+        const proposalRepository = manager.getRepository(ReadingGroupProposal);
+        const proposal = await proposalRepository.findOne({
+          where: { id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!proposal) {
+          throw new NotFoundException('Reading-group proposal not found.');
+        }
+        if (
+          proposal.status !== ReadingGroupProposalStatus.Pending ||
+          proposal.createdCommunitySlug
+        ) {
+          throw AdminReadingGroupProposalsService.alreadyDecidedError();
+        }
 
-    if (proposal.createdCommunitySlug) {
-      return this.toDTO(proposal);
-    }
+        const createdCommunity = await this.communities.create(
+          proposal.memberId,
+          this.communityInputFor(proposal),
+        );
 
-    const community = await this.communities.create(
-      proposal.memberId,
-      this.communityInputFor(proposal),
+        proposal.status = ReadingGroupProposalStatus.Approved;
+        proposal.decidedAt = new Date();
+        proposal.decidedBy = adminUserId;
+        proposal.decisionNote =
+          AdminReadingGroupProposalsService.trimToNull(note);
+        proposal.createdCommunitySlug = createdCommunity.slug;
+        const savedProposal = await proposalRepository.save(proposal);
+        return { saved: savedProposal, community: createdCommunity };
+      },
     );
-
-    proposal.status = ReadingGroupProposalStatus.Approved;
-    proposal.decidedAt = new Date();
-    proposal.decidedBy = adminUserId;
-    proposal.decisionNote = AdminReadingGroupProposalsService.trimToNull(note);
-    proposal.createdCommunitySlug = community.slug;
-    const saved = await this.proposals.save(proposal);
 
     await this.notifyDecided(saved, {
       decision: 'approved',
@@ -230,10 +249,7 @@ export class AdminReadingGroupProposalsService {
 
     if (!updateResult.affected) {
       await this.loadOr404(id);
-      throw new ConflictException({
-        message: 'This proposal has already been decided.',
-        code: 'reading_group_proposal_already_decided',
-      });
+      throw AdminReadingGroupProposalsService.alreadyDecidedError();
     }
 
     const saved = await this.loadOr404(id);
@@ -276,10 +292,7 @@ export class AdminReadingGroupProposalsService {
 
     if (!updateResult.affected) {
       await this.loadOr404(id);
-      throw new ConflictException({
-        message: 'This proposal has already been decided.',
-        code: 'reading_group_proposal_already_decided',
-      });
+      throw AdminReadingGroupProposalsService.alreadyDecidedError();
     }
 
     const saved = await this.loadOr404(id);
@@ -416,6 +429,16 @@ export class AdminReadingGroupProposalsService {
         }`,
       );
     }
+  }
+
+  /** The one 409 every decision answers once the proposal is decided. */
+  private static alreadyDecidedError(): ConflictException {
+    return new ConflictException(
+      codedErrorBody(
+        READING_GROUP_PROPOSAL_ERROR_CODE.ALREADY_DECIDED,
+        'This proposal has already been decided.',
+      ),
+    );
   }
 
   /** Empty or whitespace-only free text stores as NULL, never as a blank. */

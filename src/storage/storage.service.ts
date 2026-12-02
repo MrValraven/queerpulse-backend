@@ -33,12 +33,15 @@ import {
 import { UPLOAD_KIND_SPECS, UploadKind } from './upload-kinds';
 import {
   HOMEPAGE_LANDING_SCOPED_PREFIX,
+  MEMBER_AVATAR_PREFIX,
   PERSONA_SCOPED_PREFIX,
   STUDIO_LANDING_SCOPED_PREFIX,
   STUDIO_SCENE_SCOPED_PREFIX,
   isPersonaScopedExtension,
   isPersonaScopedKey,
   isHomepageLandingScopedKey,
+  isMemberAvatarKey,
+  isMemberScopedKey,
   isStorageKey,
   STUDIO_KEPT_AUDIO_PREFIX,
   isStudioAudioKey,
@@ -81,6 +84,25 @@ import {
  */
 export type StoredObjectVerdict =
   'valid' | 'mismatch' | 'location_metadata' | 'missing' | 'indeterminate';
+
+/**
+ * SEC-128: a verdict together with the identity of the bytes it was reached
+ * on, read off the same ranged GET. `lastModified` and `eTag` are `null`
+ * when no object answered or the bucket sent no such header.
+ */
+export interface StoredObjectInspection {
+  verdict: StoredObjectVerdict;
+  lastModified: Date | null;
+  eTag: string | null;
+}
+
+/** SEC-128: {@link StorageService.validateImageMagicBytes}'s verdict with
+ *  the object metadata of {@link StoredObjectInspection}. */
+export interface ImageMagicByteValidation {
+  verdict: 'valid' | 'mismatch' | 'indeterminate';
+  lastModified: Date | null;
+  eTag: string | null;
+}
 
 export const PRESIGN_EXPIRY_SECONDS = 300; // 5 minutes
 
@@ -201,6 +223,16 @@ export class StorageService {
     // `StudioAudioUploadsService`).
     if (kind === 'studio_audio') {
       throw new BadRequestException('Studio audio is presigned for a persona');
+    }
+    // SEC-136: a member avatar is minted under an owner-free key and
+    // registered to its uploader, so it has its own presign
+    // (`presignMemberAvatarUpload`, reached through
+    // `MemberStorageKeysService.presignAvatar`). Minting
+    // `avatars/<userId>/...` here would publish the uploader's id again.
+    if (kind === 'avatar') {
+      throw new BadRequestException(
+        'Member avatars are presigned by presignMemberAvatarUpload',
+      );
     }
     // VJ media is platform artwork under keys that name nobody, so it has its
     // own admin-only presign.
@@ -330,6 +362,36 @@ export class StorageService {
     return getSignedUrl(this.presigningClient(), command, {
       expiresIn: expiresInSeconds,
     });
+  }
+
+  /**
+   * SEC-136: presign a member avatar upload under the owner-free
+   * `member-avatars/<uuid>/<uuid><ext>` (see `MEMBER_AVATAR_PREFIX`), both
+   * segments random, so the published avatar URL names nobody.
+   * `MemberStorageKeysService.presignAvatar` calls this and then records the
+   * uploader in `member_storage_keys`. The policy is the `avatar` kind's:
+   * image content types only, its byte cap (an over-cap size is the same
+   * 400 the legacy avatar presign answered), and the declared size pinned
+   * as `ContentLength`.
+   */
+  async presignMemberAvatarUpload(params: {
+    contentType: string;
+    byteSize: number;
+  }): Promise<PresignedUpload> {
+    const typeSpec = IMAGE_UPLOAD_TYPES[params.contentType];
+    if (!typeSpec) {
+      throw new BadRequestException(
+        `Unsupported content type: ${params.contentType}`,
+      );
+    }
+    const kindSpec = UPLOAD_KIND_SPECS.avatar;
+    if (params.byteSize > kindSpec.maxBytes) {
+      throw new BadRequestException(
+        `File too large for avatar: max ${kindSpec.maxBytes} bytes`,
+      );
+    }
+    const key = `${MEMBER_AVATAR_PREFIX}/${randomUUID()}/${randomUUID()}${typeSpec.extension}`;
+    return this.createPresignedUpload(key, params.contentType, params.byteSize);
   }
 
   /**
@@ -593,10 +655,12 @@ export class StorageService {
     // carry one.
     // A scene-scoped key names no owner either (Studio discovery), nor does a
     // landing-scoped key (Studio page photos), nor a homepage-landing-scoped
-    // key (homepage member photos).
+    // key (homepage member photos), nor (SEC-136) an owner-free member
+    // avatar key, whose copy would land under `member-avatars/<userId>/…`.
     if (
       !kindSpec ||
       isPersonaScopedKey(sourceKey) ||
+      isMemberAvatarKey(sourceKey) ||
       isStudioSceneScopedKey(sourceKey) ||
       isStudioLandingScopedKey(sourceKey) ||
       isHomepageLandingScopedKey(sourceKey)
@@ -667,14 +731,13 @@ export class StorageService {
    * inside the bucket and returns the new key, so the public scene page
    * never publishes the uploader's user id. The source object is left in
    * place for the orphan sweep. Throws when the source object is missing
-   * (`NoSuchKey`), which `isMissingObjectError` recognises.
+   * (`NoSuchKey`), which `isMissingObjectError` recognises. SEC-136: an
+   * owner-free member avatar key is a member's upload as well, so it is
+   * accepted too (`isMemberScopedKey`).
    */
   async copyObjectToStudioSceneScope(sourceKey: string): Promise<string> {
     const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
-    if (
-      storageKeyOwnerId(sourceKey) === null ||
-      !isPersonaScopedExtension(extension)
-    ) {
+    if (!isMemberScopedKey(sourceKey) || !isPersonaScopedExtension(extension)) {
       throw new BadRequestException('Invalid storage key');
     }
     const key = `${STUDIO_SCENE_SCOPED_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
@@ -743,6 +806,41 @@ export class StorageService {
       throw new BadRequestException('Invalid storage key');
     }
     const key = `${HOMEPAGE_LANDING_SCOPED_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
+    const bucket = this.requireConfig('storage.bucket');
+    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
+    // `CopySource` needs no URL encoding.
+    await this.storageClient().send(
+      new CopyObjectCommand({
+        Bucket: bucket,
+        CopySource: `${bucket}/${sourceKey}`,
+        Key: key,
+      }),
+    );
+    return key;
+  }
+
+  /**
+   * SEC-136: copies one LEGACY member avatar (`avatars/<userId>/<uuid><ext>`)
+   * to a fresh owner-free key (`member-avatars/<uuid>/<uuid><ext>`, see
+   * `MEMBER_AVATAR_PREFIX`) inside the bucket and returns the new key. The
+   * re-key CLI calls it, then registers the new key to the member in
+   * `member_storage_keys` and swaps the references. The copy keeps the
+   * source's stored metadata, Content-Type included (CopyObject's default
+   * `COPY` directive). The source is left in place: the CLI deletes it in a
+   * later run once nothing references it. Any other key is refused. Throws
+   * when the source object is missing (`NoSuchKey`), which
+   * `isMissingObjectError` recognises.
+   */
+  async copyObjectToMemberAvatarScope(sourceKey: string): Promise<string> {
+    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
+    if (
+      parseStorageKey(sourceKey) !== UPLOAD_KIND_SPECS.avatar ||
+      storageKeyOwnerId(sourceKey) === null ||
+      !isPersonaScopedExtension(extension)
+    ) {
+      throw new BadRequestException('Invalid storage key');
+    }
+    const key = `${MEMBER_AVATAR_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
     const bucket = this.requireConfig('storage.bucket');
     // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
     // `CopySource` needs no URL encoding.
@@ -890,12 +988,32 @@ export class StorageService {
   async validateImageMagicBytes(
     key: string,
   ): Promise<'valid' | 'mismatch' | 'indeterminate'> {
-    const verdict = await this.inspectStoredObject(key);
-    if (verdict === 'location_metadata') return 'mismatch';
-    // Serve routes keep their own posture for an unreadable object, missing
-    // or not, so the two read failures stay one answer here.
-    if (verdict === 'missing') return 'indeterminate';
-    return verdict;
+    return (await this.validateImageMagicBytesWithMetadata(key)).verdict;
+  }
+
+  /**
+   * SEC-128: {@link validateImageMagicBytes} plus the `LastModified` and
+   * `ETag` of the bytes it judged, from the same ranged GET. A presigned PUT
+   * can be replayed on its key until the signature expires, so a caller that
+   * memoises a pass needs to know when the judged bytes were written.
+   */
+  async validateImageMagicBytesWithMetadata(
+    key: string,
+  ): Promise<ImageMagicByteValidation> {
+    const inspection = await this.inspectStoredObjectWithMetadata(key);
+    const verdict =
+      inspection.verdict === 'location_metadata'
+        ? 'mismatch'
+        : // Serve routes keep their own posture for an unreadable object,
+          // missing or not, so the two read failures stay one answer here.
+          inspection.verdict === 'missing'
+          ? 'indeterminate'
+          : inspection.verdict;
+    return {
+      verdict,
+      lastModified: inspection.lastModified,
+      eTag: inspection.eTag,
+    };
   }
 
   /**
@@ -908,6 +1026,20 @@ export class StorageService {
    * header may sit behind padding. One GET per key.
    */
   async inspectStoredObject(key: string): Promise<StoredObjectVerdict> {
+    return (await this.inspectStoredObjectWithMetadata(key)).verdict;
+  }
+
+  /**
+   * SEC-128: {@link inspectStoredObject} plus the `LastModified` and `ETag`
+   * the ranged GET answered with, so a caller can tell which write of the
+   * object the verdict belongs to.
+   */
+  async inspectStoredObjectWithMetadata(
+    key: string,
+  ): Promise<StoredObjectInspection> {
+    const withoutMetadata = (
+      verdict: StoredObjectVerdict,
+    ): StoredObjectInspection => ({ verdict, lastModified: null, eTag: null });
     // A Studio audio key (`.mp3`, `.m4a`) is outside the served-type table,
     // so its type comes from the Studio audio table, for that key shape only.
     const contentType =
@@ -916,7 +1048,7 @@ export class StorageService {
       // A key whose extension names none of the known content types
       // (images, documents, VJ media and Studio audio) can never be a
       // legitimate object, so it is a definite mismatch.
-      return 'mismatch';
+      return withoutMetadata('mismatch');
     }
     const isJpeg = contentType === 'image/jpeg';
     const isStudioAudio = isStudioAudioKey(key);
@@ -924,6 +1056,8 @@ export class StorageService {
       ? AUDIO_MAGIC_BYTE_PREFIX_LENGTH
       : MAGIC_BYTE_PREFIX_LENGTH;
     let prefixBytes: Uint8Array;
+    let lastModified: Date | null;
+    let eTag: string | null;
     try {
       const response = await this.storageClient().send(
         new GetObjectCommand({
@@ -937,17 +1071,23 @@ export class StorageService {
         }),
       );
       if (!response.Body) {
-        return 'indeterminate';
+        return withoutMetadata('indeterminate');
       }
+      lastModified =
+        response.LastModified instanceof Date &&
+        !Number.isNaN(response.LastModified.getTime())
+          ? response.LastModified
+          : null;
+      eTag = typeof response.ETag === 'string' ? response.ETag : null;
       prefixBytes = await response.Body.transformToByteArray();
     } catch (error) {
       if (StorageService.isMissingObjectError(error)) {
-        return 'missing';
+        return withoutMetadata('missing');
       }
       this.logger.warn(
         `Magic-byte read failed for ${key}: ${String(error)} (serving decision deferred to caller)`,
       );
-      return 'indeterminate';
+      return withoutMetadata('indeterminate');
     }
     if (
       !magicBytesMatchContentType(
@@ -955,11 +1095,16 @@ export class StorageService {
         contentType,
       )
     ) {
-      return 'mismatch';
+      return { verdict: 'mismatch', lastModified, eTag };
     }
-    return isJpeg && jpegCarriesGpsLocation(prefixBytes)
-      ? 'location_metadata'
-      : 'valid';
+    return {
+      verdict:
+        isJpeg && jpegCarriesGpsLocation(prefixBytes)
+          ? 'location_metadata'
+          : 'valid',
+      lastModified,
+      eTag,
+    };
   }
 
   // The ranged read both magic-byte checks share: the first
@@ -1076,6 +1221,12 @@ export class StorageService {
    * gets an honest count. The caller runs this AFTER the erasure DB transaction
    * commits and treats a thrown failure as best-effort — object deletion is not
    * transactional, so it must never run before the row removal it mirrors.
+   *
+   * SEC-136: an owner-free member avatar (`member-avatars/<uuid>/<uuid>`)
+   * carries no user id, so no prefix sweep finds it. Erasure reads those
+   * keys from `member_storage_keys` (`MemberStorageKeysService.listKeysOf`)
+   * and deletes them on its own; this sweep still covers every legacy
+   * `avatars/<userId>/...` object.
    */
   async deleteUserObjects(userId: string): Promise<number> {
     const bucket = this.requireConfig('storage.bucket');
@@ -1107,6 +1258,10 @@ export class StorageService {
    * member has at most a handful of avatars/covers plus their gallery/listing
    * photos), so unlike the paginated `listObjects` this returns them all at once
    * and the console renders a single page with no continuation token.
+   *
+   * SEC-136: owner-free member avatars are absent from this listing (their
+   * keys carry no user id). `MemberStorageKeysService.listObjectsOf` lists
+   * them from the registry; callers merge both.
    */
   async listUserObjects(userId: string): Promise<StoredObject[]> {
     const bucket = this.requireConfig('storage.bucket');

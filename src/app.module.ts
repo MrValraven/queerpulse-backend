@@ -61,6 +61,7 @@ import { isLandingVisitBeacon } from './landing/landing-visit-request-log';
 import { isStudioLandingPublicRequest } from './studio/studio-landing-request-log';
 import {
   isCinemaMemberRequest,
+  isCinemaSearchRequest,
   redactCinemaStaffQuery,
 } from './cinema/cinema-request-log';
 import { CommunitiesModule } from './communities/communities.module';
@@ -218,7 +219,9 @@ import { redactSensitiveQueryParameters } from './common/redact-url';
               // The Studio page reads are served to strangers and record nothing.
               isStudioLandingPublicRequest(req.url, req.method) ||
               // Cinema records nothing about what a member watches or searches.
-              isCinemaMemberRequest(req.url),
+              isCinemaMemberRequest(req.url) ||
+              // A film search rides the shared search route.
+              isCinemaSearchRequest(req.url),
           },
           // Correlate every request with an id (honour an inbound one behind a proxy).
           genReqId: (req: IncomingMessage, res: ServerResponse) => {

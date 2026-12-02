@@ -48,7 +48,11 @@ interface PlayEligibilityRow {
 
 /**
  * Studio listening: records a play (contract section 2). Always silent: every outcome resolves.
- * The in-memory gate runs first, so a skipped call still holds its slot.
+ * The in-memory gate runs first, so a skipped call still holds its slot. It
+ * also asks for proof of listening (ENG-726): a stream of that track issued to
+ * the caller recently and not yet used by a counted play, and fewer than
+ * `STUDIO_PLAY_DAILY_LIMIT_PER_TRACK` counted plays of that track today. A
+ * refused play resolves like a throttled one, so the route still answers 204.
  * One eligibility read decides whether the play counts and reads the history switch.
  * One transaction adds the daily total and, with history on, writes the listen.
  * Play milestones follow after the commit. No log line names the track or the member.
@@ -64,7 +68,7 @@ export class StudioPlaysService {
   ) {}
 
   async recordPlay(userId: string, trackId: string): Promise<void> {
-    if (this.gate.admit(userId) !== 'admitted') return;
+    if (this.gate.admit(userId, trackId) !== 'admitted') return;
     try {
       const rows: PlayEligibilityRow[] = await this.dataSource.query(
         PLAY_ELIGIBILITY_SQL,

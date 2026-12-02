@@ -2,6 +2,7 @@ import { launchedFeatures, type FeatureConfig } from '../launchedFeatures';
 import { SearchResultType } from './dto/search.query';
 import {
   RESULT_TYPE_FEATURE,
+  SEARCH_RESULT_TYPE_ORDER,
   isResultTypeLaunched,
   launchedResultTypes,
 } from './search-features';
@@ -36,6 +37,18 @@ describe('RESULT_TYPE_FEATURE', () => {
       if (feature === null) continue;
       expect(Object.keys(launchedFeatures)).toContain(feature);
     }
+  });
+});
+
+describe('film results', () => {
+  it('owns film results by the cinema flag', () => {
+    expect(RESULT_TYPE_FEATURE[SearchResultType.Film]).toBe('cinema');
+    expect(
+      launchedResultTypes({
+        ...launchedFeatures,
+        cinema: { ...launchedFeatures.cinema, launched: false },
+      }),
+    ).not.toContain('film');
   });
 });
 
@@ -100,7 +113,19 @@ describe('launchedResultTypes', () => {
 
   it('agrees with the gate on every type when every feature is launched', () => {
     expectAgreesWithGate(everyFeatureOn);
-    expect(launchedResultTypes(everyFeatureOn)).toEqual(allResultTypes);
+    expect(launchedResultTypes(everyFeatureOn)).toEqual(
+      SEARCH_RESULT_TYPE_ORDER,
+    );
+  });
+
+  it('lists every result type once, with film right after subprofile', () => {
+    expect([...SEARCH_RESULT_TYPE_ORDER].sort()).toEqual(
+      [...allResultTypes].sort(),
+    );
+    const order = launchedResultTypes(everyFeatureOn);
+    expect(order.indexOf(SearchResultType.Film)).toBe(
+      order.indexOf(SearchResultType.Subprofile) + 1,
+    );
   });
 
   it('agrees with the gate on every type when a feature is closed', () => {
@@ -112,7 +137,7 @@ describe('launchedResultTypes', () => {
 
     expect(exposed).not.toContain(SearchResultType.Job);
     expect(exposed).toEqual(
-      allResultTypes.filter(
+      SEARCH_RESULT_TYPE_ORDER.filter(
         (resultType) => RESULT_TYPE_FEATURE[resultType] !== 'jobs',
       ),
     );

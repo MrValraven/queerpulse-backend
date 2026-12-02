@@ -2,6 +2,7 @@ import { ConfigService } from '@nestjs/config';
 import { DataSource, Repository } from 'typeorm';
 import { MediaReferenceResolver } from '../media-references/media-reference.resolver';
 import { Message } from '../messaging/entities/message.entity';
+import { MemberStorageKeysService } from './member-storage-keys.service';
 import { StorageMaintenanceService } from './storage-maintenance.service';
 import { StorageService, StoredObject } from './storage.service';
 
@@ -19,6 +20,7 @@ describe('StorageMaintenanceService.sweepOrphanedObjects', () => {
   let rawMany: jest.Mock;
   let messages: { createQueryBuilder: jest.Mock };
   let dataSource: { query: jest.Mock };
+  let memberStorageKeys: { forgetDeletedKeys: jest.Mock };
   let studioTrackRows: { audio_key: string }[];
   let service: StorageMaintenanceService;
 
@@ -60,12 +62,16 @@ describe('StorageMaintenanceService.sweepOrphanedObjects', () => {
         ),
       ),
     };
+    memberStorageKeys = {
+      forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
+    };
     service = new StorageMaintenanceService(
       config as unknown as ConfigService,
       storage as unknown as StorageService,
       resolver as unknown as MediaReferenceResolver,
       messages as unknown as Repository<Message>,
       dataSource as unknown as DataSource,
+      memberStorageKeys as unknown as MemberStorageKeysService,
     );
   });
 
@@ -362,6 +368,117 @@ describe('StorageMaintenanceService.sweepOrphanedObjects', () => {
       );
       expect(keepParameters).toEqual([[LIVE_PHOTO_KEY]]);
       expect(storage.deleteObjectByKey.mock.calls).toEqual([[LIVE_PHOTO_KEY]]);
+    });
+  });
+
+  describe('owner-free member avatar keys (SEC-136)', () => {
+    const MEMBER_AVATAR_KEY =
+      'member-avatars/66666666-7777-4888-9999-000000000000/77777777-7777-4888-9999-000000000000.jpg';
+
+    it('drops the registry row and crops of an orphaned member avatar it deletes', async () => {
+      storage.listObjects.mockResolvedValue({
+        objects: [object(MEMBER_AVATAR_KEY, OLD)],
+        nextContinuationToken: null,
+      });
+
+      await service.sweepOrphanedObjects();
+
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith(MEMBER_AVATAR_KEY);
+      expect(memberStorageKeys.forgetDeletedKeys).toHaveBeenCalledWith([
+        MEMBER_AVATAR_KEY,
+      ]);
+    });
+
+    it('keeps a member avatar an image column references, row included', async () => {
+      storage.listObjects.mockResolvedValue({
+        objects: [object(MEMBER_AVATAR_KEY, OLD)],
+        nextContinuationToken: null,
+      });
+      resolver.resolve.mockResolvedValue({
+        references: new Map([[MEMBER_AVATAR_KEY, [{ type: 'profile-photo' }]]]),
+        degraded: false,
+      });
+
+      await service.sweepOrphanedObjects();
+
+      expect(storage.deleteObjectByKey).not.toHaveBeenCalled();
+      expect(memberStorageKeys.forgetDeletedKeys).not.toHaveBeenCalled();
+    });
+
+    it('forgets no registry row for a legacy avatar key', async () => {
+      storage.listObjects.mockResolvedValue({
+        objects: [object('avatars/u/f.jpg', OLD)],
+        nextContinuationToken: null,
+      });
+
+      await service.sweepOrphanedObjects();
+
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith('avatars/u/f.jpg');
+      expect(memberStorageKeys.forgetDeletedKeys).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('areUnreferenced', () => {
+    const REFERENCED_KEY = 'avatars/u/referenced.jpg';
+    const MESSAGE_KEY = 'avatars/u/in-a-message.jpg';
+    const FREE_KEY = 'avatars/u/free.jpg';
+
+    it('lists the bare keys nothing references, whichever form they were asked in', async () => {
+      resolver.resolve.mockResolvedValue({
+        references: new Map([[REFERENCED_KEY, [{ type: 'profile-photo' }]]]),
+        degraded: false,
+      });
+      rawMany.mockResolvedValue([{ url: `/files/${MESSAGE_KEY}` }]);
+
+      const result = await service.areUnreferenced([
+        REFERENCED_KEY,
+        MESSAGE_KEY,
+        `/files/${FREE_KEY}`,
+        FREE_KEY,
+      ]);
+
+      expect(result.isDegraded).toBe(false);
+      expect([...result.unreferencedKeys]).toEqual([FREE_KEY]);
+      expect(resolver.resolve).toHaveBeenCalledWith([
+        REFERENCED_KEY,
+        MESSAGE_KEY,
+        FREE_KEY,
+      ]);
+    });
+
+    it('refuses to clear any key while the resolver is degraded', async () => {
+      resolver.resolve.mockResolvedValue({
+        references: new Map(),
+        degraded: true,
+      });
+
+      const result = await service.areUnreferenced([FREE_KEY]);
+
+      expect(result.isDegraded).toBe(true);
+      expect(result.unreferencedKeys.size).toBe(0);
+    });
+
+    it('checks keys in batches and degrades the whole answer when one batch does', async () => {
+      const manyKeys = Array.from(
+        { length: 201 },
+        (_unused, index) => `avatars/u/${index}.jpg`,
+      );
+      resolver.resolve
+        .mockResolvedValueOnce({ references: new Map(), degraded: false })
+        .mockResolvedValueOnce({ references: new Map(), degraded: true });
+
+      const result = await service.areUnreferenced(manyKeys);
+
+      expect(resolver.resolve).toHaveBeenCalledTimes(2);
+      expect(result.isDegraded).toBe(true);
+      expect(result.unreferencedKeys.size).toBe(0);
+    });
+
+    it('deletes nothing itself', async () => {
+      await service.areUnreferenced([FREE_KEY]);
+
+      expect(storage.deleteObjectByKey).not.toHaveBeenCalled();
+      expect(memberStorageKeys.forgetDeletedKeys).not.toHaveBeenCalled();
     });
   });
 });

@@ -13,6 +13,7 @@ import { ContentModerationService } from '../content-moderation/content-moderati
 import { HandlesService } from '../handles/handles.service';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { StorageService } from '../storage/storage.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
 import { Community } from '../communities/entities/community.entity';
@@ -293,6 +294,13 @@ describe('ProfilesService board responses', () => {
           // them all unaffected by its addition.
           provide: NowInsightsService,
           useValue: { getRespondsWithin: jest.fn().mockResolvedValue(null) },
+        },
+        {
+          // SEC-136: delete-on-replace forgets an owner-free avatar key.
+          provide: MemberStorageKeysService,
+          useValue: {
+            forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
+          },
         },
       ],
     }).compile();

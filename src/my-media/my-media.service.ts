@@ -10,8 +10,9 @@ import {
   UPLOAD_KINDS,
   UploadKind,
 } from '../storage/upload-kinds';
-import { isPersonaScopedKey, storageKeyOwnerId } from '../storage/storage-key';
+import { isPersonaScopedKey } from '../storage/storage-key';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { MyMediaItem, MyMediaListResponse } from './dto/my-media-item.dto';
 import { MediaReferenceResolver } from '../media-references/media-reference.resolver';
 import type { MediaReference } from '../media-references/media-reference.types';
@@ -28,6 +29,10 @@ export class MyMediaService {
     // T17: images the caller uploaded to an unlinked persona live under
     // persona-scoped keys that no per-member prefix reaches.
     private readonly personaImageKeys: PersonaImageKeysService,
+    // SEC-136: a new avatar lives under an owner-free key
+    // (`member-avatars/<uuid>/<uuid><ext>`) no per-member prefix reaches,
+    // recorded in `member_storage_keys`.
+    private readonly memberStorageKeys: MemberStorageKeysService,
   ) {}
 
   async listMine(userId: string): Promise<MyMediaListResponse> {
@@ -37,6 +42,18 @@ export class MyMediaService {
       size: number;
       lastModified: string | null;
     }[] = [];
+
+    const memberAvatarObjects =
+      await this.memberStorageKeys.listObjectsOf(userId);
+    // Between the re-key CLI's `--apply` and `--delete-old` runs the same
+    // avatar exists under its legacy key AND its owner-free copy. The copy
+    // is the one profiles now show, so the legacy object is left out and
+    // the list holds each photo once.
+    const copiedLegacyKeys = new Set(
+      memberAvatarObjects
+        .map((object) => object.legacyKey)
+        .filter((legacyKey): legacyKey is string => legacyKey !== null),
+    );
 
     for (const kind of UPLOAD_KINDS) {
       const prefix = `${UPLOAD_KIND_SPECS[kind].prefix}/${userId}/`;
@@ -48,6 +65,9 @@ export class MyMediaService {
           maxKeys: MAX_KEYS_PER_PAGE,
         });
         for (const object of page.objects) {
+          if (copiedLegacyKeys.has(object.key)) {
+            continue;
+          }
           listed.push({
             key: object.key,
             kind,
@@ -68,6 +88,16 @@ export class MyMediaService {
       listed.push({
         key: object.key,
         kind: object.uploadKind ?? 'work-image',
+        size: object.size,
+        lastModified: object.lastModified,
+      });
+    }
+    // SEC-136: plus the owner-free avatars the registry records as the
+    // caller's.
+    for (const object of memberAvatarObjects) {
+      listed.push({
+        key: object.key,
+        kind: object.uploadKind,
         size: object.size,
         lastModified: object.lastModified,
       });
@@ -122,15 +152,17 @@ export class MyMediaService {
    * removes the image where it is used, and then this call succeeds.
    */
   async deleteMine(userId: string, key: string): Promise<void> {
-    // storageKeyOwnerId returns null for any malformed/unknown key, so this one
+    // resolveOwnerId returns null for any malformed/unknown key, so this one
     // check covers both "not a valid key" and "not yours". Stays FIRST: a
     // caller must never learn where somebody else's upload is referenced.
     // T17: a persona-scoped key names no uploader; its registry row does.
+    // SEC-136: an owner-free member avatar key names no owner either; its
+    // `member_storage_keys` row does, which `resolveOwnerId` reads.
     const isPersonaScoped = isPersonaScopedKey(key);
     const uploaderUserId = isPersonaScoped
       ? ((await this.personaImageKeys.findRegistration(key))?.uploadedById ??
         null)
-      : storageKeyOwnerId(key);
+      : await this.memberStorageKeys.resolveOwnerId(key);
     if (uploaderUserId !== userId) {
       throw new ForbiddenException('That upload is not yours to delete.');
     }
@@ -157,5 +189,8 @@ export class MyMediaService {
     if (isPersonaScoped) {
       await this.personaImageKeys.unregister([key]);
     }
+    // Drops the registry row and any crop of an owner-free avatar key, so
+    // `/files/*` answers it with a 404 at once. A no-op for other keys.
+    await this.memberStorageKeys.forgetDeletedKeys([key]);
   }
 }

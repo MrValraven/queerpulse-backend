@@ -36,7 +36,13 @@ import {
 import { BlockFilterService } from '../social/block-filter.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Profile } from '../users/entities/profile.entity';
-import { UserStatus } from '../users/entities/user.entity';
+import { UserRole, UserStatus } from '../users/entities/user.entity';
+import { ConnectionStatus } from '../connections/entities/connection.entity';
+import { directoryTierClause } from '../profiles/member-directory.query';
+import {
+  linkedPersonaCreatorShownSql,
+  memberIdsWithheldFromViewer,
+} from './subprofile-owner-member-gates';
 import {
   DIRECTORY_DEFAULT_LIMIT,
   DIRECTORY_DEFAULT_SORT,
@@ -362,6 +368,7 @@ export class SubprofilePublicReadService {
   async listForProfile(
     ownerSlug: string,
     viewerId: string,
+    viewerRole?: string,
   ): Promise<SubprofilePublicView[]> {
     const profile = await this.profiles.findOne({
       where: { slug: ownerSlug },
@@ -369,9 +376,26 @@ export class SubprofilePublicReadService {
     if (!profile) {
       throw new NotFoundException('Profile not found');
     }
-    // A block either way severs the nested-persona listing.
-    if (await this.blockFilter.isBlockedEitherWay(viewerId, profile.userId)) {
-      return [];
+    // SEC-135: every list here names this member, so it answers exactly like
+    // their profile read: a block either way, a hide from this viewer, a live
+    // 24h hide, a takedown or an inactive account give the unknown-slug 404.
+    // The owner keeps their own list, and staff are waived from the account
+    // and takedown gates as the profile read waives them.
+    if (viewerId !== profile.userId) {
+      const isStaffViewer =
+        viewerRole === UserRole.Admin || viewerRole === UserRole.Moderator;
+      const [isBlocked, withheldOwnerIds] = await Promise.all([
+        this.blockFilter.isBlockedEitherWay(viewerId, profile.userId),
+        memberIdsWithheldFromViewer(
+          this.subprofiles.manager,
+          viewerId,
+          [profile.userId],
+          { isStaffViewer },
+        ),
+      ]);
+      if (isBlocked || withheldOwnerIds.has(profile.userId)) {
+        throw new NotFoundException('Profile not found');
+      }
     }
     // Co-owner-aware: any persona where this profile's user is a member
     // (creator or co-owner) shows nested under their profile, not only ones
@@ -439,10 +463,24 @@ export class SubprofilePublicReadService {
     //
     // Blocks are symmetric, so one batched `blockedUserIds` over the page's
     // creators covers both directions, and it drops the viewer's own id.
-    const blockedCreatorIds = await this.blockFilter.blockedUserIds(
-      viewerId,
-      visibleSps.map((sp) => sp.userId),
-    );
+    //
+    // SEC-135: a co-owned persona's creator who hid from this viewer, is in a
+    // live 24h hide or is taken down drops the same way, in one batched read.
+    // The viewed member was gated above, so only other creators are asked.
+    const coOwnerCreatorIds = visibleSps
+      .map((sp) => sp.userId)
+      .filter((creatorUserId) => creatorUserId !== profile.userId);
+    const [blockedCreatorIds, withheldCreatorIds] = await Promise.all([
+      this.blockFilter.blockedUserIds(
+        viewerId,
+        visibleSps.map((sp) => sp.userId),
+      ),
+      memberIdsWithheldFromViewer(
+        this.subprofiles.manager,
+        viewerId,
+        coOwnerCreatorIds,
+      ),
+    ]);
     // Ordered by the profile owner's own arrangement
     // (`subprofile_members.position`), applied in memory after every filter
     // above. The query's `ORDER BY` is left alone deliberately:
@@ -452,7 +490,11 @@ export class SubprofilePublicReadService {
     // the position sequence change nothing: only relative order is read. See
     // migration `1817210000000-AddSubprofileMemberPosition`.
     const sps = sortByMemberPosition(
-      visibleSps.filter((sp) => !blockedCreatorIds.has(sp.userId)),
+      visibleSps.filter(
+        (sp) =>
+          !blockedCreatorIds.has(sp.userId) &&
+          !withheldCreatorIds.has(sp.userId),
+      ),
       memberPositionsBySubprofileId,
     );
     const subprofileIds = sps.map((sp) => sp.id);
@@ -812,6 +854,9 @@ export class SubprofilePublicReadService {
         linkVisibility: SubprofileLinkVisibility.Linked,
       },
     });
+    // SEC-135: this address names the member in its first segment, so a
+    // viewer their profile read refuses gets that read's unknown-slug 404.
+    await this.assertNestedOwnerShownOrNotFound(profile.userId, sp, viewer);
     if (!sp) {
       // The persona may have been handed to a new creator when this member
       // left it, which moves its nested address. A live linked persona at this
@@ -829,6 +874,45 @@ export class SubprofilePublicReadService {
       name: `${profile.firstName} ${profile.lastName}`.trim(),
     };
     return this.buildPublicView(sp, viewer, owner);
+  }
+
+  /**
+   * The member gates of the profile read for `/members/<slug>/<subslug>`:
+   * a block either way, a hide from this viewer, a live 24h hide, a takedown
+   * or an inactive account answers the unknown-slug 404, so the nested
+   * address never confirms a member their profile hides. The member
+   * themself and the persona's own co-owners pass. Persona reads carry no
+   * staff exemption (`isCreatorActive` has none either).
+   */
+  private async assertNestedOwnerShownOrNotFound(
+    ownerUserId: string,
+    sp: Subprofile | null,
+    viewer: CurrentUserData | undefined,
+  ): Promise<void> {
+    if (viewer?.userId === ownerUserId) {
+      return;
+    }
+    const [isBlocked, withheldOwnerIds] = await Promise.all([
+      viewer
+        ? this.blockFilter.isBlockedEitherWay(viewer.userId, ownerUserId)
+        : Promise.resolve(false),
+      memberIdsWithheldFromViewer(
+        this.subprofiles.manager,
+        viewer?.userId ?? null,
+        [ownerUserId],
+      ),
+    ]);
+    if (!isBlocked && !withheldOwnerIds.has(ownerUserId)) {
+      return;
+    }
+    if (
+      sp &&
+      viewer &&
+      (await this.membership.isMember(viewer.userId, sp.id))
+    ) {
+      return;
+    }
+    throw new NotFoundException('Profile not found');
   }
 
   /**
@@ -1005,6 +1089,18 @@ export class SubprofilePublicReadService {
     ) {
       throw new NotFoundException(notFoundMessage);
     }
+    // SEC-135: the same for the rest of the previous creator's member gates,
+    // since the forward ties them to this persona.
+    if (viewer) {
+      const withheldPreviousCreatorIds = await memberIdsWithheldFromViewer(
+        this.subprofiles.manager,
+        viewer.userId,
+        [previousCreatorUserId],
+      );
+      if (withheldPreviousCreatorIds.has(previousCreatorUserId)) {
+        throw new NotFoundException(notFoundMessage);
+      }
+    }
     const rehomed = await this.subprofiles.findOne({
       where: { id: history.subprofileId },
     });
@@ -1111,6 +1207,20 @@ export class SubprofilePublicReadService {
       (await this.blockFilter.isBlockedEitherWay(viewer.userId, sp.userId))
     ) {
       throw new NotFoundException('Subprofile not found');
+    }
+    // SEC-135: the rest of the member gates on a LINKED persona's creator,
+    // with the block's 404: a creator who hid from this viewer, is in a live
+    // 24h hide or is taken down is never named through their persona. An
+    // unlinked persona skips them for the reason it skips the block.
+    if (isCreatorBlockConsulted(sp)) {
+      const withheldCreatorIds = await memberIdsWithheldFromViewer(
+        this.subprofiles.manager,
+        viewer?.userId ?? null,
+        [sp.userId],
+      );
+      if (withheldCreatorIds.has(sp.userId)) {
+        throw new NotFoundException('Subprofile not found');
+      }
     }
   }
 
@@ -1725,6 +1835,15 @@ export class SubprofilePublicReadService {
     // Withhold any persona under a moderator takedown, in-query so the capped
     // directory result stays consistent.
     this.excludeModeratedSubprofiles(qb);
+    // SEC-135: a linked persona also leaves when its creator hid from this
+    // viewer, is in a live 24h hide or is taken down, as their profile
+    // leaves `/members`. The admin preview (no viewer) keeps the last two.
+    qb.andWhere(
+      linkedPersonaCreatorShownSql(
+        viewerId !== null ? ':ownerGateViewerId' : null,
+      ),
+      viewerId !== null ? { ownerGateViewerId: viewerId } : {},
+    );
 
     if (query.kind) {
       qb.andWhere('sp.kind = :kind', { kind: query.kind });
@@ -1765,17 +1884,25 @@ export class SubprofilePublicReadService {
       const searchKinds = kindsMatchingSearch(query.query);
       const kindBranch =
         searchKinds.length > 0 ? ' OR sp.kind IN (:...searchKinds)' : '';
+      // SEC-137: the owner-name branch also carries the owner's profile tier
+      // (`directoryTierClause`, the clause `/members` applies), so a private
+      // member, or a network member to a viewer outside their connections,
+      // is never found by their name here. The persona's own fields still
+      // match. The admin preview reads as nobody, so only open owners match.
       qb.andWhere(
         `(${PERSONA_SEARCH_HAYSTACK} LIKE ${foldedSearchTerm('term')} ESCAPE '\\'` +
           kindBranch +
           ' OR ' +
-          `(sp.linkVisibility = :linkedForSearch AND ${OWNER_SEARCH_HAYSTACK} ` +
+          `(sp.linkVisibility = :linkedForSearch AND ${directoryTierClause('owner')} ` +
+          `AND ${OWNER_SEARCH_HAYSTACK} ` +
           `LIKE ${foldedSearchTerm('ownerTerm')} ESCAPE '\\'))`,
         {
           term,
           ownerTerm: term,
           linkedForSearch: SubprofileLinkVisibility.Linked,
           searchKinds,
+          directoryViewerId: viewerId ?? ANONYMOUS_VIEWER_ID,
+          directoryAcceptedStatus: ConnectionStatus.Accepted,
         },
       );
     }

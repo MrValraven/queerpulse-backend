@@ -107,6 +107,43 @@ describe('Cinema export contributors', () => {
     );
   });
 
+  it('exports a null screener URL for a submission that has a film file instead', async () => {
+    dataSource.query.mockResolvedValueOnce([
+      {
+        id: 'submission-2',
+        title: 'Tide',
+        original_title: null,
+        director_name: 'Ana Reis',
+        year: 2026,
+        runtime_minutes: 9,
+        country: null,
+        language: null,
+        format: 'short',
+        synopsis: 'A tide.',
+        statement: null,
+        content_notes: null,
+        caption_availability: 'none',
+        caption_languages: null,
+        poster_key: null,
+        screener_url: null,
+        notes: null,
+        rights_confirmed_at: new Date('2026-11-01T09:00:00.000Z'),
+        terms_version: '2026-11-29',
+        status: 'pending',
+        decision_note: null,
+        decided_at: null,
+        open_call_title: null,
+        persona_name: null,
+        created_title_slug: null,
+        created_at: new Date('2026-11-01T09:00:00.000Z'),
+      },
+    ]);
+
+    expect(await submissionsContributor.buildContribution(MEMBER_ID)).toEqual([
+      expect.objectContaining({ title: 'Tide', screenerUrl: null }),
+    ]);
+  });
+
   it('exports credits on personas the member runs, with their identity tags', async () => {
     dataSource.query.mockResolvedValueOnce([
       {

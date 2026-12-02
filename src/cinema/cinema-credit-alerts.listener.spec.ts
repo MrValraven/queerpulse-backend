@@ -1,5 +1,5 @@
-import { Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -7,6 +7,8 @@ import {
   CINEMA_CREDIT_RECIPIENTS_SQL,
   CinemaCreditAlertsListener,
 } from './cinema-credit-alerts.listener';
+
+jest.mock('../common/report-background-error');
 
 const ALERT_ROW = {
   credit_id: 'credit-1',
@@ -96,16 +98,18 @@ describe('CinemaCreditAlertsListener', () => {
     expect(notifications.createForRecipients).not.toHaveBeenCalled();
   });
 
-  it('logs one failed credit and still sends the rest', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+  it('reports one failed credit and still sends the rest', async () => {
+    const failure = new Error('connection reset');
     notifications.createForRecipients
-      .mockRejectedValueOnce(new Error('connection reset'))
+      .mockRejectedValueOnce(failure)
       .mockResolvedValue([]);
     await expect(
       listener.onCreditsVisible({ creditIds: ['credit-1', 'credit-2'] }),
     ).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('Cinema credit alert failed for credit credit-1'),
+    expect(reportBackgroundError).toHaveBeenCalledWith(
+      expect.anything(),
+      'cinema-credit-alert',
+      failure,
     );
     expect(notifications.createForRecipients).toHaveBeenCalledTimes(2);
   });

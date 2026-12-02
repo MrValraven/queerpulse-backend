@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { isFeatureLaunched } from '../launchedFeatures';
 import { StudioKeptAudioService } from './studio-kept-audio.service';
 import { describePlayErrorWithoutIds } from './studio-play-log';
@@ -53,9 +54,10 @@ SELECT "id" FROM "expired" ORDER BY "id"`;
  * `StudioListeningPruneService` pattern: the unlock lands on the connection
  * that took the lock). Each batch commits in its own transaction, then emits
  * `studio.purchase.expired` per id. Under the same lock the run retries
- * pending kept-file copies and sweeps orphaned kept rows. Every failure is
- * logged with its error class and the scheduler sees none of them. The log
- * line carries the expired count only.
+ * pending kept-file copies and sweeps orphaned kept rows. Every step failure
+ * goes to `reportBackgroundError` with the error class only in the log line,
+ * and the scheduler sees none of them. The log line carries the expired count
+ * only.
  */
 @Injectable()
 export class StudioPurchaseExpiryService {
@@ -90,8 +92,11 @@ export class StudioPurchaseExpiryService {
       try {
         await this.expireBatchesInto(expiredIds);
       } catch (error) {
-        this.logger.warn(
-          `Purchase expiry failed: ${describePlayErrorWithoutIds(error)}`,
+        reportBackgroundError(
+          this.logger,
+          'studio-purchase-expiry-expire',
+          error,
+          { logErrorClassOnly: true },
         );
       }
       // Counts every batch that committed, a run that failed later included.
@@ -99,21 +104,27 @@ export class StudioPurchaseExpiryService {
       try {
         await this.keptAudio.retryPendingCopies();
       } catch (error) {
-        this.logger.warn(
-          `Purchase kept copy retry failed: ${describePlayErrorWithoutIds(error)}`,
+        reportBackgroundError(
+          this.logger,
+          'studio-purchase-expiry-kept-copy-retry',
+          error,
+          { logErrorClassOnly: true },
         );
       }
       try {
         await this.keptAudio.sweepOrphans();
       } catch (error) {
-        this.logger.warn(
-          `Purchase kept sweep failed: ${describePlayErrorWithoutIds(error)}`,
+        reportBackgroundError(
+          this.logger,
+          'studio-purchase-expiry-kept-sweep',
+          error,
+          { logErrorClassOnly: true },
         );
       }
     } catch (error) {
-      this.logger.warn(
-        `Purchase expiry failed: ${describePlayErrorWithoutIds(error)}`,
-      );
+      reportBackgroundError(this.logger, 'studio-purchase-expiry-run', error, {
+        logErrorClassOnly: true,
+      });
     } finally {
       try {
         if (hasLock) {

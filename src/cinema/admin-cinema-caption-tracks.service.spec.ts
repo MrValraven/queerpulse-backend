@@ -33,6 +33,7 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     id: TITLE_ID,
     status: 'ready',
     muxAssetId: 'as-1',
+    firstPublishedAt: null,
     ...overrides,
   } as CinemaTitle;
 }

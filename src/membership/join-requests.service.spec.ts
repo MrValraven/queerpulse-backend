@@ -7,7 +7,7 @@ import {
 import { Test, TestingModule } from '@nestjs/testing';
 import { createHash } from 'node:crypto';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { DataSource, In, QueryFailedError } from 'typeorm';
+import { DataSource, In, IsNull, QueryFailedError } from 'typeorm';
 import { CreateMembershipJoinRequestDto } from './dto/create-join-request.dto';
 import {
   PlatformJoinRequest,
@@ -15,6 +15,7 @@ import {
 } from './entities/join-request.entity';
 import { MemberLookup } from '../common/member-ref';
 import { InvitesService } from './invites.service';
+import { toPublicJoinRequestStatus } from './join-request-response';
 import { JoinRequestsService } from './join-requests.service';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -280,12 +281,85 @@ describe('JoinRequestsService', () => {
       );
     });
 
+    it('stamps emailVerifiedAt, since its one caller proved the address with a code', async () => {
+      await service.submit(dto());
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          emailVerifiedAt: expect.any(Date) as unknown,
+        }),
+      );
+    });
+
     it('rejects a duplicate open request for the same email (pre-check) with 409', async () => {
-      qb.getOne.mockResolvedValue({ id: 'existing' });
+      qb.getOne
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ id: 'existing', emailVerifiedAt: new Date() });
       await expect(service.submit(dto())).rejects.toBeInstanceOf(
         ConflictException,
       );
       expect(repo.save).not.toHaveBeenCalled();
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    describe('an unverified pending row squatting the address (SEC-157)', () => {
+      let txSave: jest.Mock;
+
+      beforeEach(() => {
+        // The first getOne is the cooldown lookup, the second the pending
+        // pre-check, which finds a row filed before the email-code flow.
+        qb.getOne
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({ id: 'squatted', emailVerifiedAt: null });
+        txSave = jest.fn((row: PlatformJoinRequest) =>
+          Promise.resolve({
+            ...row,
+            id: 'r2',
+            createdAt: new Date('2026-07-18T00:00:00.000Z'),
+          }),
+        );
+        Object.assign(txRepo, { save: txSave });
+      });
+
+      it('closes the squatted row as superseded and files the verified request in one transaction', async () => {
+        const res = await service.submit(dto());
+        expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+        expect(txRepo.update).toHaveBeenCalledWith(
+          {
+            id: 'squatted',
+            status: PlatformJoinRequestStatus.Pending,
+            emailVerifiedAt: IsNull(),
+          },
+          { status: PlatformJoinRequestStatus.Superseded },
+        );
+        expect(txSave).toHaveBeenCalledWith(
+          expect.objectContaining({
+            email: 'sam@example.com',
+            status: PlatformJoinRequestStatus.Pending,
+            emailVerifiedAt: expect.any(Date) as unknown,
+          }),
+        );
+        expect(repo.save).not.toHaveBeenCalled();
+        expect(res.status).toBe(PlatformJoinRequestStatus.Pending);
+        expect(adminQueueNotifications.announce).toHaveBeenCalledWith(
+          AdminQueueKey.InviteRequests,
+          'r2',
+        );
+      });
+
+      it('closes the squatted row before the insert, so the pending-email index never sees two', async () => {
+        await service.submit(dto());
+        const updateOrder = txRepo.update.mock.invocationCallOrder[0];
+        const saveOrder = txSave.mock.invocationCallOrder[0];
+        expect(updateOrder).toBeLessThan(saveOrder!);
+      });
+
+      it('answers a 23505 from a concurrent verified filing with the usual 409', async () => {
+        txSave.mockRejectedValue(uniqueViolation());
+        await expect(service.submit(dto())).rejects.toBeInstanceOf(
+          ConflictException,
+        );
+        expect(adminQueueNotifications.announce).not.toHaveBeenCalled();
+      });
     });
 
     it('matches the open-request pre-check case-insensitively', async () => {
@@ -377,6 +451,16 @@ describe('JoinRequestsService', () => {
           response: { code: 'REAPPLICATION_COOLDOWN' },
         });
         expect(repo.save).not.toHaveBeenCalled();
+      });
+
+      it('counts only declines on verified rows, so an unverified decline starts no cooldown (SEC-157)', async () => {
+        await service.submit(dto());
+        expect(qb.andWhere).toHaveBeenCalledWith('jr.status = :status', {
+          status: PlatformJoinRequestStatus.Declined,
+        });
+        expect(qb.andWhere).toHaveBeenCalledWith(
+          'jr.emailVerifiedAt IS NOT NULL',
+        );
       });
 
       it('allows a resubmission more than 30 days after a decline', async () => {
@@ -968,6 +1052,15 @@ describe('JoinRequestsService', () => {
         'QP-CCCC-DDDD',
         null,
       ]);
+    });
+
+    it('marks whether the applicant proved the address (SEC-157)', async () => {
+      qb.getMany.mockResolvedValue([
+        row({ id: 'verified', emailVerifiedAt: new Date() }),
+        row({ id: 'legacy', emailVerifiedAt: null }),
+      ]);
+      const views = await service.list();
+      expect(views.map((view) => view.emailVerified)).toEqual([true, false]);
     });
 
     it('passes the status filter through', async () => {
@@ -1624,5 +1717,15 @@ describe('JoinRequestsService', () => {
         service.updateInternalNote('r1', 'staff-luis', 'context'),
       ).rejects.toBeInstanceOf(ConflictException);
     });
+  });
+});
+
+describe('toPublicJoinRequestStatus', () => {
+  it('tells the holder of a superseded row it is still under review (SEC-157)', () => {
+    // Saying the row closed would tell whoever filed with an unproved address
+    // that the address's owner has since applied.
+    expect(
+      toPublicJoinRequestStatus(PlatformJoinRequestStatus.Superseded),
+    ).toBe('under_review');
   });
 });

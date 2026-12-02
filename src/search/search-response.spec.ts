@@ -3,6 +3,7 @@ import { CommunityKind } from '../communities/entities/community.entity';
 import type { MemberCard } from '../profiles/profile-response';
 import {
   communityToResult,
+  filmToResult,
   memberToResult,
   topicToResult,
 } from './search-response';
@@ -64,5 +65,40 @@ describe('memberToResult', () => {
     } as unknown as MemberCard;
 
     expect(memberToResult(card)).not.toHaveProperty('kind');
+  });
+});
+
+describe('filmToResult', () => {
+  it('maps a film row', () => {
+    expect(
+      filmToResult({
+        slug: 'night-swim',
+        title: 'Night Swim',
+        year: 2025,
+        coverImageUrl: 'https://images.example.com/posters/night-swim.jpg',
+        directorNames: ['Ana Lima', 'Rui Sá'],
+      }),
+    ).toEqual({
+      type: 'film',
+      slug: 'night-swim',
+      name: 'Night Swim',
+      sub: '2025 · Ana Lima, Rui Sá',
+      posterUrl: 'https://images.example.com/posters/night-swim.jpg',
+      year: 2025,
+    });
+  });
+
+  it('leaves the year out of the subline when it is unknown', () => {
+    const result = filmToResult({
+      slug: 'night-swim',
+      title: 'Night Swim',
+      year: null,
+      coverImageUrl: null,
+      directorNames: ['Ana Lima'],
+    });
+
+    expect(result.sub).toBe('Ana Lima');
+    expect(result.year).toBeNull();
+    expect(result.posterUrl).toBeNull();
   });
 });

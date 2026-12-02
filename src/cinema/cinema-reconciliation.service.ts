@@ -2,8 +2,21 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, IsNull, LessThan, Not, Repository } from 'typeorm';
+import {
+  DataSource,
+  IsNull,
+  LessThan,
+  Not,
+  Repository,
+  type FindOptionsOrder,
+} from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { CinemaCaptionAttachService } from './cinema-caption-attach.service';
+import { revokeRemovedTitlePlayback } from './cinema-playback-revocation';
+import {
+  CinemaSubmissionVideoService,
+  describeMuxFailure,
+} from './cinema-submission-video.service';
 import { cinemaError } from './cinema.constants';
 import { CinemaService } from './cinema.service';
 import { CinemaTitle, TitleStatus } from './entities/cinema-title.entity';
@@ -33,6 +46,20 @@ const FAILED_UPLOAD_STATUSES = new Set(['errored', 'cancelled', 'timed_out']);
  */
 const RECONCILE_ADVISORY_LOCK_KEY = 793640001;
 
+// Withdrawn titles released per hourly run; the rest wait for the next run.
+const WITHDRAWN_TITLE_SWEEP_BATCH_SIZE = 200;
+
+// Taken down titles whose Mux playback id is revoked per hourly run.
+const REMOVED_TITLE_PLAYBACK_SWEEP_BATCH_SIZE = 200;
+
+// Oldest updated_at first, then id for a stable order. A title whose release
+// fails has updated_at moved to now (`markWithdrawnReleaseAttempt`), so it
+// goes to the back and permanently failing titles cannot starve the rest.
+const WITHDRAWN_TITLE_SWEEP_ORDER: FindOptionsOrder<CinemaTitle> = {
+  updatedAt: { direction: 'ASC', nulls: 'FIRST' },
+  id: 'ASC',
+};
+
 @Injectable()
 export class CinemaReconciliationService {
   private readonly logger = new Logger(CinemaReconciliationService.name);
@@ -45,11 +72,14 @@ export class CinemaReconciliationService {
     private readonly captions: CinemaCaptionAttachService,
     private readonly config: ConfigService,
     private readonly dataSource: DataSource,
+    private readonly submissionVideo: CinemaSubmissionVideoService,
   ) {}
 
   /**
    * Hourly stuck-ingest sweep, held to ONE replica by a Postgres advisory lock
-   * (CNT-16). The caption track sweep runs after it under the same lock.
+   * (CNT-16). The caption track sweep, the submission film file sweep, the
+   * withdrawn title asset sweep and the taken down title playback sweep run
+   * after it under the same lock, each in its own catch.
    *
    * The lock is taken on a DEDICATED `QueryRunner`, not through the repository:
    * `pg_advisory_lock` is session-scoped, and a pooled query gives no guarantee
@@ -60,37 +90,46 @@ export class CinemaReconciliationService {
    */
   @Cron(CronExpression.EVERY_HOUR)
   async reconcile(): Promise<void> {
-    if (!this.config.get<string>('mux.tokenId')) {
-      return; // Mux not configured, so there is nothing to reconcile against
-    }
-
-    const lockRunner = this.dataSource.createQueryRunner();
-    await lockRunner.connect();
     try {
-      // `QueryRunner.query` is untyped (unlike `DataSource.query<T>`), hence
-      // the assertion rather than a type argument.
-      const lockRows = (await lockRunner.query(
-        'SELECT pg_try_advisory_lock($1) AS locked',
-        [RECONCILE_ADVISORY_LOCK_KEY],
-      )) as { locked: boolean }[];
-      if (lockRows[0]?.locked !== true) {
-        // Another replica is already sweeping. Nothing to log at warn level:
-        // this is the expected outcome on every replica but one.
-        this.logger.debug(
-          'Cinema reconciliation skipped: another replica holds the sweep lock',
-        );
-        return;
+      if (!this.config.get<string>('mux.tokenId')) {
+        return; // Mux not configured, so there is nothing to reconcile against
       }
+
+      const lockRunner = this.dataSource.createQueryRunner();
+      await lockRunner.connect();
       try {
-        await this.sweepStuckTitles();
-        await this.sweepPendingCaptionTracks();
+        // `QueryRunner.query` is untyped (unlike `DataSource.query<T>`) and
+        // takes no type argument, so the rows are typed by an assertion.
+        const lockRows = (await lockRunner.query(
+          'SELECT pg_try_advisory_lock($1) AS locked',
+          [RECONCILE_ADVISORY_LOCK_KEY],
+        )) as { locked: boolean }[];
+        if (lockRows[0]?.locked !== true) {
+          // Another replica is already sweeping. Nothing to log at warn level:
+          // this is the expected outcome on every replica but one.
+          this.logger.debug(
+            'Cinema reconciliation skipped: another replica holds the sweep lock',
+          );
+          return;
+        }
+        try {
+          await this.sweepStuckTitlesCaught();
+          await this.sweepPendingCaptionTracks();
+          await this.sweepSubmissionVideos();
+          await this.sweepWithdrawnTitleAssets();
+          await this.sweepRemovedTitlePlayback();
+        } finally {
+          await lockRunner.query('SELECT pg_advisory_unlock($1)', [
+            RECONCILE_ADVISORY_LOCK_KEY,
+          ]);
+        }
       } finally {
-        await lockRunner.query('SELECT pg_advisory_unlock($1)', [
-          RECONCILE_ADVISORY_LOCK_KEY,
-        ]);
+        await lockRunner.release();
       }
-    } finally {
-      await lockRunner.release();
+    } catch (error) {
+      reportBackgroundError(this.logger, 'cinema-reconciliation-sweep', error, {
+        logErrorClassOnly: true,
+      });
     }
   }
 
@@ -98,8 +137,137 @@ export class CinemaReconciliationService {
   private async sweepPendingCaptionTracks(): Promise<void> {
     try {
       await this.captions.sweepPendingTracks();
-    } catch (err) {
-      this.logger.error(`Caption reconciliation failed: ${String(err)}`);
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'cinema-reconciliation-captions',
+        error,
+      );
+    }
+  }
+
+  // Its own catch, so a failed title read never skips the sweeps after it.
+  private async sweepStuckTitlesCaught(): Promise<void> {
+    try {
+      await this.sweepStuckTitles();
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'cinema-reconciliation-stuck-titles',
+        error,
+        { logErrorClassOnly: true },
+      );
+    }
+  }
+
+  // Its own catch, so a submission sweep failure never stops the title sweeps.
+  private async sweepSubmissionVideos(): Promise<void> {
+    try {
+      await this.submissionVideo.sweepSubmissionVideos();
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'cinema-reconciliation-submission-videos',
+        error,
+        { logErrorClassOnly: true },
+      );
+    }
+  }
+
+  // C8.3 step 5: a title its filmmaker withdrew still holding a Mux asset or
+  // a replacement upload, retried every run until Mux confirms the release.
+  private async sweepWithdrawnTitleAssets(): Promise<void> {
+    try {
+      const withdrawn = await this.titles.find({
+        select: { id: true },
+        where: [
+          {
+            removedReasonCode: 'filmmaker_withdrawn',
+            muxAssetId: Not(IsNull()),
+          },
+          {
+            removedReasonCode: 'filmmaker_withdrawn',
+            pendingMuxAssetId: Not(IsNull()),
+          },
+          {
+            removedReasonCode: 'filmmaker_withdrawn',
+            pendingMuxUploadId: Not(IsNull()),
+          },
+        ],
+        order: WITHDRAWN_TITLE_SWEEP_ORDER,
+        take: WITHDRAWN_TITLE_SWEEP_BATCH_SIZE,
+      });
+      for (const title of withdrawn) {
+        try {
+          const hasReleasedAssets =
+            await this.cinema.releaseWithdrawnTitleAssets(title.id);
+          if (!hasReleasedAssets) {
+            await this.markWithdrawnReleaseAttempt(title.id);
+          }
+        } catch (error) {
+          this.logger.warn(
+            `Withdrawn title asset release failed for title ${title.id}: ${describeMuxFailure(error)}`,
+          );
+          await this.markWithdrawnReleaseAttempt(title.id);
+        }
+      }
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'cinema-reconciliation-withdrawn-assets',
+        error,
+        { logErrorClassOnly: true },
+      );
+    }
+  }
+
+  // SEC-127: a taken down title still holding a Mux playback id (the take
+  // down's own revocation failed, or an asset reached ready after the take
+  // down and wrote one) gets it deleted at Mux, retried every run until Mux
+  // confirms. A failing title has updated_at moved to now, so it goes to the
+  // back of the order.
+  private async sweepRemovedTitlePlayback(): Promise<void> {
+    try {
+      const removed = await this.titles.find({
+        select: { id: true },
+        where: {
+          removedAt: Not(IsNull()),
+          muxPlaybackId: Not(IsNull()),
+          muxAssetId: Not(IsNull()),
+        },
+        order: WITHDRAWN_TITLE_SWEEP_ORDER,
+        take: REMOVED_TITLE_PLAYBACK_SWEEP_BATCH_SIZE,
+      });
+      for (const title of removed) {
+        try {
+          await revokeRemovedTitlePlayback(this.dataSource, this.mux, title.id);
+        } catch (error) {
+          this.logger.warn(
+            `Playback id revocation failed for taken down title ${title.id}: ${describeMuxFailure(error)}`,
+          );
+          await this.markWithdrawnReleaseAttempt(title.id);
+        }
+      }
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'cinema-reconciliation-removed-playback',
+        error,
+        { logErrorClassOnly: true },
+      );
+    }
+  }
+
+  // Moves a withdrawn title whose release failed (or a taken down title whose
+  // playback revocation failed) to the back of its sweep order. Only
+  // updated_at changes; a failure here waits for the next run.
+  private async markWithdrawnReleaseAttempt(titleId: string): Promise<void> {
+    try {
+      await this.titles.update({ id: titleId }, { updatedAt: new Date() });
+    } catch (error) {
+      this.logger.warn(
+        `Could not record the release attempt of withdrawn title ${titleId}: ${describeMuxFailure(error)}`,
+      );
     }
   }
 

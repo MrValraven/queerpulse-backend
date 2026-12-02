@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UserStatus } from '../users/entities/user.entity';
@@ -46,9 +47,7 @@ export class CinemaAccessAlertsListener {
         {},
       );
     } catch (error) {
-      this.logger.warn(
-        `Cinema access granted notice failed to send: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'cinema-access-granted-alert', error);
     }
   }
 }

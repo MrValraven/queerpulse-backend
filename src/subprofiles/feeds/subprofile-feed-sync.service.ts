@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, LessThanOrEqual, Repository } from 'typeorm';
+import { reportBackgroundError } from '../../common/report-background-error';
 import { runWithConcurrency } from '../../common/run-with-concurrency';
 import { isFeatureLaunched } from '../../launchedFeatures';
 import { SubprofileFeed } from '../entities/subprofile-feed.entity';
@@ -46,29 +47,35 @@ export class SubprofileFeedSyncService {
 
   @Cron(CronExpression.EVERY_30_MINUTES)
   async syncDueFeeds(): Promise<void> {
-    if (!isFeatureLaunched('personaFeedImport')) return;
-    const lockRunner = this.dataSource.createQueryRunner();
-    await lockRunner.connect();
+    // ENG-729: everything is contained so a failed lock, sweep or unlock
+    // reaches Sentry and the next tick retries.
     try {
-      const lockRows = (await lockRunner.query(
-        'SELECT pg_try_advisory_lock($1) AS locked',
-        [FEED_SYNC_LOCK_KEY],
-      )) as { locked: boolean }[];
-      if (lockRows[0]?.locked !== true) {
-        this.logger.debug(
-          'Feed sync skipped: another replica holds the sweep lock',
-        );
-        return;
-      }
+      if (!isFeatureLaunched('personaFeedImport')) return;
+      const lockRunner = this.dataSource.createQueryRunner();
+      await lockRunner.connect();
       try {
-        await this.sweep(new Date());
+        const lockRows = (await lockRunner.query(
+          'SELECT pg_try_advisory_lock($1) AS locked',
+          [FEED_SYNC_LOCK_KEY],
+        )) as { locked: boolean }[];
+        if (lockRows[0]?.locked !== true) {
+          this.logger.debug(
+            'Feed sync skipped: another replica holds the sweep lock',
+          );
+          return;
+        }
+        try {
+          await this.sweep(new Date());
+        } finally {
+          await lockRunner.query('SELECT pg_advisory_unlock($1)', [
+            FEED_SYNC_LOCK_KEY,
+          ]);
+        }
       } finally {
-        await lockRunner.query('SELECT pg_advisory_unlock($1)', [
-          FEED_SYNC_LOCK_KEY,
-        ]);
+        await lockRunner.release();
       }
-    } finally {
-      await lockRunner.release();
+    } catch (error) {
+      reportBackgroundError(this.logger, 'subprofile-feed-sync', error);
     }
   }
 

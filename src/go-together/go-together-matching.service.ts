@@ -5,6 +5,7 @@ import { DataSource, In, IsNull, Not, Repository } from 'typeorm';
 import { Event, EventStatus } from '../events/entities/event.entity';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { reportBackgroundError } from '../common/report-background-error';
 import { Block } from '../social/entities/block.entity';
 import { EventMatchConfig } from './entities/event-match-config.entity';
 import {
@@ -208,11 +209,12 @@ export class GoTogetherMatchingService {
   @Cron(CronExpression.EVERY_5_MINUTES)
   async tick(): Promise<void> {
     // @nestjs/schedule does not wrap handlers, so an escaping rejection would
-    // become an unhandledRejection. The next tick retries.
+    // become an unhandledRejection. The failure is reported to Sentry and the
+    // next tick retries.
     try {
       await this.withLock(MATCHING_LOCK_KEY, () => this.runPasses(new Date()));
     } catch (error) {
-      this.logger.error(`Go together tick failed: ${describeError(error)}`);
+      reportBackgroundError(this.logger, 'go-together-matching-tick', error);
     }
   }
 
@@ -223,9 +225,7 @@ export class GoTogetherMatchingService {
         this.deleteExpired(new Date()),
       );
     } catch (error) {
-      this.logger.error(
-        `Go together retention sweep failed: ${describeError(error)}`,
-      );
+      reportBackgroundError(this.logger, 'go-together-retention', error);
     }
   }
 
@@ -350,22 +350,24 @@ export class GoTogetherMatchingService {
     );
   }
 
-  /** Withdraws every live entry whose member can no longer take part and
-   *  clears invites to friends who cannot. Returns the removed user ids. */
+  /**
+   * Withdraws every live entry whose member can no longer take part. Returns
+   * the removed user ids.
+   *
+   * SEC-118: a pending invite to a friend who cannot take part right now is
+   * left alone. It is dormant (the friend does not see it until they could
+   * answer), and clearing it here would tell the inviter the friend is not
+   * going. An unanswered invite never holds the inviter back: formation
+   * seats them alone and clears it (`guardedMoveIntoGroup`).
+   */
   private async withdrawIneligible(
     event: ScheduledEvent,
     liveEntries: EventMatchEntry[],
     now: Date,
   ): Promise<Set<string>> {
-    // An invited friend has no entry until they accept, so their eligibility
-    // is checked here as well.
-    const invitedUserIds = liveEntries
-      .filter((entry) => entry.pairStatus === 'pending')
-      .map((entry) => entry.pairPartnerId)
-      .filter((partnerId): partnerId is string => partnerId !== null);
     const blockers = await this.eligibility.memberBlockers(
       event.id,
-      [...liveEntries.map((entry) => entry.userId), ...invitedUserIds],
+      liveEntries.map((entry) => entry.userId),
       now,
     );
     const removedUserIds = new Set<string>();
@@ -389,22 +391,6 @@ export class GoTogetherMatchingService {
           `Go together could not withdraw entry ${entry.id}: ${describeError(error)}`,
         );
       }
-    }
-
-    const staleInviteEntryIds = liveEntries
-      .filter(
-        (entry) =>
-          entry.pairStatus === 'pending' &&
-          entry.pairPartnerId !== null &&
-          blockers.has(entry.pairPartnerId) &&
-          !removedUserIds.has(entry.userId),
-      )
-      .map((entry) => entry.id);
-    if (staleInviteEntryIds.length > 0) {
-      await this.entries.update(
-        { id: In(staleInviteEntryIds), pairStatus: 'pending' },
-        { pairStatus: 'none', pairPartnerId: null },
-      );
     }
     return removedUserIds;
   }

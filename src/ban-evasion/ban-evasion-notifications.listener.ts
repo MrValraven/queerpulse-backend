@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { Community } from '../communities/entities/community.entity';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -95,8 +96,10 @@ export class BanEvasionNotificationsListener {
       // Best effort by the event's contract: the escalation has committed and
       // is already on `/admin/ban-evasion`, so a failure here costs a ping and
       // must never surface to the moderator who raised it.
-      this.logger.warn(
-        `ban-evasion escalation notification failed for escalation ${event.escalationId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'ban-evasion-escalation-raised-alert',
+        error,
       );
     }
   }
@@ -113,8 +116,10 @@ export class BanEvasionNotificationsListener {
     try {
       await this.notifyRaiserOfResolution(event);
     } catch (error) {
-      this.logger.warn(
-        `ban-evasion resolution notification failed for escalation ${event.escalationId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'ban-evasion-escalation-resolved-alert',
+        error,
       );
     }
   }

@@ -30,6 +30,7 @@ import {
   studioShareOrigins,
   textWithoutFirstStudioShareLink,
 } from '../studio/studio-share-link';
+import { textWithoutFirstCinemaShareLink } from '../cinema/cinema-share-link';
 import { markdownLitePlainText } from './markdown-lite-plain-text';
 import {
   DEFAULT_LIST_LIMIT,
@@ -151,9 +152,17 @@ export type UpdatePostInput = Partial<CreatePostInput> & {
  * routes doc comment). */
 export type UpdateFlatPostInput = Partial<CreatePostInput>;
 
-/** An excerpt reads without a raw Studio URL (Studio rich cards). */
+/**
+ * An excerpt reads without a raw Studio URL (Studio rich cards) and without a
+ * Cinema film link: a film slug carries the title, and an excerpt feeds
+ * mention and reply notifications and public profile activity.
+ */
 function withoutStudioLink(body: string): string {
-  return textWithoutFirstStudioShareLink(body, studioShareOrigins());
+  const origins = studioShareOrigins();
+  return textWithoutFirstCinemaShareLink(
+    textWithoutFirstStudioShareLink(body, origins),
+    origins,
+  );
 }
 
 /**
@@ -361,14 +370,7 @@ export class CommunityPostsService {
     const community = await this.loadCommunityOr404(slug);
     const viewerRole = await this.assertViewable(community, viewerId);
     const post = await this.loadPostOr404(community.id, postId);
-    if (post.authorId) {
-      const hiddenAuthorIds = await this.blockFilter.hiddenUserIds(viewerId, [
-        post.authorId,
-      ]);
-      if (hiddenAuthorIds.has(post.authorId)) {
-        throw new NotFoundException('Post not found');
-      }
-    }
+    await this.assertPostReadable(post, viewerId, viewerRole);
     const [dto] = await this.toPostDTOs(
       [post],
       post.communityId,
@@ -1085,6 +1087,7 @@ export class CommunityPostsService {
   ): Promise<CommunityPostDTO> {
     const community = await this.loadCommunityOr404(slug);
     const post = await this.loadPostOr404(community.id, postId);
+    await this.assertCanInteract(post, userId);
     const membership = await this.assertMemberForWrite(community, userId);
     this.assertNotArchived(community);
     this.assertNotFrozen(community, membership);
@@ -1111,6 +1114,10 @@ export class CommunityPostsService {
   ): Promise<CommunityPostDTO> {
     const community = await this.loadCommunityOr404(slug);
     const post = await this.loadPostOr404(community.id, postId);
+    // The echo below is the whole post DTO, so a member who may not interact
+    // with the post (block either way, takedown, tombstone) gets the same 404
+    // here that `addReaction` gives, and reads nothing through the echo.
+    await this.assertCanInteract(post, userId);
     const membership = await this.assertMember(community, userId);
     // Archived, but NOT frozen. The two gates say different things. A freeze
     // halts new activity while moderators read reports, and taking your own
@@ -1133,6 +1140,7 @@ export class CommunityPostsService {
   ): Promise<CommunityReplyDTO> {
     const community = await this.loadCommunityOr404(slug);
     const post = await this.loadPostOr404(community.id, postId);
+    await this.assertCanInteract(post, userId);
     const membership = await this.assertMemberForWrite(community, userId);
     this.assertNotArchived(community);
     this.assertNotFrozen(community, membership);
@@ -1200,6 +1208,10 @@ export class CommunityPostsService {
     // read's gate.
     const viewerRole = await this.assertViewable(community, viewerId);
     const post = await this.loadPostOr404(community.id, postId);
+    // The post-level gate `getPost` runs (SEC-115): a post that is a 404 on
+    // its permalink is a 404 here too, so its thread cannot be read around
+    // the block or the takedown. The per-reply filters below still apply.
+    await this.assertPostReadable(post, viewerId, viewerRole);
     const viewerIsStaff = CommunityPostsService.isStaffRole(viewerRole);
     const normalizedPage = normalizePage(page);
 
@@ -1318,6 +1330,10 @@ export class CommunityPostsService {
     liked: boolean,
   ): Promise<{ liked: boolean; likeCount: number }> {
     const post = await this.loadPostByIdOr404(postId);
+    // Both directions, like the forum's vote toggle: the answer carries the
+    // post's like count, which a member who may not interact with the post
+    // must not read either.
+    await this.assertCanInteract(post, userId);
     if (liked) {
       // Adding a reaction is new activity, so it takes the full archive +
       // freeze gate (BE-COM-02).
@@ -1366,6 +1382,7 @@ export class CommunityPostsService {
     text: string,
   ): Promise<{ id: string }> {
     const post = await this.loadPostByIdOr404(postId);
+    await this.assertCanInteract(post, userId);
     const gate = await this.assertFlatWriteAllowed(post.communityId, userId);
 
     const saved = await this.replies.save(
@@ -1399,6 +1416,80 @@ export class CommunityPostsService {
   }
 
   // --- internals ---
+
+  /**
+   * The post-level read gate, shared by `getPost` and `listReplies` so the
+   * two can never disagree about whether a post is reachable (SEC-115):
+   *
+   * - a blocked-either-way or muted author's post is a 404, matching the
+   *   in-query `blockFilter.excludeHidden` the timeline runs;
+   * - a moderator-hidden post is a 404 for a non-staff viewer, matching the
+   *   `isWithheld` rule in `toPostDTOs`. A removed or author-deleted post
+   *   still reads as a tombstone, so it passes here exactly as it passes
+   *   `getPost`.
+   */
+  private async assertPostReadable(
+    post: CommunityPost,
+    viewerId: string,
+    viewerRole: RosterRole | null,
+  ): Promise<void> {
+    const [hiddenAuthorIds, moderationStates] = await Promise.all([
+      post.authorId
+        ? this.blockFilter.hiddenUserIds(viewerId, [post.authorId])
+        : Promise.resolve(new Set<string>()),
+      this.moderationStatesFor([post.id], []),
+    ]);
+    if (post.authorId && hiddenAuthorIds.has(post.authorId)) {
+      throw new NotFoundException('Post not found');
+    }
+    const moderation = moderationStates.get(post.id);
+    const isWithheld =
+      !!moderation &&
+      moderation.hidden &&
+      !moderation.removed &&
+      !CommunityPostsService.isStaffRole(viewerRole);
+    if (isWithheld) {
+      throw new NotFoundException('Post not found');
+    }
+  }
+
+  /**
+   * Who may react to, like or reply to a post (SEC-114). Modelled on
+   * `ForumPostsService.assertCanVote`, and run straight after the post is
+   * loaded, so every refusal lands where a missing post's 404 lands:
+   *
+   * - a tombstoned post (author or moderator delete) takes no new activity;
+   * - a post under a moderator hide or removal takes none either, from
+   *   anybody, staff included, the same rule the forum applies;
+   * - a block in either direction between the actor and the post's author
+   *   is a hard severance, so neither side can reply under or react to the
+   *   other's post. A mute is no bar: it only keeps content out of the
+   *   muter's own lists.
+   *
+   * Every refusal is the exact `Post not found` a missing post gets, so a
+   * blocked member cannot tell a block from a takedown or a deleted post.
+   */
+  private async assertCanInteract(
+    post: CommunityPost,
+    userId: string,
+  ): Promise<void> {
+    if (post.deletedAt) {
+      throw new NotFoundException('Post not found');
+    }
+    const [isBlocked, moderationStates] = await Promise.all([
+      post.authorId
+        ? this.blockFilter.isBlockedEitherWay(userId, post.authorId)
+        : Promise.resolve(false),
+      this.moderationStatesFor([post.id], []),
+    ]);
+    if (isBlocked) {
+      throw new NotFoundException('Post not found');
+    }
+    const moderation = moderationStates.get(post.id);
+    if (moderation?.hidden || moderation?.removed) {
+      throw new NotFoundException('Post not found');
+    }
+  }
 
   private async loadCommunityOr404(slug: string): Promise<Community> {
     const community = await this.communities.findOne({ where: { slug } });

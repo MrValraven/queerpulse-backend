@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { Community } from './entities/community.entity';
 
 /** The trailing window "active this week" measures. */
@@ -58,22 +59,16 @@ export class CommunityActivityCounterService {
   /**
    * Hourly. The window is seven days, so the number does not need to be
    * minute-fresh, and hourly keeps "Busy this week" from lagging a full day
-   * behind a community that just woke up. Errors are caught and logged rather
-   * than escaping: an unhandled rejection out of a `@nestjs/schedule` handler
-   * takes the process down, and a stale activity count is not worth that.
+   * behind a community that just woke up. Errors are caught and reported to
+   * Sentry: an unhandled rejection out of a `@nestjs/schedule` handler takes
+   * the process down, and a stale activity count is not worth that.
    */
   @Cron(CronExpression.EVERY_HOUR)
   async recomputeActivityCounts(): Promise<void> {
     try {
       await this.recompute();
     } catch (error) {
-      this.logger.error(
-        `Community activity recount failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
-      );
+      reportBackgroundError(this.logger, 'community-activity-recount', error);
     }
   }
 

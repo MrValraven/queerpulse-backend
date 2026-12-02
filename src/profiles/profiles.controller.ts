@@ -84,7 +84,10 @@ export class ProfilesController {
   // path is never captured by a dynamic one. This handler is deliberately
   // absent from `SHARED_UPLOAD_HANDLERS`: the storage-key interceptor keeps
   // its strict rule here, so the body may only name the caller's own avatar
-  // key (`avatars/<callerId>/...`) and a key owned by another account answers
+  // key, in either shape: a legacy `avatars/<callerId>/...` key, owned by the
+  // id in its middle segment, or an owner-free `member-avatars/<uuid>/...`
+  // key (SEC-136), owned by its `member_storage_keys` row. A key owned by
+  // another account, or a `member-avatars/` key no row registers, answers
   // 403 `UPLOAD_NOT_YOURS`. The handler name `updatePhotoFraming` is what the
   // interceptor looks up, so it must not be renamed.
   @ApiOperation({
@@ -336,7 +339,7 @@ export class ProfilesController {
   })
   @ApiOkResponse({
     description:
-      'The shared accepted-connection count and up to 2 of their names.',
+      'The shared accepted-connection count and up to 2 of their names. A zero count and no names when the viewer only gets the limited profile card; the count with no names when the member keeps their trust network private.',
   })
   @ApiUnauthorizedResponse({ description: 'Missing or invalid session.' })
   @ApiForbiddenResponse({ description: 'Caller is not an active member.' })
@@ -359,6 +362,22 @@ export class ProfilesController {
       // Viewing your own profile: "mutual connections with yourself" is a
       // meaningless (and pointlessly expensive) query — short-circuit.
       return { count: 0, members: [] };
+    }
+    // SEC-138: who the member is connected to belongs to the full profile.
+    // A viewer held to the limited card gets the same empty answer the
+    // events section gives, before any connection query runs.
+    if (!(await this.profilesService.canViewFull(target, user.userId))) {
+      return { count: 0, members: [] };
+    }
+    // "Keep my trust network private" (`privateNetwork`, SEC-17) withholds
+    // the names the way the voucher roster does: the true count stays, and a
+    // zero name limit means no mutual profile is ever read.
+    if (target.privateNetwork) {
+      return this.connectionsService.mutualMembers(
+        user.userId,
+        target.userId,
+        0,
+      );
     }
     return this.connectionsService.mutualMembers(user.userId, target.userId);
   }
@@ -460,7 +479,10 @@ export class MembersController {
   @ApiOperation({
     summary: 'List members who vouched for a member (paginated)',
   })
-  @ApiOkResponse({ description: 'A page of vouchers.' })
+  @ApiOkResponse({
+    description:
+      'A page of vouchers. The true count with an empty roster when the viewer only gets the limited profile card, or when the member hid their roster.',
+  })
   @ApiNotFoundResponse({
     description:
       'No member with that slug, or one the caller may not see. A renamed slug inside its reclaim cooldown carries code PROFILE_MOVED and the current slug.',
@@ -480,6 +502,16 @@ export class MembersController {
       user.userId,
       user.role,
     );
+    // SEC-138: the named roster (names, faces, notes) belongs to the full
+    // profile. A viewer held to the limited card gets the vouch count the
+    // limited card already carries and an empty roster, the same answer a
+    // hidden roster gives, before any voucher row is read.
+    if (!(await this.profilesService.canViewFull(target, user.userId))) {
+      return {
+        count: await this.vouchService.getVouchCount(target.userId),
+        vouchers: [],
+      };
+    }
     // Each named voucher holds the same member-set boundary as `/members`
     // for this viewer (status, block, hidden-from, 24h hide, takedown).
     return this.vouchService.listVouchers(

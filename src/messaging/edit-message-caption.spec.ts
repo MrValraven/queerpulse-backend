@@ -28,6 +28,9 @@ import { MessageHide } from './entities/message-hide.entity';
 import { MessageReaction } from './entities/message-reaction.entity';
 import { MessageStar } from './entities/message-star.entity';
 import {
+  MESSAGE_EDIT_NOT_AUTHOR_CODE,
+  MESSAGE_EDIT_UNAVAILABLE_CODE,
+  MESSAGE_EDIT_WINDOW_EXPIRED_CODE,
   MESSAGE_KIND_NOT_EDITABLE_CODE,
   MessagesService,
   searchHitText,
@@ -116,7 +119,7 @@ function buildEditService(message: Message) {
   const eventEmitter = { emit: jest.fn() };
   const service = Object.create(MessagesService.prototype) as MessagesService;
   Object.assign(service, { messages, core, eventEmitter });
-  return { service, messages, eventEmitter };
+  return { service, messages, eventEmitter, core };
 }
 
 function savedMessage(messages: {
@@ -355,6 +358,68 @@ describe('MessagesService.editMessage on a sticker (ENG-405)', () => {
     });
     expect(messages.save).not.toHaveBeenCalled();
     expect(eventEmitter.emit).not.toHaveBeenCalled();
+  });
+});
+
+describe('MessagesService.editMessage refusals (ENG-706)', () => {
+  const WINDOW_CLOSED_AT = new Date(Date.now() - 16 * 60 * 1000);
+
+  it('names MESSAGE_EDIT_NOT_AUTHOR when the caller did not write the message', async () => {
+    const { service, messages } = buildEditService(storedMessage({}));
+
+    const refusal = service.editMessage(
+      CONVERSATION_ID,
+      'message-1',
+      COUNTERPART,
+      'Rewritten',
+    );
+
+    await expect(refusal).rejects.toThrow(ForbiddenException);
+    await expect(refusal).rejects.toMatchObject({
+      response: { code: MESSAGE_EDIT_NOT_AUTHOR_CODE },
+    });
+    expect(messages.save).not.toHaveBeenCalled();
+  });
+
+  it('names MESSAGE_EDIT_WINDOW_EXPIRED when the editor was opened inside the window and saved after it closed', async () => {
+    const { service, messages, eventEmitter } = buildEditService(
+      storedMessage({ createdAt: WINDOW_CLOSED_AT }),
+    );
+
+    const refusal = service.editMessage(
+      CONVERSATION_ID,
+      'message-1',
+      AUTHOR,
+      'Rewritten',
+    );
+
+    await expect(refusal).rejects.toThrow(ForbiddenException);
+    await expect(refusal).rejects.toMatchObject({
+      response: { code: MESSAGE_EDIT_WINDOW_EXPIRED_CODE },
+    });
+    expect(messages.save).not.toHaveBeenCalled();
+    expect(eventEmitter.emit).not.toHaveBeenCalled();
+  });
+
+  it('names MESSAGE_EDIT_UNAVAILABLE for a taken-down message without naming moderation', async () => {
+    const { service, messages, core } = buildEditService(storedMessage({}));
+    core.isMessageTakenDown.mockResolvedValue(true);
+
+    const refusal = service.editMessage(
+      CONVERSATION_ID,
+      'message-1',
+      AUTHOR,
+      'Rewritten',
+    );
+
+    await expect(refusal).rejects.toThrow(ForbiddenException);
+    await expect(refusal).rejects.toMatchObject({
+      response: {
+        code: MESSAGE_EDIT_UNAVAILABLE_CODE,
+        message: 'This message can no longer be edited',
+      },
+    });
+    expect(messages.save).not.toHaveBeenCalled();
   });
 });
 

@@ -12,6 +12,11 @@ import {
 } from '../common/image-url';
 import { assertNoForeignUploadIntroduced } from './assert-no-foreign-upload';
 import {
+  clearMemberKeyOwners,
+  getMemberKeyOwner,
+} from './member-storage-key-owners';
+import {
+  MAX_MEMBER_AVATAR_KEYS_PER_BODY,
   MAX_PUBLIC_MEDIA_REFERENCES_PER_BODY,
   StorageKeyOwnershipInterceptor,
 } from './storage-key-ownership.interceptor';
@@ -974,6 +979,303 @@ describe('StorageKeyOwnershipInterceptor', () => {
         firstValueFrom(interceptor.intercept(ctx, nextHandler())),
       ).resolves.toBe(RESULT);
       expect(query).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('owner-free member avatar keys (SEC-136)', () => {
+    const BASE = 'https://api.test';
+    // Owner-free: neither key carries a user id; the registry names owners.
+    const MEMBER_AVATAR_KEY = `member-avatars/${FILE_SEGMENT}/12121212-3434-4565-8787-909090909090.jpg`;
+    const OTHER_MEMBER_AVATAR_KEY = `member-avatars/${FILE_SEGMENT}/34343434-5656-4787-8909-121212121212.jpg`;
+    const REVIEW_ID = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+    const REVIEW_REFERENCE_URL = `${BASE}/files/listing-reviews/${REVIEW_ID}/photo`;
+    const SHARED_HANDLER = {
+      controller: 'CommunitiesController',
+      method: 'update',
+    };
+    let query: jest.Mock;
+    let registeredOwners: Record<string, string | null>;
+
+    // The registry read answers from `registeredOwners`; any other read (a
+    // public media reference lookup) answers what each case queues.
+    const registryReads = (): [string, unknown[]][] =>
+      (query.mock.calls as [string, unknown[]][]).filter(([sql]) =>
+        sql.includes('"member_storage_keys"'),
+      );
+
+    beforeEach(() => {
+      setImageUrlBase(BASE);
+      clearMemberKeyOwners();
+      registeredOwners = {
+        [MEMBER_AVATAR_KEY]: OWN_USER_ID,
+        [OTHER_MEMBER_AVATAR_KEY]: OTHER_USER_ID,
+      };
+      query = jest.fn((sql: string, parameters: unknown[]) => {
+        if (sql.includes('"member_storage_keys"')) {
+          const askedKeys = parameters[0] as string[];
+          return Promise.resolve(
+            askedKeys
+              .filter((key) => key in registeredOwners)
+              .map((key) => ({
+                storage_key: key,
+                user_id: registeredOwners[key],
+              })),
+          );
+        }
+        return Promise.resolve([]);
+      });
+      interceptor = new StorageKeyOwnershipInterceptor({
+        query,
+      } as unknown as DataSource);
+    });
+
+    afterEach(() => {
+      resetImageUrlBaseForTesting();
+      clearMemberKeyOwners();
+    });
+
+    it("passes the requester's own key after one registry read", async () => {
+      const body = { avatarUrl: MEMBER_AVATAR_KEY };
+      const ctx = httpContext('PATCH', body, { userId: OWN_USER_ID });
+
+      await expect(
+        firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+      ).resolves.toBe(RESULT);
+      expect(body.avatarUrl).toBe(MEMBER_AVATAR_KEY);
+      expect(registryReads()).toHaveLength(1);
+    });
+
+    it('resolves a cold memo from the registry, then remembers the owner for the service backstop', async () => {
+      expect(getMemberKeyOwner(MEMBER_AVATAR_KEY)).toBeUndefined();
+      const ctx = httpContext(
+        'PATCH',
+        { avatarUrl: `${BASE}/files/${MEMBER_AVATAR_KEY}` },
+        { userId: OWN_USER_ID },
+      );
+
+      await expect(
+        firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+      ).resolves.toBe(RESULT);
+      expect(getMemberKeyOwner(MEMBER_AVATAR_KEY)).toBe(OWN_USER_ID);
+      expect(() =>
+        assertNoForeignUploadIntroduced(OWN_USER_ID, MEMBER_AVATAR_KEY, []),
+      ).not.toThrow();
+    });
+
+    it("refuses somebody else's bare key with the UPLOAD_NOT_YOURS code", async () => {
+      const ctx = httpContext(
+        'PATCH',
+        { avatarUrl: OTHER_MEMBER_AVATAR_KEY },
+        { userId: OWN_USER_ID },
+      );
+
+      const refusal: unknown = await firstValueFrom(
+        interceptor.intercept(ctx, nextHandler()),
+      ).catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(ForbiddenException);
+      expect((refusal as ForbiddenException).getResponse()).toEqual({
+        code: 'UPLOAD_NOT_YOURS',
+        message: 'Referenced upload does not belong to you',
+      });
+    });
+
+    it("refuses somebody else's resolved URL on an ordinary handler", async () => {
+      const ctx = httpContext(
+        'PATCH',
+        { avatarUrl: `${BASE}/files/${OTHER_MEMBER_AVATAR_KEY}` },
+        { userId: OWN_USER_ID },
+      );
+
+      await expect(
+        firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it("keeps the shared-handler allowance for a co-editor's resolved URL", async () => {
+      const body = {
+        coverImageUrl: `${BASE}/files/${OTHER_MEMBER_AVATAR_KEY}`,
+      };
+      const ctx = httpContext(
+        'PATCH',
+        body,
+        { userId: OWN_USER_ID },
+        SHARED_HANDLER,
+      );
+
+      await expect(
+        firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+      ).resolves.toBe(RESULT);
+      expect(body.coverImageUrl).toBe(OTHER_MEMBER_AVATAR_KEY);
+    });
+
+    it("still refuses somebody else's BARE key on a shared handler", async () => {
+      const ctx = httpContext(
+        'PATCH',
+        { coverImageUrl: OTHER_MEMBER_AVATAR_KEY },
+        { userId: OWN_USER_ID },
+        SHARED_HANDLER,
+      );
+
+      await expect(
+        firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('refuses a key no registry row names, even as a URL on a shared handler', async () => {
+      delete registeredOwners[OTHER_MEMBER_AVATAR_KEY];
+      const ctx = httpContext(
+        'PATCH',
+        { coverImageUrl: `${BASE}/files/${OTHER_MEMBER_AVATAR_KEY}` },
+        { userId: OWN_USER_ID },
+        SHARED_HANDLER,
+      );
+
+      await expect(
+        firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(getMemberKeyOwner(OTHER_MEMBER_AVATAR_KEY)).toBeUndefined();
+    });
+
+    it('refuses a key whose owner was erased on an ordinary handler', async () => {
+      registeredOwners[MEMBER_AVATAR_KEY] = null;
+      const ctx = httpContext(
+        'PATCH',
+        { avatarUrl: MEMBER_AVATAR_KEY },
+        { userId: OWN_USER_ID },
+      );
+
+      await expect(
+        firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('refuses any member avatar key when no DataSource can read the registry', () => {
+      const bareInterceptor = new StorageKeyOwnershipInterceptor();
+      const ctx = httpContext(
+        'PATCH',
+        { avatarUrl: MEMBER_AVATAR_KEY },
+        { userId: OWN_USER_ID },
+      );
+
+      let refusal: unknown;
+      try {
+        bareInterceptor.intercept(ctx, nextHandler());
+      } catch (error) {
+        refusal = error;
+      }
+      expect(refusal).toBeInstanceOf(ForbiddenException);
+      expect((refusal as ForbiddenException).getResponse()).toEqual(
+        expect.objectContaining({ code: 'UPLOAD_NOT_YOURS' }),
+      );
+    });
+
+    it('refuses a signed-out caller before any lookup', () => {
+      const ctx = httpContext(
+        'PATCH',
+        { avatarUrl: MEMBER_AVATAR_KEY },
+        undefined,
+      );
+
+      expect(() => interceptor.intercept(ctx, nextHandler())).toThrow(
+        ForbiddenException,
+      );
+      expect(query).not.toHaveBeenCalled();
+    });
+
+    it('runs no query and stays synchronous for a body without member avatar keys', (done) => {
+      const ctx = httpContext(
+        'PATCH',
+        { avatarUrl: OWN_KEY, bio: 'member-avatars is just text here' },
+        { userId: OWN_USER_ID },
+      );
+
+      interceptor.intercept(ctx, nextHandler()).subscribe((value) => {
+        expect(value).toBe(RESULT);
+        expect(query).not.toHaveBeenCalled();
+        done();
+      });
+    });
+
+    it('reads every member avatar key in the body in ONE batched query', async () => {
+      registeredOwners[OTHER_MEMBER_AVATAR_KEY] = OWN_USER_ID;
+      const ctx = httpContext(
+        'PATCH',
+        {
+          avatarUrl: MEMBER_AVATAR_KEY,
+          gallery: [
+            { image: `${BASE}/files/${OTHER_MEMBER_AVATAR_KEY}` },
+            { image: MEMBER_AVATAR_KEY },
+          ],
+        },
+        { userId: OWN_USER_ID },
+      );
+
+      await firstValueFrom(interceptor.intercept(ctx, nextHandler()));
+
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(registryReads()[0]?.[1]).toEqual([
+        [MEMBER_AVATAR_KEY, OTHER_MEMBER_AVATAR_KEY],
+      ]);
+    });
+
+    it('refuses a body past the member avatar key cap with its code, before any lookup', () => {
+      const keys = Array.from(
+        { length: MAX_MEMBER_AVATAR_KEYS_PER_BODY + 1 },
+        (_unused, index) =>
+          `member-avatars/${FILE_SEGMENT}/00000000-0000-4000-8000-${String(index).padStart(12, '0')}.jpg`,
+      );
+      const ctx = httpContext('PATCH', { keys }, { userId: OWN_USER_ID });
+
+      let refusal: unknown;
+      try {
+        interceptor.intercept(ctx, nextHandler());
+      } catch (error) {
+        refusal = error;
+      }
+      expect(refusal).toBeInstanceOf(BadRequestException);
+      expect((refusal as BadRequestException).getResponse()).toEqual(
+        expect.objectContaining({ code: 'UPLOAD_TOO_MANY_REFERENCES' }),
+      );
+      expect(query).not.toHaveBeenCalled();
+    });
+
+    it("accepts a public media reference that resolves to the requester's own member avatar key", async () => {
+      query.mockImplementation((sql: string, parameters: unknown[]) => {
+        if (sql.includes('"member_storage_keys"')) {
+          expect(parameters).toEqual([[MEMBER_AVATAR_KEY]]);
+          return Promise.resolve([
+            { storage_key: MEMBER_AVATAR_KEY, user_id: OWN_USER_ID },
+          ]);
+        }
+        return Promise.resolve([{ id: REVIEW_ID, photo: MEMBER_AVATAR_KEY }]);
+      });
+      const body = { stars: 5, photo: REVIEW_REFERENCE_URL };
+      const ctx = httpContext('PATCH', body, { userId: OWN_USER_ID });
+
+      await expect(
+        firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+      ).resolves.toBe(RESULT);
+      expect(body.photo).toBe(MEMBER_AVATAR_KEY);
+      expect(registryReads()).toHaveLength(1);
+    });
+
+    it("refuses a public media reference that resolves to somebody else's member avatar key", async () => {
+      query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          sql.includes('"member_storage_keys"')
+            ? [{ storage_key: OTHER_MEMBER_AVATAR_KEY, user_id: OTHER_USER_ID }]
+            : [{ id: REVIEW_ID, photo: OTHER_MEMBER_AVATAR_KEY }],
+        ),
+      );
+      const ctx = httpContext(
+        'PATCH',
+        { photo: REVIEW_REFERENCE_URL },
+        { userId: OWN_USER_ID },
+      );
+
+      await expect(
+        firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+      ).rejects.toBeInstanceOf(ForbiddenException);
     });
   });
 });

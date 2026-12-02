@@ -194,9 +194,7 @@ export class ConnectionsController {
   @Delete(':id')
   @ApiOperation({ summary: 'Remove a connection.' })
   @ApiOkResponse({ description: 'Removal acknowledged.' })
-  @ApiForbiddenResponse({
-    description: 'Not your connection, or you are blocked by the other member.',
-  })
+  @ApiForbiddenResponse({ description: 'Not your connection.' })
   @ApiNotFoundResponse({ description: 'Connection not found.' })
   remove(
     @Param('id', ParseUUIDPipe) id: string,

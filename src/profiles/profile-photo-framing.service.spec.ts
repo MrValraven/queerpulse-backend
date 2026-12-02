@@ -16,6 +16,7 @@ import { MediaCropService } from '../media-crops/media-crops.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
 import { StorageService } from '../storage/storage.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import { VouchService } from '../vouch/vouch.service';
 import { ActivityVisibilityService } from './activity-visibility.service';
@@ -261,6 +262,13 @@ describe('ProfilesService photo framing', () => {
         {
           provide: NowInsightsService,
           useValue: { getRespondsWithin: jest.fn().mockResolvedValue(null) },
+        },
+        {
+          // SEC-136: delete-on-replace forgets an owner-free avatar key.
+          provide: MemberStorageKeysService,
+          useValue: {
+            forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
+          },
         },
       ],
     }).compile();

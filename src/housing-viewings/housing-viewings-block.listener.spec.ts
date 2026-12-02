@@ -1,4 +1,8 @@
+// Failures are asserted on what reaches Sentry, so the SDK is a spy.
+jest.mock('@sentry/node', () => ({ captureException: jest.fn() }));
+
 import { Logger } from '@nestjs/common';
+import * as Sentry from '@sentry/node';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { In } from 'typeorm';
@@ -17,7 +21,7 @@ import { HousingViewingsBlockListener } from './housing-viewings-block.listener'
 describe('HousingViewingsBlockListener', () => {
   let listener: HousingViewingsBlockListener;
   let viewings: { update: jest.Mock };
-  let warnSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
 
   const OPEN_STATUSES = In([
     HousingViewingStatus.Requested,
@@ -25,9 +29,10 @@ describe('HousingViewingsBlockListener', () => {
   ]);
 
   beforeEach(async () => {
+    (Sentry.captureException as jest.Mock).mockReset();
     viewings = { update: jest.fn().mockResolvedValue({ affected: 1 }) };
-    warnSpy = jest
-      .spyOn(Logger.prototype, 'warn')
+    errorSpy = jest
+      .spyOn(Logger.prototype, 'error')
       .mockImplementation(() => undefined);
 
     const moduleRef: TestingModule = await Test.createTestingModule({
@@ -41,7 +46,7 @@ describe('HousingViewingsBlockListener', () => {
   });
 
   afterEach(() => {
-    warnSpy.mockRestore();
+    errorSpy.mockRestore();
   });
 
   it('cancels the open viewings in each direction with one single-object update apiece', async () => {
@@ -66,9 +71,10 @@ describe('HousingViewingsBlockListener', () => {
     }
   });
 
-  it('logs a failed direction and still runs the other one', async () => {
+  it('reports a failed direction and still runs the other one', async () => {
+    const failure = new Error('connection reset');
     viewings.update
-      .mockRejectedValueOnce(new Error('connection reset'))
+      .mockRejectedValueOnce(failure)
       .mockResolvedValueOnce({ affected: 1 });
 
     await expect(
@@ -79,10 +85,15 @@ describe('HousingViewingsBlockListener', () => {
     ).resolves.toBeUndefined();
 
     expect(viewings.update).toHaveBeenCalledTimes(2);
-    expect(warnSpy).toHaveBeenCalledTimes(1);
-    expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('connection reset'),
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /^housing-viewings-on-member-blocked failed: .*connection reset/,
+      ),
     );
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+      tags: { background_job: 'housing-viewings-on-member-blocked' },
+    });
   });
 
   it('ignores a self-block', async () => {

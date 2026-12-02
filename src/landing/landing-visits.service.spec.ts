@@ -122,6 +122,20 @@ describe('LandingVisitsService', () => {
       expect(parameters).toEqual(['2026-10-26', 'home', 'instagram']);
     });
 
+    it('counts an unknown source under the shared other row', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-10-26T10:00:00Z'));
+      await service.record(
+        'made-up-source-123',
+        'home',
+        BROWSER_USER_AGENT,
+        JSON_CONTENT_TYPE,
+      );
+      expect(query).toHaveBeenCalledWith(
+        expect.stringContaining('ON CONFLICT ("day", "page", "source")'),
+        ['2026-10-26', 'home', 'other'],
+      );
+    });
+
     it('counts a studio visit in its own row', async () => {
       jest.useFakeTimers().setSystemTime(new Date('2026-10-26T10:00:00Z'));
       await service.record(

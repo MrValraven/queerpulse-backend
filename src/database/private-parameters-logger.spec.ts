@@ -131,7 +131,7 @@ describe('touchesPrivateParameterTable', () => {
     ).toBe(false);
   });
 
-  it('names the draft, quiz show, sign-in code challenge, leads, Cultural Production and VJ tables', () => {
+  it('names the draft, quiz show, sign-in code challenge, leads, Cultural Production, VJ and member content tables', () => {
     expect([...PRIVATE_PARAMETER_TABLES]).toEqual([
       'creator_drafts',
       'listing_drafts',
@@ -158,7 +158,140 @@ describe('touchesPrivateParameterTable', () => {
       'vj_setlists',
       'quiz_game_winners',
       'quiz_badge_wins',
+      'messages',
+      'conversations',
+      'conversation_participants',
+      'connections',
+      'connection_notes',
+      'event_cohost_invites',
+      'barter_proposals',
+      'profiles',
+      'profile_now_history',
+      'flatmate_profiles',
+      'friend_match_profiles',
+      'event_match_entries',
+      'event_rsvps',
+      'reports',
+      'appeals',
+      'mod_audit_logs',
+      'content_moderation',
+      'ban_evasion_escalations',
+      'removed_account_signals',
+      'safe_space_flags',
+      'community_bans',
+      'event_bans',
+      'community_join_requests',
+      'vouches',
+      'verification_requests',
+      'verification_events',
+      'member_verifications',
+      'identity_relink_candidates',
+      'dsar_request',
+      'deletion_request',
+      'data_export_job',
+      'legal_requests',
+      'legal_request_amendments',
+      'push_subscriptions',
+      'refresh_tokens',
+      'account_reauth_token',
+      'calendar_feed_tokens',
+      'invites',
+      'join_requests',
+      'intake_submissions',
+      'community_giving_methods',
+      'studio_payment_methods',
+      'studio_purchases',
+      'housing_listings',
+      'landlord_intro_requests',
+      'coop_join_requests',
+      'group_join_requests',
+      'housing_viewings',
+      'listing_claims',
+      'inquiries',
+      'job_applications',
+      'changemaker_nomination',
+      'commission_interest',
+      'volunteer_signups',
+      'magazine_writer_applications',
+      'magazine_story_submission',
+      'magazine_piece_message',
+      'magazine_letter',
+      'magazine_pitch',
+      'studio_copyright_claims',
+      'studio_release_disputes',
+      'cinema_submissions',
     ]);
+  });
+
+  it.each([
+    'messages',
+    'profiles',
+    'reports',
+    'conversations',
+    'invites',
+    'inquiries',
+  ])('matches the one-word table %s quoted or bare', (table) => {
+    expect(
+      touchesPrivateParameterTable(`SELECT * FROM "${table}" WHERE "id" = $1`),
+    ).toBe(true);
+    expect(
+      touchesPrivateParameterTable(
+        `SELECT m.id FROM ${table} m WHERE m.id = $1`,
+      ),
+    ).toBe(true);
+  });
+
+  it('matches the unindexed message search raw SQL', () => {
+    expect(
+      touchesPrivateParameterTable(
+        'SELECT m.id FROM messages m WHERE m.conversation_id = $1 AND m.body ILIKE $2',
+      ),
+    ).toBe(true);
+  });
+
+  it('matches the quoted-only one-word tables only as a quoted identifier', () => {
+    for (const table of ['connections', 'appeals', 'vouches']) {
+      expect(touchesPrivateParameterTable(`SELECT * FROM "${table}"`)).toBe(
+        true,
+      );
+    }
+    expect(
+      touchesPrivateParameterTable(
+        `SELECT * FROM "events" WHERE "visibility" = 'connections'`,
+      ),
+    ).toBe(false);
+    expect(
+      touchesPrivateParameterTable(
+        `SELECT * FROM "notification_preferences" WHERE "category" IN ('vouches', 'appeals')`,
+      ),
+    ).toBe(false);
+  });
+
+  it('still leaves a bare draft status value alone', () => {
+    expect(
+      touchesPrivateParameterTable(
+        `UPDATE studio_releases SET status = 'draft' WHERE id = $1`,
+      ),
+    ).toBe(false);
+    expect(
+      touchesPrivateParameterTable(
+        'SELECT * FROM events WHERE status = draft AND id = $1',
+      ),
+    ).toBe(false);
+  });
+
+  it('leaves longer names that contain a one-word table alone', () => {
+    expect(
+      touchesPrivateParameterTable('SELECT * FROM "message_reactions"'),
+    ).toBe(false);
+    expect(
+      touchesPrivateParameterTable(
+        'SELECT * FROM "conversation_pinned_messages"',
+      ),
+    ).toBe(false);
+    expect(touchesPrivateParameterTable('SELECT * FROM "group_invites"')).toBe(
+      false,
+    );
   });
 
   it('matches the VJ tables quoted or bare', () => {
@@ -307,7 +440,7 @@ describe('PrivateParametersLogger', () => {
 
   it('drops the parameters of a failed or slow query tagged with the private-parameters comment', () => {
     const logger = new CapturingLogger(['error', 'warn']);
-    const taggedSql = `/* ${PRIVATE_PARAMETERS_COMMENT} */ SELECT "jr"."id" FROM "join_requests" "jr" WHERE lower("jr"."email") = $1`;
+    const taggedSql = `/* ${PRIVATE_PARAMETERS_COMMENT} */ SELECT "user"."id" FROM "users" "user" WHERE lower("user"."email") = $1`;
     logger.logQueryError('boom', taggedSql, ['sam@example.com']);
     logger.logQuerySlow(900, taggedSql, ['sam@example.com']);
     expect(sqlMessage(logger)?.message).toContain('/* private-parameters */');
@@ -319,10 +452,60 @@ describe('PrivateParametersLogger', () => {
     const logger = new CapturingLogger(['error', 'warn']);
     logger.logQueryError(
       'boom',
-      'SELECT "jr"."id" FROM "join_requests" "jr" WHERE "jr"."id" = $1',
-      ['request-1'],
+      'SELECT "user"."id" FROM "users" "user" WHERE "user"."id" = $1',
+      ['member-1'],
     );
-    expect(sqlMessage(logger)?.parameters).toEqual(['request-1']);
+    expect(sqlMessage(logger)?.parameters).toEqual(['member-1']);
+  });
+
+  it('drops the parameters of a failed query on the join requests table without the comment', () => {
+    const logger = new CapturingLogger(['error', 'warn']);
+    logger.logQueryError(
+      'boom',
+      'SELECT "jr"."id" FROM "join_requests" "jr" WHERE lower("jr"."email") = $1',
+      ['sam@example.com'],
+    );
+    expect(sqlMessage(logger)?.parameters).toBeUndefined();
+    expect(JSON.stringify(logger.written)).not.toContain('sam@example.com');
+  });
+
+  it('drops the parameters of a slow message search and keeps the time', () => {
+    const logger = new CapturingLogger(['error', 'warn']);
+    logger.logQuerySlow(
+      900,
+      'SELECT m.id FROM messages m WHERE m.conversation_id = $1 AND m.body ILIKE $2',
+      ['conversation-1', '%private message text%'],
+    );
+    const messages = logger.written[0]?.messages ?? [];
+    expect(sqlMessage(logger)?.parameters).toBeUndefined();
+    expect(JSON.stringify(messages)).not.toContain('private message text');
+    expect(messages[1]?.message).toBe(900);
+  });
+
+  it('drops the parameters of a failed push subscription insert', () => {
+    const logger = new CapturingLogger(['error', 'warn']);
+    logger.logQueryError(
+      'duplicate key',
+      'INSERT INTO "push_subscriptions" ("user_id", "endpoint", "auth") VALUES ($1, $2, $3)',
+      ['member-1', 'https://push.example.test/endpoint-key', 'auth-secret'],
+    );
+    expect(sqlMessage(logger)?.parameters).toBeUndefined();
+    expect(JSON.stringify(logger.written)).not.toContain('endpoint-key');
+    expect(JSON.stringify(logger.written)).not.toContain('auth-secret');
+  });
+
+  it('drops the parameters of a failed profile or report update', () => {
+    const logger = new CapturingLogger(['error', 'warn']);
+    logger.logQueryError('boom', 'UPDATE "profiles" SET "bio" = $1', [
+      'Private bio',
+    ]);
+    logger.logQueryError(
+      'boom',
+      'UPDATE reports SET resolution_note = $1 WHERE id = $2',
+      ['Private note', 'report-1'],
+    );
+    expect(JSON.stringify(logger.written)).not.toContain('Private bio');
+    expect(JSON.stringify(logger.written)).not.toContain('Private note');
   });
 
   it('still honours the logging levels it was given', () => {

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { isFeatureLaunched } from '../launchedFeatures';
 import { STUDIO_FIRST_PLACEMENT_THRESHOLD } from './studio-milestones';
 import { personaMemberUserIdsSql } from './studio-persona-members';
@@ -102,7 +103,7 @@ export class StudioMilestoneSweepService {
       hasLock = true;
       await this.markFirstPlacements();
     } catch (error) {
-      this.logger.warn(`Milestone sweep failed: ${String(error)}`);
+      reportBackgroundError(this.logger, 'studio-milestone-sweep', error);
     } finally {
       try {
         if (hasLock) {

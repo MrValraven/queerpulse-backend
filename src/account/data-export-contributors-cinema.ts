@@ -56,7 +56,7 @@ interface CinemaSubmissionExportRow {
   caption_availability: string;
   caption_languages: string[] | null;
   poster_key: string | null;
-  screener_url: string;
+  screener_url: string | null;
   notes: string | null;
   rights_confirmed_at: Date;
   terms_version: string;

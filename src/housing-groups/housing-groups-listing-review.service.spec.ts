@@ -1,4 +1,8 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
@@ -158,6 +162,25 @@ describe('HousingGroupsService — group-listing review (LOC-19)', () => {
         'moderator-1',
       ),
     ).rejects.toThrow(BadRequestException);
+    expect(listings.save).not.toHaveBeenCalled();
+    expect(notifications.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses a moderator deciding on a listing they posted (SEC-144)', async () => {
+    listings.findOne.mockResolvedValue(
+      makeListing({ postedByUserId: 'moderator-1' }),
+    );
+
+    const decision = service.setListingStatus(
+      'listing-1',
+      { status: GroupListingStatus.Live },
+      'moderator-1',
+    );
+
+    await expect(decision).rejects.toThrow(ForbiddenException);
+    await expect(decision).rejects.toMatchObject({
+      response: { code: 'HOUSING_GROUP_LISTING_SELF_REVIEW' },
+    });
     expect(listings.save).not.toHaveBeenCalled();
     expect(notifications.create).not.toHaveBeenCalled();
   });
@@ -365,6 +388,30 @@ describe('HousingGroupsService — group-listing review (LOC-19)', () => {
         undefined,
         expect.stringContaining('listing-1'),
       );
+    });
+
+    it('refuses a moderator putting back a listing they posted (SEC-144)', async () => {
+      listings.findOne.mockResolvedValue(
+        makeListing({
+          status: GroupListingStatus.Live,
+          hidden: true,
+          hiddenReason: REASON,
+          postedByUserId: 'moderator-2',
+        }),
+      );
+
+      const unhide = service.setListingHidden(
+        'listing-1',
+        { hidden: false },
+        'moderator-2',
+      );
+
+      await expect(unhide).rejects.toThrow(ForbiddenException);
+      await expect(unhide).rejects.toMatchObject({
+        response: { code: 'HOUSING_GROUP_LISTING_SELF_REVIEW' },
+      });
+      expect(listings.save).not.toHaveBeenCalled();
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
     });
 
     // Un-hiding a listing that never passed review leaves it invisible, so

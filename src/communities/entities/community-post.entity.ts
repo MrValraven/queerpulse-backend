@@ -16,6 +16,9 @@ export enum PostKind {
   where: `"deleted_at" IS NULL`,
 })
 @Index('IDX_community_posts_feed_order', ['communityId', 'pinned', 'createdAt'])
+// Partial index on the post image key, declared so the entity metadata
+// matches the index the migration creates.
+@Index('IDX_community_posts_image', ['image'], { where: '"image" IS NOT NULL' })
 export class CommunityPost {
   @PrimaryGeneratedColumn('uuid')
   id!: string;

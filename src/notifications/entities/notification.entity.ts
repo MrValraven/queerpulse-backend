@@ -65,6 +65,11 @@ export enum NotificationType {
   // migration `AddVolunteerApplicationNotificationTypes1790700000000`.
   VolunteerApplicationReceived = 'volunteer_application_received',
   VolunteerApplicationDecided = 'volunteer_application_decided',
+  // SEC-112. Sent to a member a poster named on a volunteering opportunity's
+  // team: the invite they accept or decline before "Who's already in" names
+  // them. Carries the poster as `actorId`, so block and mute apply. See
+  // migration `AddVolunteerTeamInviteNotificationType1841520100000`.
+  VolunteerTeamInvite = 'volunteer_team_invite',
   // Sent to the member a moderation action lands on (warn/suspend/ban) so they
   // learn the outcome and why — the exact gap the audit named. Delivered with
   // no actor and no preference toggle: a moderation outcome is the platform's

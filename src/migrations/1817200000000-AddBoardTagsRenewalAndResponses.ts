@@ -1,4 +1,3 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 // Two changes in one migration because they ship one feature: board posts gain

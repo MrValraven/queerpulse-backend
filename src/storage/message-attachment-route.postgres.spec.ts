@@ -19,6 +19,7 @@ import { Profile } from '../users/entities/profile.entity';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { User, UserStatus } from '../users/entities/user.entity';
 import { FilesController } from './files.controller';
+import { MemberStorageKeysService } from './member-storage-keys.service';
 import { PersonaImageKeysService } from './persona-image-keys.service';
 import { StorageService } from './storage.service';
 
@@ -359,6 +360,10 @@ describeWithDatabase(
         {
           exists: jest.fn().mockResolvedValue(false),
         } as unknown as Repository<UserStaffRole>,
+        // SEC-136: no owner-free member avatar key is served here.
+        {
+          findServingRegistration: jest.fn().mockResolvedValue(null),
+        } as unknown as MemberStorageKeysService,
       );
     });
 

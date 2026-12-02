@@ -6,7 +6,13 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { codedErrorBody } from '../common/coded-error';
 import { isUniqueViolation } from '../common/db-errors';
+import {
+  lockPendingSubmission,
+  normalisedSubmissionName,
+  sameSubmissionName,
+} from '../common/pending-submission-lock';
 import { escapeLikeTerm } from '../common/like-escape';
 import { DataSource, In, Repository, SelectQueryBuilder } from 'typeorm';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
@@ -46,6 +52,7 @@ import {
 } from './entities/landlord-intro-request.entity';
 import { LandlordRecommendation } from './entities/landlord-recommendation.entity';
 import { Landlord, LandlordStatus } from './entities/landlord.entity';
+import { LANDLORD_ERROR_CODE } from './landlords.constants';
 import { BrowseLandlordsQuery } from './dto/browse-landlords.query';
 import {
   EARLIEST_TENANCY_MONTH,
@@ -504,15 +511,43 @@ export class LandlordsService {
     // Step-up gate: asking for a landlord intro needs a phone-verified account.
     await this.verification.requireLevel(userId, VerificationLevel.Phone);
     const landlord = await this.loadLiveOr404(slug);
-    const saved = await this.introRequests.save(
-      this.introRequests.create({
-        landlordId: landlord.id,
+    // ENG-720: one pending intro request per member per landlord. The lock
+    // makes the check and the insert one step, so two requests sent at once
+    // cannot both pass the check.
+    const saved = await this.dataSource.transaction(async (manager) => {
+      await lockPendingSubmission(
+        manager,
+        'landlord_intro',
         userId,
-        name: dto.name,
-        note: dto.note ?? null,
-        contactEmail: dto.contactEmail ?? null,
-      }),
-    );
+        landlord.id,
+      );
+      const introRequestsInTransaction =
+        manager.getRepository(LandlordIntroRequest);
+      const hasPendingIntroRequest = await introRequestsInTransaction.exists({
+        where: {
+          landlordId: landlord.id,
+          userId,
+          status: LandlordIntroRequestStatus.Pending,
+        },
+      });
+      if (hasPendingIntroRequest) {
+        throw new ConflictException(
+          codedErrorBody(
+            LANDLORD_ERROR_CODE.LANDLORD_INTRO_ALREADY_PENDING,
+            'You already have a pending intro request to this landlord',
+          ),
+        );
+      }
+      return introRequestsInTransaction.save(
+        introRequestsInTransaction.create({
+          landlordId: landlord.id,
+          userId,
+          name: dto.name,
+          note: dto.note ?? null,
+          contactEmail: dto.contactEmail ?? null,
+        }),
+      );
+    });
     // Tell whoever works the landlord-intro-request queue that a request
     // landed. Awaited, but safe to await: `announce` catches everything
     // internally, so a notification failure can never fail the member's
@@ -1337,25 +1372,62 @@ export class LandlordsService {
     return map;
   }
 
+  /**
+   * ENG-720: a member's suggestion (`status` review with a submitter) first
+   * takes that member's lock for the landlord's name and refuses a second
+   * suggestion of the same name still waiting in review. Each attempt is its
+   * own transaction, with the retry loop outside it: a 23505 aborts the
+   * Postgres transaction it happens in, so the next attempt starts fresh.
+   */
   private async createWithUniqueSlug(
     dto: CreateLandlordDto,
     status: LandlordStatus,
     submittedByUserId: string | null,
   ): Promise<Landlord> {
+    // Set only for a member's suggestion; staff creates go straight live.
+    const suggesterUserId =
+      status === LandlordStatus.Review ? submittedByUserId : null;
     const MAX_ATTEMPTS = 5;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      const slug = await allocateUniqueSlug(
-        slugify(dto.name, 'landlord'),
-        (s) => this.landlords.exists({ where: { slug: s } }),
-      );
       try {
-        const landlord = this.landlords.create({
-          slug,
-          status,
-          submittedByUserId,
+        return await this.dataSource.transaction(async (manager) => {
+          const landlordsInTransaction = manager.getRepository(Landlord);
+          if (suggesterUserId !== null) {
+            await lockPendingSubmission(
+              manager,
+              'landlord_suggestion',
+              suggesterUserId,
+              normalisedSubmissionName(dto.name),
+            );
+            const hasPendingSuggestion = await landlordsInTransaction.exists({
+              where: {
+                submittedByUserId: suggesterUserId,
+                status: LandlordStatus.Review,
+                name: sameSubmissionName(dto.name),
+              },
+            });
+            if (hasPendingSuggestion) {
+              throw new ConflictException(
+                codedErrorBody(
+                  LANDLORD_ERROR_CODE.LANDLORD_SUGGESTION_ALREADY_PENDING,
+                  'You already suggested a landlord with this name and it is waiting for review',
+                ),
+              );
+            }
+          }
+          const slug = await allocateUniqueSlug(
+            slugify(dto.name, 'landlord'),
+            (candidateSlug) =>
+              landlordsInTransaction.exists({ where: { slug: candidateSlug } }),
+          );
+          const landlord = landlordsInTransaction.create({
+            slug,
+            status,
+            submittedByUserId,
+          });
+          applyLandlord(landlord, dto);
+          return landlordsInTransaction.save(landlord);
         });
-        applyLandlord(landlord, dto);
-        return await this.landlords.save(landlord);
       } catch (err) {
         if (isUniqueViolation(err)) {
           if (attempt < MAX_ATTEMPTS) continue;

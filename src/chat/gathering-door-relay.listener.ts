@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   EVENT_DOOR_CHANGED,
   EventDoorChangedEvent,
@@ -37,11 +38,7 @@ export class GatheringDoorRelayListener {
           .emit(GATHERING_CHECKIN_FRAME, frame);
       }
     } catch (error) {
-      this.logger.error(
-        `Failed to relay a door change: ${
-          error instanceof Error ? error.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-relay-door-changed', error);
     }
   }
 }

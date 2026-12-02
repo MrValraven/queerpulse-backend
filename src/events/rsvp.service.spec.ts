@@ -192,6 +192,75 @@ describe('RsvpService', () => {
     service = module.get(RsvpService);
   });
 
+  // SEC-111: a block either way between the member and the host answers
+  // exactly like a slug with no event behind it, ahead of every other check.
+  describe('host block', () => {
+    const blockedHostEvent = () => ({
+      id: 'e1',
+      slug: 'e',
+      hostId: 'host-1',
+      // A draft would otherwise answer 400; the block must answer first.
+      status: EventStatus.Draft,
+      capacity: null,
+      startAt: new Date(Date.now() + 3_600_000),
+      endAt: null,
+    });
+
+    async function captureRejection(
+      attempt: Promise<unknown>,
+    ): Promise<NotFoundException> {
+      try {
+        await attempt;
+      } catch (error) {
+        return error as NotFoundException;
+      }
+      throw new Error('expected a rejection');
+    }
+
+    it('answers a blocked member exactly like a missing event', async () => {
+      managerFindOne.mockResolvedValue(null);
+      const missingEventError = await captureRejection(
+        service.rsvp('e', 'u1', 'going'),
+      );
+
+      managerFindOne.mockResolvedValue(blockedHostEvent());
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      const blockedError = await captureRejection(
+        service.rsvp('e', 'u1', 'going'),
+      );
+
+      expect(blockedError).toBeInstanceOf(NotFoundException);
+      expect(blockedError.getStatus()).toBe(missingEventError.getStatus());
+      expect(blockedError.getResponse()).toEqual(
+        missingEventError.getResponse(),
+      );
+      expect(blockFilter.isBlockedEitherWay).toHaveBeenCalledWith(
+        'u1',
+        'host-1',
+      );
+      expect(rsvpRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('lets a co-host through a block with the host', async () => {
+      managerFindOne.mockResolvedValue(blockedHostEvent());
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      managerExists.mockResolvedValue(true);
+      // Past the block, the draft answers with its own reason.
+      await expect(service.rsvp('e', 'u1', 'going')).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+    });
+
+    it('answers a details edit from a blocked member like a missing event', async () => {
+      eventRepo.findOne.mockResolvedValue(blockedHostEvent());
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      await expect(service.updateRsvpDetails('e', 'u1', {})).rejects.toThrow(
+        new NotFoundException('Event not found'),
+      );
+      expect(rsvpRepo.update).not.toHaveBeenCalled();
+    });
+  });
+
   it('rejects RSVP on a non-published event', async () => {
     managerFindOne.mockResolvedValue({ id: 'e1', status: EventStatus.Draft });
     await expect(service.rsvp('e', 'u1', 'going')).rejects.toBeInstanceOf(

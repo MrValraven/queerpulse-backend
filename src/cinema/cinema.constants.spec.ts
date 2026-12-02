@@ -2,17 +2,23 @@ import { NotFoundException } from '@nestjs/common';
 import {
   CINEMA_AUDIT_ACTIONS,
   CINEMA_ERROR_CODES,
+  CINEMA_FILM_DELIVERIES,
   CINEMA_FORMATS,
   CINEMA_HUB_TIMEZONE,
   CINEMA_IDENTITY_TAGS,
+  CINEMA_LANDING_JOIN_SOURCE,
+  CINEMA_LIMITS,
   CINEMA_MADE_BY_VALUES,
   CINEMA_MOODS,
+  CINEMA_SUBMISSION_VIDEO_STATUSES,
   CINEMA_TERMS_VERSION_CURRENT,
+  CINEMA_VIDEO_FAILURE_REASONS,
   captionBaseLanguage,
   cinemaError,
   identityTagsForMadeBy,
   isCinemaFormat,
   isCinemaMadeBy,
+  isCinemaVideoFailureReason,
 } from './cinema.constants';
 import { CINEMA_TERMS, currentCinemaTerms } from './cinema-terms';
 
@@ -96,16 +102,91 @@ describe('cinema constants', () => {
     });
   });
 
-  it('lists the 51 contract error codes plus the three this plan adds (D4, D20)', () => {
-    expect(CINEMA_ERROR_CODES).toHaveLength(54);
+  it('lists all 69 error codes: the v1 contract codes, the plan additions (D4, D20), the 12 follow-up codes (C5) and the self-review refusal (SEC-145)', () => {
+    expect(CINEMA_ERROR_CODES).toHaveLength(69);
     expect(CINEMA_ERROR_CODES).toEqual(
       expect.arrayContaining([
         'cinema_takedown_report_mismatch',
         'cinema_takedown_report_not_open',
         'cinema_captions_file_missing',
+        'cinema_submission_self_review',
       ]),
     );
     expect(cinemaError('cinema_captions_file_missing').getStatus()).toBe(422);
+    expect(cinemaError('cinema_submission_self_review').getStatus()).toBe(403);
+  });
+
+  it('spells the follow-up vocabularies exactly as the contract', () => {
+    expect(CINEMA_SUBMISSION_VIDEO_STATUSES).toEqual([
+      'none',
+      'awaiting_upload',
+      'processing',
+      'ready',
+      'failed',
+    ]);
+    expect(CINEMA_FILM_DELIVERIES).toEqual(['upload', 'link']);
+    expect(CINEMA_VIDEO_FAILURE_REASONS).toEqual([
+      'cinema_video_too_long',
+      'cinema_video_upload_expired',
+      'cinema_video_upload_failed',
+      'cinema_video_processing_failed',
+    ]);
+    expect(CINEMA_LANDING_JOIN_SOURCE).toBe('cinema_landing');
+  });
+
+  it('sets the follow-up limits', () => {
+    expect(CINEMA_LIMITS).toMatchObject({
+      submissionVideoMaxBytes: 21474836480,
+      submissionVideoMaxDurationSeconds: 14400,
+      submissionVideoUploadTimeoutSeconds: 86400,
+      submissionVideoUploadExpiryMs: 86400000,
+      submissionVideoStuckAfterMs: 900000,
+      feedNewFilmsMax: 6,
+      personaFilmsMax: 200,
+    });
+    expect(CINEMA_LIMITS.submissionVideoMaxBytes).toBe(20 * 1024 ** 3);
+  });
+
+  it.each([
+    ['cinema_screener_url_required', 422],
+    ['cinema_video_wrong_type', 422],
+    ['cinema_video_too_large', 422],
+    ['cinema_video_too_long', 422],
+    ['cinema_video_upload_expired', 409],
+    ['cinema_video_upload_failed', 409],
+    ['cinema_video_processing_failed', 409],
+    ['cinema_submission_video_locked', 409],
+    ['cinema_submission_video_processing', 409],
+    ['cinema_submission_file_needs_draft', 409],
+    ['cinema_submission_no_film', 409],
+    ['cinema_submission_video_not_ready', 409],
+  ] as const)('answers %s with HTTP %i', (code, status) => {
+    expect(cinemaError(code).getStatus()).toBe(status);
+    expect(cinemaError(code).getResponse()).toMatchObject({
+      code,
+      statusCode: status,
+    });
+  });
+
+  it('makes every stored failure reason a Cinema error code', () => {
+    for (const reason of CINEMA_VIDEO_FAILURE_REASONS) {
+      expect(CINEMA_ERROR_CODES).toContain(reason);
+    }
+    expect(isCinemaVideoFailureReason('cinema_video_too_long')).toBe(true);
+    expect(isCinemaVideoFailureReason('cinema_video_too_large')).toBe(false);
+    expect(isCinemaVideoFailureReason(null)).toBe(false);
+  });
+
+  it('keeps the v1 codes this build reuses', () => {
+    for (const code of [
+      'cinema_access_required',
+      'cinema_submission_not_found',
+      'cinema_submission_not_open',
+      'cinema_upload_already_processing',
+      'cinema_mux_unavailable',
+    ]) {
+      expect(CINEMA_ERROR_CODES).toContain(code);
+    }
   });
 
   it('keeps every message free of dashes', () => {

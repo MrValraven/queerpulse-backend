@@ -128,6 +128,11 @@ export enum EventVenueConfirmation {
 @Index('IDX_events_run_by_listing_id', ['runByListingId'], {
   where: `"run_by_listing_id" IS NOT NULL`,
 })
+// Partial index on the cover image key, declared so the entity metadata
+// matches the index the migration creates.
+@Index('IDX_events_cover_image_url', ['coverImageUrl'], {
+  where: '"cover_image_url" IS NOT NULL',
+})
 export class Event {
   @PrimaryGeneratedColumn('uuid')
   id!: string;

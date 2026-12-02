@@ -111,6 +111,8 @@ export const ACTOR_PAYLOAD_KEY: Partial<Record<NotificationType, string>> = {
   // whose gathering just changed and who said so (LOC-06).
   [NotificationType.EventAnnouncement]: 'actorId',
   [NotificationType.VolunteerApplicationReceived]: 'actorId',
+  // SEC-112. The poster who named the member on their team.
+  [NotificationType.VolunteerTeamInvite]: 'actorId',
   // Lineup invites. The organizer who sent the invite, resolved for the
   // performer's bell, and the performer who answered, resolved for the
   // organizer's bell. Each emit site passes the same id as `create`'s
@@ -743,6 +745,12 @@ const PAYLOAD_ALLOWLIST: Partial<Record<NotificationType, readonly string[]>> =
       'reviewNote',
     ],
     [NotificationType.VolunteerApplicationReceived]: ['opportunitySlug'],
+    // SEC-112. The slug builds the deep link; `opportunityRole` is the
+    // posting's own public role title, so the row says which opportunity.
+    [NotificationType.VolunteerTeamInvite]: [
+      'opportunitySlug',
+      'opportunityRole',
+    ],
     [NotificationType.VolunteerApplicationDecided]: [
       'status',
       'opportunitySlug',

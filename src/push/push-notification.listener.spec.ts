@@ -2237,6 +2237,38 @@ describe('PushNotificationListener', () => {
       expect(push.sendToUsers).not.toHaveBeenCalled();
     });
 
+    it('keeps a film slug and a preview token out of the excerpt (SEC-119, SEC-121)', async () => {
+      const { listener, push } = build({});
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.PersonaPost, {
+            ...postPayload,
+            excerpt:
+              'premiere https://queerpulse.com/cinema/films/night-swim and /studio/preview/s3cretT0ken tonight',
+          }),
+        ),
+      );
+      const [, payload] = push.sendToUsers.mock.calls[0] as [
+        string[],
+        PushPayload,
+      ];
+      expect(payload.body).toBe('premiere and tonight');
+      expect(JSON.stringify(payload)).not.toMatch(/night-swim|s3cretT0ken/);
+    });
+
+    it('sends no push when the excerpt was only a film link cut at the tail', async () => {
+      const { listener, push } = build({});
+      await listener.handleNotificationBatchCreated(
+        emit(
+          makeNotification(NotificationType.PersonaPost, {
+            ...postPayload,
+            excerpt: 'https://queerpulse.com/cinema/films/a-very-long-ti…',
+          }),
+        ),
+      );
+      expect(push.sendToUsers).not.toHaveBeenCalled();
+    });
+
     it('escapes the persona address in the link', async () => {
       const { listener, push } = build({});
       await listener.handleNotificationBatchCreated(

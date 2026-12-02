@@ -118,12 +118,18 @@ export class CinemaPlaybackService {
     return { positionSeconds, viewCounted };
   }
 
-  /** A staff preview of a title in any status or removal state. Reads no
-   *  progress and records nothing. Used by the admin titles controller. */
+  /** A staff preview of a title in any status. Reads no progress and records
+   *  nothing. Used by the admin titles controller. A taken down title answers
+   *  409 `cinema_title_removed`: its Mux playback id is deleted at take down
+   *  (SEC-127), so no URL for it may be signed until a restore mints a fresh
+   *  one. */
   async createPreviewSession(titleId: string): Promise<CinemaPlaybackSession> {
     const title = await this.titles.findOne({ where: { id: titleId } });
     if (!title) {
       throw cinemaError('cinema_title_not_found');
+    }
+    if (title.removedAt !== null) {
+      throw cinemaError('cinema_title_removed');
     }
     const playbackId = title.muxPlaybackId;
     if (!playbackId) {

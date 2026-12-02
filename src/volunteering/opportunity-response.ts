@@ -105,14 +105,28 @@ export interface OpportunityDetailDTO extends OpportunityCardDTO {
   /**
    * ENG-474. Active teammates who are in no block with the viewer, and empty
    * for an anonymous reader (`VolunteeringService.visibleMembersFor`).
+   * SEC-112: only members who ACCEPTED their team invite are listed.
    */
   team: MemberRef[];
   /**
-   * True when the opportunity has at least one teammate on record, for every
-   * reader. It names nobody, so an anonymous reader (whose `team` is empty)
-   * can still be offered the "see who's in" sign-in prompt.
+   * True when the opportunity has at least one accepted teammate on record,
+   * for every reader. It names nobody, so an anonymous reader (whose `team` is
+   * empty) can still be offered the "see who's in" sign-in prompt.
    */
   hasTeam: boolean;
+  /**
+   * SEC-112. Poster-only: members the poster invited who have not answered
+   * yet, under the same active and block rules as `team`. Empty for every
+   * other viewer, so a pending invitee is never named publicly.
+   */
+  pendingTeam: MemberRef[];
+  /**
+   * SEC-112. The viewer's own place on the team: `invited` drives the accept
+   * and decline offer, `accepted` the "Leave team" action. Null for anyone
+   * else, for an anonymous reader, and for an invite the viewer cannot act on
+   * (the opportunity closed, or a block with the poster).
+   */
+  myTeamStatus: MyTeamStatus;
   applyRole: string;
   /** Same three rules as `team`: null when anonymous, inactive or blocked. */
   poster: MemberRef | null;
@@ -133,6 +147,21 @@ export interface OpportunityDetailDTO extends OpportunityCardDTO {
    */
   canEditOpportunity: boolean;
   mySignup: boolean;
+}
+
+export type MyTeamStatus = 'invited' | 'accepted' | null;
+
+/**
+ * SEC-112. One row of `GET /volunteering/me/team-invites`: an opportunity
+ * whose poster named the viewer on its team, still waiting on their answer.
+ * Only open, visible opportunities whose poster is in no block with the
+ * viewer are listed.
+ */
+export interface VolunteerTeamInviteDTO {
+  slug: string;
+  role: string;
+  org: string;
+  poster: MemberRef | null;
 }
 
 export interface VolunteerSignupDTO {
@@ -202,6 +231,8 @@ export function toOpportunityDetail(
   canReviewApplicants: boolean,
   canEditOpportunity: boolean,
   mySignup: boolean,
+  pendingTeam: MemberRef[] = [],
+  myTeamStatus: MyTeamStatus = null,
 ): OpportunityDetailDTO {
   return {
     ...toOpportunityCard(opportunity, partner, community, spotsFilled),
@@ -212,6 +243,8 @@ export function toOpportunityDetail(
     teamIntro: opportunity.detail.teamIntro,
     team,
     hasTeam,
+    pendingTeam,
+    myTeamStatus,
     applyRole: opportunity.applyRole,
     poster,
     canReviewApplicants,

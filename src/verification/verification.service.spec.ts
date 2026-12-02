@@ -1,3 +1,4 @@
+import { ForbiddenException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { getRepositoryToken } from '@nestjs/typeorm';
@@ -7,7 +8,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
 import { Profile } from '../users/entities/profile.entity';
-import { User } from '../users/entities/user.entity';
+import { User, UserRole } from '../users/entities/user.entity';
 import { MemberVerification } from './entities/member-verification.entity';
 import { VerificationEvent } from './entities/verification-event.entity';
 import { VerificationRequest } from './entities/verification-request.entity';
@@ -19,6 +20,7 @@ import {
   VerificationLevel,
   VerificationType,
 } from './verification-level';
+import { VERIFICATION_ERROR_CODE } from './verification.constants';
 import { VerificationService } from './verification.service';
 
 describe('VerificationService', () => {
@@ -56,7 +58,7 @@ describe('VerificationService', () => {
     insert: jest.Mock;
   };
   let profileRepo: { find: jest.Mock };
-  let userRepo: { findOne: jest.Mock };
+  let userRepo: { findOne: jest.Mock; find: jest.Mock };
   let notifications: { create: jest.Mock };
   let adminQueueNotifications: { announce: jest.Mock };
   let configValues: Record<string, string | undefined>;
@@ -178,7 +180,13 @@ describe('VerificationService', () => {
     // every existing `submitRequest`/`decideRequest` test (which never
     // asserts on `.signals`) exercises the real code path instead of the
     // `user === undefined` fallback.
-    userRepo = { findOne: jest.fn().mockResolvedValue(fakeUser()) };
+    // `find` backs the SEC-141 role read (actor plus targets). Empty by
+    // default, so no one reads as an admin and every existing test passes
+    // the outranks check untouched.
+    userRepo = {
+      findOne: jest.fn().mockResolvedValue(fakeUser()),
+      find: jest.fn().mockResolvedValue([]),
+    };
     notifications = { create: jest.fn().mockResolvedValue(null) };
     adminQueueNotifications = {
       announce: jest.fn().mockResolvedValue(undefined),
@@ -1157,6 +1165,133 @@ describe('VerificationService', () => {
   });
 
   // --- Task 6: dormant the automated seams ---
+
+  describe('staff self-review and rank refusals (SEC-141)', () => {
+    const moderatorId = 'moderator-1';
+    const adminMemberId = 'admin-member-1';
+
+    it('override refuses a moderator setting their own level with VERIFICATION_SELF_REVIEW', async () => {
+      await expect(
+        service.override(userId, VerificationLevel.IdVerified, userId),
+      ).rejects.toMatchObject({
+        constructor: ForbiddenException,
+        response: { code: VERIFICATION_ERROR_CODE.VERIFICATION_SELF_REVIEW },
+      });
+      expect(repo.save).not.toHaveBeenCalled();
+      expect(eventRepo.save).not.toHaveBeenCalled();
+    });
+
+    it("override refuses a moderator lowering an admin's level with VERIFICATION_TARGET_OUTRANKS_ACTOR", async () => {
+      userRepo.find.mockResolvedValue([
+        { id: moderatorId, role: UserRole.Moderator },
+        { id: adminMemberId, role: UserRole.Admin },
+      ]);
+
+      await expect(
+        service.override(
+          adminMemberId,
+          VerificationLevel.Email,
+          moderatorId,
+          'test reason',
+        ),
+      ).rejects.toMatchObject({
+        constructor: ForbiddenException,
+        response: {
+          code: VERIFICATION_ERROR_CODE.VERIFICATION_TARGET_OUTRANKS_ACTOR,
+        },
+      });
+      expect(repo.save).not.toHaveBeenCalled();
+      expect(eventRepo.save).not.toHaveBeenCalled();
+    });
+
+    it("override lets an admin change another admin's level", async () => {
+      userRepo.find.mockResolvedValue([
+        { id: actorId, role: UserRole.Admin },
+        { id: adminMemberId, role: UserRole.Admin },
+      ]);
+      repo.findOne.mockResolvedValue({
+        ...currentPhoneRow(),
+        userId: adminMemberId,
+      });
+
+      const saved = await service.override(
+        adminMemberId,
+        VerificationLevel.IdVerified,
+        actorId,
+      );
+
+      expect(saved.level).toBe(VerificationLevel.IdVerified);
+    });
+
+    it('decideRequest refuses a moderator approving their own request with VERIFICATION_SELF_REVIEW', async () => {
+      requestRepo.findOne.mockResolvedValue(
+        fakeRequest({ userId: moderatorId }),
+      );
+
+      await expect(
+        service.decideRequest(requestId, moderatorId, 'approve'),
+      ).rejects.toMatchObject({
+        constructor: ForbiddenException,
+        response: { code: VERIFICATION_ERROR_CODE.VERIFICATION_SELF_REVIEW },
+      });
+      expect(repo.save).not.toHaveBeenCalled();
+      expect(requestRepo.save).not.toHaveBeenCalled();
+    });
+
+    it("decideRequest refuses a moderator deciding an admin's request with VERIFICATION_TARGET_OUTRANKS_ACTOR", async () => {
+      requestRepo.findOne.mockResolvedValue(
+        fakeRequest({ userId: adminMemberId }),
+      );
+      userRepo.find.mockResolvedValue([
+        { id: moderatorId, role: UserRole.Moderator },
+        { id: adminMemberId, role: UserRole.Admin },
+      ]);
+
+      await expect(
+        service.decideRequest(requestId, moderatorId, 'approve'),
+      ).rejects.toMatchObject({
+        constructor: ForbiddenException,
+        response: {
+          code: VERIFICATION_ERROR_CODE.VERIFICATION_TARGET_OUTRANKS_ACTOR,
+        },
+      });
+      expect(requestRepo.save).not.toHaveBeenCalled();
+    });
+
+    it("bulkDecide reports the actor's own request and an admin's request as coded failures and applies the rest", async () => {
+      requestRepo.find.mockResolvedValue([
+        fakeRequest({ id: 'request-own', userId: moderatorId }),
+        fakeRequest({ id: 'request-admin', userId: adminMemberId }),
+        fakeRequest({ id: 'request-member', userId }),
+      ]);
+      userRepo.find.mockResolvedValue([
+        { id: moderatorId, role: UserRole.Moderator },
+        { id: adminMemberId, role: UserRole.Admin },
+        { id: userId, role: UserRole.Member },
+      ]);
+
+      const result = await service.bulkDecide(
+        ['request-own', 'request-admin', 'request-member'],
+        moderatorId,
+        'approve',
+      );
+
+      expect(result.succeeded).toEqual(['request-member']);
+      expect(result.failed).toEqual([
+        expect.objectContaining({
+          id: 'request-own',
+          code: VERIFICATION_ERROR_CODE.VERIFICATION_SELF_REVIEW,
+        }),
+        expect.objectContaining({
+          id: 'request-admin',
+          code: VERIFICATION_ERROR_CODE.VERIFICATION_TARGET_OUTRANKS_ACTOR,
+        }),
+      ]);
+      expect(manager.save).toHaveBeenCalledWith([
+        expect.objectContaining({ id: 'request-member' }),
+      ]);
+    });
+  });
 
   describe('automated elevation flag (Task 6)', () => {
     describe('handleIdentityCallback', () => {

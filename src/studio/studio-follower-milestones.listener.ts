@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { isFeatureLaunched } from '../launchedFeatures';
 import {
   SUBPROFILE_FOLLOWED,
@@ -63,8 +64,10 @@ export class StudioFollowerMilestonesListener {
         thresholds,
       ]);
     } catch (error) {
-      this.logger.warn(
-        `Recording follower milestones failed: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-follower-milestones-record',
+        error,
       );
     }
   }

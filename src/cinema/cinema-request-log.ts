@@ -10,8 +10,15 @@
  * drop the query string of `/admin/cinema/submissions*` and
  * `/admin/cinema/titles*` and keep the path.
  *
+ * A film search rides the shared search route, and the film query runs for
+ * `type=film` and for an untyped search too (the Cmd-K palette and the All
+ * tab send no `type`). So the request log, the HTTP metrics and Sentry skip
+ * every `/search` request except one typed to another result type
+ * (`type=member`): no search term sits beside a member id (SEC-140).
+ *
  * The Mux webhook (`/cinema/webhooks/...`) is a server-to-server call that
- * names no member, so it is logged as usual.
+ * names no member, so it is logged as usual. Its body names a Mux asset, so
+ * Sentry drops the body.
  *
  * This module imports nothing: `instrument.ts` reads it before `Sentry.init`.
  */
@@ -28,12 +35,14 @@ const CINEMA_MEMBER_PATH_PATTERN =
 const CINEMA_SAVED_FILM_PATH_PATTERN =
   /^(?:\/v\d+)?\/me\/saved\/film(?::|%3A)[^/]+\/?$/i;
 
-/** Routes whose bodies hold screener URLs, submission notes or identity tags. */
+/** Routes whose bodies hold screener URLs, submission notes, identity tags or Mux ids. */
 const CINEMA_PRIVATE_BODY_PATTERNS = [
   /^(?:\/v\d+)?\/cinema\/submissions\/?$/i,
   /^(?:\/v\d+)?\/cinema\/credits\/[^/]+\/identity-tags\/?$/i,
   /^(?:\/v\d+)?\/admin\/cinema\/submissions(?:\/|$)/i,
   /^(?:\/v\d+)?\/admin\/cinema\/credits(?:\/|$)/i,
+  // The Mux webhook body names an asset, an upload and a playback id.
+  /^(?:\/v\d+)?\/cinema\/webhooks(?:\/|$)/i,
 ];
 
 /** Staff routes whose query string can hold a search term (`q`) or a filter. */
@@ -42,6 +51,9 @@ const CINEMA_STAFF_QUERY_PATTERN =
 
 /** What a staff Cinema query string is replaced with in the request log. */
 export const REDACTED_CINEMA_STAFF_QUERY = '[query]';
+
+/** The shared search route, with an optional `/v<n>` prefix. */
+const SEARCH_PATH_PATTERN = /^(?:\/v\d+)?\/search\/?$/i;
 
 /** A frontend page under `/cinema`, the hub included. */
 const CINEMA_PAGE_PATTERN = /^(?:\/v\d+)?\/cinema(?:\/|$)/i;
@@ -74,6 +86,75 @@ export function isCinemaMemberRequest(url: string | undefined): boolean {
     (CINEMA_MEMBER_PATH_PATTERN.test(path) ||
       CINEMA_SAVED_FILM_PATH_PATTERN.test(path))
   );
+}
+
+/** The `type` values of a query string (no leading `?`). */
+function typeValuesOfQuery(query: string): string[] {
+  return new URLSearchParams(query).getAll('type');
+}
+
+/** The `type` values of a URL's query string, or none when it has no query. */
+function typeValuesOfUrl(url: string): string[] {
+  const queryStartIndex = url.indexOf('?');
+  if (queryStartIndex === -1) {
+    return [];
+  }
+  const [query = ''] = url.slice(queryStartIndex + 1).split('#');
+  return typeValuesOfQuery(query);
+}
+
+/** The `type` values of a Sentry `query_string` (string, pairs or object). */
+function typeValuesOfQueryString(queryString: unknown): unknown[] {
+  if (typeof queryString === 'string') {
+    return typeValuesOfQuery(queryString.replace(/^\?/, ''));
+  }
+  const toList = (value: unknown): unknown[] =>
+    Array.isArray(value) ? value : [value];
+  if (Array.isArray(queryString)) {
+    return queryString.flatMap((pair: unknown) =>
+      Array.isArray(pair) && pair[0] === 'type' ? toList(pair[1]) : [],
+    );
+  }
+  if (queryString && typeof queryString === 'object') {
+    const value = (queryString as Record<string, unknown>).type;
+    return value === undefined ? [] : toList(value);
+  }
+  return [];
+}
+
+/**
+ * Whether a search with these `type` values runs the film query. The search
+ * service runs it when `type` is absent or `film`, so no `type` at all, any
+ * `film` value (any casing, repeated `type` included) or a value that cannot
+ * be read as another result type (empty or not a string) answers true. Only a
+ * search typed to other result types (`type=member`) answers false.
+ */
+function runsFilmQuery(typeValues: readonly unknown[]): boolean {
+  if (typeValues.length === 0) {
+    return true;
+  }
+  return typeValues.some(
+    (value) =>
+      typeof value !== 'string' ||
+      value.length === 0 ||
+      value.toLowerCase() === 'film',
+  );
+}
+
+/**
+ * Answers whether a request URL is a Cinema film search: the shared search
+ * route (`/search`, an optional `/v<n>` prefix) whose query runs the film
+ * query, that is an untyped search or one with `type=film` (SEC-140).
+ */
+export function isCinemaSearchRequest(url: unknown): boolean {
+  const path = readPath(url);
+  if (typeof url !== 'string' || path === null) {
+    return false;
+  }
+  if (!SEARCH_PATH_PATTERN.test(path)) {
+    return false;
+  }
+  return runsFilmQuery(typeValuesOfUrl(url));
 }
 
 /**
@@ -132,6 +213,7 @@ export interface CinemaRequestFields {
   query_string?: unknown;
   data?: unknown;
   method?: string;
+  headers?: Record<string, unknown>;
 }
 
 /**
@@ -148,6 +230,44 @@ export function dropCinemaMemberUrl(
   delete request.url;
   delete request.query_string;
   delete request.data;
+  return true;
+}
+
+/**
+ * Sentry's half of the film search rule: a film search (an untyped search or
+ * one with `type=film`) reaches an error report with its URL, query string,
+ * body and every `Referer` header removed. The `type` can sit in `url` or in
+ * `query_string`, so both are read together, and the frontend search page
+ * (`/search?q=<text>`) repeats it in the Referer. Answers whether it removed
+ * anything.
+ */
+export function dropCinemaSearchUrl(
+  request: CinemaRequestFields | undefined,
+): boolean {
+  if (!request) {
+    return false;
+  }
+  const isSearchPath = SEARCH_PATH_PATTERN.test(readPath(request.url) ?? '');
+  if (!isSearchPath || typeof request.url !== 'string') {
+    return false;
+  }
+  const typeValues = [
+    ...typeValuesOfUrl(request.url),
+    ...typeValuesOfQueryString(request.query_string),
+  ];
+  if (!runsFilmQuery(typeValues)) {
+    return false;
+  }
+  delete request.url;
+  delete request.query_string;
+  delete request.data;
+  if (request.headers) {
+    for (const headerName of Object.keys(request.headers)) {
+      if (headerName.toLowerCase() === 'referer') {
+        delete request.headers[headerName];
+      }
+    }
+  }
   return true;
 }
 
@@ -223,4 +343,20 @@ export function dropCinemaReferer(
 /** Whether an outgoing-request breadcrumb URL names a member Cinema route. */
 export function isCinemaBreadcrumbUrl(url: unknown): boolean {
   return typeof url === 'string' && isCinemaMemberRequest(url);
+}
+
+/**
+ * Whether a breadcrumb URL is a call to the Mux API (`api.mux.com`), whose
+ * path names an asset or an upload. Reads the host only, so an unreadable URL
+ * answers false.
+ */
+export function isMuxApiBreadcrumbUrl(url: unknown): boolean {
+  if (typeof url !== 'string') {
+    return false;
+  }
+  try {
+    return new URL(url).hostname.toLowerCase() === 'api.mux.com';
+  } catch {
+    return false;
+  }
 }

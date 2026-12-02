@@ -36,7 +36,7 @@ const alertRow: AlertRowFixture = {
 describe('StudioPurchaseAlertsListener', () => {
   let query: jest.Mock;
   let notifications: { createForRecipients: jest.Mock };
-  let warnSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
   let listener: StudioPurchaseAlertsListener;
 
   function answerWith(row: Partial<AlertRowFixture> | null): void {
@@ -61,16 +61,16 @@ describe('StudioPurchaseAlertsListener', () => {
       { query } as unknown as DataSource,
       notifications as unknown as NotificationsService,
     );
-    warnSpy = jest
+    errorSpy = jest
       .spyOn(
-        (listener as unknown as { logger: { warn: () => void } }).logger,
-        'warn',
+        (listener as unknown as { logger: { error: () => void } }).logger,
+        'error',
       )
       .mockImplementation(() => undefined);
   });
 
   afterEach(() => {
-    warnSpy.mockRestore();
+    errorSpy.mockRestore();
   });
 
   it('tells every granted persona member the buyer has no block with about a claim, with no actor', async () => {
@@ -189,7 +189,7 @@ describe('StudioPurchaseAlertsListener', () => {
     );
   });
 
-  it('logs a failed alert with the error class and code only', async () => {
+  it('logs a failed alert with the error class only', async () => {
     query.mockRejectedValue(
       Object.assign(
         new Error(
@@ -202,8 +202,8 @@ describe('StudioPurchaseAlertsListener', () => {
       listener.handleClaimed({ purchaseId: PURCHASE_ID }),
     ).resolves.toBeUndefined();
 
-    const logged = warnSpy.mock.calls.flat().join(' ');
-    expect(logged).toBe('Studio purchase alert failed: Error (code 23505)');
+    const logged = errorSpy.mock.calls.flat().join(' ');
+    expect(logged).toBe('studio-purchase-alerts-claimed failed: Error');
     expect(logged).not.toMatch(/QP7K3F|PT50|purchase-|Night Shift/);
     expect(notifications.createForRecipients).not.toHaveBeenCalled();
   });

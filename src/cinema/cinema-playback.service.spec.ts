@@ -24,6 +24,7 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     durationSeconds: 7200,
     publishedAt: new Date('2026-11-01T00:00:00Z'),
     removedAt: null,
+    firstPublishedAt: null,
     ...overrides,
   } as CinemaTitle;
 }
@@ -236,7 +237,7 @@ describe('CinemaPlaybackService', () => {
     expect(manager.increment).toHaveBeenCalledTimes(1);
   });
 
-  it('previews a draft and a taken-down title with no progress read and no view', async () => {
+  it('previews a draft with no progress read and no view', async () => {
     titles.findOne.mockResolvedValueOnce(
       makeTitle({ status: TitleStatus.Draft, publishedAt: null }),
     );
@@ -247,14 +248,18 @@ describe('CinemaPlaybackService', () => {
       resumePositionSeconds: 0,
       captionTracks: [CAPTION_TRACK],
     });
+    expect(progress.findOne).not.toHaveBeenCalled();
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  it('refuses to sign a preview of a taken-down title with 409 cinema_title_removed (SEC-127)', async () => {
     titles.findOne.mockResolvedValueOnce(
       makeTitle({ removedAt: new Date('2026-11-20T00:00:00Z') }),
     );
-    await expect(
-      service.createPreviewSession('title-1'),
-    ).resolves.toMatchObject({ isPreview: true, resumePositionSeconds: 0 });
-    expect(progress.findOne).not.toHaveBeenCalled();
-    expect(dataSource.transaction).not.toHaveBeenCalled();
+    await expect(service.createPreviewSession('title-1')).rejects.toMatchObject(
+      { response: { code: 'cinema_title_removed', statusCode: 409 } },
+    );
+    expect(mux.signPlaybackTokens).not.toHaveBeenCalled();
   });
 
   it('answers 404 for a missing preview title and 409 without a playback id', async () => {

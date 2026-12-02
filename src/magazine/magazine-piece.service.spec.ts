@@ -291,6 +291,7 @@ describe('MagazinePieceService', () => {
         if (entity === MagazineDeck) return decks;
         if (entity === MagazineIssue) return issues;
         if (entity === MagazinePayment) return payments;
+        if (entity === MagazineAuthor) return authors;
         return sections;
       }),
     };
@@ -2422,6 +2423,50 @@ describe('MagazinePieceService', () => {
 
     // There is no scheduled job: an editor settles a piece whose scheduled
     // instant has passed by pressing Publish on the record.
+    // ENG-731: the content row, the stage and the history commit together,
+    // and the writer's bell only rings once they have.
+    it('writes the article, stage and event rows through one transaction and rings the writer after it commits', async () => {
+      const piece = { ...READY_ARTICLE_PIECE };
+      pieces.findOne.mockResolvedValue(piece);
+      articles.findOne.mockResolvedValue({
+        ...ARTICLE,
+        standfirst: 'A standfirst.',
+        publishedAt: null,
+      });
+      let isCommitted = false;
+      dataSource.transaction.mockImplementationOnce(
+        async (
+          runInTransaction: (
+            manager: typeof transactionManager,
+          ) => Promise<unknown>,
+        ) => {
+          const result = await runInTransaction(transactionManager);
+          isCommitted = true;
+          return result;
+        },
+      );
+      const commitStateWhenNotified: boolean[] = [];
+      notifications.create.mockImplementation(() => {
+        commitStateWhenNotified.push(isCommitted);
+        return Promise.resolve(null);
+      });
+
+      await service.publishPiece('piece-1', {}, 'editor-1');
+
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(transactionManager.getRepository).toHaveBeenCalledWith(
+        MagazineArticle,
+      );
+      expect(transactionManager.getRepository).toHaveBeenCalledWith(
+        MagazinePiece,
+      );
+      expect(transactionManager.getRepository).toHaveBeenCalledWith(
+        MagazinePieceEvent,
+      );
+      expect(piece.stage).toBe('published');
+      expect(commitStateWhenNotified).toEqual([true]);
+    });
+
     it('settles a piece whose scheduled instant passed: keeps the date, advances the stage, rings the writer', async () => {
       const piece = { ...READY_ARTICLE_PIECE };
       pieces.findOne.mockResolvedValue(piece);
@@ -2625,6 +2670,33 @@ describe('MagazinePieceService', () => {
       expect(article.publishedAt).toBeNull();
       expect(piece.stage).toBe('ready');
       expect(recordedActions()).toEqual(['article_unpublished']);
+    });
+
+    // ENG-731: the takedown, the stage and the history commit together.
+    it('writes the takedown, stage and event rows through one transaction', async () => {
+      const piece = { ...LIVE_ARTICLE_PIECE };
+      pieces.findOne.mockResolvedValue(piece);
+      articles.findOne.mockResolvedValue({
+        ...ARTICLE,
+        publishedAt: LIVE_INSTANT,
+      });
+
+      await service.unpublishPiece('piece-1', 'editor-1', 'drafting');
+
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(transactionManager.getRepository).toHaveBeenCalledWith(
+        MagazineArticle,
+      );
+      expect(transactionManager.getRepository).toHaveBeenCalledWith(
+        MagazinePiece,
+      );
+      expect(transactionManager.getRepository).toHaveBeenCalledWith(
+        MagazinePieceEvent,
+      );
+      expect(recordedActions()).toEqual([
+        'article_unpublished',
+        'stage_changed',
+      ]);
     });
 
     it('sends a published piece to drafting and records the stage move', async () => {

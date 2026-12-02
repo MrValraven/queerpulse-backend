@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { MEMBER_BLOCKED, MemberBlockedEvent } from '../social/social.events';
 import { endEditingBetweenMembers } from './studio-playlist-editor-endings';
 
@@ -36,8 +37,10 @@ export class StudioPlaylistEditorBlockListener {
         blockedId,
       );
     } catch (error) {
-      this.logger.warn(
-        `Ending playlist editing after a block failed: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-playlist-editor-block-end-editing',
+        error,
       );
     }
   }

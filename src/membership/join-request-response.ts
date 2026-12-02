@@ -145,6 +145,15 @@ export interface JoinRequestView {
    *  went out. STAFF ONLY, like the count above. */
   welcomeEmailLastSentAt: string | null;
   /**
+   * SEC-157. True when the applicant proved they hold `email` with an email
+   * code (the row carries `emailVerifiedAt`). False on every request filed
+   * before the email-code flow existed: anyone could have typed that address,
+   * so the queue marks it "address not confirmed" and the welcome email route
+   * refuses it with `email_not_verified`. STAFF ONLY:
+   * `PublicJoinRequestStatusView` and `SubmittedJoinRequestView` leave it out.
+   */
+  emailVerified: boolean;
+  /**
    * Confidence-tiered triage signals computed at read time from the current
    * fetched batch (see `computeBatchFlags`) — never persisted, never used to
    * auto-accept/reject. Empty for a single just-reviewed row returned by
@@ -351,6 +360,7 @@ export function toJoinRequestView(
     welcomeEmailSendCount: request.welcomeEmailSendCount,
     welcomeEmailLastSentAt:
       request.welcomeEmailLastSentAt?.toISOString() ?? null,
+    emailVerified: request.emailVerifiedAt != null,
     flags,
     priorDeclineCount,
     referenceMemberName,
@@ -371,9 +381,13 @@ export function toSubmittedJoinRequestView(
 }
 
 /**
- * Collapses the four internal statuses onto the three an applicant is told
+ * Collapses the five internal statuses onto the three an applicant is told
  * about. See `PublicJoinRequestStatus` for why `waitlisted` is not one of
  * them.
+ *
+ * SEC-157: `superseded` reads as `under_review` too. Its token holder is
+ * whoever filed with an address they never proved, and telling them the row
+ * closed would tell them the address's owner has since applied.
  */
 export function toPublicJoinRequestStatus(
   status: PlatformJoinRequestStatus,
@@ -385,6 +399,7 @@ export function toPublicJoinRequestStatus(
       return 'declined';
     case PlatformJoinRequestStatus.Pending:
     case PlatformJoinRequestStatus.Waitlisted:
+    case PlatformJoinRequestStatus.Superseded:
     default:
       return 'under_review';
   }

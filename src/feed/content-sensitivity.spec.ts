@@ -4,6 +4,7 @@ import {
   ContentSensitivity,
   communityTagsFor,
   excludedContentTags,
+  isSensitivityExcluded,
   itemTagsFor,
   NO_EXCLUDED_CONTENT_TAGS,
   optedOutSensitivities,
@@ -140,5 +141,33 @@ describe('excludedContentTags', () => {
     // The community set stays the curated vocabulary: aliases belong only to
     // the freeform side, where a member typed the tag themselves.
     expect(excluded.communityTags).not.toContain('mentalhealth');
+  });
+
+  it('answers whether a sensitivity is switched off', () => {
+    const sexualityHidden = excludedContentTags({
+      hideDatingContent: false,
+      hideMentalHealthContent: false,
+      hideSexualityIdentityContent: true,
+    });
+    const datingHidden = excludedContentTags({
+      hideDatingContent: true,
+      hideMentalHealthContent: false,
+      hideSexualityIdentityContent: false,
+    });
+    expect(
+      isSensitivityExcluded(
+        sexualityHidden,
+        ContentSensitivity.SexualityIdentity,
+      ),
+    ).toBe(true);
+    expect(
+      isSensitivityExcluded(datingHidden, ContentSensitivity.SexualityIdentity),
+    ).toBe(false);
+    expect(
+      isSensitivityExcluded(
+        NO_EXCLUDED_CONTENT_TAGS,
+        ContentSensitivity.SexualityIdentity,
+      ),
+    ).toBe(false);
   });
 });

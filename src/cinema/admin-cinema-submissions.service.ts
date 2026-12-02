@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  HttpException,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { isUUID } from 'class-validator';
 import { DataSource, EntityManager } from 'typeorm';
@@ -18,7 +23,13 @@ import { writeCinemaAudit } from './cinema-audit';
 import { CINEMA_SUBMISSION_DECIDED } from './cinema.events';
 import type { CinemaSubmissionDecidedEvent } from './cinema.events';
 import { findLinkablePersona } from './cinema-persona-checks';
+import type { CinemaPlaybackSession } from './cinema-response';
 import { allocateCinemaSlug, cinemaSlugBase } from './cinema-slug';
+import {
+  CinemaSubmissionVideoService,
+  describeMuxFailure,
+} from './cinema-submission-video.service';
+import { MuxService } from './mux.service';
 import {
   loadSubmissionJoins,
   toAdminCinemaSubmission,
@@ -51,8 +62,107 @@ const DRAFT_TITLE_SLUG_FALLBACK = 'film';
  *  from the same title text cannot both claim one slug. */
 export const CINEMA_TITLE_SLUG_LOCK_SQL = `SELECT pg_advisory_xact_lock(hashtext('cinema_titles_slug'))`;
 
+/** The ready film file of a submission, handed to the draft title on accept. */
+interface SubmissionVideoMove {
+  muxUploadId: string | null;
+  muxAssetId: string;
+  muxPlaybackId: string | null;
+  durationSeconds: number | null;
+  aspectRatio: string | null;
+}
+
 function isOpenStatus(status: CinemaSubmissionStatus): boolean {
   return OPEN_STATUSES.includes(status);
+}
+
+/** A submission holds a film file that staff can watch and move to a title. */
+function hasReadyFile(submission: CinemaSubmission): boolean {
+  return (
+    submission.videoStatus === 'ready' &&
+    submission.muxAssetId !== null &&
+    submission.muxPlaybackId !== null
+  );
+}
+
+/** An upload was minted for the film file and Mux has not received it yet. */
+function hasPendingUpload(submission: CinemaSubmission): boolean {
+  return (
+    submission.videoStatus === 'awaiting_upload' &&
+    submission.muxUploadId !== null
+  );
+}
+
+/** The statuses whose film file staff may watch. A declined or withdrawn
+ *  submission waiting for its file's deletion is never watchable. */
+function isWatchableStatus(status: CinemaSubmissionStatus): boolean {
+  return isOpenStatus(status) || status === 'accepted';
+}
+
+/**
+ * The accept rules for the film of a submission, in order: a file still
+ * processing blocks the decision, and so does a pending upload when no
+ * screener link can stand in, and so does a ready asset still waiting for
+ * its playback id; a ready file needs a draft title to move to; with no
+ * ready file a screener link must stand in. With a screener link a pending
+ * upload is let go on accept.
+ */
+function assertFilmAllowsAccept(
+  submission: CinemaSubmission,
+  isDraftTitleRequested: boolean,
+): void {
+  const isStillUploading =
+    hasPendingUpload(submission) && submission.screenerUrl === null;
+  // A ready asset with no playback id yet can neither move to a title nor be
+  // left behind on an accepted row, whatever the screener link.
+  const isReadyAssetWithoutPlayback =
+    submission.videoStatus === 'ready' &&
+    submission.muxAssetId !== null &&
+    submission.muxPlaybackId === null;
+  if (
+    submission.videoStatus === 'processing' ||
+    isStillUploading ||
+    isReadyAssetWithoutPlayback
+  ) {
+    throw cinemaError('cinema_submission_video_processing');
+  }
+  if (hasReadyFile(submission)) {
+    if (!isDraftTitleRequested) {
+      throw cinemaError('cinema_submission_file_needs_draft');
+    }
+    return;
+  }
+  if (submission.screenerUrl === null) {
+    throw cinemaError('cinema_submission_no_film');
+  }
+}
+
+/**
+ * Accepting or declining a submission is a decision about its film, so the
+ * staff member who sent it never makes it, whatever their role (SEC-145). An
+ * `editorial` grant is held by plain members, so without this they could file
+ * a film and accept it. Same rule as the writer application self-review in
+ * `admin-writer-applications.service.ts`: someone else has to decide.
+ */
+function assertNotOwnSubmission(
+  submission: CinemaSubmission,
+  actorId: string,
+): void {
+  if (submission.submitterUserId === actorId) {
+    throw cinemaError('cinema_submission_self_review');
+  }
+}
+
+function videoMoveOf(submission: CinemaSubmission): SubmissionVideoMove | null {
+  if (!hasReadyFile(submission) || submission.muxAssetId === null) {
+    return null;
+  }
+  return {
+    muxUploadId: submission.muxUploadId,
+    muxAssetId: submission.muxAssetId,
+    muxPlaybackId: submission.muxPlaybackId,
+    durationSeconds: submission.videoDurationSeconds,
+    aspectRatio: submission.videoAspectRatio,
+  };
 }
 
 function normalizeDecisionNote(note: string | null | undefined): string | null {
@@ -82,6 +192,8 @@ export class AdminCinemaSubmissionsService {
     private readonly modAudit: ModAuditService,
     private readonly storage: StorageService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly mux: MuxService,
+    private readonly submissionVideo: CinemaSubmissionVideoService,
   ) {}
 
   /**
@@ -159,6 +271,18 @@ export class AdminCinemaSubmissionsService {
    * the submitter's account erasure; then one transaction makes the draft
    * title, its content notes and a director credit, links `created_title_id`
    * and audits. A failed transaction removes the copied object, best effort.
+   *
+   * A ready film file moves to the draft title in the same transaction, which
+   * then holds the Mux ids and the submission lets go of them. A file still
+   * processing, a pending upload with no screener link, a ready file with no
+   * draft title and a submission with neither a ready file nor a screener
+   * link each answer 409, before the poster copy and again on the locked row.
+   * A pending upload beside a screener link is cancelled before the
+   * transaction, with any asset it produced deleted, through the same helper
+   * decline uses; Mux not confirming that answers 502 `cinema_mux_unavailable`
+   * and changes nothing. The transaction then clears the released upload id
+   * from the locked row, and a different pending upload found there answers
+   * 409 `cinema_submission_video_processing`.
    */
   async accept(
     actor: CurrentUserData,
@@ -182,6 +306,11 @@ export class AdminCinemaSubmissionsService {
     if (!isOpenStatus(openSubmission.status)) {
       throw cinemaError('cinema_submission_not_open');
     }
+    // Before any Mux call or poster copy: a refusal changes nothing.
+    assertNotOwnSubmission(openSubmission, actor.userId);
+    assertFilmAllowsAccept(openSubmission, dto.createDraftTitle);
+    const releasedUploadId =
+      await this.releasePendingUploadBeforeAccept(openSubmission);
     const posterCopy =
       dto.createDraftTitle && openSubmission.posterKey
         ? await this.copyPosterForDraft(
@@ -194,6 +323,40 @@ export class AdminCinemaSubmissionsService {
     try {
       await this.dataSource.transaction(async (manager) => {
         const submission = await this.lockOpenSubmission(manager, submissionId);
+        assertFilmAllowsAccept(submission, dto.createDraftTitle);
+        // A pending upload other than the one released above (a mint that
+        // landed meanwhile) could still produce an asset: refuse.
+        if (
+          hasPendingUpload(submission) &&
+          submission.muxUploadId !== releasedUploadId
+        ) {
+          throw cinemaError('cinema_submission_video_processing');
+        }
+        // The `video.upload.cancelled` webhook of our own cancel may land
+        // first and fail the row with the released id still on it (or none):
+        // an accepted row never shows that stopped upload.
+        const isFailedByOurCancel =
+          releasedUploadId !== null &&
+          submission.videoStatus === 'failed' &&
+          submission.videoFailureReason === 'cinema_video_upload_failed' &&
+          (submission.muxUploadId === releasedUploadId ||
+            submission.muxUploadId === null);
+        if (
+          releasedUploadId !== null &&
+          (submission.muxUploadId === releasedUploadId || isFailedByOurCancel)
+        ) {
+          // Accepted on the screener link: Mux confirmed the upload gone.
+          submission.muxUploadId = null;
+          if (
+            submission.videoStatus === 'awaiting_upload' ||
+            isFailedByOurCancel
+          ) {
+            submission.videoStatus = 'none';
+            submission.videoFailureReason = null;
+          }
+          submission.videoLastEventAt = new Date();
+        }
+        const videoMove = draftKind ? videoMoveOf(submission) : null;
         let createdTitleId: string | null = null;
         if (draftKind) {
           createdTitleId = await this.createDraftTitle(
@@ -203,7 +366,14 @@ export class AdminCinemaSubmissionsService {
             draftKind,
             copiedPosterKey,
             posterCopy.isCopyFailed,
+            videoMove,
           );
+        }
+        if (videoMove) {
+          // The title owns the file now; videoStatus stays 'ready'.
+          submission.muxUploadId = null;
+          submission.muxAssetId = null;
+          submission.muxPlaybackId = null;
         }
         submission.status = 'accepted';
         submission.decidedById = actor.userId;
@@ -215,7 +385,9 @@ export class AdminCinemaSubmissionsService {
           actorId: actor.userId,
           action: CINEMA_AUDIT_ACTIONS.submissionAccepted,
           subjectId: submission.id,
-          detail: createdTitleId ? `title=${createdTitleId}` : undefined,
+          detail: createdTitleId
+            ? `title=${createdTitleId}${videoMove ? '; video=moved' : ''}`
+            : undefined,
         });
       });
     } catch (error) {
@@ -226,6 +398,32 @@ export class AdminCinemaSubmissionsService {
     return this.get(submissionId);
   }
 
+  /**
+   * Before the accept transaction, outside it: cancels a pending upload that a
+   * screener link lets the accept go past, and deletes any asset it produced.
+   * Answers the released upload id, or null when nothing was pending. Mux not
+   * confirming answers 502 `cinema_mux_unavailable` before any write, the
+   * same rule a new upload request follows.
+   */
+  private async releasePendingUploadBeforeAccept(
+    submission: CinemaSubmission,
+  ): Promise<string | null> {
+    const uploadId = submission.muxUploadId;
+    if (!hasPendingUpload(submission) || uploadId === null) {
+      return null;
+    }
+    const hasReleasedUpload =
+      await this.submissionVideo.cancelUploadAndDeleteItsAsset(
+        submission.id,
+        uploadId,
+        [submission.muxAssetId, submission.replacedMuxAssetId],
+      );
+    if (!hasReleasedUpload) {
+      throw cinemaError('cinema_mux_unavailable');
+    }
+    return uploadId;
+  }
+
   async decline(
     actorId: string,
     submissionId: string,
@@ -234,6 +432,7 @@ export class AdminCinemaSubmissionsService {
     this.assertSubmissionId(submissionId);
     await this.dataSource.transaction(async (manager) => {
       const submission = await this.lockOpenSubmission(manager, submissionId);
+      assertNotOwnSubmission(submission, actorId);
       submission.status = 'declined';
       submission.decidedById = actorId;
       submission.decidedAt = new Date();
@@ -245,8 +444,61 @@ export class AdminCinemaSubmissionsService {
         subjectId: submission.id,
       });
     });
+    // After the commit: no Mux call runs inside the transaction. The release
+    // never throws, and a failure is retried by the hourly sweep.
+    await this.submissionVideo.releaseClosedSubmissionVideo(submissionId);
     this.emitDecided(submissionId);
     return this.get(submissionId);
+  }
+
+  /**
+   * A staff playback session for the film file of a submission. Reads no
+   * progress, counts no view and writes no audit row.
+   */
+  async createPlaybackSession(
+    submissionId: string,
+  ): Promise<CinemaPlaybackSession> {
+    this.assertSubmissionId(submissionId);
+    const submission = await this.dataSource.manager.findOne(CinemaSubmission, {
+      where: { id: submissionId },
+    });
+    if (!submission) {
+      throw cinemaError('cinema_submission_not_found');
+    }
+    if (!isWatchableStatus(submission.status)) {
+      throw cinemaError('cinema_submission_not_open');
+    }
+    const playbackId = submission.muxPlaybackId;
+    if (submission.videoStatus !== 'ready' || playbackId === null) {
+      throw cinemaError('cinema_submission_video_not_ready');
+    }
+    try {
+      const tokens = await this.mux.signPlaybackTokens(
+        playbackId,
+        submission.videoDurationSeconds,
+      );
+      return {
+        hlsUrl: tokens.hlsUrl,
+        posterUrl: tokens.posterUrl,
+        storyboardUrl: tokens.storyboardUrl,
+        expiresAt: tokens.expiresAt.toISOString(),
+        resumePositionSeconds: 0,
+        durationSeconds: submission.videoDurationSeconds,
+        captionTracks: [],
+        isPreview: true,
+      };
+    } catch (error) {
+      // A configuration failure (a missing signing key) is already an HTTP
+      // error that names its cause for operators; only Mux and network
+      // failures answer 502.
+      if (error instanceof HttpException) {
+        throw error;
+      }
+      this.logger.warn(
+        `Mux playback signing failed for submission ${submissionId}: ${describeMuxFailure(error)}`,
+      );
+      throw cinemaError('cinema_mux_unavailable');
+    }
   }
 
   private assertSubmissionId(submissionId: string): void {
@@ -278,7 +530,9 @@ export class AdminCinemaSubmissionsService {
    * Inserts the draft title, its content notes (in order) and one director
    * credit named `directorName`. The credit links the submission's persona
    * only while that persona is listenable today. Returns the new title id.
-   * Nothing here sets `publishedAt`, so the title stays a draft.
+   * Nothing here sets `publishedAt`, so the title stays unpublished. With a
+   * `videoMove` the title also takes the submission's Mux ids and duration and
+   * starts `ready`; the caller clears the ids on the submission.
    */
   private async createDraftTitle(
     manager: EntityManager,
@@ -287,6 +541,7 @@ export class AdminCinemaSubmissionsService {
     kind: 'film' | 'short',
     coverKey: string | null,
     isPosterCopyFailed: boolean,
+    videoMove: SubmissionVideoMove | null,
   ): Promise<string> {
     await manager.query(CINEMA_TITLE_SLUG_LOCK_SQL);
     const slug = await allocateCinemaSlug(
@@ -300,7 +555,17 @@ export class AdminCinemaSubmissionsService {
         kind: kind === 'short' ? TitleKind.Short : TitleKind.Film,
         title: submission.title,
         slug,
-        status: TitleStatus.Draft,
+        status: videoMove ? TitleStatus.Ready : TitleStatus.Draft,
+        ...(videoMove
+          ? {
+              muxUploadId: videoMove.muxUploadId,
+              muxAssetId: videoMove.muxAssetId,
+              muxPlaybackId: videoMove.muxPlaybackId,
+              durationSeconds: videoMove.durationSeconds,
+              aspectRatio: videoMove.aspectRatio,
+              lastIngestEventAt: new Date(),
+            }
+          : {}),
         format: submission.format,
         year: submission.year,
         description: submission.synopsis,

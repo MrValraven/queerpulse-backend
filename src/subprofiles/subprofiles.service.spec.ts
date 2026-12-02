@@ -1313,8 +1313,10 @@ describe('SubprofilesService', () => {
           if (!profile) {
             throw new NotFoundException('Profile not found');
           }
+          // SEC-135: a block answers like an unknown slug, as the profile
+          // read does.
           if (await blockFilter.isBlockedEitherWay(viewerId, profile.userId)) {
-            return [];
+            throw new NotFoundException('Profile not found');
           }
           // `position` is selected alongside `subprofileId` here for the same
           // reason production selects it: the nested list is ordered by the

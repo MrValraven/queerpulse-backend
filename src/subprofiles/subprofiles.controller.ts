@@ -994,7 +994,7 @@ export class ProfileSubprofilesController {
     @CurrentUser() user: CurrentUserData,
     @Param('slug') slug: string,
   ) {
-    return this.subprofilesService.listForProfile(slug, user.userId);
+    return this.subprofilesService.listForProfile(slug, user.userId, user.role);
   }
 
   // Single linked+published persona nested under a member's profile, by its

@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   Logger,
   NotFoundException,
@@ -14,6 +15,7 @@ import {
   USER_SESSION_REVOKED,
   type UserSessionRevokedEvent,
 } from '../chat/session.events';
+import { reportBackgroundError } from '../common/report-background-error';
 import { runWithConcurrency } from '../common/run-with-concurrency';
 import {
   assertPublicUrl,
@@ -52,6 +54,103 @@ export function isApplePushEndpoint(endpoint: string): boolean {
     hostname === 'web.push.apple.com' || hostname.endsWith('.push.apple.com')
   );
 }
+
+/**
+ * SEC-120. The push services a real browser hands out endpoints on. A
+ * subscription is a URL this server POSTs to on every fan-out, so an endpoint
+ * on a host the member controls could park one of the fan-out's workers for
+ * the whole `PUSH_SEND_TIMEOUT_MS` budget. Each entry matches the host itself
+ * and any subdomain of it, on a dot boundary:
+ *
+ * - `fcm.googleapis.com`: Firebase Cloud Messaging, used by Chrome and the
+ *   Chromium browsers that ship Google's push stack (Opera, Brave, Samsung
+ *   Internet). Endpoints look like `https://fcm.googleapis.com/fcm/send/...`
+ *   or `.../wp/...`.
+ * - `android.googleapis.com`: the legacy GCM host older Chrome builds issued
+ *   (`https://android.googleapis.com/gcm/send/...`), kept so a long-lived
+ *   subscription from one keeps working.
+ * - `push.services.mozilla.com`: Mozilla autopush, used by Firefox
+ *   (`https://updates.push.services.mozilla.com/wpush/v1/...` and `/v2/`).
+ * - `push.apple.com`: Safari 16+ and iOS 16.4+ Home Screen web apps. Apple's
+ *   "Sending web push notifications in web apps and browsers" says to allow
+ *   `*.push.apple.com`; today's endpoints are on `web.push.apple.com`.
+ * - `notify.windows.com`: Windows Push Notification Services, used by
+ *   Chromium Edge and legacy Edge (`https://<region>.notify.windows.com/w/?token=...`);
+ *   Microsoft's WNS firewall guide lists `*.notify.windows.com`.
+ *
+ * The community list of known push services that pushpad maintains
+ * (github.com/pushpad/known-push-services) names the same hosts.
+ */
+export const PUSH_SERVICE_HOST_SUFFIXES = [
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'push.services.mozilla.com',
+  'push.apple.com',
+  'notify.windows.com',
+] as const;
+
+/** The reason code `POST /push/subscribe` answers a refused endpoint with. */
+export const PUSH_ENDPOINT_HOST_NOT_ALLOWED = 'PUSH_ENDPOINT_HOST_NOT_ALLOWED';
+
+/**
+ * True when `endpoint` is an `https:` URL on one of the push services above,
+ * with no userinfo and the default port. A host only counts when it equals an
+ * allowed host or ends in `.` plus one, so `notfcm.googleapis.com` and
+ * `fcm.googleapis.com.attacker.example` are both refused. A string that does
+ * not parse as a URL is false.
+ */
+export function isAllowedPushEndpoint(endpoint: string): boolean {
+  let parsedEndpoint: URL;
+  try {
+    parsedEndpoint = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (parsedEndpoint.protocol !== 'https:') return false;
+  if (parsedEndpoint.username !== '' || parsedEndpoint.password !== '') {
+    return false;
+  }
+  // The URL parser blanks the port when it is the scheme default (443).
+  if (parsedEndpoint.port !== '') return false;
+  const hostname = parsedEndpoint.hostname.toLowerCase();
+  return PUSH_SERVICE_HOST_SUFFIXES.some(
+    (allowedHost) =>
+      hostname === allowedHost || hostname.endsWith(`.${allowedHost}`),
+  );
+}
+
+/**
+ * SEC-120. The most push subscriptions (devices) one member keeps. A phone, a
+ * laptop, a work computer and a few browsers on each sit well inside it. A
+ * subscribe that would go past it evicts the member's least recently seen
+ * rows (`COALESCE(last_used_at, created_at)`, the same clock the 90-day
+ * retention purge reads), and the fan-out read takes at most this many rows
+ * per recipient, so rows saved before the cap existed cannot widen a send.
+ */
+export const MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER = 10;
+
+/**
+ * Serializes concurrent subscribes from one member, so two of them cannot
+ * each count the other's row out and leave the member above the cap.
+ */
+const LOCK_MEMBER_PUSH_SUBSCRIPTIONS_SQL = `SELECT pg_advisory_xact_lock(hashtext('push_subscriptions:' || $1::text))`;
+
+/**
+ * Deletes every row of the member beyond the newest
+ * `MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER`, newest by the last time the device
+ * re-posted its subscription. Runs after the upsert in the same transaction,
+ * and the upsert stamps `last_used_at` with now, so the row just saved is
+ * always among the ones kept.
+ */
+const EVICT_OLDEST_PUSH_SUBSCRIPTIONS_SQL = `DELETE FROM push_subscriptions WHERE user_id = $1 AND id NOT IN (SELECT kept.id FROM push_subscriptions kept WHERE kept.user_id = $1 ORDER BY COALESCE(kept.last_used_at, kept.created_at) DESC, kept.created_at DESC, kept.id DESC LIMIT $2)`;
+
+/**
+ * The fan-out read's per-recipient cap: only each recipient's newest
+ * `MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER` rows, ranked the way the subscribe
+ * eviction ranks them.
+ */
+const NEWEST_ROWS_PER_RECIPIENT_SQL =
+  'push_subscriptions.id IN (SELECT ranked.id FROM (SELECT ranked_row.id, ROW_NUMBER() OVER (PARTITION BY ranked_row.user_id ORDER BY COALESCE(ranked_row.last_used_at, ranked_row.created_at) DESC, ranked_row.created_at DESC, ranked_row.id DESC) AS device_rank FROM push_subscriptions ranked_row WHERE ranked_row.user_id IN (:...userIds)) ranked WHERE ranked.device_rank <= :maxDevicesPerRecipient)';
 
 export interface PushPayload {
   title: string;
@@ -256,6 +355,18 @@ export class PushService implements OnModuleInit {
     userAgent?: string,
     sessionFamilyId?: string,
   ): Promise<void> {
+    // SEC-120: only an endpoint on a real push service is stored. A browser
+    // always hands out one of those, so this refuses crafted calls that point
+    // the fan-out at a host somebody controls.
+    if (!isAllowedPushEndpoint(input.endpoint)) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: PUSH_ENDPOINT_HOST_NOT_ALLOWED,
+        message:
+          'The push endpoint is not on a known browser push service host.',
+      });
+    }
     // Endpoints are unique per row on purpose: a browser hands back the SAME
     // push subscription (endpoint + keys) after its user logs out and another
     // logs in, so one physical device must map to exactly one owner — splitting
@@ -279,6 +390,33 @@ export class PushService implements OnModuleInit {
         `Push endpoint reassigned from user ${existing.userId} to ${userId}`,
       );
     }
+    // SEC-120: the upsert and the cap's eviction share one transaction, under a
+    // per-member advisory lock, so concurrent subscribes from one member run
+    // one after the other and the member never ends above
+    // `MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER` rows.
+    await this.subscriptions.manager.transaction(async (manager) => {
+      await manager.query(LOCK_MEMBER_PUSH_SUBSCRIPTIONS_SQL, [userId]);
+      await this.upsertSubscriptionRow(
+        manager.getRepository(PushSubscription),
+        userId,
+        input,
+        userAgent,
+        sessionFamilyId,
+      );
+      await manager.query(EVICT_OLDEST_PUSH_SUBSCRIPTIONS_SQL, [
+        userId,
+        MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER,
+      ]);
+    });
+  }
+
+  private async upsertSubscriptionRow(
+    subscriptions: Repository<PushSubscription>,
+    userId: string,
+    input: { endpoint: string; keys: { p256dh: string; auth: string } },
+    userAgent: string | undefined,
+    sessionFamilyId: string | undefined,
+  ): Promise<void> {
     // A (re)subscribe is the device telling us it is alive, and it is the only
     // thing that refreshes `last_used_at`, the column the 90-day retention
     // purge reads (`COALESCE(last_used_at, created_at)`). The client re-posts
@@ -292,7 +430,7 @@ export class PushService implements OnModuleInit {
     // (`handleSessionRevoked`). Written on every upsert, NULL included: a
     // re-post from a newer session moves the link to it, and a caller with no
     // `sid` leaves an unlinked row that follows the older member-wide rule.
-    await this.subscriptions.upsert(
+    await subscriptions.upsert(
       {
         userId,
         endpoint: input.endpoint,
@@ -406,9 +544,7 @@ export class PushService implements OnModuleInit {
         );
       }
     } catch (error) {
-      this.logger.warn(
-        `Failed to remove push subscriptions for revoked user ${event.userId}: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'push-on-session-revoked', error);
     }
   }
 
@@ -466,9 +602,7 @@ export class PushService implements OnModuleInit {
         { shouldSkipApplePushEndpoints: true },
       );
     } catch (error) {
-      this.logger.warn(
-        `Failed to fan out a read-dismissal push for ${event.conversationId}: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'push-on-message-read', error);
     }
   }
 
@@ -504,7 +638,28 @@ export class PushService implements OnModuleInit {
       .addSelect('push_subscriptions.auth', 'auth')
       .addSelect(`(${ENDED_SESSION_ROW_SQL})`, 'is_session_ended')
       .where('push_subscriptions.user_id IN (:...userIds)', { userIds })
+      // SEC-120: at most `MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER` rows per
+      // recipient, so a member who stored many rows before the cap existed
+      // cannot widen a group push, and the whole read is bounded as well.
+      .andWhere(NEWEST_ROWS_PER_RECIPIENT_SQL, {
+        userIds,
+        maxDevicesPerRecipient: MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER,
+      })
+      .limit(userIds.length * MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER)
       .getRawMany<PushDeliveryRow>();
+    // SEC-120: a row saved before the host allowlist existed may point at a
+    // host that is no push service. It gets nothing, so it cannot park a
+    // worker for the send budget. It is kept (a host this list misses would
+    // otherwise lose real devices); the member's next subscribe evicts it
+    // once it falls out of the newest rows, and the 90-day purge ends it.
+    const disallowedHostRowCount = fetchedRows.filter(
+      (row) => !isAllowedPushEndpoint(row.endpoint),
+    ).length;
+    if (disallowedHostRowCount > 0) {
+      this.logger.warn(
+        `Skipped ${disallowedHostRowCount} push subscription(s) on a host that is no known push service`,
+      );
+    }
     // A row linked to a session with no live refresh row belongs to a device
     // that was signed out (or whose session lapsed) without the sign-out event
     // reaching `handleSessionRevoked`. It gets nothing, and it goes now so it
@@ -515,7 +670,10 @@ export class PushService implements OnModuleInit {
     if (endedSessionRowIds.length > 0) {
       await this.removeEndedSessionRows(endedSessionRowIds);
     }
-    const liveRows = fetchedRows.filter((row) => row.is_session_ended !== true);
+    const liveRows = fetchedRows.filter(
+      (row) =>
+        row.is_session_ended !== true && isAllowedPushEndpoint(row.endpoint),
+    );
     const rows = options.shouldSkipApplePushEndpoints
       ? liveRows.filter((row) => !isApplePushEndpoint(row.endpoint))
       : liveRows;

@@ -33,3 +33,40 @@ export const EXPORT_REUSE_WINDOW_MS = 60 * 60 * 1000;
 // email category here. The preferences that genuinely gate delivery are the
 // in-app and push categories in
 // `src/notifications/notification-preferences.ts`.
+
+/**
+ * ENG-735: the machine `code` on every refusal `AccountService` sends a
+ * member, through `codedErrorBody`. The frontend maps each code to its own
+ * line (`features/settings/settingsActionErrors.ts`), so these VALUES are a
+ * contract with it. Each one names the cause.
+ */
+export const ACCOUNT_ERROR_CODE = {
+  // 401: no step-up token, or one that is unknown, expired, or already spent
+  // by a concurrent action.
+  REAUTH_REQUIRED: 'REAUTH_REQUIRED',
+  // 409: the caller is the last active admin, so deactivating or deleting
+  // would leave nobody able to administer the platform (SEC-35).
+  SOLE_ADMIN: 'SOLE_ADMIN',
+  // 409: a deletion request is already open (grace or processing).
+  DELETION_ALREADY_SCHEDULED: 'DELETION_ALREADY_SCHEDULED',
+  // 409: the erasure sweep has claimed the request, so it cannot be cancelled.
+  DELETION_ALREADY_PROCESSING: 'DELETION_ALREADY_PROCESSING',
+  // 404: a cancel found no pending deletion request.
+  NO_PENDING_DELETION: 'NO_PENDING_DELETION',
+  // 404: the member's own user row is missing (deleted mid-request).
+  ACCOUNT_NOT_FOUND: 'ACCOUNT_NOT_FOUND',
+  // 400: an export named a category the archive builder does not know.
+  EXPORT_CATEGORY_UNKNOWN: 'EXPORT_CATEGORY_UNKNOWN',
+  // 404: no export job with that id belongs to the caller.
+  EXPORT_JOB_NOT_FOUND: 'EXPORT_JOB_NOT_FOUND',
+  // 404: the export job exists but its archive is not built yet.
+  EXPORT_NOT_READY: 'EXPORT_NOT_READY',
+  // 404: the download link is past its window (or its content was withdrawn,
+  // which is answered the same way on purpose).
+  EXPORT_LINK_EXPIRED: 'EXPORT_LINK_EXPIRED',
+  // 404: no live session with that id belongs to the caller.
+  SESSION_NOT_FOUND: 'SESSION_NOT_FOUND',
+  // 401: the caller's access token names no session, so "sign out other
+  // devices" cannot tell which device to keep.
+  SESSION_UNIDENTIFIED: 'SESSION_UNIDENTIFIED',
+} as const;

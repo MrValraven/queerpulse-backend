@@ -149,4 +149,31 @@ describe('HttpThrottlerGuard tracker (PRD-501)', () => {
       }),
     ).resolves.toBe(CLIENT_IP);
   });
+
+  // SEC-106: privacy addressing rotates the host half of an IPv6 address, so
+  // a full-address key would hand one client a fresh bucket per address.
+  it('keys an anonymous IPv6 request on its /64', async () => {
+    const guard = guardWithConfig();
+    const firstTracker = await guard.trackerFor({
+      ip: '2001:db8:1:2::a',
+      ips: [],
+    });
+    const secondTracker = await guard.trackerFor({
+      ip: '2001:db8:1:2:ffff:eeee:dddd:b',
+      ips: [],
+    });
+    const otherNetworkTracker = await guard.trackerFor({
+      ip: '2001:db8:1:3::a',
+      ips: [],
+    });
+    expect(firstTracker).toBe('2001:db8:1:2::/64');
+    expect(secondTracker).toBe(firstTracker);
+    expect(otherNetworkTracker).not.toBe(firstTracker);
+  });
+
+  it('keys an IPv4-mapped IPv6 request as its IPv4 address', async () => {
+    await expect(
+      guardWithConfig().trackerFor({ ip: `::ffff:${CLIENT_IP}`, ips: [] }),
+    ).resolves.toBe(CLIENT_IP);
+  });
 });

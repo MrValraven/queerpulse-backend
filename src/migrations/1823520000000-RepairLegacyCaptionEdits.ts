@@ -1,4 +1,3 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 // Applied at backend boot while pending: `ensureDatabaseSchema` (called from
 // `src/main.ts`) runs every pending migration at startup unless
 // `AUTO_RUN_MIGRATIONS=false` is set. To apply it by hand instead, set that

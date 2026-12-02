@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { User, UserRole, UserStatus } from '../users/entities/user.entity';
 import { SafeSpaceBadgeService } from './safe-space-badge.service';
 import { SafeSpaceNominationsService } from './safe-space-nominations.service';
@@ -28,7 +29,7 @@ import {
  * alarm: a queue that is behind stays behind for hours, and paging six people
  * about the same three rows every hour is how a duty channel gets muted.
  *
- * Errors are logged and swallowed, matching every other `@Cron` sweeper here:
+ * Errors go to `reportBackgroundError` and are swallowed, matching the other `@Cron` sweepers here:
  * an escaping rejection from a `@nestjs/schedule` handler becomes an
  * unhandledRejection.
  */
@@ -78,9 +79,10 @@ export class SafeSpaceReviewSweeperService {
           `${reReviewDueCount} due for re-review; told ${staff.length} moderator(s)`,
       );
     } catch (error) {
-      this.logger.error(
-        'Safe-space overdue sweep failed',
-        error instanceof Error ? error.stack : undefined,
+      reportBackgroundError(
+        this.logger,
+        'safe-space-overdue-review-sweep',
+        error,
       );
     }
   }

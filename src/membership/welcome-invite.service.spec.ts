@@ -29,6 +29,7 @@ function buildRequest(
     inviteId: 'invite-1',
     welcomeEmailSendCount: 2,
     welcomeEmailLastSentAt: new Date('2026-11-01T08:00:00Z'),
+    emailVerifiedAt: new Date('2026-10-30T12:00:00Z'),
     ...overrides,
   } as PlatformJoinRequest;
 }
@@ -249,6 +250,20 @@ describe('WelcomeInviteService', () => {
     expect(joinRequests.update).not.toHaveBeenCalled();
   });
 
+  it('refuses with email_not_verified before anything else when nobody proved the address', async () => {
+    joinRequests.findOne.mockResolvedValue(
+      buildRequest({ emailVerifiedAt: null }),
+    );
+
+    expect(
+      await reasonOf(service.sendWelcomeEmail('request-1', 'reviewer-1', 'en')),
+    ).toBe('email_not_verified');
+    expect(invites.findOne).not.toHaveBeenCalled();
+    expect(mailer.isConfiguredFor).not.toHaveBeenCalled();
+    expect(mailer.sendWelcomeInvite).not.toHaveBeenCalled();
+    expect(joinRequests.update).not.toHaveBeenCalled();
+  });
+
   it.each([
     [
       'a request that is not approved',
@@ -319,6 +334,9 @@ describe('WelcomeInviteService', () => {
     expect(
       new WelcomeInviteRefusedError('join_request_not_found').getStatus(),
     ).toBe(404);
+    expect(
+      new WelcomeInviteRefusedError('email_not_verified').getStatus(),
+    ).toBe(409);
     expect(new WelcomeInviteRefusedError('invite_not_usable').getStatus()).toBe(
       409,
     );

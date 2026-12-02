@@ -50,6 +50,7 @@ export enum TitleStatus {
 @Index('IDX_cinema_titles_updated_at', { synchronize: false })
 @Index('IDX_cinema_titles_removed_by_id', { synchronize: false })
 @Index('IDX_cinema_titles_source_submission_id', { synchronize: false })
+@Index('IDX_cinema_titles_first_published_at', { synchronize: false })
 export class CinemaTitle {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
@@ -162,6 +163,11 @@ export class CinemaTitle {
   @Index('IDX_cinema_titles_published_at')
   @Column({ type: 'timestamptz', nullable: true })
   publishedAt!: Date | null;
+
+  // The first time the title went live; never cleared by a take down or a
+  // re-publish (migration `AddCinemaFollowups_1841400000000`).
+  @Column({ type: 'timestamptz', nullable: true })
+  firstPublishedAt!: Date | null;
 
   @Column({ type: 'integer', default: 0 })
   viewCount!: number;

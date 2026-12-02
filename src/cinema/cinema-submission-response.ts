@@ -1,9 +1,12 @@
 import type { EntityManager } from 'typeorm';
 import { toImageUrl } from '../common/image-url';
-import type {
-  CinemaCaptionAvailability,
-  CinemaFormat,
-  CinemaSubmissionStatus,
+import {
+  isCinemaVideoFailureReason,
+  type CinemaCaptionAvailability,
+  type CinemaFormat,
+  type CinemaSubmissionStatus,
+  type CinemaSubmissionVideoStatus,
+  type CinemaVideoFailureReason,
 } from './cinema.constants';
 import { toCinemaPersonaRef, type CinemaPersonaRef } from './cinema-response';
 import type { CinemaSubmission } from './entities/cinema-submission.entity';
@@ -21,6 +24,15 @@ export interface CinemaSubmissionOpenCallRef {
   title: string;
 }
 
+/** The state of the film file a filmmaker uploaded. It carries no Mux id and
+ *  no screener link. */
+export interface CinemaSubmissionVideo {
+  status: CinemaSubmissionVideoStatus;
+  failureReason: CinemaVideoFailureReason | null;
+  durationSeconds: number | null;
+  hasMovedToFilm: boolean;
+}
+
 /** What a submitter reads about their own submission. The screener URL and
  *  the notes stay off this shape on purpose. */
 export interface CinemaSubmissionMine {
@@ -34,6 +46,8 @@ export interface CinemaSubmissionMine {
   createdAt: string;
   decidedAt: string | null;
   decisionNote: string | null;
+  video: CinemaSubmissionVideo;
+  hasScreenerLink: boolean;
 }
 
 export interface AdminCinemaSubmissionRow {
@@ -51,6 +65,8 @@ export interface AdminCinemaSubmissionRow {
   openCall: CinemaSubmissionOpenCallRef | null;
   createdAt: string;
   decidedAt: string | null;
+  video: CinemaSubmissionVideo;
+  hasScreenerLink: boolean;
 }
 
 export interface AdminCinemaSubmission extends AdminCinemaSubmissionRow {
@@ -66,7 +82,7 @@ export interface AdminCinemaSubmission extends AdminCinemaSubmissionRow {
   captionAvailability: CinemaCaptionAvailability;
   captionLanguages: string[];
   posterUrl: string | null;
-  screenerUrl: string;
+  screenerUrl: string | null;
   notes: string | null;
   rightsConfirmedAt: string;
   termsVersion: string;
@@ -214,6 +230,25 @@ function toIso(value: Date | null): string | null {
   return value ? value.toISOString() : null;
 }
 
+export function toCinemaSubmissionVideo(
+  submission: CinemaSubmission,
+): CinemaSubmissionVideo {
+  const isFailed = submission.videoStatus === 'failed';
+  const isReady = submission.videoStatus === 'ready';
+  return {
+    status: submission.videoStatus,
+    failureReason:
+      isFailed && isCinemaVideoFailureReason(submission.videoFailureReason)
+        ? submission.videoFailureReason
+        : null,
+    durationSeconds: isReady ? submission.videoDurationSeconds : null,
+    hasMovedToFilm:
+      isReady &&
+      submission.muxAssetId === null &&
+      submission.createdTitleId !== null,
+  };
+}
+
 export function toCinemaSubmissionMine(
   submission: CinemaSubmission,
   join: SubmissionJoinRow,
@@ -229,6 +264,8 @@ export function toCinemaSubmissionMine(
     createdAt: submission.createdAt.toISOString(),
     decidedAt: toIso(submission.decidedAt),
     decisionNote: submission.decisionNote,
+    video: toCinemaSubmissionVideo(submission),
+    hasScreenerLink: submission.screenerUrl !== null,
   };
 }
 
@@ -246,6 +283,8 @@ export function toAdminCinemaSubmissionRow(
     openCall: toOpenCallRef(join),
     createdAt: submission.createdAt.toISOString(),
     decidedAt: toIso(submission.decidedAt),
+    video: toCinemaSubmissionVideo(submission),
+    hasScreenerLink: submission.screenerUrl !== null,
   };
 }
 

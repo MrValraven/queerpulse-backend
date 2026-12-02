@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -60,6 +61,7 @@ export class StudioReleaseNoticesListener {
     event: StudioReleaseTakenDownEvent,
   ): Promise<void> {
     await this.notifyOwners(
+      'studio-release-taken-down-notice',
       event.releaseId,
       NotificationType.StudioReleaseTakenDown,
       {},
@@ -71,6 +73,7 @@ export class StudioReleaseNoticesListener {
     event: StudioReleaseDisputeDecidedEvent,
   ): Promise<void> {
     await this.notifyOwners(
+      'studio-release-dispute-decided-notice',
       event.releaseId,
       NotificationType.StudioReleaseDisputeDecided,
       { outcome: event.outcome },
@@ -78,6 +81,7 @@ export class StudioReleaseNoticesListener {
   }
 
   private async notifyOwners(
+    job: string,
     releaseId: string,
     type: NotificationType,
     extraPayload: Record<string, string>,
@@ -98,9 +102,7 @@ export class StudioReleaseNoticesListener {
         ...extraPayload,
       });
     } catch (error) {
-      this.logger.warn(
-        `Studio release notice failed for ${releaseId}: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, job, error);
     }
   }
 }

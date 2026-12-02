@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { Community } from './entities/community.entity';
 
 /**
@@ -118,18 +119,12 @@ export class CommunityOwnerInactivityService {
   async flagQuietOwners(): Promise<void> {
     // @nestjs/schedule does not wrap handlers, so a rejection escaping this
     // method becomes an unhandledRejection and takes the process down. A
-    // transient database blip must not restart the server; tomorrow's tick
-    // picks up whatever this one missed.
+    // transient database blip must not restart the server; the failure is
+    // reported to Sentry and tomorrow's tick picks up whatever this one missed.
     try {
       await this.flagCommunitiesWithQuietOwners();
     } catch (error) {
-      this.logger.error(
-        `Community owner-inactivity sweep failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
-      );
+      reportBackgroundError(this.logger, 'community-owner-inactivity', error);
     }
   }
 

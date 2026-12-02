@@ -64,7 +64,7 @@ describe('ConnectionsService', () => {
   };
   let emitter: { emit: jest.Mock };
   let blockFilter: { isBlockedEitherWay: jest.Mock };
-  let blocks: { exist: jest.Mock };
+  let blocks: { exist: jest.Mock; findOne: jest.Mock };
   let hiddenFrom: { isHiddenFrom: jest.Mock };
   let contentModeration: { statesFor: jest.Mock };
   let notifications: { find: jest.Mock };
@@ -184,7 +184,12 @@ describe('ConnectionsService', () => {
     };
     emitter = { emit: jest.fn() };
     blockFilter = { isBlockedEitherWay: jest.fn().mockResolvedValue(false) };
-    blocks = { exist: jest.fn().mockResolvedValue(false) };
+    // `findOne` is the unblock's "does this actor hold a block" read; no
+    // block row unless a test seeds one.
+    blocks = {
+      exist: jest.fn().mockResolvedValue(false),
+      findOne: jest.fn().mockResolvedValue(null),
+    };
     hiddenFrom = { isHiddenFrom: jest.fn().mockResolvedValue(false) };
     // An empty map = no takedown on file for anyone.
     contentModeration = { statesFor: jest.fn().mockResolvedValue(new Map()) };
@@ -1049,7 +1054,49 @@ describe('ConnectionsService', () => {
       expect(emitter.emit).not.toHaveBeenCalled();
     });
 
-    it('cannot seize a block the OTHER party placed (atomic, no-op update)', async () => {
+    // SEC-116: a row blocked ONLY by the other member is, for the caller, a
+    // connection that no longer exists. Every action answers the exact 404 a
+    // missing id gets, and nothing is written.
+    it.each(['block', 'accept', 'decline', 'unblock'] as const)(
+      'answers %s on a row only the other party blocked with the unknown-connection 404',
+      async (action) => {
+        connections.findOne.mockResolvedValue({
+          id: 'c1',
+          requesterId: 'them',
+          addresseeId: 'me',
+          status: ConnectionStatus.Blocked,
+          blockedBy: 'them',
+        });
+
+        const attempt = service.respond('c1', 'me', action);
+
+        await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+        await expect(attempt).rejects.toThrow('Connection not found');
+        expect(blocks.exist).toHaveBeenCalledWith({
+          where: { blockerId: 'me', blockedId: 'them' },
+        });
+        expect(dataSource.transaction).not.toHaveBeenCalled();
+        expect(manager.update).not.toHaveBeenCalled();
+        expect(emitter.emit).not.toHaveBeenCalled();
+      },
+    );
+
+    it('answers a reply on a row only the other party blocked with the unknown-connection 404', async () => {
+      connections.findOne.mockResolvedValue({
+        id: 'c1',
+        requesterId: 'them',
+        addresseeId: 'me',
+        status: ConnectionStatus.Blocked,
+        blockedBy: 'them',
+      });
+
+      await expect(
+        service.respondWithReply('c1', 'me', 'hello'),
+      ).rejects.toThrow('Connection not found');
+      expect(emitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('answers a note on a row only the other party blocked with the unknown-connection 404', async () => {
       connections.findOne.mockResolvedValue({
         id: 'c1',
         requesterId: 'me',
@@ -1057,19 +1104,11 @@ describe('ConnectionsService', () => {
         status: ConnectionStatus.Blocked,
         blockedBy: 'them',
       });
-      // The conditional UPDATE matches nothing (row already Blocked), so the
-      // in-transaction re-read finds the other party still owns the block.
-      const updateQb = insertQbStub();
-      updateQb.execute!.mockResolvedValue({ raw: [], affected: 0 });
-      manager.createQueryBuilder.mockReturnValue(updateQb);
-      manager.findOneByOrFail.mockResolvedValue({
-        id: 'c1',
-        status: ConnectionStatus.Blocked,
-        blockedBy: 'them',
-      });
-      await expect(service.respond('c1', 'me', 'block')).rejects.toBeInstanceOf(
-        ForbiddenException,
-      );
+
+      const noteWrite = service.setNote('c1', 'me', 'remember the zine');
+
+      await expect(noteWrite).rejects.toBeInstanceOf(NotFoundException);
+      await expect(noteWrite).rejects.toThrow('Connection not found');
     });
 
     it('places a block on a pending connection and records a blocks row', async () => {
@@ -1093,7 +1132,9 @@ describe('ConnectionsService', () => {
       expect(manager.createQueryBuilder).toHaveBeenCalled();
     });
 
-    it('only the blocker can unblock', async () => {
+    // SEC-116: the blocked member's unblock reads as an unknown connection
+    // (also covered by the `it.each` above; kept for the no-write checks).
+    it('answers an unblock by the blocked party with the unknown-connection 404', async () => {
       connections.findOne.mockResolvedValue({
         id: 'c1',
         requesterId: 'me',
@@ -1101,9 +1142,59 @@ describe('ConnectionsService', () => {
         status: ConnectionStatus.Blocked,
         blockedBy: 'them',
       });
+      const unblock = service.respond('c1', 'me', 'unblock');
+      await expect(unblock).rejects.toBeInstanceOf(NotFoundException);
+      await expect(unblock).rejects.toThrow('Connection not found');
+      expect(manager.delete).not.toHaveBeenCalled();
+      expect(emitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('keeps the 409 for an unblock on a row nobody blocked', async () => {
+      connections.findOne.mockResolvedValue({
+        id: 'c1',
+        requesterId: 'me',
+        addresseeId: 'them',
+        status: ConnectionStatus.Accepted,
+        blockedBy: null,
+      });
       await expect(
         service.respond('c1', 'me', 'unblock'),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('lifts the caller own block on a row the other party still holds, and reads as nothing restored', async () => {
+      connections.findOne.mockResolvedValue({
+        id: 'c1',
+        requesterId: 'me',
+        addresseeId: 'them',
+        status: ConnectionStatus.Blocked,
+        blockedBy: 'them',
+      });
+      const ownBlockTime = new Date('2026-02-01T00:00:00.000Z');
+      // The caller holds their own block too, so the row is not masked.
+      blocks.exist.mockResolvedValue(true);
+      blocks.findOne.mockResolvedValue({
+        blockerId: 'me',
+        blockedId: 'them',
+        createdAt: ownBlockTime,
+      });
+      connections.findOneByOrFail.mockResolvedValue({
+        id: 'c1',
+        requesterId: 'me',
+        addresseeId: 'them',
+        status: ConnectionStatus.Blocked,
+        blockedBy: 'them',
+        respondedAt: new Date('2026-01-01T00:00:00.000Z'),
+      });
+
+      const result = await service.respond('c1', 'me', 'unblock');
+
+      expect(manager.delete).toHaveBeenCalledWith(expect.anything(), {
+        blockerId: 'me',
+        blockedId: 'them',
+      });
+      expect(result.status).toBe(ConnectionStatus.Declined);
+      expect(result.respondedAt).toEqual(ownBlockTime);
     });
   });
 
@@ -1240,7 +1331,9 @@ describe('ConnectionsService', () => {
   });
 
   describe('remove', () => {
-    it('rejects deleting a block the OTHER party placed', async () => {
+    // SEC-116: a row held only by the other member's block is the
+    // unknown-connection 404, never "You are blocked".
+    it('answers deleting a block only the OTHER party placed with the unknown-connection 404', async () => {
       connections.findOne.mockResolvedValue({
         id: 'c1',
         requesterId: 'me',
@@ -1248,9 +1341,25 @@ describe('ConnectionsService', () => {
         status: ConnectionStatus.Blocked,
         blockedBy: 'them',
       });
-      await expect(service.remove('c1', 'me')).rejects.toBeInstanceOf(
-        ForbiddenException,
-      );
+      const removal = service.remove('c1', 'me');
+      await expect(removal).rejects.toBeInstanceOf(NotFoundException);
+      await expect(removal).rejects.toThrow('Connection not found');
+      expect(connections.delete).not.toHaveBeenCalled();
+    });
+
+    // SEC-116: when the actor also blocked the other member, the answer is the
+    // same `{ ok: true }` as removing a row the actor blocked, so it cannot
+    // reveal the other member's block. The row stays: their block owns it.
+    it('answers ok and keeps the row when both members blocked and the row holds the OTHER block', async () => {
+      connections.findOne.mockResolvedValue({
+        id: 'c1',
+        requesterId: 'me',
+        addresseeId: 'them',
+        status: ConnectionStatus.Blocked,
+        blockedBy: 'them',
+      });
+      blocks.exist.mockResolvedValueOnce(true);
+      await expect(service.remove('c1', 'me')).resolves.toEqual({ ok: true });
       expect(connections.delete).not.toHaveBeenCalled();
     });
 

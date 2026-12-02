@@ -11,6 +11,10 @@ import {
 import { SubprofileFollower } from './entities/subprofile-follower.entity';
 import { memberShownOnPeopleListSql } from './persona-creator-gates';
 import { SubprofileFollowersService } from './subprofile-followers.service';
+import {
+  memberNotHiddenFromViewerSql,
+  memberNotTakenDownSql,
+} from './subprofile-owner-member-gates';
 import { SubprofileMembershipService } from './subprofile-membership.service';
 import { SUBPROFILE_FOLLOWED } from './subprofile.events';
 
@@ -322,6 +326,23 @@ describe('SubprofileFollowersService.listFollowers', () => {
       queryBuilder,
       CREATOR_ID,
       '"sf"."follower_id"',
+    );
+  });
+
+  // SEC-139: a follower who hid their profile from the owner, or is under a
+  // member takedown, is never named on the owner's list.
+  it('drops followers who hid from the viewer or are taken down', async () => {
+    await service.listFollowers(CREATOR_ID, PERSONA_ID);
+
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+      memberNotHiddenFromViewerSql(
+        '"sf"."follower_id"',
+        ':followersListViewerId',
+      ),
+      { followersListViewerId: CREATOR_ID },
+    );
+    expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+      memberNotTakenDownSql('"sf"."follower_id"'),
     );
   });
 });

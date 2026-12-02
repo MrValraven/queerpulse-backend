@@ -273,7 +273,10 @@ export class AdminCinemaTitlesService {
     return this.reader.getTitle(titleId);
   }
 
-  /** Any status and removal state with a playback id; records nothing. */
+  /**
+   * Any status with a playback id; a taken down title answers 409
+   * `cinema_title_removed` (SEC-127). Records nothing.
+   */
   preview(titleId: string): Promise<CinemaPlaybackSession> {
     return this.playback.createPreviewSession(titleId);
   }
@@ -295,8 +298,17 @@ export class AdminCinemaTitlesService {
       }
       // An earlier publish date stays, so a re-publish keeps its place in
       // "newest" ordering.
+      const isStampingPublishedAt = title.publishedAt === null;
       if (title.publishedAt === null) {
         title.publishedAt = new Date();
+      }
+      // The first publish stamps `first_published_at` once; unpublish, take
+      // down, restore and re-publish never touch it.
+      const isStampingFirstPublishedAt = title.firstPublishedAt === null;
+      if (title.firstPublishedAt === null) {
+        title.firstPublishedAt = title.publishedAt;
+      }
+      if (isStampingPublishedAt || isStampingFirstPublishedAt) {
         await manager.save(title);
       }
       await writeCinemaAudit(this.modAudit, manager, {

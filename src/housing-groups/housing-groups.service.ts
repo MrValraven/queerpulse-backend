@@ -12,6 +12,7 @@ import { AdminQueueNotificationsService } from '../admin-queue-notifications/adm
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
 import { isUniqueViolation } from '../common/db-errors';
 import { MemberLookup, MemberRef } from '../common/member-ref';
+import { refuseSelfReview } from '../common/refuse-self-review';
 import { DEFAULT_LIST_LIMIT } from '../common/pagination';
 import { ContentModeration } from '../content-moderation/entities/content-moderation.entity';
 import { MessagingService } from '../messaging/messaging.service';
@@ -53,6 +54,7 @@ import { UpdateGroupListingDto } from './dto/update-group-listing.dto';
 import { HideGroupListingDto } from './dto/hide-group-listing.dto';
 import { DeleteHousingGroupDto } from './dto/delete-housing-group.dto';
 import { SetGroupListingStatusDto } from './dto/set-group-listing-status.dto';
+import { HOUSING_GROUP_ERROR_CODE } from './housing-groups.constants';
 import { ListGroupJoinRequestsQuery } from './dto/list-group-join-requests.query';
 import { ListGroupListingQueueQuery } from './dto/list-group-listing-queue.query';
 import {
@@ -1503,6 +1505,16 @@ export class HousingGroupsService {
       relations: { group: true },
     });
     if (!listing) throw new NotFoundException('Listing not found');
+    // SEC-144: a group listing has exactly one person behind it, the member
+    // who posted it. `HousingGroup` has no owner or steward column (see
+    // `requireGroupMembership`), so the poster is the only one this decision
+    // is about, and a moderator who posted it cannot decide on it.
+    refuseSelfReview(
+      adminUserId,
+      [listing.postedByUserId],
+      HOUSING_GROUP_ERROR_CODE.HOUSING_GROUP_LISTING_SELF_REVIEW,
+      'Someone else has to review a group listing you posted',
+    );
 
     if (listing.status === dto.status && listing.decidedAt) {
       return this.toAdminListingDTO(listing);
@@ -1609,6 +1621,17 @@ export class HousingGroupsService {
     }
     const listing = await this.listings.findOne({ where: { id } });
     if (!listing) throw new NotFoundException('Listing not found');
+    // SEC-144: putting a hidden listing back on the board is a staff approval
+    // too, so a moderator cannot unhide a listing they posted. Hiding your own
+    // listing stays open: it only takes content down.
+    if (!dto.hidden) {
+      refuseSelfReview(
+        actorId,
+        [listing.postedByUserId],
+        HOUSING_GROUP_ERROR_CODE.HOUSING_GROUP_LISTING_SELF_REVIEW,
+        'Someone else has to put back a group listing you posted',
+      );
+    }
     // The poster hears about a change on the board, once. Both directions
     // speak only for a `live` listing: one still in review, question or
     // declined was never on the board, so taking it down or putting it back

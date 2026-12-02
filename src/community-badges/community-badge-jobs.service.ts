@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource, type EntityManager } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { CommunityBadgeAwardingService } from './community-badge-awarding.service';
 
 /**
@@ -86,7 +87,7 @@ interface SweepCommunityRow {
   id: string;
 }
 
-/** The error class name, so a log line carries no message text or ids. */
+/** The error class name, for the lock cleanup lines that carry no stack. */
 function errorClassName(error: unknown): string {
   return error instanceof Error ? error.constructor.name : typeof error;
 }
@@ -99,8 +100,9 @@ function errorClassName(error: unknown): string {
  * notifies the new holders. `@Cron` fires in every replica, so each run holds
  * a session-level `pg_try_advisory_lock` on its own `QueryRunner` and unlocks
  * on that same connection (the `StudioPurchaseExpiryService` pattern). One
- * community's failure is logged with its error class and the run goes on;
- * log lines carry counts only.
+ * community's failure is reported through `reportBackgroundError` and the run
+ * goes on. Log lines carry counts or error class names only, since a driver
+ * message can echo member data; the full error goes to Sentry.
  */
 @Injectable()
 export class CommunityBadgeJobsService {
@@ -175,8 +177,10 @@ export class CommunityBadgeJobsService {
 
   /**
    * Awards one community's claimed badges behind a savepoint. A failure rolls
-   * back to the savepoint, is logged with its error class and leaves the
-   * flags set for the next tick. Returns whether the award succeeded.
+   * back to the savepoint, is reported through `reportBackgroundError` (the
+   * log line carries the class name only, the full error goes to Sentry) and
+   * leaves the flags set for the next tick. Returns whether the award
+   * succeeded.
    */
   private async backfillCommunity(
     manager: EntityManager,
@@ -198,8 +202,11 @@ export class CommunityBadgeJobsService {
       return true;
     } catch (error) {
       await manager.query(ROLLBACK_BACKFILL_COMMUNITY_SAVEPOINT_SQL);
-      this.logger.warn(
-        `Community badge backfill failed for one community: ${errorClassName(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'community-badge-backfill-community',
+        error,
+        { logErrorClassOnly: true },
       );
       return false;
     }
@@ -229,8 +236,11 @@ export class CommunityBadgeJobsService {
           sweptCount += 1;
         } catch (error) {
           failedCount += 1;
-          this.logger.warn(
-            `Community badge sweep failed for one community: ${errorClassName(error)}`,
+          reportBackgroundError(
+            this.logger,
+            'community-badge-sweep-community',
+            error,
+            { logErrorClassOnly: true },
           );
         }
       }
@@ -246,8 +256,9 @@ export class CommunityBadgeJobsService {
 
   /**
    * Runs `work` while holding a session-level advisory lock on a dedicated
-   * connection. Skips quietly when another replica holds the lock. Every
-   * failure is logged with its error class; the scheduler sees none.
+   * connection. Skips quietly when another replica holds the lock. A failed
+   * run goes to `reportBackgroundError` (class name in the log line, the full
+   * error to Sentry); the scheduler sees none.
    */
   private async underLock(
     lockKey: number,
@@ -271,9 +282,9 @@ export class CommunityBadgeJobsService {
       hasLock = true;
       await work();
     } catch (error) {
-      this.logger.warn(
-        `Community badge ${jobName} failed: ${errorClassName(error)}`,
-      );
+      reportBackgroundError(this.logger, `community-badge-${jobName}`, error, {
+        logErrorClassOnly: true,
+      });
     } finally {
       try {
         if (hasLock) {

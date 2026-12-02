@@ -1,5 +1,5 @@
 import { toImageUrl } from '../common/image-url';
-import { storageKeyOwnerId } from '../storage/storage-key';
+import { isMemberScopedKey } from '../storage/storage-key';
 import { SubprofileLinkVisibility } from '../subprofiles/entities/subprofile.entity';
 import { UserStatus } from '../users/entities/user.entity';
 import { STUDIO_ARTIST_KIND_LIST_SQL } from './studio-discovery-sql';
@@ -176,8 +176,9 @@ export function grantHoldingPersonaMembersSql(
  * already shows its avatar URL, with its owner's name and slug, to anyone
  * signed out on that page, so its image goes out through `toImageUrl`. For
  * an unlinked persona a persona-scoped, landing-scoped or absolute URL
- * passes, and a key whose middle segment names a member reads null, so the
- * frontend shows its tinted placeholder.
+ * passes, and a member-scoped key reads null, so the frontend shows its
+ * tinted placeholder: one whose middle segment names a member, or (SEC-136)
+ * an owner-free member avatar key, whose owner the registry knows.
  */
 export function landingImageUrl(
   value: string | null | undefined,
@@ -189,5 +190,5 @@ export function landingImageUrl(
   if (linkVisibility === String(SubprofileLinkVisibility.Linked)) {
     return toImageUrl(value);
   }
-  return storageKeyOwnerId(value) === null ? toImageUrl(value) : null;
+  return isMemberScopedKey(value) ? null : toImageUrl(value);
 }

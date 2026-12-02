@@ -11,7 +11,7 @@ import { SubprofileLinkVisibility } from '../subprofiles/entities/subprofile.ent
 import { listItemImageRefs } from '../subprofiles/subprofile-item-images';
 import { toBareKey } from './bare-key';
 import { PersonaImageKeysService } from './persona-image-keys.service';
-import { storageKeyOwnerId } from './storage-key';
+import { isMemberScopedKey } from './storage-key';
 
 /**
  * T17: one-off re-homing of images on personas that were ALREADY unlinked
@@ -59,7 +59,9 @@ interface PersonaRow {
   cover_url: string | null;
 }
 
-/** How many references on one persona still carry a member id. */
+/** How many references on one persona are still member-scoped: a key that
+ *  carries a member id, or (SEC-136) an owner-free member avatar key, which
+ *  the member's own profile may show under the same URL. */
 async function countMemberScopedReferences(
   dataSource: DataSource,
   persona: PersonaRow,
@@ -88,7 +90,7 @@ async function countMemberScopedReferences(
     ),
   ]
     .filter((value): value is string => Boolean(value))
-    .filter((value) => storageKeyOwnerId(toBareKey(value)) !== null).length;
+    .filter((value) => isMemberScopedKey(toBareKey(value))).length;
 }
 
 async function main(): Promise<void> {

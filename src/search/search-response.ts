@@ -11,6 +11,8 @@ import type { HousingSearchRow } from '../housing-listings/housing-listing-respo
 import type { ResourceSearchRow } from '../resources/resource-response';
 import type { SubprofileSearchRow } from '../subprofiles/subprofile-response';
 import type { TopicSearchRow } from '../content/topic-response';
+import type { CinemaFilmSearchRow } from '../cinema/cinema-search.service';
+import { toImageUrl } from '../common/image-url';
 import { SearchResultType } from './dto/search.query';
 
 export interface SearchResultDTO {
@@ -28,6 +30,10 @@ export interface SearchResultDTO {
   postCount?: number;
   /** `community` or `book_club`, so the client links to the right path. Community rows only. */
   kind?: CommunityKind;
+  /** The film's poster URL. Film rows only. */
+  posterUrl?: string | null;
+  /** The film's release year, so the client can phrase it itself. Film rows only. */
+  year?: number | null;
 }
 
 /**
@@ -188,5 +194,16 @@ export function topicToResult(row: TopicSearchRow): SearchResultDTO {
     // too long for a result-card subline.
     sub: joinSub(`${row.totalPosts} posts`),
     postCount: row.totalPosts,
+  };
+}
+
+export function filmToResult(row: CinemaFilmSearchRow): SearchResultDTO {
+  return {
+    type: 'film',
+    slug: row.slug,
+    name: row.title,
+    sub: joinSub(row.year?.toString(), row.directorNames.join(', ')),
+    posterUrl: toImageUrl(row.coverImageUrl),
+    year: row.year,
   };
 }

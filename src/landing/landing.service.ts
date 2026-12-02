@@ -47,6 +47,11 @@ import {
   LandingMemberCopy,
   LandingSection,
 } from './entities/landing-feature.entity';
+import {
+  LANDING_AUDIT_ACTIONS,
+  landingChangedFieldNames,
+  writeLandingAuditRow,
+} from './landing-audit';
 import { validateLandingCopy } from './landing-copy.validator';
 import { landingError } from './landing-errors';
 import { LandingMemberPhotoService } from './landing-member-photo.service';
@@ -891,7 +896,8 @@ export class LandingService {
    * Creates a feature. Rejects a copy payload that doesn't match the
    * section's required shape, a target that doesn't exist or isn't
    * currently eligible, and, via the unique index on `(section, targetId)`,
-   * a duplicate feature for the same target.
+   * a duplicate feature for the same target. The `mod_audit_logs` row naming
+   * the creator is written in the same transaction (ENG-714).
    */
   async createFeature(
     adminUserId: string,
@@ -932,7 +938,7 @@ export class LandingService {
             ? Number(maxPositionRow.maxPosition) + 1
             : 0;
 
-        return manager.save(
+        const createdFeature = await manager.save(
           this.landingFeatures.create({
             section: dto.section,
             targetId: dto.targetId,
@@ -942,6 +948,14 @@ export class LandingService {
             createdBy: adminUserId,
           }),
         );
+        await writeLandingAuditRow(manager, {
+          actorId: adminUserId,
+          action: LANDING_AUDIT_ACTIONS.featureCreated,
+          section: dto.section,
+          featureId: createdFeature.id,
+          targetId: dto.targetId,
+        });
+        return createdFeature;
       });
       return toAdminLandingFeatureDTO(
         saved,
@@ -967,7 +981,10 @@ export class LandingService {
    * the copy, then the photo checks. The photo copy is minted before the
    * transaction; inside it the row is re-read under a row lock and the next
    * copy is computed against that stored value. A failed write deletes the
-   * fresh copy; after commit the copy the save replaced or cleared goes.
+   * fresh copy; after commit the copy the save replaced or cleared goes. The
+   * same transaction writes a `mod_audit_logs` row naming the staff member
+   * and the NAMES of the fields that changed (ENG-714); a member quote's text
+   * never enters the trail.
    */
   async updateFeature(
     id: string,
@@ -1021,6 +1038,10 @@ export class LandingService {
         if (!lockedFeature) {
           throw landingError('landing_feature_not_found');
         }
+        const previousState = {
+          copy: lockedFeature.copy,
+          active: lockedFeature.active,
+        };
 
         if (isMemberSlot) {
           const storedCopy = lockedFeature.copy as LandingMemberCopy;
@@ -1045,7 +1066,19 @@ export class LandingService {
         if (dto.active !== undefined) {
           lockedFeature.active = dto.active;
         }
-        return manager.save(lockedFeature);
+        const updatedFeature = await manager.save(lockedFeature);
+        await writeLandingAuditRow(manager, {
+          actorId: staffUserId,
+          action: LANDING_AUDIT_ACTIONS.featureUpdated,
+          section: lockedFeature.section,
+          featureId: lockedFeature.id,
+          targetId: lockedFeature.targetId,
+          changedFields: landingChangedFieldNames(previousState, {
+            copy: lockedFeature.copy,
+            active: lockedFeature.active,
+          }),
+        });
+        return updatedFeature;
       });
     } catch (error) {
       await this.memberPhotos.discardUnusedCopy(freshCopyKey);
@@ -1090,9 +1123,11 @@ export class LandingService {
    * id within `dto.orderedIds`, inside one transaction. `orderedIds` must be
    * exactly the current set of feature ids for that section: any missing or
    * extra id is rejected up front, with no row silently dropped or ignored.
+   * One `mod_audit_logs` row records who reordered and the new order.
    */
   async reorderFeatures(
     dto: ReorderLandingFeaturesDto,
+    staffUserId: string,
   ): Promise<AdminLandingFeatureDTO[]> {
     await this.dataSource.transaction(async (manager) => {
       // The id-set read and its validation happen INSIDE the transaction,
@@ -1128,6 +1163,12 @@ export class LandingService {
           { position: index },
         );
       }
+      await writeLandingAuditRow(manager, {
+        actorId: staffUserId,
+        action: LANDING_AUDIT_ACTIONS.featuresReordered,
+        section: dto.section,
+        orderedIds: dto.orderedIds,
+      });
     });
 
     return this.listAdminFeatures(dto.section);
@@ -1135,8 +1176,9 @@ export class LandingService {
 
   /** Deletes a slot, then after commit its homepage photo copy (best effort,
    *  logged): the files route stops serving the copy the moment no slot
-   *  stores it. */
-  async deleteFeature(id: string): Promise<void> {
+   *  stores it. The `mod_audit_logs` row naming the staff member commits
+   *  with the delete. */
+  async deleteFeature(id: string, staffUserId: string): Promise<void> {
     // The row is read under the same row lock `updateFeature` takes, so a
     // PATCH racing this delete either commits first (and the photo key read
     // here is the one it stored) or waits and then finds no row (and discards
@@ -1152,6 +1194,13 @@ export class LandingService {
           throw landingError('landing_feature_not_found');
         }
         await manager.delete(LandingFeature, { id });
+        await writeLandingAuditRow(manager, {
+          actorId: staffUserId,
+          action: LANDING_AUDIT_ACTIONS.featureDeleted,
+          section: lockedFeature.section,
+          featureId: lockedFeature.id,
+          targetId: lockedFeature.targetId,
+        });
         return lockedFeature.section === LandingSection.Member
           ? ((lockedFeature.copy as LandingMemberCopy).photoKey ?? null)
           : null;

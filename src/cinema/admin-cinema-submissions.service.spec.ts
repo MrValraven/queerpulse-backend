@@ -5,10 +5,13 @@ import type { DataSource } from 'typeorm';
 import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import type { ModAuditService } from '../moderation/mod-audit.service';
 import type { StorageService } from '../storage/storage.service';
+import type { CinemaSubmissionVideoService } from './cinema-submission-video.service';
+import type { MuxService } from './mux.service';
 import {
   AdminCinemaSubmissionsService,
   CINEMA_TITLE_SLUG_LOCK_SQL,
 } from './admin-cinema-submissions.service';
+import type { CinemaSubmissionStatus } from './cinema.constants';
 import { CINEMA_SUBMISSION_DECIDED } from './cinema.events';
 import { LINKABLE_PERSONA_SQL } from './cinema-persona-checks';
 import {
@@ -23,7 +26,7 @@ import {
 import { CinemaContentNote } from './entities/cinema-content-note.entity';
 import { CinemaSubmission } from './entities/cinema-submission.entity';
 import { CinemaTitleCredit } from './entities/cinema-title-credit.entity';
-import { CinemaTitle } from './entities/cinema-title.entity';
+import { CinemaTitle, TitleStatus } from './entities/cinema-title.entity';
 
 const SUBMISSION_ID = 'c1000000-0000-4000-8000-000000000001';
 const SUBMITTER_ID = 'c1000000-0000-4000-8000-000000000002';
@@ -65,6 +68,15 @@ function buildSubmission(
     captionLanguages: ['pt'],
     posterKey: SUBMITTER_POSTER_KEY,
     screenerUrl: SCREENER_URL,
+    videoStatus: 'none',
+    videoFailureReason: null,
+    muxUploadId: null,
+    muxAssetId: null,
+    muxPlaybackId: null,
+    replacedMuxAssetId: null,
+    videoDurationSeconds: null,
+    videoAspectRatio: null,
+    videoLastEventAt: null,
     notes: SUBMISSION_NOTES,
     rightsConfirmedAt: new Date('2026-11-01T10:00:00.000Z'),
     termsVersion: '2026-11',
@@ -131,7 +143,16 @@ describe('AdminCinemaSubmissionsService', () => {
     deleteObjectByReference: jest.Mock;
   };
   let eventEmitter: { emit: jest.Mock };
+  let mux: { signPlaybackTokens: jest.Mock };
+  let submissionVideo: {
+    releaseClosedSubmissionVideo: jest.Mock;
+    cancelUploadAndDeleteItsAsset: jest.Mock;
+  };
   let service: AdminCinemaSubmissionsService;
+
+  function rowIs(overrides: Partial<CinemaSubmission>): void {
+    submission = buildSubmission(overrides);
+  }
 
   function savedOf<Entity>(entity: new () => Entity): Entity[] {
     return manager.save.mock.calls
@@ -198,11 +219,26 @@ describe('AdminCinemaSubmissionsService', () => {
       deleteObjectByReference: jest.fn().mockResolvedValue(true),
     };
     eventEmitter = { emit: jest.fn() };
+    mux = {
+      signPlaybackTokens: jest.fn().mockResolvedValue({
+        hlsUrl: 'https://stream.mux.com/playback-1.m3u8?token=video',
+        posterUrl: 'https://image.mux.com/playback-1/thumbnail.webp?token=t',
+        storyboardUrl:
+          'https://image.mux.com/playback-1/storyboard.vtt?token=s',
+        expiresAt: new Date('2026-12-02T12:00:00.000Z'),
+      }),
+    };
+    submissionVideo = {
+      releaseClosedSubmissionVideo: jest.fn().mockResolvedValue(undefined),
+      cancelUploadAndDeleteItsAsset: jest.fn().mockResolvedValue(true),
+    };
     service = new AdminCinemaSubmissionsService(
       dataSource as unknown as DataSource,
       modAudit as unknown as ModAuditService,
       storage as unknown as StorageService,
       eventEmitter as unknown as EventEmitter2,
+      mux as unknown as MuxService,
+      submissionVideo as unknown as CinemaSubmissionVideoService,
     );
   });
 
@@ -314,6 +350,73 @@ describe('AdminCinemaSubmissionsService', () => {
           service.decline(STAFF_ID, SUBMISSION_ID, { decisionNote: 'No' }),
         ),
       ).toEqual([409, 'cinema_submission_not_open']);
+    });
+  });
+
+  describe('self review', () => {
+    const submitterAsEditorial = {
+      userId: SUBMITTER_ID,
+      role: 'member',
+    } as CurrentUserData;
+    const submitterAsAdmin = {
+      userId: SUBMITTER_ID,
+      role: 'admin',
+    } as CurrentUserData;
+
+    it('answers 403 cinema_submission_self_review when the submitter accepts their own film, whatever their role', async () => {
+      for (const actor of [submitterAsEditorial, submitterAsAdmin]) {
+        expect(
+          await errorCodeOf(
+            service.accept(actor, SUBMISSION_ID, {
+              createDraftTitle: true,
+              kind: 'short',
+            }),
+          ),
+        ).toEqual([403, 'cinema_submission_self_review']);
+      }
+      expect(storage.copyObjectToOwner).not.toHaveBeenCalled();
+      expect(
+        submissionVideo.cancelUploadAndDeleteItsAsset,
+      ).not.toHaveBeenCalled();
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('refuses before releasing a pending upload', async () => {
+      rowIs({ muxUploadId: 'upload-1', videoStatus: 'awaiting_upload' });
+      expect(
+        await errorCodeOf(
+          service.accept(submitterAsEditorial, SUBMISSION_ID, {
+            createDraftTitle: false,
+          }),
+        ),
+      ).toEqual([403, 'cinema_submission_self_review']);
+      expect(
+        submissionVideo.cancelUploadAndDeleteItsAsset,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('answers 403 cinema_submission_self_review when the submitter declines their own film', async () => {
+      expect(
+        await errorCodeOf(
+          service.decline(SUBMITTER_ID, SUBMISSION_ID, { decisionNote: 'No' }),
+        ),
+      ).toEqual([403, 'cinema_submission_self_review']);
+      expect(savedOf(CinemaSubmission)).toEqual([]);
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+      expect(
+        submissionVideo.releaseClosedSubmissionVideo,
+      ).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('still lets another staff member decide', async () => {
+      await service.decline(STAFF_ID, SUBMISSION_ID, { decisionNote: 'No' });
+      expect(savedSubmission()).toMatchObject({
+        status: 'declined',
+        decidedById: STAFF_ID,
+      });
     });
   });
 
@@ -597,7 +700,462 @@ describe('AdminCinemaSubmissionsService', () => {
     });
   });
 
+  describe('accept with a film file', () => {
+    it.each([
+      [{ videoStatus: 'processing' }, 'cinema_submission_video_processing'],
+      [
+        {
+          videoStatus: 'awaiting_upload',
+          muxUploadId: 'upload-1',
+          screenerUrl: null,
+        },
+        'cinema_submission_video_processing',
+      ],
+      [
+        {
+          videoStatus: 'ready',
+          muxAssetId: 'asset-1',
+          muxPlaybackId: 'playback-1',
+        },
+        'cinema_submission_file_needs_draft',
+      ],
+      [
+        {
+          videoStatus: 'ready',
+          muxAssetId: 'asset-1',
+          muxPlaybackId: null,
+          screenerUrl: null,
+        },
+        'cinema_submission_video_processing',
+      ],
+      [
+        { videoStatus: 'ready', muxAssetId: 'asset-1', muxPlaybackId: null },
+        'cinema_submission_video_processing',
+      ],
+      [{ videoStatus: 'none', screenerUrl: null }, 'cinema_submission_no_film'],
+      [
+        {
+          videoStatus: 'awaiting_upload',
+          muxUploadId: null,
+          screenerUrl: null,
+        },
+        'cinema_submission_no_film',
+      ],
+    ] as Array<[Partial<CinemaSubmission>, string]>)(
+      'refuses to accept %o with %s',
+      async (row, code) => {
+        rowIs(row);
+        expect(
+          await errorCodeOf(
+            service.accept(staff, SUBMISSION_ID, { createDraftTitle: false }),
+          ),
+        ).toEqual([409, code]);
+        expect(manager.save).not.toHaveBeenCalled();
+        expect(storage.copyObjectToOwner).not.toHaveBeenCalled();
+        expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+        expect(eventEmitter.emit).not.toHaveBeenCalled();
+      },
+    );
+
+    it('refuses a draft accept while the file is processing, before the poster copy', async () => {
+      rowIs({ videoStatus: 'processing', muxAssetId: 'asset-1' });
+      expect(
+        await errorCodeOf(
+          service.accept(staff, SUBMISSION_ID, {
+            createDraftTitle: true,
+            kind: 'film',
+          }),
+        ),
+      ).toEqual([409, 'cinema_submission_video_processing']);
+      expect(storage.copyObjectToOwner).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses on the locked row and removes the poster copy when the file started processing meanwhile', async () => {
+      manager.findOne
+        .mockResolvedValueOnce(buildSubmission())
+        .mockResolvedValueOnce(buildSubmission({ videoStatus: 'processing' }));
+      expect(
+        await errorCodeOf(
+          service.accept(staff, SUBMISSION_ID, {
+            createDraftTitle: true,
+            kind: 'film',
+          }),
+        ),
+      ).toEqual([409, 'cinema_submission_video_processing']);
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(storage.deleteObjectByReference).toHaveBeenCalledWith(
+        COPIED_POSTER_KEY,
+      );
+    });
+
+    it('accepts a ready file by moving it to the draft film', async () => {
+      rowIs({
+        videoStatus: 'ready',
+        muxUploadId: 'upload-1',
+        muxAssetId: 'asset-1',
+        muxPlaybackId: 'playback-1',
+        videoDurationSeconds: 840,
+        videoAspectRatio: '16:9',
+      });
+      await service.accept(staff, SUBMISSION_ID, {
+        createDraftTitle: true,
+        kind: 'short',
+      });
+      expect(insertedTitle()).toMatchObject({
+        status: TitleStatus.Ready,
+        muxUploadId: 'upload-1',
+        muxAssetId: 'asset-1',
+        muxPlaybackId: 'playback-1',
+        durationSeconds: 840,
+        aspectRatio: '16:9',
+        lastIngestEventAt: expect.any(Date) as Date,
+      });
+      expect(insertedTitle().publishedAt ?? null).toBeNull();
+      expect(savedSubmission()).toMatchObject({
+        status: 'accepted',
+        videoStatus: 'ready',
+        muxUploadId: null,
+        muxAssetId: null,
+        muxPlaybackId: null,
+      });
+      expect(modAudit.writeAuditLog).toHaveBeenCalledWith(
+        null,
+        STAFF_ID,
+        'cinema_submission_accepted',
+        undefined,
+        `${SUBMISSION_ID}: title=${insertedTitle().id}; video=moved`,
+        undefined,
+        manager,
+        null,
+      );
+    });
+
+    it('makes no Mux call while accepting', async () => {
+      rowIs({
+        videoStatus: 'ready',
+        muxAssetId: 'asset-1',
+        muxPlaybackId: 'playback-1',
+      });
+      await service.accept(staff, SUBMISSION_ID, {
+        createDraftTitle: true,
+        kind: 'film',
+      });
+      expect(mux.signPlaybackTokens).not.toHaveBeenCalled();
+      expect(
+        submissionVideo.releaseClosedSubmissionVideo,
+      ).not.toHaveBeenCalled();
+      expect(
+        submissionVideo.cancelUploadAndDeleteItsAsset,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('releases a pending upload before the transaction, then accepts on the screener link', async () => {
+      rowIs({
+        videoStatus: 'awaiting_upload',
+        muxUploadId: 'upload-1',
+        replacedMuxAssetId: 'asset-old',
+      });
+      const order: string[] = [];
+      dataSource.transaction.mockImplementation(
+        async (work: (inner: typeof manager) => Promise<unknown>) => {
+          order.push('transaction');
+          const result = await work(manager);
+          order.push('commit');
+          return result;
+        },
+      );
+      submissionVideo.cancelUploadAndDeleteItsAsset.mockImplementation(() => {
+        order.push('release');
+        return Promise.resolve(true);
+      });
+      eventEmitter.emit.mockImplementation(() => order.push('emit'));
+      await service.accept(staff, SUBMISSION_ID, { createDraftTitle: false });
+      expect(savedSubmission()).toMatchObject({
+        status: 'accepted',
+        muxUploadId: null,
+        videoStatus: 'none',
+        replacedMuxAssetId: 'asset-old',
+      });
+      expect(
+        submissionVideo.cancelUploadAndDeleteItsAsset,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        submissionVideo.cancelUploadAndDeleteItsAsset,
+      ).toHaveBeenCalledWith(SUBMISSION_ID, 'upload-1', [null, 'asset-old']);
+      expect(order).toEqual(['release', 'transaction', 'commit', 'emit']);
+    });
+
+    it('answers 502 and accepts nothing when Mux will not confirm the pending upload released', async () => {
+      rowIs({ videoStatus: 'awaiting_upload', muxUploadId: 'upload-1' });
+      submissionVideo.cancelUploadAndDeleteItsAsset.mockResolvedValue(false);
+      expect(
+        await errorCodeOf(
+          service.accept(staff, SUBMISSION_ID, {
+            createDraftTitle: true,
+            kind: 'film',
+          }),
+        ),
+      ).toEqual([502, 'cinema_mux_unavailable']);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(storage.copyObjectToOwner).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it.each([['upload-1'], [null]] as Array<[string | null]>)(
+      'shows no stopped upload when our own cancel failed the row first (upload id %s)',
+      async (lockedUploadId) => {
+        manager.findOne
+          .mockResolvedValueOnce(
+            buildSubmission({
+              videoStatus: 'awaiting_upload',
+              muxUploadId: 'upload-1',
+            }),
+          )
+          .mockResolvedValueOnce(
+            buildSubmission({
+              videoStatus: 'failed',
+              videoFailureReason: 'cinema_video_upload_failed',
+              muxUploadId: lockedUploadId,
+            }),
+          );
+        await service.accept(staff, SUBMISSION_ID, {
+          createDraftTitle: false,
+        });
+        expect(savedSubmission()).toMatchObject({
+          status: 'accepted',
+          muxUploadId: null,
+          videoStatus: 'none',
+          videoFailureReason: null,
+        });
+      },
+    );
+
+    it('keeps a failed upload reason when no upload was released', async () => {
+      rowIs({
+        videoStatus: 'failed',
+        videoFailureReason: 'cinema_video_upload_failed',
+        muxUploadId: null,
+      });
+      await service.accept(staff, SUBMISSION_ID, { createDraftTitle: false });
+      expect(savedSubmission()).toMatchObject({
+        status: 'accepted',
+        videoStatus: 'failed',
+        videoFailureReason: 'cinema_video_upload_failed',
+      });
+      expect(
+        submissionVideo.cancelUploadAndDeleteItsAsset,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('refuses when the locked row holds a different pending upload than the one released', async () => {
+      manager.findOne
+        .mockResolvedValueOnce(
+          buildSubmission({
+            videoStatus: 'awaiting_upload',
+            muxUploadId: 'upload-1',
+          }),
+        )
+        .mockResolvedValueOnce(
+          buildSubmission({
+            videoStatus: 'awaiting_upload',
+            muxUploadId: 'upload-from-another-request',
+          }),
+        );
+      expect(
+        await errorCodeOf(
+          service.accept(staff, SUBMISSION_ID, { createDraftTitle: false }),
+        ),
+      ).toEqual([409, 'cinema_submission_video_processing']);
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('keeps refusing a pending upload with no screener link and releases nothing', async () => {
+      rowIs({
+        videoStatus: 'awaiting_upload',
+        muxUploadId: 'upload-1',
+        screenerUrl: null,
+      });
+      expect(
+        await errorCodeOf(
+          service.accept(staff, SUBMISSION_ID, { createDraftTitle: false }),
+        ),
+      ).toEqual([409, 'cinema_submission_video_processing']);
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(
+        submissionVideo.cancelUploadAndDeleteItsAsset,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('keeps the v1 draft path for a screener-only submission', async () => {
+      await service.accept(staff, SUBMISSION_ID, {
+        createDraftTitle: true,
+        kind: 'film',
+      });
+      expect(insertedTitle().status).toBe(TitleStatus.Draft);
+      expect(insertedTitle().muxUploadId ?? null).toBeNull();
+      expect(insertedTitle().muxAssetId ?? null).toBeNull();
+      expect(insertedTitle().muxPlaybackId ?? null).toBeNull();
+      expect(modAudit.writeAuditLog).toHaveBeenCalledWith(
+        null,
+        STAFF_ID,
+        'cinema_submission_accepted',
+        undefined,
+        `${SUBMISSION_ID}: title=${TITLE_ID}`,
+        undefined,
+        manager,
+        null,
+      );
+    });
+
+    it('accepts with a screener link while an earlier upload failed', async () => {
+      rowIs({ videoStatus: 'failed', muxUploadId: null });
+      await service.accept(staff, SUBMISSION_ID, { createDraftTitle: false });
+      expect(savedSubmission()).toMatchObject({ status: 'accepted' });
+    });
+  });
+
+  describe('playback', () => {
+    beforeEach(() => {
+      rowIs({
+        videoStatus: 'ready',
+        muxAssetId: 'asset-1',
+        muxPlaybackId: 'playback-1',
+        videoDurationSeconds: 840,
+      });
+    });
+
+    it('plays a ready file for staff and records nothing', async () => {
+      const session = await service.createPlaybackSession(SUBMISSION_ID);
+      expect(session).toMatchObject({
+        resumePositionSeconds: 0,
+        durationSeconds: 840,
+        captionTracks: [],
+        isPreview: true,
+        expiresAt: '2026-12-02T12:00:00.000Z',
+      });
+      expect(mux.signPlaybackTokens).toHaveBeenCalledWith('playback-1', 840);
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
+    });
+
+    it('answers 404 cinema_submission_not_found for an unknown id', async () => {
+      submission = null;
+      expect(
+        await errorCodeOf(service.createPlaybackSession(SUBMISSION_ID)),
+      ).toEqual([404, 'cinema_submission_not_found']);
+    });
+
+    it.each([['declined'], ['withdrawn']] as Array<[CinemaSubmissionStatus]>)(
+      'refuses to play the file of a %s submission waiting for its deletion',
+      async (status) => {
+        rowIs({
+          status,
+          videoStatus: 'ready',
+          muxAssetId: 'asset-1',
+          muxPlaybackId: 'playback-1',
+          videoDurationSeconds: 840,
+        });
+        expect(
+          await errorCodeOf(service.createPlaybackSession(SUBMISSION_ID)),
+        ).toEqual([409, 'cinema_submission_not_open']);
+        expect(mux.signPlaybackTokens).not.toHaveBeenCalled();
+      },
+    );
+
+    it('plays the file of an accepted submission that still holds it', async () => {
+      rowIs({
+        status: 'accepted',
+        videoStatus: 'ready',
+        muxAssetId: 'asset-1',
+        muxPlaybackId: 'playback-1',
+        videoDurationSeconds: 840,
+      });
+      await service.createPlaybackSession(SUBMISSION_ID);
+      expect(mux.signPlaybackTokens).toHaveBeenCalledWith('playback-1', 840);
+    });
+
+    it.each([
+      [{ videoStatus: 'processing' }],
+      [{ videoStatus: 'ready', muxPlaybackId: null }],
+    ] as Array<[Partial<CinemaSubmission>]>)(
+      'answers 409 cinema_submission_video_not_ready for %o',
+      async (row) => {
+        rowIs(row);
+        expect(
+          await errorCodeOf(service.createPlaybackSession(SUBMISSION_ID)),
+        ).toEqual([409, 'cinema_submission_video_not_ready']);
+        expect(mux.signPlaybackTokens).not.toHaveBeenCalled();
+      },
+    );
+
+    it('answers 502 cinema_mux_unavailable when signing fails and logs no raw error text', async () => {
+      const warn = jest
+        .spyOn(
+          (service as unknown as { logger: { warn: () => void } }).logger,
+          'warn',
+        )
+        .mockImplementation(() => undefined);
+      mux.signPlaybackTokens.mockRejectedValue(
+        new Error('https://stream.mux.com/playback-1.m3u8?token=secret'),
+      );
+      expect(
+        await errorCodeOf(service.createPlaybackSession(SUBMISSION_ID)),
+      ).toEqual([502, 'cinema_mux_unavailable']);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(warn.mock.calls)).toContain(SUBMISSION_ID);
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(
+        /playback-1|asset-1|https:\/\/|secret/,
+      );
+    });
+  });
+
   describe('decline', () => {
+    it('releases the file after a decline commits and before the event', async () => {
+      rowIs({
+        status: 'received',
+        muxAssetId: 'asset-1',
+        videoStatus: 'ready',
+      });
+      const order: string[] = [];
+      dataSource.transaction.mockImplementation(
+        async (work: (inner: typeof manager) => Promise<unknown>) => {
+          const result = await work(manager);
+          order.push('commit');
+          return result;
+        },
+      );
+      submissionVideo.releaseClosedSubmissionVideo.mockImplementation(() => {
+        order.push('release');
+        return Promise.resolve();
+      });
+      eventEmitter.emit.mockImplementation(() => order.push('emit'));
+      await service.decline(STAFF_ID, SUBMISSION_ID, {
+        decisionNote: 'Thank you',
+      });
+      expect(submissionVideo.releaseClosedSubmissionVideo).toHaveBeenCalledWith(
+        SUBMISSION_ID,
+      );
+      expect(order).toEqual(['commit', 'release', 'emit']);
+    });
+
+    it('does not release the file when the decline fails', async () => {
+      rowIs({
+        status: 'withdrawn',
+        muxAssetId: 'asset-1',
+        videoStatus: 'ready',
+      });
+      await errorCodeOf(
+        service.decline(STAFF_ID, SUBMISSION_ID, { decisionNote: 'No' }),
+      );
+      expect(
+        submissionVideo.releaseClosedSubmissionVideo,
+      ).not.toHaveBeenCalled();
+    });
+
     it('stamps the decision, audits it and fires the event after commit', async () => {
       await service.decline(STAFF_ID, SUBMISSION_ID, {
         decisionNote: '  Not a fit this season  ',
@@ -672,6 +1230,25 @@ describe('AdminCinemaSubmissionsService', () => {
       });
       const serialized = JSON.stringify(modAudit.writeAuditLog.mock.calls);
       expect(serialized).not.toMatch(/vimeo|pw:|hunter2|Secret/);
+    });
+
+    it('keeps Mux ids and URLs out of every audit call', async () => {
+      rowIs({
+        videoStatus: 'ready',
+        muxUploadId: 'upload-1',
+        muxAssetId: 'asset-1',
+        muxPlaybackId: 'playback-1',
+        videoDurationSeconds: 840,
+      });
+      await service.accept(staff, SUBMISSION_ID, {
+        createDraftTitle: true,
+        kind: 'film',
+      });
+      rowIs({ muxAssetId: 'asset-1', videoStatus: 'ready' });
+      await service.decline(STAFF_ID, SUBMISSION_ID, { decisionNote: 'No' });
+      expect(JSON.stringify(modAudit.writeAuditLog.mock.calls)).not.toMatch(
+        /asset-1|upload-1|playback-1|https:\/\//,
+      );
     });
 
     it('keeps them out of a failed accept cleanup log', async () => {

@@ -82,12 +82,12 @@ describe('StudioMilestoneSweepService', () => {
   });
 
   it('logs a failed sweep, frees the lock and throws nothing back at the scheduler', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     query.mockRejectedValueOnce(new Error('connection lost'));
 
     await expect(service.sweepFirstPlacements()).resolves.toBeUndefined();
 
-    expect(warn).toHaveBeenCalledWith(
+    expect(errorLog).toHaveBeenCalledWith(
       expect.stringContaining('connection lost'),
     );
     expect(lockRunner.query).toHaveBeenCalledWith(
@@ -95,21 +95,21 @@ describe('StudioMilestoneSweepService', () => {
       [MILESTONE_SWEEP_LOCK_KEY],
     );
     expect(lockRunner.release).toHaveBeenCalled();
-    warn.mockRestore();
+    errorLog.mockRestore();
   });
 
   it('logs a failure to connect and still releases the connection', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     lockRunner.connect.mockRejectedValueOnce(new Error('pool exhausted'));
 
     await expect(service.sweepFirstPlacements()).resolves.toBeUndefined();
 
-    expect(warn).toHaveBeenCalledWith(
+    expect(errorLog).toHaveBeenCalledWith(
       expect.stringContaining('pool exhausted'),
     );
     expect(query).not.toHaveBeenCalled();
     expect(lockRunner.release).toHaveBeenCalledTimes(1);
-    warn.mockRestore();
+    errorLog.mockRestore();
   });
 
   it('marks first placements for the artist kinds with threshold 1', async () => {

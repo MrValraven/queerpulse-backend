@@ -2,6 +2,7 @@ import { ExecutionContext, Injectable } from '@nestjs/common';
 import { hours, minutes } from '@nestjs/throttler';
 import type { ThrottlerLimitDetail, ThrottlerRequest } from '@nestjs/throttler';
 import { createHash } from 'node:crypto';
+import { requestClientIpThrottleKey } from '../../common/client-ip-key';
 import { HttpThrottlerGuard } from '../../security/http-throttler.guard';
 import { normalizeEmailAddress } from './email-code-address';
 import { EmailCodeRefusedError } from './email-code-refusal';
@@ -45,9 +46,13 @@ const ONE_HOUR_MS = hours(1);
 const TEN_MINUTES_MS = minutes(10);
 const ONE_DAY_MS = hours(24);
 
+/**
+ * The client network: an IPv4 address whole, an IPv6 address by its /64
+ * (SEC-106). A missing address fails closed into one shared `unknown` bucket;
+ * this should not occur behind `trust proxy`.
+ */
 function clientIp(req: Record<string, unknown>): string {
-  // Fails closed into one shared bucket; this should not occur behind `trust proxy`.
-  return typeof req.ip === 'string' ? req.ip : 'unknown';
+  return requestClientIpThrottleKey(req);
 }
 
 /** SHA-256 of the client IP and the normalized address in the body. */

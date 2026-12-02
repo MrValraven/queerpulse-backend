@@ -19,7 +19,11 @@ import {
 } from '../storage/upload-kinds';
 import { encodeBrowseCursor } from './admin-media-browse-cursor';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
-import { PERSONA_SCOPED_PREFIX } from '../storage/storage-key';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import {
+  MEMBER_AVATAR_PREFIX,
+  PERSONA_SCOPED_PREFIX,
+} from '../storage/storage-key';
 
 const ownerId = '11111111-1111-1111-1111-111111111111';
 const releaseId = '77777777-7777-7777-7777-777777777777';
@@ -48,9 +52,13 @@ const publicPrefixes = [
     ),
   // T17: unlinked persona images.
   PERSONA_SCOPED_PREFIX,
+  // SEC-136: owner-free member avatars.
+  MEMBER_AVATAR_PREFIX,
 ];
 const personaKey =
   'persona/77777777-7777-4777-8777-777777777777/88888888-8888-4888-8888-888888888888.jpg';
+const memberAvatarKey =
+  'member-avatars/12121212-1212-4212-8212-121212121212/34343434-3434-4434-8434-343434343434.jpg';
 
 function storedObject(key: string) {
   return { key, size: 10, lastModified: '2026-01-01T00:00:00.000Z' };
@@ -60,6 +68,7 @@ async function makeService(
   storageOverrides: Record<string, jest.Mock> = {},
   personaOverrides: Record<string, jest.Mock> = {},
   coverHolders: { kind: string; id: string; label: string }[] = [],
+  memberOverrides: Record<string, jest.Mock> = {},
 ) {
   const storage = {
     listObjects: jest
@@ -92,6 +101,13 @@ async function makeService(
     forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
     ...personaOverrides,
   };
+  // SEC-136: no owner-free member avatar keys unless a test stages some.
+  const memberStorageKeys = {
+    listObjectsOf: jest.fn().mockResolvedValue([]),
+    ownersOf: jest.fn().mockResolvedValue(new Map<string, string>()),
+    forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
+    ...memberOverrides,
+  };
 
   // The live-cover guard reads scenes and releases through one query.
   const dataSource = { query: jest.fn().mockResolvedValue(coverHolders) };
@@ -104,6 +120,7 @@ async function makeService(
       { provide: ModAuditService, useValue: modAudit },
       { provide: getRepositoryToken(Profile), useValue: profiles },
       { provide: PersonaImageKeysService, useValue: personaImageKeys },
+      { provide: MemberStorageKeysService, useValue: memberStorageKeys },
       { provide: DataSource, useValue: dataSource },
     ],
   }).compile();
@@ -115,6 +132,7 @@ async function makeService(
     modAudit,
     profiles,
     personaImageKeys,
+    memberStorageKeys,
     dataSource,
   };
 }
@@ -330,6 +348,56 @@ describe('AdminMediaService.list', () => {
     );
   });
 
+  // SEC-136: an owner-free member avatar key names no owner, so the uploader
+  // view adds the registry's rows and the uploader column reads the registry.
+  it('adds the owner-free avatars the registry records to the per-uploader view, named by the registry', async () => {
+    const { service, profiles, memberStorageKeys } = await makeService(
+      {
+        listUserObjects: jest.fn().mockResolvedValue([storedObject(avatarKey)]),
+      },
+      {},
+      [],
+      {
+        listObjectsOf: jest.fn().mockResolvedValue([
+          {
+            ...storedObject(memberAvatarKey),
+            uploadKind: 'avatar',
+            legacyKey: null,
+          },
+        ]),
+        ownersOf: jest
+          .fn()
+          .mockResolvedValue(new Map([[memberAvatarKey, ownerId]])),
+      },
+    );
+    profiles.find.mockResolvedValue([
+      { userId: ownerId, firstName: 'Robin', lastName: 'Vale', slug: 'robin' },
+    ]);
+
+    const response = await service.list({ uploaderId: ownerId });
+
+    expect(memberStorageKeys.listObjectsOf).toHaveBeenCalledWith(ownerId);
+    const memberAvatarRow = response.objects.find(
+      (object) => object.key === memberAvatarKey,
+    );
+    expect(memberAvatarRow?.uploaderId).toBe(ownerId);
+    expect(memberAvatarRow?.uploader?.handle).toBe('robin');
+    expect(memberAvatarRow?.kind).toBe(MEMBER_AVATAR_PREFIX);
+    expect(response.objects.map((object) => object.key).sort()).toEqual(
+      [avatarKey, memberAvatarKey].sort(),
+    );
+  });
+
+  it('browses the owner-free member avatar prefix as a kind', async () => {
+    const { service, storage } = await makeService();
+
+    await service.list({ prefix: MEMBER_AVATAR_PREFIX });
+
+    expect(storage.listObjects).toHaveBeenCalledWith(
+      expect.objectContaining({ prefix: `${MEMBER_AVATAR_PREFIX}/` }),
+    );
+  });
+
   it.each([
     'message-images',
     'message-documents',
@@ -425,6 +493,30 @@ describe('AdminMediaService.delete', () => {
         storage.deleteObjectByKey.mock.invocationCallOrder[0]!,
       ).toBeLessThan(
         personaImageKeys.forgetDeletedKeys.mock.invocationCallOrder[0]!,
+      );
+    },
+  );
+
+  // SEC-136: an owner-free member avatar key is served only while its
+  // registry row exists, so the row (and any crop) goes with the object.
+  it.each([
+    ['an unforced', false],
+    ['a forced', true],
+  ])(
+    'forgets an owner-free member avatar key after %s delete of its object',
+    async (_label, force) => {
+      const { service, storage, memberStorageKeys } = await makeService();
+
+      await service.delete(memberAvatarKey, actorId, force);
+
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith(memberAvatarKey);
+      expect(memberStorageKeys.forgetDeletedKeys).toHaveBeenCalledWith([
+        memberAvatarKey,
+      ]);
+      expect(
+        storage.deleteObjectByKey.mock.invocationCallOrder[0]!,
+      ).toBeLessThan(
+        memberStorageKeys.forgetDeletedKeys.mock.invocationCallOrder[0]!,
       );
     },
   );

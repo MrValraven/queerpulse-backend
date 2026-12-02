@@ -28,6 +28,43 @@ describe('cinema block SQL', () => {
     expect(sql).not.toContain('mutes');
   });
 
+  it('consults the creator block for a linked persona only (SEC-133)', () => {
+    const sql = personaCreatorBlockedSql('"credit"."persona_id"', '$2');
+    const linkedOnlyClause = `"cinema_block_creator"."link_visibility" = 'linked'`;
+    // The linked test sits in the same EXISTS as the blocks join, so an
+    // unlinked persona never matches: a block of its creator hides nothing.
+    expect(sql).toContain(
+      `WHERE "cinema_block_creator"."id" = "credit"."persona_id"\n         AND ${linkedOnlyClause}`,
+    );
+    expect(sql.indexOf(linkedOnlyClause)).toBeLessThan(
+      sql.indexOf('FROM "subprofile_members" "cinema_block_own_member"'),
+    );
+    expect(sql).not.toContain(`'unlinked'`);
+    // The clear-of-blocks predicate inherits it, so an unlinked persona is
+    // always clear for every viewer.
+    expect(
+      personaCreatorClearOfBlocksSql('"persona"."id"', ':viewerId'),
+    ).toContain(linkedOnlyClause);
+  });
+
+  it('keeps a film by an unlinked director visible and hides one by a linked director (SEC-133)', () => {
+    const linkedOnlyClause = `"cinema_block_creator"."link_visibility" = 'linked'`;
+    const hiddenSql = titleHiddenByBlockSql('title', '$1');
+    // A blocked director credit hides the film only through the linked-only
+    // persona test: unlinked director => film visible, linked => hidden.
+    const blockedDirectorExists = hiddenSql.split(
+      '"cinema_block_own_director_credit"',
+    )[0];
+    expect(blockedDirectorExists).toContain(
+      '"cinema_block_director_credit"."role" IN',
+    );
+    expect(blockedDirectorExists).toContain(linkedOnlyClause);
+    expect(TITLE_HIDDEN_BY_BLOCK_SQL).toContain(linkedOnlyClause);
+    expect(titleVisibleThroughBlocksSql('title', '$1')).toContain(
+      linkedOnlyClause,
+    );
+  });
+
   it('never hides a persona the viewer created or is a member of (rule 5)', () => {
     const sql = personaCreatorBlockedSql('"credit"."persona_id"', '$2');
     expect(sql).toContain('AND NOT EXISTS (');

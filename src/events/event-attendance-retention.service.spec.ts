@@ -230,7 +230,7 @@ describe('EventAttendanceRetentionService', () => {
   });
 
   describe('failure containment', () => {
-    it('swallows and logs a database error instead of rejecting', async () => {
+    it('swallows and reports a database error so the sweep resolves', async () => {
       // @nestjs/schedule does not wrap handlers, so an escaping rejection
       // becomes an unhandledRejection that can take the process down. A blip
       // must cost one skipped night, never the server.
@@ -241,7 +241,7 @@ describe('EventAttendanceRetentionService', () => {
 
       await expect(service.clearPastEventAttendance()).resolves.toBeUndefined();
       expect(logError).toHaveBeenCalledWith(
-        expect.stringContaining('Event-attendance retention failed'),
+        expect.stringContaining('event-attendance-retention failed'),
       );
       logError.mockRestore();
     });

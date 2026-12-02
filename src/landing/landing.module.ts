@@ -13,6 +13,7 @@ import { Profile } from '../users/entities/profile.entity';
 import { User } from '../users/entities/user.entity';
 import { AdminLandingController } from './admin-landing.controller';
 import { LandingFeature } from './entities/landing-feature.entity';
+import { ModAuditLog } from '../moderation/entities/mod-audit-log.entity';
 import { LandingController } from './landing.controller';
 import { LandingMemberPhotoService } from './landing-member-photo.service';
 import { LandingService } from './landing.service';
@@ -48,6 +49,9 @@ import { LandingVisitsService } from './landing-visits.service';
       ContentModeration,
       // Read-only: the public `joinedThisMonth` count.
       User,
+      // Write-only: one audit row per editor change, inserted inside the
+      // change's transaction (`writeLandingAuditRow`, ENG-714).
+      ModAuditLog,
     ]),
     // `StorageService` for a member slot's homepage photo: the scoped copy
     // of a staff upload and the deletion of a replaced copy.

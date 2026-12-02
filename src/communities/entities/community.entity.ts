@@ -59,6 +59,14 @@ export enum AccessTier {
   '"parent_id" IS NULL OR "allows_subcommunities" = false',
 )
 @Entity('communities')
+// Partial indexes on the image keys, declared so the entity metadata matches
+// the indexes the migration creates.
+@Index('IDX_communities_cover_image_url', ['coverImageUrl'], {
+  where: '"cover_image_url" IS NOT NULL',
+})
+@Index('IDX_communities_avatar_image_url', ['avatarImageUrl'], {
+  where: '"avatar_image_url" IS NOT NULL',
+})
 export class Community {
   @PrimaryGeneratedColumn('uuid')
   id!: string;

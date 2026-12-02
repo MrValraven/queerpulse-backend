@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { IdentitiesService } from '../identities/identities.service';
 import {
   IDENTITY_STAFFING_CHANGED,
@@ -124,11 +125,7 @@ export class MailboxStaffRelayListener {
           .emit(CONVERSATION_CLAIM_FRAME, frame);
       }
     } catch (error) {
-      this.logger.error(
-        `Failed to relay a claim change: ${
-          error instanceof Error ? error.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-relay-claim-changed', error);
     }
   }
 
@@ -152,11 +149,7 @@ export class MailboxStaffRelayListener {
         ?.to(`user:${event.userId}`)
         .emit(MAILBOX_STAFFING_FRAME, frame);
     } catch (error) {
-      this.logger.error(
-        `Failed to relay a staffing change: ${
-          error instanceof Error ? error.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-relay-staffing-changed', error);
     }
   }
 }

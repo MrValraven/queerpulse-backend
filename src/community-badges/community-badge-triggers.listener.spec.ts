@@ -1,4 +1,8 @@
+// Failures are asserted on what reaches Sentry, so the SDK is a spy.
+jest.mock('@sentry/node', () => ({ captureException: jest.fn() }));
+
 import { Logger } from '@nestjs/common';
+import * as Sentry from '@sentry/node';
 import { AccessTier } from '../communities/entities/community.entity';
 import { CommunityBadgeTriggersListener } from './community-badge-triggers.listener';
 
@@ -48,7 +52,8 @@ describe('CommunityBadgeTriggersListener', () => {
       awarding as never,
       dataSource as never,
     );
-    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    (Sentry.captureException as jest.Mock).mockReset();
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
   });
 
   afterEach(() => {
@@ -152,12 +157,31 @@ describe('CommunityBadgeTriggersListener', () => {
     expect(awarding.evaluateMember).not.toHaveBeenCalled();
   });
 
-  it('logs the error class only', async () => {
-    const warnSpy = jest.spyOn(Logger.prototype, 'warn');
-    awarding.evaluateMember.mockRejectedValue(new TypeError('secret detail'));
+  it('reports a failure under the handler job name', async () => {
+    const errorSpy = jest.spyOn(Logger.prototype, 'error');
+    const failure = new TypeError('secret detail');
+    awarding.evaluateMember.mockRejectedValue(failure);
     await listener.onMemberJoined({ communityId: 'c1', userId: 'u1' });
-    expect(warnSpy).toHaveBeenCalledWith(
-      'Community badge evaluation failed for subject c1: TypeError',
+    expect(errorSpy).toHaveBeenCalledWith(
+      'community-badge-on-member-joined failed: TypeError',
     );
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain('secret detail');
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+      tags: { background_job: 'community-badge-on-member-joined' },
+    });
+  });
+
+  it('logs only the class name when a post lookup fails', async () => {
+    const errorSpy = jest.spyOn(Logger.prototype, 'error');
+    const failure = new RangeError('secret detail');
+    dataSource.query.mockRejectedValue(failure);
+    await listener.onPostCreated(postEvent());
+    expect(errorSpy).toHaveBeenCalledWith(
+      'community-badge-on-post-created failed: RangeError',
+    );
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain('secret detail');
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+      tags: { background_job: 'community-badge-on-post-created' },
+    });
   });
 });

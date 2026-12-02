@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -151,7 +152,7 @@ export class AdminDirectoryPartnersController {
   @ApiBadRequestResponse({ description: 'Reason `note_too_long`.' })
   @ApiNotFoundResponse({ description: 'Reason `partner_not_found`.' })
   updateNote(
-    @Param('id') pickId: string,
+    @Param('id', ParseUUIDPipe) pickId: string,
     @Body() body: UpdateDirectoryPartnerNoteDto,
   ): Promise<AdminDirectoryPartnerDTO[]> {
     return this.partners.updateNote(pickId, body);
@@ -165,7 +166,7 @@ export class AdminDirectoryPartnersController {
   @ApiOkResponse({ description: 'The full partner list after the removal.' })
   @ApiNotFoundResponse({ description: 'Reason `partner_not_found`.' })
   removePartner(
-    @Param('id') pickId: string,
+    @Param('id', ParseUUIDPipe) pickId: string,
   ): Promise<AdminDirectoryPartnerDTO[]> {
     return this.partners.removePartner(pickId);
   }

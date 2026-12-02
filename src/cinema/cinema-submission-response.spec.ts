@@ -5,6 +5,7 @@ import {
   toAdminCinemaSubmission,
   toAdminCinemaSubmissionRow,
   toCinemaSubmissionMine,
+  toCinemaSubmissionVideo,
   toSubmissionJoinRow,
   type SubmissionJoinRow,
   type SubmissionJoinSqlRow,
@@ -46,6 +47,15 @@ function makeSubmission(
     decidedAt: DECIDED_AT,
     decisionNote: 'We would love to show it.',
     createdTitleId: 'title-1',
+    videoStatus: 'none',
+    videoFailureReason: null,
+    muxUploadId: null,
+    muxAssetId: null,
+    muxPlaybackId: null,
+    replacedMuxAssetId: null,
+    videoDurationSeconds: null,
+    videoAspectRatio: null,
+    videoLastEventAt: null,
     createdAt: CREATED_AT,
     updatedAt: DECIDED_AT,
     ...overrides,
@@ -87,6 +97,13 @@ describe('cinema submission mappers', () => {
       createdAt: CREATED_AT.toISOString(),
       decidedAt: DECIDED_AT.toISOString(),
       decisionNote: 'We would love to show it.',
+      video: {
+        status: 'none',
+        failureReason: null,
+        durationSeconds: null,
+        hasMovedToFilm: false,
+      },
+      hasScreenerLink: true,
     });
   });
 
@@ -149,7 +166,83 @@ describe('cinema submission mappers', () => {
       'openCall',
       'createdAt',
       'decidedAt',
+      'video',
+      'hasScreenerLink',
     ]);
+  });
+
+  it('reports a file that moved to its film', () => {
+    const video = toCinemaSubmissionVideo(
+      makeSubmission({
+        videoStatus: 'ready',
+        muxAssetId: null,
+        createdTitleId: 'title-1',
+        videoDurationSeconds: 840,
+      }),
+    );
+    expect(video).toEqual({
+      status: 'ready',
+      failureReason: null,
+      durationSeconds: 840,
+      hasMovedToFilm: true,
+    });
+  });
+
+  it('shows a failure reason only while the file is failed', () => {
+    expect(
+      toCinemaSubmissionVideo(
+        makeSubmission({
+          videoStatus: 'failed',
+          videoFailureReason: 'cinema_video_too_long',
+        }),
+      ).failureReason,
+    ).toBe('cinema_video_too_long');
+    expect(
+      toCinemaSubmissionVideo(
+        makeSubmission({
+          videoStatus: 'awaiting_upload',
+          videoFailureReason: 'cinema_video_too_long',
+        }),
+      ).failureReason,
+    ).toBeNull();
+  });
+
+  it('hides the duration until the file is ready', () => {
+    expect(
+      toCinemaSubmissionVideo(
+        makeSubmission({
+          videoStatus: 'processing',
+          videoDurationSeconds: 840,
+        }),
+      ).durationSeconds,
+    ).toBeNull();
+  });
+
+  it('keeps screener links and Mux ids off the member shape', () => {
+    const mine = toCinemaSubmissionMine(
+      makeSubmission({
+        muxAssetId: 'asset-1',
+        muxUploadId: 'upload-1',
+        muxPlaybackId: 'playback-1',
+        videoStatus: 'ready',
+      }),
+      JOIN,
+    );
+    expect(mine).toMatchObject({
+      hasScreenerLink: true,
+      video: { status: 'ready' },
+    });
+    expect(JSON.stringify(mine)).not.toMatch(
+      /asset-1|upload-1|playback-1|vimeo\.example/,
+    );
+  });
+
+  it('answers a null screener link to staff when the filmmaker uploaded a file', () => {
+    const detail = toAdminCinemaSubmission(
+      makeSubmission({ screenerUrl: null }),
+      JOIN,
+    );
+    expect(detail).toMatchObject({ screenerUrl: null, hasScreenerLink: false });
   });
 
   it('reads a submission nobody decided as having no decider and no draft title', () => {

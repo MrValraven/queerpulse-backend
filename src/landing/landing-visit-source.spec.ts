@@ -1,4 +1,21 @@
-import { parseLandingVisitPage } from './landing-visit-source';
+import {
+  landingSourceBucket,
+  parseLandingVisitPage,
+} from './landing-visit-source';
+
+describe('landingSourceBucket', () => {
+  it('keeps an allowlisted label after normalizing it', () => {
+    expect(landingSourceBucket('Instagram')).toBe('instagram');
+    expect(landingSourceBucket('t.co')).toBe('t.co');
+    expect(landingSourceBucket(undefined)).toBe('direct');
+  });
+
+  it('folds every unknown label into other', () => {
+    expect(landingSourceBucket('spam-label-1')).toBe('other');
+    expect(landingSourceBucket('spam-label-2')).toBe('other');
+    expect(landingSourceBucket('a'.repeat(200))).toBe('other');
+  });
+});
 
 describe('parseLandingVisitPage', () => {
   it('reads an absent page as home and accepts studio', () => {

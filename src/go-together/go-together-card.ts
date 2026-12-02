@@ -30,6 +30,30 @@ export interface CardInput {
 }
 
 /**
+ * SEC-118: whether pair invites sent to this member are live for them. An
+ * invite to a connection always stores (the inviter learns nothing about the
+ * friend's RSVP), and it stays dormant until the friend could act on it:
+ * eligible (active, unrestricted, unbanned, going, verified), outside any
+ * group, and outside any accepted pair. Only then does the invite
+ * reach the friend's card, notification and accept flow. With `inviterId`,
+ * an accepted pair with that inviter still counts as open, since inviting a
+ * current partner again keeps the pair.
+ */
+export function isOpenToPairInvites(
+  memberBlocker: MemberBlocker | null,
+  entry: Pick<
+    EventMatchEntry,
+    'status' | 'pairStatus' | 'pairPartnerId'
+  > | null,
+  inviterId?: string,
+): boolean {
+  if (memberBlocker) return false;
+  if (entry?.status === 'grouped') return false;
+  if (entry?.pairStatus !== 'accepted') return true;
+  return inviterId !== undefined && entry.pairPartnerId === inviterId;
+}
+
+/**
  * The single precedence order the gathering page card follows (spec 3.2).
  * A grouped member keeps the group card whatever the host's switch says:
  * the settings lock once matching runs, so a group always outlives a later

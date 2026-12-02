@@ -27,6 +27,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { UserRole } from '../users/entities/user.entity';
+import { CursorPage } from '../common/cursor-pagination';
 import { BanEvasionEscalationsService } from './ban-evasion-escalations.service';
 import { BanEvasionAssessmentDTO } from './ban-evasion-response';
 import { BanEvasionService } from './ban-evasion.service';
@@ -110,16 +111,25 @@ export class BanEvasionController {
       'cross-community assessment of each applicant attached.',
   })
   @ApiOkResponse({
-    description: 'The escalations at that status, newest first.',
+    description:
+      'The escalations at that status, newest first. With `limit` or ' +
+      '`cursor`: `{ data, pageInfo: { nextCursor, hasMore } }`. With ' +
+      'neither: a bare array of the newest 25.',
   })
-  @ApiBadRequestResponse({ description: 'Unknown status.' })
+  @ApiBadRequestResponse({ description: 'Unknown status, or a bad limit.' })
   @Get('escalations')
   listEscalations(
     @Query() query: ListBanEvasionEscalationsQuery,
-  ): Promise<BanEvasionEscalationDTO[]> {
-    return this.escalations.list(
-      query.status ?? BanEvasionEscalationStatus.Open,
-    );
+  ): Promise<BanEvasionEscalationDTO[] | CursorPage<BanEvasionEscalationDTO>> {
+    const status = query.status ?? BanEvasionEscalationStatus.Open;
+    const isPagedRequest =
+      query.limit !== undefined || query.cursor !== undefined;
+    return isPagedRequest
+      ? this.escalations.listPage(status, {
+          limit: query.limit,
+          cursor: query.cursor,
+        })
+      : this.escalations.list(status);
   }
 
   /**

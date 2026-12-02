@@ -1,6 +1,8 @@
 import { CallHandler, ExecutionContext } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { lastValueFrom, of } from 'rxjs';
 import { DataSource } from 'typeorm';
+import { Public } from '../auth/decorators/public.decorator';
 import { STUDIO_ARTIST_OWNER_NAMES_SQL } from './studio-artist-title';
 import { StudioArtistTitleInterceptor } from './studio-artist-title.interceptor';
 
@@ -30,22 +32,50 @@ function linkedOwnerRow(personaId: string, handle: string, ownerName: string) {
 
 function buildInterceptor(rows: unknown[]) {
   const query = jest.fn().mockResolvedValue(rows);
-  const interceptor = new StudioArtistTitleInterceptor({
-    query,
-  } as unknown as DataSource);
+  const interceptor = new StudioArtistTitleInterceptor(
+    { query } as unknown as DataSource,
+    new Reflector(),
+  );
   return { interceptor, query };
 }
 
-const httpContext = {
-  getType: () => 'http',
-} as unknown as ExecutionContext;
+/** A member-only route: no `@Public()` on the handler or the class. */
+class MemberOnlyController {}
+function memberOnlyHandler(): void {}
+
+/** Shaped like `StudioLandingController`: `@Public()` on the handler. */
+class PublicLandingController {}
+function publicLandingHandler(): void {}
+Public()(publicLandingHandler);
+
+/** `@Public()` on the class covers every handler. */
+@Public()
+class PublicClassController {}
+function publicClassHandler(): void {}
+
+function httpContextFor(
+  controllerClass: abstract new () => unknown,
+  handler: () => void,
+): ExecutionContext {
+  return {
+    getType: () => 'http',
+    getHandler: () => handler,
+    getClass: () => controllerClass,
+  } as unknown as ExecutionContext;
+}
+
+const memberOnlyContext = httpContextFor(
+  MemberOnlyController,
+  memberOnlyHandler,
+);
 
 function run(
   interceptor: StudioArtistTitleInterceptor,
   body: unknown,
+  context: ExecutionContext = memberOnlyContext,
 ): Promise<unknown> {
   const handler: CallHandler = { handle: () => of(body) };
-  return lastValueFrom(interceptor.intercept(httpContext, handler));
+  return lastValueFrom(interceptor.intercept(context, handler));
 }
 
 describe('StudioArtistTitleInterceptor', () => {
@@ -148,7 +178,61 @@ describe('StudioArtistTitleInterceptor', () => {
     expect(secondShelf?.[1]).toBe(body.shelves[1]?.[1]);
   });
 
-  it('titles a landing persona by handle when it carries no id', async () => {
+  it('keeps a linked landing persona bare on the public landing and reads no owner', async () => {
+    const body = {
+      artists: [
+        {
+          id: 'card-1',
+          artist: {
+            name: 'DJ',
+            handle: 'river-dj',
+            kind: 'dj',
+            avatarUrl: null,
+          },
+        },
+      ],
+    };
+    const { interceptor, query } = buildInterceptor([
+      linkedOwnerRow(LINKED_POET_ID, 'river-dj', 'Tiago Costa'),
+    ]);
+    const publicLandingContext = httpContextFor(
+      PublicLandingController,
+      publicLandingHandler,
+    );
+
+    const result = (await run(
+      interceptor,
+      body,
+      publicLandingContext,
+    )) as typeof body;
+
+    expect(query).not.toHaveBeenCalled();
+    expect(result).toBe(body);
+    expect(result.artists[0]?.artist.name).toBe('DJ');
+    expect(JSON.stringify(result)).not.toContain('Tiago Costa');
+  });
+
+  it('keeps every artist bare under a class-level @Public()', async () => {
+    const body = { artist: artistRef(LINKED_POET_ID, 'Poet', 'poet') };
+    const { interceptor, query } = buildInterceptor([
+      linkedOwnerRow(LINKED_POET_ID, 'handle-0b6f', 'Tiago Costa'),
+    ]);
+    const publicClassContext = httpContextFor(
+      PublicClassController,
+      publicClassHandler,
+    );
+
+    const result = (await run(
+      interceptor,
+      body,
+      publicClassContext,
+    )) as typeof body;
+
+    expect(query).not.toHaveBeenCalled();
+    expect(result.artist.name).toBe('Poet');
+  });
+
+  it('titles a persona by handle on a member-only route when it carries no id', async () => {
     const body = {
       artists: [
         {
@@ -196,9 +280,10 @@ describe('StudioArtistTitleInterceptor', () => {
     const query = jest
       .fn()
       .mockRejectedValue(new Error('connection terminated'));
-    const interceptor = new StudioArtistTitleInterceptor({
-      query,
-    } as unknown as DataSource);
+    const interceptor = new StudioArtistTitleInterceptor(
+      { query } as unknown as DataSource,
+      new Reflector(),
+    );
 
     const result = await run(interceptor, body);
 

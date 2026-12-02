@@ -3,6 +3,7 @@ import { NotificationType } from '../notifications/entities/notification.entity'
 import { Profile } from '../users/entities/profile.entity';
 import { UserStatus } from '../users/entities/user.entity';
 import { AdminMemberModerationService } from './admin-member-moderation.service';
+import { MEMBER_VERIFY_SELF_CODE } from './enforcement-refusals';
 
 const now = new Date('2026-08-05T10:00:00.000Z');
 
@@ -100,8 +101,29 @@ describe('AdminMemberModerationService', () => {
         null,
         'admin-1',
         'member_verified',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'member-1',
       );
       expect(result.verified).toBe(true);
+    });
+
+    it('refuses a moderator verifying their own profile with MEMBER_VERIFY_SELF (SEC-142)', async () => {
+      const { service, profiles, audit } = build();
+      profiles.findOne.mockResolvedValue(
+        profileRow({ userId: 'moderator-1', verified: false }),
+      );
+
+      await expect(
+        service.verifyMember('moderator-1', 'moderator-1'),
+      ).rejects.toMatchObject({
+        constructor: ForbiddenException,
+        response: { code: MEMBER_VERIFY_SELF_CODE },
+      });
+      expect(profiles.save).not.toHaveBeenCalled();
+      expect(audit.writeAuditLog).not.toHaveBeenCalled();
     });
 
     it('is idempotent — an already-verified member is not re-stamped or re-audited', async () => {

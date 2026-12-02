@@ -127,6 +127,22 @@ export class VolunteeringController {
     return this.volunteeringService.myContribution(user.userId);
   }
 
+  @Get('me/team-invites')
+  @ApiOperation({
+    summary: 'Opportunities whose poster invited you onto their team',
+  })
+  @ApiOkResponse({
+    description:
+      'Pending team invites you can still answer: open, visible ' +
+      'opportunities whose poster is in no block with you.',
+  })
+  @ApiUnauthorizedResponse({
+    description: 'Not an authenticated active member.',
+  })
+  myTeamInvites(@CurrentUser() user: CurrentUserData) {
+    return this.volunteeringService.listMyTeamInvites(user.userId);
+  }
+
   // Public, with best-effort auth. The two caller-specific flags on the
   // detail (`isPoster`, `mySignup`) come back false for an anonymous reader
   // rather than crashing or, worse, being computed against an undefined id —
@@ -212,7 +228,7 @@ export class VolunteeringController {
   @ApiCreatedResponse({ description: 'The created signup.' })
   @ApiConflictResponse({
     description:
-      'The opportunity is closed (code `OPPORTUNITY_CLOSED`), at capacity, or you already signed up.',
+      'The opportunity is closed (code `OPPORTUNITY_CLOSED`), at capacity (code `OPPORTUNITY_FULL`), or you already signed up.',
   })
   @ApiNotFoundResponse({ description: 'No opportunity with that slug.' })
   @ApiUnauthorizedResponse({
@@ -240,6 +256,58 @@ export class VolunteeringController {
     return this.volunteeringService.withdraw(slug, user.userId);
   }
 
+  @Post(':slug/team/accept')
+  @UseGuards(NotRestrictedGuard)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Accept your invite onto an opportunity team' })
+  @ApiNoContentResponse({
+    description: "Accepted: the opportunity's team now lists you.",
+  })
+  @ApiNotFoundResponse({
+    description: 'No pending invite to accept (code `TEAM_INVITE_NOT_FOUND`).',
+  })
+  @ApiConflictResponse({
+    description: 'The opportunity is closed (code `OPPORTUNITY_CLOSED`).',
+  })
+  @ApiUnauthorizedResponse({
+    description: 'Not an authenticated active member.',
+  })
+  acceptTeamInvite(
+    @CurrentUser() user: CurrentUserData,
+    @Param('slug') slug: string,
+  ) {
+    return this.volunteeringService.acceptTeamInvite(slug, user.userId);
+  }
+
+  @Post(':slug/team/decline')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Decline your invite onto an opportunity team' })
+  @ApiNoContentResponse({
+    description: 'Declined, or there was no pending invite to decline.',
+  })
+  @ApiUnauthorizedResponse({
+    description: 'Not an authenticated active member.',
+  })
+  declineTeamInvite(
+    @CurrentUser() user: CurrentUserData,
+    @Param('slug') slug: string,
+  ) {
+    return this.volunteeringService.declineTeamInvite(slug, user.userId);
+  }
+
+  @Delete(':slug/team')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Leave an opportunity team you accepted' })
+  @ApiNoContentResponse({
+    description: 'You left the team, or you were not on it.',
+  })
+  @ApiUnauthorizedResponse({
+    description: 'Not an authenticated active member.',
+  })
+  leaveTeam(@CurrentUser() user: CurrentUserData, @Param('slug') slug: string) {
+    return this.volunteeringService.leaveTeam(slug, user.userId);
+  }
+
   @Get(':slug/signups')
   @ApiOperation({ summary: 'List signups for an opportunity you posted' })
   @ApiOkResponse({ description: "The opportunity's signups." })
@@ -262,7 +330,9 @@ export class VolunteeringController {
     description: 'Only the poster can decide on applicants.',
   })
   @ApiConflictResponse({
-    description: 'This application was already decided.',
+    description:
+      'This application was already decided, or accepting it would pass ' +
+      'the spots total (code `OPPORTUNITY_FULL`).',
   })
   @ApiNotFoundResponse({
     description: 'No opportunity or signup with that id.',

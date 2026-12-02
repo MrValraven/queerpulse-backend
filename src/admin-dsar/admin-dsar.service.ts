@@ -11,7 +11,9 @@ import {
   DsarRequest,
   DsarStatus,
 } from '../account/entities/dsar-request.entity';
+import { codedErrorBody } from '../common/coded-error';
 import { MemberLookup, MemberRef } from '../common/member-ref';
+import { ModAuditLog } from '../moderation/entities/mod-audit-log.entity';
 import { PAGE_SIZE, normalizePage } from '../common/pagination';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -21,6 +23,10 @@ import {
   AdminDsarRequestDTO,
   toAdminDsarRequestDTO,
 } from './admin-dsar-response';
+import {
+  ADMIN_DSAR_ERROR_CODE,
+  dsarAuditActionFor,
+} from './admin-dsar.constants';
 import { ListAdminDsarQuery } from './dto/list-admin-dsar.query';
 import {
   AdminDsarTargetStatus,
@@ -129,7 +135,7 @@ export class AdminDsarService {
   async findOne(id: string): Promise<AdminDsarRequestDTO> {
     const request = await this.dsarRequests.findOne({ where: { id } });
     if (!request) {
-      throw new NotFoundException('DSAR request not found');
+      throw AdminDsarService.notFoundError();
     }
     const refsByUserId = await this.membersFor([request]);
     return toAdminDsarRequestDTO(
@@ -142,19 +148,27 @@ export class AdminDsarService {
   /**
    * Move a DSAR along and record what was decided.
    *
-   *  - 404 when no request carries that id;
-   *  - 409 when the move is not one `ALLOWED_TRANSITIONS` permits (including
-   *    any move out of a terminal state, and any no-op re-application of the
-   *    status the row already holds), so an operator acting on a stale pane is
-   *    told the row moved rather than silently overwriting it;
-   *  - 400 when a terminal move carries no outcome note. Closing a statutory
-   *    request without saying what was done is the exact failure this whole
-   *    module exists to end, so it is refused rather than defaulted.
+   *  - 404 `DSAR_REQUEST_NOT_FOUND` when no request carries that id;
+   *  - 409 `DSAR_STATUS_CHANGED` when the row no longer holds the
+   *    `expectedStatus` the operator's pane showed, or the move is not one
+   *    `ALLOWED_TRANSITIONS` permits (any move out of a terminal state, and
+   *    any no-op re-application of the status the row already holds), so an
+   *    operator acting on a stale pane is told the row moved and nothing of
+   *    theirs is written;
+   *  - 400 `DSAR_OUTCOME_NOTE_REQUIRED` when a terminal move carries no
+   *    outcome note. Closing a statutory request without saying what was done
+   *    is the exact failure this whole module exists to end.
+   *
+   * ONE move at a time (ENG-712): the row is read under a `pessimistic_write`
+   * lock inside a transaction, so two operators closing the same request
+   * serialize, and the second sees the first's outcome and gets the 409. The
+   * same transaction writes one `mod_audit_logs` row naming the operator for
+   * EVERY move, `in_review` included, so the trail says who moved what.
    *
    * A terminal move stamps `respondedAt` and `resolvedByUserId`, then fires an
-   * in-app notification to the member. The notification is best-effort: the
-   * decision is already committed, so a flaky notifier is logged and never
-   * rolls it back (same contract as
+   * in-app notification to the member, once, after the transaction commits.
+   * The notification is best-effort: a flaky notifier is logged and never
+   * rolls the decision back (same contract as
    * `AdminCommunityTagRequestsService.resolve`).
    */
   async update(
@@ -162,35 +176,74 @@ export class AdminDsarService {
     dto: UpdateAdminDsarDto,
     operatorUserId: string,
   ): Promise<AdminDsarRequestDTO> {
-    const request = await this.dsarRequests.findOne({ where: { id } });
-    if (!request) {
-      throw new NotFoundException('DSAR request not found');
-    }
-
-    const nextStatus: DsarStatus = dto.status;
-    if (!ALLOWED_TRANSITIONS[request.status].includes(nextStatus)) {
-      throw new ConflictException(
-        `A DSAR that is ${request.status} cannot be moved to ${nextStatus}.`,
-      );
-    }
-
+    const nextStatus: AdminDsarTargetStatus = dto.status;
     const outcomeNote = dto.outcomeNote?.trim() ?? '';
     if (isTerminal(nextStatus) && !outcomeNote) {
       throw new BadRequestException(
-        'Closing a data-subject request needs an outcome note saying what was done.',
+        codedErrorBody(
+          ADMIN_DSAR_ERROR_CODE.OUTCOME_NOTE_REQUIRED,
+          'Closing a data-subject request needs an outcome note saying what was done.',
+        ),
       );
     }
 
     const now = new Date();
-    request.status = nextStatus;
-    if (outcomeNote) {
-      request.outcomeNote = outcomeNote;
-    }
-    if (isTerminal(nextStatus)) {
-      request.respondedAt = now;
-      request.resolvedByUserId = operatorUserId;
-    }
-    const saved = await this.dsarRequests.save(request);
+    const saved = await this.dsarRequests.manager.transaction(
+      async (manager) => {
+        const requestRepository = manager.getRepository(DsarRequest);
+        const request = await requestRepository.findOne({
+          where: { id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!request) {
+          throw AdminDsarService.notFoundError();
+        }
+
+        const hasMovedSinceRead =
+          dto.expectedStatus !== undefined &&
+          dto.expectedStatus !== request.status;
+        if (
+          hasMovedSinceRead ||
+          !ALLOWED_TRANSITIONS[request.status].includes(nextStatus)
+        ) {
+          throw new ConflictException(
+            codedErrorBody(
+              ADMIN_DSAR_ERROR_CODE.STATUS_CHANGED,
+              `A DSAR that is ${request.status} cannot be moved to ${nextStatus}.`,
+              { currentStatus: request.status },
+            ),
+          );
+        }
+
+        request.status = nextStatus;
+        if (outcomeNote) {
+          request.outcomeNote = outcomeNote;
+        }
+        if (isTerminal(nextStatus)) {
+          request.respondedAt = now;
+          request.resolvedByUserId = operatorUserId;
+        }
+        const savedRequest = await requestRepository.save(request);
+
+        // The operator on every move, in the shared moderation trail. The
+        // note carries only the case reference: the outcome note can hold
+        // the member's personal data and stays on the DSAR row itself.
+        const auditRepository = manager.getRepository(ModAuditLog);
+        await auditRepository.save(
+          auditRepository.create({
+            reportId: null,
+            actorId: operatorUserId,
+            action: dsarAuditActionFor(nextStatus),
+            targetUserId: savedRequest.userId,
+            targetName: null,
+            reasonCode: null,
+            note: savedRequest.reference,
+            duration: null,
+          }),
+        );
+        return savedRequest;
+      },
+    );
 
     // An erased requester (NULL `userId`, see `requesterOf`) has no bell to
     // notify, so the decision is recorded and nothing is sent.
@@ -236,6 +289,12 @@ export class AdminDsarService {
           `failed: ${String(error)}`,
       );
     }
+  }
+
+  private static notFoundError(): NotFoundException {
+    return new NotFoundException(
+      codedErrorBody(ADMIN_DSAR_ERROR_CODE.NOT_FOUND, 'DSAR request not found'),
+    );
   }
 
   /** One batched profile lookup for a whole page of rows, never one per row. */

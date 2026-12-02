@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { grantHoldingPersonaMembersSql } from './studio-landing-sql';
@@ -102,8 +103,10 @@ export class StudioLandingAlertsListener {
         },
       );
     } catch (error) {
-      this.logger.warn(
-        `Landing preview request alert failed: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-landing-preview-requested-alert',
+        error,
       );
     }
   }
@@ -145,13 +148,19 @@ export class StudioLandingAlertsListener {
           );
           recipientIds.forEach((userId) => alreadySentUserIds.add(userId));
         } catch (error) {
-          this.logger.warn(
-            `Landing preview live alert for one artist failed: ${String(error)}`,
+          reportBackgroundError(
+            this.logger,
+            'studio-landing-preview-live-alert-persona',
+            error,
           );
         }
       }
     } catch (error) {
-      this.logger.warn(`Landing preview live alert failed: ${String(error)}`);
+      reportBackgroundError(
+        this.logger,
+        'studio-landing-preview-live-alert',
+        error,
+      );
     }
   }
 

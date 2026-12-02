@@ -225,6 +225,8 @@ const STUDIO_CONTROLLERS = [
 // the one controller list, covers a controller added later without anyone
 // remembering a decorator. It is the same class-level `@UseInterceptors`
 // metadata a decorator would write, applied before Nest scans the module.
+// `@Public()` routes (the landing) pass through untitled: an owner's real name
+// never reaches a signed-out visitor or a shared cache (SEC-134).
 for (const controller of STUDIO_CONTROLLERS) {
   UseInterceptors(StudioArtistTitleInterceptor)(controller);
 }

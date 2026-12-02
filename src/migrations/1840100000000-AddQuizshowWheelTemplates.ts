@@ -1,4 +1,3 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 import { randomUUID } from 'crypto';
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { QUIZSHOW_WHEEL_TEMPLATE_SEEDS_1840100000000 } from './data/quizshow-wheel-templates-1840100000000.seed';

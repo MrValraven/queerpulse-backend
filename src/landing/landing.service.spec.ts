@@ -31,6 +31,7 @@ import {
 } from '../events/entities/event.entity';
 import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
+import { ModAuditLog } from '../moderation/entities/mod-audit-log.entity';
 import { StorageService } from '../storage/storage.service';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import { User, UserStatus } from '../users/entities/user.entity';
@@ -270,6 +271,8 @@ describe('LandingService', () => {
     save: jest.Mock;
     update: jest.Mock;
     delete: jest.Mock;
+    // The `mod_audit_logs` row every editor change writes (ENG-714).
+    insert: jest.Mock;
   };
   let dataSource: { transaction: jest.Mock; query: jest.Mock };
   // Called by the transaction mock once a callback resolves: the "committed"
@@ -341,6 +344,7 @@ describe('LandingService', () => {
       save: jest.fn((value: unknown) => Promise.resolve(value)),
       update: jest.fn().mockResolvedValue(undefined),
       delete: jest.fn().mockResolvedValue({ affected: 1 }),
+      insert: jest.fn().mockResolvedValue(undefined),
     };
     transactionCommitted = jest.fn();
     dataSource = {
@@ -1096,6 +1100,14 @@ describe('LandingService', () => {
       expect(manager.save).toHaveBeenCalledWith(
         expect.objectContaining({ position: 4 }),
       );
+      expect(manager.insert).toHaveBeenCalledWith(
+        ModAuditLog,
+        expect.objectContaining({
+          actorId: 'admin-1',
+          action: 'landing_feature_created',
+          targetUserId: 'p-1',
+        }),
+      );
     });
   });
 
@@ -1418,12 +1430,24 @@ describe('LandingService', () => {
         makeCommunity({ id: 'c-c', slug: 'community-c' }),
       ]);
 
-      const result = await service.reorderFeatures({
-        section: LandingSection.Community,
-        orderedIds: ['f-c', 'f-a', 'f-b'],
-      });
+      const result = await service.reorderFeatures(
+        {
+          section: LandingSection.Community,
+          orderedIds: ['f-c', 'f-a', 'f-b'],
+        },
+        STAFF_USER_ID,
+      );
 
       expect(updateSpy).toHaveBeenCalledTimes(3);
+      expect(manager.insert).toHaveBeenCalledWith(
+        ModAuditLog,
+        expect.objectContaining({
+          actorId: STAFF_USER_ID,
+          action: 'landing_features_reordered',
+          targetUserId: null,
+          note: 'section=community order=f-c,f-a,f-b',
+        }),
+      );
       expect(result.map((feature) => feature.id)).toEqual([
         'f-c',
         'f-a',
@@ -1448,10 +1472,13 @@ describe('LandingService', () => {
       });
 
       const refusal = await refusalOf(
-        service.reorderFeatures({
-          section: LandingSection.Community,
-          orderedIds: ['f-a'], // missing f-b
-        }),
+        service.reorderFeatures(
+          {
+            section: LandingSection.Community,
+            orderedIds: ['f-a'], // missing f-b
+          },
+          STAFF_USER_ID,
+        ),
         BadRequestException,
       );
       expect(refusal.code).toBe('landing_order_mismatch');
@@ -1459,6 +1486,7 @@ describe('LandingService', () => {
       // it just never reaches the position-rewrite loop.
       expect(dataSource.transaction).toHaveBeenCalled();
       expect(manager.update).not.toHaveBeenCalled();
+      expect(manager.insert).not.toHaveBeenCalled();
     });
   });
 
@@ -1698,6 +1726,28 @@ describe('LandingService', () => {
       expect(storage.deleteObjectByKey).not.toHaveBeenCalled();
     });
 
+    it('audits an update with the changed field names and no quote text', async () => {
+      storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
+
+      await service.updateFeature(
+        'f-1',
+        { copy: { quote: 'New words' }, active: false },
+        STAFF_USER_ID,
+      );
+
+      expect(manager.insert).toHaveBeenCalledTimes(1);
+      const [, auditRow] = manager.insert.mock.calls[0] as [
+        unknown,
+        { actorId: string; action: string; note: string },
+      ];
+      expect(auditRow.actorId).toBe(STAFF_USER_ID);
+      expect(auditRow.action).toBe('landing_feature_updated');
+      expect(auditRow.note).toContain('feature=f-1');
+      expect(auditRow.note).toContain('changed=copy.quote,active');
+      expect(auditRow.note).not.toContain('New words');
+      expect(auditRow.note).not.toContain('Real words');
+    });
+
     it('replacing a photo requires consent', async () => {
       storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
 
@@ -1910,9 +1960,17 @@ describe('LandingService', () => {
       );
       manager.createQueryBuilder.mockReturnValue(lockQuery);
 
-      await service.deleteFeature('f-1');
+      await service.deleteFeature('f-1', STAFF_USER_ID);
 
       expect(lockQuery.setLock).toHaveBeenCalledWith('pessimistic_write');
+      expect(manager.insert).toHaveBeenCalledWith(
+        ModAuditLog,
+        expect.objectContaining({
+          actorId: STAFF_USER_ID,
+          action: 'landing_feature_deleted',
+          targetUserId: 'p-1',
+        }),
+      );
       expect(manager.delete).toHaveBeenCalledWith(LandingFeature, {
         id: 'f-1',
       });
@@ -1926,7 +1984,7 @@ describe('LandingService', () => {
 
     it('answers landing_feature_not_found for a missing slot', async () => {
       const refusal = await refusalOf(
-        service.deleteFeature('missing'),
+        service.deleteFeature('missing', STAFF_USER_ID),
         NotFoundException,
       );
 

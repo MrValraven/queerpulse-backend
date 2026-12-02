@@ -2,11 +2,13 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { unblockToContactException } from '../connections/unblock-to-contact';
 import {
   CONNECTION_ACCEPTED,
@@ -166,6 +168,8 @@ export interface IdentityEnquiryContactability {
  */
 @Injectable()
 export class MessageRequestsService {
+  private readonly logger = new Logger(MessageRequestsService.name);
+
   constructor(
     @InjectRepository(Profile) private readonly profiles: Repository<Profile>,
     private readonly core: MessagingCoreService,
@@ -652,35 +656,46 @@ export class MessageRequestsService {
   async handleConnectionAccepted(
     payload: ConnectionAcceptedEvent,
   ): Promise<void> {
-    const { conversation, created } = await this.core.getOrCreateConversation(
-      payload.requesterId,
-      payload.addresseeId,
-    );
-    // Seed the request message only on first materialization (idempotent if the
-    // event ever re-fires). A note that sanitizes to nothing seeds no bubble.
-    if (
-      created &&
-      payload.requestMessage &&
-      sanitizeMessageBody(payload.requestMessage)
-    ) {
-      await this.core.postMessage(
-        conversation.id,
+    try {
+      const { conversation, created } = await this.core.getOrCreateConversation(
         payload.requesterId,
-        payload.requestMessage,
-      );
-    }
-    // PRD-340: reply-implies-accept. `ConnectionsService.respondWithReply`
-    // attaches the addressee's own reply to THIS SAME event, so it is posted
-    // right after the intro message it may have just seeded above, in this
-    // one sequential `await` chain, with no second write path that could race
-    // it and land the reply before the request it is answering. Absent for
-    // every plain `respond('accept', ...)`, so this is a no-op for the
-    // ordinary Accept button.
-    if (payload.replyBody) {
-      await this.core.postMessage(
-        conversation.id,
         payload.addresseeId,
-        payload.replyBody,
+      );
+      // Seed the request message only on first materialization (idempotent if
+      // the event ever re-fires). A note that sanitizes to nothing seeds no
+      // bubble.
+      if (
+        created &&
+        payload.requestMessage &&
+        sanitizeMessageBody(payload.requestMessage)
+      ) {
+        await this.core.postMessage(
+          conversation.id,
+          payload.requesterId,
+          payload.requestMessage,
+        );
+      }
+      // PRD-340: reply-implies-accept. `ConnectionsService.respondWithReply`
+      // attaches the addressee's own reply to THIS SAME event, so it is posted
+      // right after the intro message it may have just seeded above, in this
+      // one sequential `await` chain, with no second write path that could
+      // race it and land the reply before the request it is answering. Absent
+      // for every plain `respond('accept', ...)`, so this is a no-op for the
+      // ordinary Accept button.
+      if (payload.replyBody) {
+        await this.core.postMessage(
+          conversation.id,
+          payload.addresseeId,
+          payload.replyBody,
+        );
+      }
+    } catch (error) {
+      // ENG-729: the connection is already accepted; a failed thread seed is
+      // reported so it never fails silently.
+      reportBackgroundError(
+        this.logger,
+        'message-requests-on-connection-accepted',
+        error,
       );
     }
   }

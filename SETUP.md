@@ -510,9 +510,11 @@ docker compose exec -e TEST_DATABASE_URL=postgres://queerpulse:queerpulse@postgr
   applies them on demand, and `pnpm dev:doctor` reports how many are pending.
 - Never rename or renumber an applied migration: TypeORM matches migrations by
   class name, so a renamed one looks pending and its `up()` re-runs.
-- A new migration file opens with
-  `// DO NOT RUN: authored for review only; the maintainer runs migrations.`
-  That banner means "not applied yet" and comes off once it has run.
+- A new migration file opens with `// PENDING: merging this migration runs it
+  on the next deploy. Delete this line once it has run in production.`
+  Merging a migration runs it on the next deploy (`preDeployCommand` and the
+  boot-time catch-up apply every pending one), so review it as a production
+  change. The banner comes off once the migration has run in production.
 - For an "already exists" failure, diagnose the ledger with
   `pnpm run typeorm migration:show`. Leave `IF NOT EXISTS` guards out, and pass
   no extra `-d` (the script already sets `-d src/data-source.ts`).

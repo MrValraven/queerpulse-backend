@@ -2,6 +2,7 @@ import { ExecutionContext, Inject, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { ThrottlerGuard } from '@nestjs/throttler';
+import { requestClientIpThrottleKey } from '../common/client-ip-key';
 
 /** The cookie `setAuthCookies` writes the access token to. */
 const ACCESS_TOKEN_COOKIE = 'access_token';
@@ -42,7 +43,8 @@ interface AccessTokenClaims {
  * Bucket key (PRD-501): a request carrying a validly signed access token is
  * counted per member (`member:<id>`), so members sharing a venue's Wi-Fi or a
  * carrier's CGNAT each get their own bucket; every other request is counted per
- * client IP, as `ThrottlerGuard` does by default. The global guard runs before
+ * client network (SEC-106: an IPv4 address whole, an IPv6 address by its /64,
+ * see `clientIpThrottleKey`). The global guard runs before
  * `JwtAuthGuard`, so the token is checked here: signature and algorithm only,
  * since this picks a bucket and grants nothing. A forged token fails the
  * signature and falls back to the IP. Every per-route `@Throttle` limit on the
@@ -69,7 +71,7 @@ export class HttpThrottlerGuard extends ThrottlerGuard {
   protected getTracker(req: Record<string, unknown>): Promise<string> {
     const memberId = this.signedInMemberId(req);
     if (memberId) return Promise.resolve(`member:${memberId}`);
-    return super.getTracker(req);
+    return Promise.resolve(requestClientIpThrottleKey(req));
   }
 
   /** The member a validly signed access-token cookie names, or null. */

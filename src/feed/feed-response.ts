@@ -17,6 +17,12 @@ import {
 } from '../profiles/member-photo-framing';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import {
+  findCinemaShareLinkMatch,
+  postTextWithoutCinemaShareLink,
+} from '../cinema/cinema-share-link';
+import type { CinemaNewFilmsGroup } from '../cinema/cinema-feed-source.service';
+import type { CinemaTitleCard } from '../cinema/cinema-response';
+import {
   findStudioShareLinkMatch,
   postTextWithoutStudioShareLink,
 } from '../studio/studio-share-link';
@@ -33,9 +39,17 @@ import { markdownLitePlainText } from '../communities/markdown-lite-plain-text';
  * thing the desk ships that never reached the home screen, so a piece an
  * editor commissioned, edited and published was invisible to every member who
  * did not go looking for it.
+ *
+ * `cinema_new_films` is the "New on Cinema" group: one Lisbon day of first
+ * publishes, shown as a single card.
  */
 export type FeedItemType =
-  'community_post' | 'forum_thread' | 'gathering' | 'new_member' | 'article';
+  | 'community_post'
+  | 'forum_thread'
+  | 'gathering'
+  | 'new_member'
+  | 'article'
+  | 'cinema_new_films';
 
 export interface AuthorSummary {
   handle: string;
@@ -101,7 +115,7 @@ export type FeedItemReason = 'membership' | 'connection' | 'topic' | 'recent';
  *  null for a top-level community and always null for a `forum_thread`
  *  source, which names the thread itself. */
 export interface FeedItemSource {
-  kind: 'community' | 'forum_thread';
+  kind: 'community' | 'forum_thread' | 'cinema';
   id: string;
   name: string;
   parentName: string | null;
@@ -243,6 +257,24 @@ export interface FeedItem extends FeedItemSignals {
    * type, on a post with no Studio link, and on a post whose body is blanked.
    */
   studioLink: string | null;
+  /**
+   * Cinema share links: the canonical root-relative path of the first Cinema
+   * film link in a `community_post` body (`/cinema/films/<slug>`), so the
+   * card can render the film although `summary` is cut at 220 characters;
+   * `summary` then leaves that URL out. Null on every other item type, on a
+   * post with no film link, and on a post whose body is blanked.
+   */
+  cinemaLink: string | null;
+  /** `cinema_new_films` only: the day's films the viewer can see. */
+  cinemaNewFilms?: CinemaNewFilmsFeedPayload;
+}
+
+/** The body of a `cinema_new_films` item: the Lisbon day (`YYYY-MM-DD`), how
+ *  many films the viewer can see for it, and the cards of the newest ones. */
+export interface CinemaNewFilmsFeedPayload {
+  day: string;
+  filmCount: number;
+  films: CinemaTitleCard[];
 }
 
 /**
@@ -321,9 +353,20 @@ export function communityPostToFeedItem(
   const plainStudioMatch = isBodyBlanked
     ? null
     : findStudioShareLinkMatch(plainBody, studioOrigins);
-  const visibleBody = plainStudioMatch
+  const bodyWithoutStudioLink = plainStudioMatch
     ? postTextWithoutStudioShareLink(plainBody, plainStudioMatch)
     : plainBody;
+  // Cinema share links: read from the stored body (like `studioLink`), then
+  // taken out of what is left of the summary.
+  const cinemaMatch = isBodyBlanked
+    ? null
+    : findCinemaShareLinkMatch(post.body, studioOrigins);
+  const plainCinemaMatch = isBodyBlanked
+    ? null
+    : findCinemaShareLinkMatch(bodyWithoutStudioLink, studioOrigins);
+  const visibleBody = plainCinemaMatch
+    ? postTextWithoutCinemaShareLink(bodyWithoutStudioLink, plainCinemaMatch)
+    : bodyWithoutStudioLink;
   return {
     id: post.id,
     type: 'community_post',
@@ -338,6 +381,39 @@ export function communityPostToFeedItem(
     communityKind: community ? community.kind : null,
     actor: toAuthorSummary(author),
     studioLink: studioMatch ? studioMatch.link.path : null,
+    cinemaLink: cinemaMatch ? cinemaMatch.link.path : null,
+  };
+}
+
+/**
+ * The "New on Cinema" card for one day's group. `cardsById` holds the cards
+ * the viewer can still see; a film taken down or hidden since the grouping
+ * read is left out and the count drops by the same amount. A group with no
+ * visible film has no card at all (null).
+ */
+export function cinemaNewFilmsToFeedItem(
+  group: CinemaNewFilmsGroup,
+  cardsById: Map<string, CinemaTitleCard>,
+): FeedItem | null {
+  const films = group.titleIds.flatMap((titleId) => {
+    const card = cardsById.get(titleId);
+    return card ? [card] : [];
+  });
+  const newestFilm = films[0];
+  if (!newestFilm) return null;
+  const filmCount = group.filmCount - (group.titleIds.length - films.length);
+  const isSingleFilm = filmCount === 1;
+  return {
+    id: newestFilm.id,
+    type: 'cinema_new_films',
+    createdAt: group.groupAt.toISOString(),
+    title: isSingleFilm ? newestFilm.title : `${filmCount} new films on Cinema`,
+    summary: '',
+    link: isSingleFilm ? `/cinema/films/${newestFilm.slug}` : '/cinema',
+    actor: null,
+    studioLink: null,
+    cinemaLink: null,
+    cinemaNewFilms: { day: group.lisbonDay, filmCount, films },
   };
 }
 
@@ -452,6 +528,7 @@ export function forumThreadToFeedItem(
     reactionCount: card ? card.opVoteCount : thread.opVoteCount,
     myReaction: card ? (card.hasViewerVoted ? 'like' : null) : null,
     studioLink: null,
+    cinemaLink: null,
   };
 }
 
@@ -477,6 +554,7 @@ export function eventToFeedItem(
     endsAt: event.endAt ? event.endAt.toISOString() : null,
     timezone: event.timezone,
     studioLink: null,
+    cinemaLink: null,
   };
 }
 
@@ -528,6 +606,7 @@ export function newMemberToFeedItem(
     ...(mutualConnectionCount !== undefined ? { mutualConnectionCount } : {}),
     ...(sharedInterests !== undefined ? { sharedInterests } : {}),
     studioLink: null,
+    cinemaLink: null,
   };
 }
 
@@ -590,6 +669,7 @@ export function communityNewMemberToFeedItem(
     ...(mutualConnectionCount !== undefined ? { mutualConnectionCount } : {}),
     ...(sharedInterests !== undefined ? { sharedInterests } : {}),
     studioLink: null,
+    cinemaLink: null,
   };
 }
 
@@ -681,5 +761,6 @@ export function magazineArticleToFeedItem(
     locale: displayed.locale,
     byline,
     studioLink: null,
+    cinemaLink: null,
   };
 }

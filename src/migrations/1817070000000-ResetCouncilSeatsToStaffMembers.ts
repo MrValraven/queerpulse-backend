@@ -1,8 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**
- * DO NOT RUN: authored for review only; the maintainer runs migrations.
- *
  * Advisory-council seats now name a platform staff member (`memberId`) instead
  * of carrying a typed-in `name` + `initials` pair, and the reader resolves that
  * person's name and face from their profile.

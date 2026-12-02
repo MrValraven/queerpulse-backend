@@ -114,7 +114,7 @@ describe('EventsService', () => {
   // member-hosted path. The house-hosted tests answer a system account.
   let usersService: { findById: jest.Mock };
   let notifications: { createForRecipients: jest.Mock };
-  let blockFilter: { excludeBlocked: jest.Mock };
+  let blockFilter: { excludeBlocked: jest.Mock; isBlockedEitherWay: jest.Mock };
   let profiles: { find: jest.Mock };
   let contentModeration: { stateFor: jest.Mock };
   let membership: {
@@ -396,6 +396,8 @@ describe('EventsService', () => {
     };
     blockFilter = {
       excludeBlocked: jest.fn((qb: unknown) => qb),
+      // SEC-111: no block by default; the host block tests set it per case.
+      isBlockedEitherWay: jest.fn().mockResolvedValue(false),
     };
     profiles = { find: jest.fn().mockResolvedValue([]) };
     // No moderation takedown by default — every event under test is visible.
@@ -1694,6 +1696,82 @@ describe('EventsService', () => {
       'invited-user',
       false,
     );
+  });
+
+  // SEC-111: a block either way between the viewer and the host answers
+  // exactly like a slug with no event behind it.
+  describe('getBySlug host block', () => {
+    const publishedEvent = () => ({
+      id: 'e1',
+      slug: 'blocked-party',
+      hostId: 'host',
+      status: EventStatus.Published,
+      cost: null,
+      visibility: EventVisibility.Public,
+      startAt: new Date(Date.now() + 3_600_000),
+      endAt: null,
+      address: null,
+    });
+
+    async function captureRejection(
+      attempt: Promise<unknown>,
+    ): Promise<NotFoundException> {
+      try {
+        await attempt;
+      } catch (error) {
+        return error as NotFoundException;
+      }
+      throw new Error('expected a rejection');
+    }
+
+    it('answers a blocked viewer exactly like an unknown slug', async () => {
+      events.findOne.mockResolvedValue(null);
+      const unknownSlugError = await captureRejection(
+        service.getBySlug('nope', 'viewer'),
+      );
+
+      events.findOne.mockResolvedValue(publishedEvent());
+      cohosts.exists.mockResolvedValue(false);
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      const blockedError = await captureRejection(
+        service.getBySlug('blocked-party', 'viewer'),
+      );
+
+      expect(blockedError).toBeInstanceOf(NotFoundException);
+      expect(blockedError.constructor).toBe(unknownSlugError.constructor);
+      expect(blockedError.getStatus()).toBe(unknownSlugError.getStatus());
+      expect(blockedError.getResponse()).toEqual(
+        unknownSlugError.getResponse(),
+      );
+      expect(blockFilter.isBlockedEitherWay).toHaveBeenCalledWith(
+        'viewer',
+        'host',
+      );
+    });
+
+    it('still shows the event to its host', async () => {
+      events.findOne.mockResolvedValue(publishedEvent());
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      const detail = await service.getBySlug('blocked-party', 'host');
+      expect(detail.slug).toBe('blocked-party');
+    });
+
+    it('still shows the event to a co-host', async () => {
+      events.findOne.mockResolvedValue(publishedEvent());
+      cohosts.exists.mockResolvedValue(true);
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      const detail = await service.getBySlug('blocked-party', 'cohost-1');
+      expect(detail.slug).toBe('blocked-party');
+    });
+
+    it('skips the block lookup for an erased host', async () => {
+      events.findOne.mockResolvedValue({ ...publishedEvent(), hostId: null });
+      cohosts.exists.mockResolvedValue(false);
+      // Only the gate is under test here; the detail an erased host's event
+      // builds is covered elsewhere.
+      await service.getBySlug('blocked-party', 'viewer').catch(() => undefined);
+      expect(blockFilter.isBlockedEitherWay).not.toHaveBeenCalled();
+    });
   });
 
   it('update rejects reopening a cancelled event (409)', async () => {
@@ -3197,6 +3275,33 @@ describe('EventsService', () => {
         clause: 'e.gathering_family = :discoveryFamily',
         parameters: { discoveryFamily: GatheringFamily.Party },
       });
+    });
+
+    // SEC-111: a blocked host's events leave the browse in the query itself.
+    it('drops events whose host and the viewer blocked each other from the browse', async () => {
+      const { queryBuilder } = recordingListQueryBuilder();
+      events.createQueryBuilder.mockReturnValue(queryBuilder);
+
+      await service.list('viewer-1', 'upcoming', 1, {});
+
+      expect(blockFilter.excludeBlocked).toHaveBeenCalledWith(
+        queryBuilder,
+        'viewer-1',
+        '"e"."host_id"',
+      );
+    });
+
+    it('drops events whose host and the viewer blocked each other from the going list', async () => {
+      const { queryBuilder } = recordingListQueryBuilder();
+      events.createQueryBuilder.mockReturnValue(queryBuilder);
+
+      await service.list('viewer-1', 'going', 1, {});
+
+      expect(blockFilter.excludeBlocked).toHaveBeenCalledWith(
+        queryBuilder,
+        'viewer-1',
+        '"e"."host_id"',
+      );
     });
 
     it('leaves the browse query unnarrowed when no family is asked for', async () => {

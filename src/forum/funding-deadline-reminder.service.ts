@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { FundingDeadlineReminder } from './entities/funding-deadline-reminder.entity';
@@ -129,13 +130,7 @@ export class FundingDeadlineReminderService {
     } catch (error) {
       // An escaping rejection from a schedule handler becomes an
       // unhandledRejection; tomorrow's tick retries.
-      this.logger.error(
-        `Funding deadline reminder sweep failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
-      );
+      reportBackgroundError(this.logger, 'funding-deadline-reminder', error);
     }
   }
 
@@ -182,8 +177,10 @@ export class FundingDeadlineReminderService {
       } catch (error) {
         // A member erased or a thread deleted between the read and the claim
         // fails the insert; the remaining batches still run.
-        this.logger.error(
-          `Funding reminder batch at ${batchStart} failed: ${String(error)}`,
+        reportBackgroundError(
+          this.logger,
+          'funding-deadline-reminder-batch',
+          error,
         );
       }
     }
@@ -249,7 +246,12 @@ export class FundingDeadlineReminderService {
         // The claims stand: dropping them so tomorrow retries would turn a
         // once-only reminder into a daily one.
         this.logger.warn(
-          `Funding reminder for thread ${candidate.threadId} (${candidate.stage}) was claimed but not delivered: ${String(error)}`,
+          `Funding reminder for thread ${candidate.threadId} (${candidate.stage}) was claimed but not delivered`,
+        );
+        reportBackgroundError(
+          this.logger,
+          'funding-deadline-reminder-deliver',
+          error,
         );
       }
     }

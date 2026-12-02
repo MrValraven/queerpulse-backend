@@ -130,6 +130,57 @@ export function isPersonaScopedExtension(extension: string): boolean {
 }
 
 /**
+ * SEC-136: the prefix of an OWNER-FREE member avatar key:
+ * `member-avatars/<uuid>/<uuid><ext>`.
+ *
+ * A legacy avatar key (`avatars/<userId>/<uuid><ext>`) publishes its
+ * uploader's user id in every avatar URL, so anyone holding that id from
+ * another source (an export, a connection row) could match it to a face.
+ * A new member avatar upload is minted under this prefix instead, where both
+ * segments are random. The upload kind stays `avatar` on the wire.
+ *
+ * Ownership lives in `member_storage_keys` (`MemberStorageKeysService`),
+ * the same model persona-scoped keys use: `GET /files/*` serves the key only
+ * while a row names it, and confirm, crop, erasure, the export and My
+ * uploads read the owner from that row. `storageKeyOwnerId` answers null for
+ * these keys, so an ownership check must test `isMemberAvatarKey` (or use
+ * `isMemberScopedKey`) first. Legacy `avatars/<userId>/...` keys keep
+ * parsing and keep their owner segment until the re-key CLI moves them.
+ */
+export const MEMBER_AVATAR_PREFIX = 'member-avatars';
+
+/**
+ * The read policy of an owner-free member avatar key: public like the legacy
+ * `avatar` kind it replaces (signed-out profile pages and link unfurlers load
+ * it), with the same byte cap.
+ */
+export const MEMBER_AVATAR_SCOPED_KIND_SPEC: UploadKindSpec = {
+  prefix: MEMBER_AVATAR_PREFIX,
+  maxBytes: UPLOAD_KIND_SPECS.avatar.maxBytes,
+  requiresSession: false,
+};
+
+// Images only: an avatar is always an image.
+const MEMBER_AVATAR_KEY_PATTERN = new RegExp(
+  `^${escapeForRegex(MEMBER_AVATAR_PREFIX)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${IMAGE_EXTENSIONS.map(escapeForRegex).join('|')})$`,
+);
+
+/** Whether a value is an owner-free member avatar key
+ *  (`member-avatars/<uuid>/<uuid><ext>`). */
+export function isMemberAvatarKey(value: string): boolean {
+  return typeof value === 'string' && MEMBER_AVATAR_KEY_PATTERN.test(value);
+}
+
+/**
+ * Whether a value is a key a single member owns: a legacy key whose middle
+ * segment names its uploader (`storageKeyOwnerId` answers), or an owner-free
+ * member avatar key whose owner `member_storage_keys` records.
+ */
+export function isMemberScopedKey(value: string): boolean {
+  return storageKeyOwnerId(value) !== null || isMemberAvatarKey(value);
+}
+
+/**
  * Studio discovery: the prefix of a SCENE-SCOPED key:
  * `studio-scene/<uuid>/<uuid><ext>`.
  *
@@ -309,8 +360,9 @@ export function vjPreviewContentTypeForKey(
 /**
  * Resolves a storage key to the upload kind that owns it, or `null` when the
  * value is not a well-formed key for a known kind. A persona-scoped key
- * resolves to `PERSONA_SCOPED_KIND_SPEC`, and a scene-scoped key to
- * `STUDIO_SCENE_SCOPED_KIND_SPEC`.
+ * resolves to `PERSONA_SCOPED_KIND_SPEC`, a scene-scoped key to
+ * `STUDIO_SCENE_SCOPED_KIND_SPEC`, and (SEC-136) an owner-free member avatar
+ * key to `MEMBER_AVATAR_SCOPED_KIND_SPEC`.
  */
 export function parseStorageKey(value: string): UploadKindSpec | null {
   if (typeof value !== 'string') {
@@ -318,6 +370,9 @@ export function parseStorageKey(value: string): UploadKindSpec | null {
   }
   if (PERSONA_SCOPED_KEY_PATTERN.test(value)) {
     return PERSONA_SCOPED_KIND_SPEC;
+  }
+  if (MEMBER_AVATAR_KEY_PATTERN.test(value)) {
+    return MEMBER_AVATAR_SCOPED_KIND_SPEC;
   }
   if (STUDIO_SCENE_SCOPED_KEY_PATTERN.test(value)) {
     return STUDIO_SCENE_SCOPED_KIND_SPEC;
@@ -366,6 +421,11 @@ export function isStorageKey(value: string): boolean {
  * The same holds for a scene-scoped key (`isStudioSceneScopedKey`), a
  * landing-scoped key (`isStudioLandingScopedKey`) and a
  * homepage-landing-scoped key (`isHomepageLandingScopedKey`).
+ *
+ * SEC-136: an owner-free member avatar key (`member-avatars/<uuid>/<uuid>`)
+ * resolves to `null` here as well. Its owner lives in `member_storage_keys`
+ * (`MemberStorageKeysService.resolveOwnerId` reads both shapes). A legacy
+ * `avatars/<userId>/<uuid><ext>` key still answers its user id.
  */
 export function storageKeyOwnerId(value: string): string | null {
   if (typeof value !== 'string') {

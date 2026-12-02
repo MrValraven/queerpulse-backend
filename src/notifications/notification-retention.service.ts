@@ -4,6 +4,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { deleteInBatches } from '../common/batched-delete';
+import { reportBackgroundError } from '../common/report-background-error';
 import { Notification } from './entities/notification.entity';
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -59,9 +60,7 @@ export class NotificationRetentionService {
         this.logger.log(`Purged ${removed} old read notification(s)`);
       }
     } catch (error) {
-      this.logger.error(
-        `Notification retention failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'notification-retention', error);
     }
   }
 }

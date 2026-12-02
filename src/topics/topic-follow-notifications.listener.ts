@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   TOPIC_POST_LINKED,
   TopicPostLinkedEvent,
@@ -89,7 +90,11 @@ export class TopicFollowNotificationsListener {
         event.isAuthorAnonymous ? undefined : (event.authorId ?? undefined),
       );
     } catch (error) {
-      this.logger.warn(`Topic follow notification failed: ${String(error)}`);
+      reportBackgroundError(
+        this.logger,
+        'topic-follow-on-topic-post-linked',
+        error,
+      );
     }
   }
 }

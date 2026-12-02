@@ -1,3 +1,7 @@
+import { isGatedTier } from '../communities/community-gate';
+import { RosterRole } from '../communities/entities/community-member.entity';
+import { AccessTier } from '../communities/entities/community.entity';
+import { resolveEffectiveRole } from '../communities/subcommunity-rules';
 import { normalizeListingShopItems } from '../listings/listing-shop-items';
 import { PublicMediaReference } from './public-media-reference';
 
@@ -493,4 +497,347 @@ export async function findPublicMediaReferenceValues(
       ?.get(referenceRowId(reference).toLowerCase());
     return row ? valueFromRow(reference, row) : null;
   });
+}
+
+// SEC-124: the roster roles that keep reading a community's interior after
+// a platform takedown of the community (`assertCommunityInteriorReadable`
+// admits the community's own staff). Spelled out here so this file needs no
+// import of the community staff helpers and their service dependencies.
+const COMMUNITY_INTERIOR_STAFF_ROLES: ReadonlySet<string> = new Set<string>([
+  RosterRole.Owner,
+  RosterRole.CoOwner,
+  RosterRole.Mod,
+]);
+
+/** One community post that stores a raw key as its `image` (SEC-124). */
+export interface CommunityPostPhotoKeyHolder {
+  /** The post is tombstoned (`deleted_at`), or hidden or removed through
+   *  content moderation under the post's subject types. Every read blanks
+   *  such a post's image, for the community's own staff too. */
+  isPostWithdrawn: boolean;
+  /** `null` for a flat (global) post, which belongs to no roster. */
+  communityId: string | null;
+  /** False when the post names a community whose row is gone. */
+  hasCommunityRow: boolean;
+  accessTier: string | null;
+  isArchived: boolean;
+  isSpace: boolean;
+  /** The community is hidden or removed under the `community` subject type. */
+  isCommunityTakenDown: boolean;
+  /** A space whose parent is gone, archived or taken down. */
+  isParentClosed: boolean;
+  /** The viewer's own roster role in the community, if any. */
+  viewerOwnRole: string | null;
+  /** The viewer's roster role in the space's parent, if any. */
+  viewerParentRole: string | null;
+}
+
+/** Who asks for a raw key a community post may hold. */
+export interface CommunityPostPhotoViewer {
+  userId: string;
+  /** The account is `active`. The community board is a signed-in member
+   *  surface, so any other account reads no post photo. */
+  isActiveMember: boolean;
+}
+
+/** What the raw key route decides about a key community posts hold. */
+export interface CommunityPostPhotoKeyState {
+  /** A holding post is withdrawn, or its community is taken down. Staff are
+   *  still served such a photo, never into a shared cache. */
+  isWithdrawn: boolean;
+  /** Every holding post is one this viewer may read on the community board
+   *  with its image showing (`isCommunityPostPhotoReadable`). */
+  isReadableByViewer: boolean;
+}
+
+// TRUE when the community aliased `community` is a space whose parent row is
+// gone, archived, or hidden or removed under the `community` subject type:
+// the parent closure of `assertCommunityInteriorReadable`.
+const COMMUNITY_PARENT_CLOSED_SQL = `(
+    "community"."parent_id" IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM "communities" "parent_community"
+      WHERE "parent_community"."id" = "community"."parent_id"
+        AND "parent_community"."archived_at" IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM "content_moderation" "parent_moderation"
+          WHERE "parent_moderation"."subject_type" = 'community'
+            AND "parent_moderation"."subject_id" = "parent_community"."slug"
+            AND ("parent_moderation"."hidden_at" IS NOT NULL
+              OR "parent_moderation"."removed_at" IS NOT NULL)
+        )
+    )
+  )`;
+
+// TRUE when the community post aliased `p` is tombstoned or taken down under
+// the post's subject types (`CommunityPostsService.SUBJECT_TYPES`): the
+// three conditions `toCommunityPost` folds into `blanked`.
+const COMMUNITY_POST_WITHDRAWN_SQL = `(
+    p."deleted_at" IS NOT NULL
+    OR EXISTS (
+      SELECT 1 FROM "content_moderation" "post_moderation"
+      WHERE "post_moderation"."subject_type" IN ('post', 'reply')
+        AND "post_moderation"."subject_id" = p."id"::text
+        AND ("post_moderation"."hidden_at" IS NOT NULL
+          OR "post_moderation"."removed_at" IS NOT NULL)
+    )
+  )`;
+
+interface CommunityPostPhotoKeyRow {
+  isPostWithdrawn: boolean | null;
+  communityId: string | null;
+  hasCommunityRow: boolean | null;
+  accessTier: string | null;
+  isArchived: boolean | null;
+  isSpace: boolean | null;
+  isCommunityTakenDown: boolean | null;
+  isParentClosed: boolean | null;
+  viewerOwnRole: string | null;
+  viewerParentRole: string | null;
+}
+
+/**
+ * SEC-124: every community post that stores `storageKey` as its `image`,
+ * with the board's read conditions and the roster roles of `viewerId` (or
+ * none for a signed-out caller). Read through
+ * `IDX_community_posts_image`, a partial index on the rows that carry an
+ * image. Community replies carry no image, so the posts are the only rows.
+ */
+export async function findCommunityPostPhotoKeyHolders(
+  runner: RawQueryRunner,
+  storageKey: string,
+  viewerId: string | null,
+): Promise<CommunityPostPhotoKeyHolder[]> {
+  const rows = await runner.query(
+    `SELECT
+        ${COMMUNITY_POST_WITHDRAWN_SQL} AS "isPostWithdrawn",
+        p."community_id" AS "communityId",
+        ("community"."id" IS NOT NULL) AS "hasCommunityRow",
+        "community"."access_tier" AS "accessTier",
+        ("community"."archived_at" IS NOT NULL) AS "isArchived",
+        ("community"."parent_id" IS NOT NULL) AS "isSpace",
+        ${COMMUNITY_TAKEN_DOWN_SQL} AS "isCommunityTakenDown",
+        ${COMMUNITY_PARENT_CLOSED_SQL} AS "isParentClosed",
+        (
+          SELECT "own_member"."role"::text FROM "community_members" "own_member"
+          WHERE "own_member"."community_id" = "community"."id"
+            AND "own_member"."user_id" = $2::uuid
+          LIMIT 1
+        ) AS "viewerOwnRole",
+        (
+          SELECT "parent_member"."role"::text FROM "community_members" "parent_member"
+          WHERE "parent_member"."community_id" = "community"."parent_id"
+            AND "parent_member"."user_id" = $2::uuid
+          LIMIT 1
+        ) AS "viewerParentRole"
+      FROM "community_posts" p
+      LEFT JOIN "communities" "community" ON "community"."id" = p."community_id"
+      WHERE p."image" = $1 AND p."image" IS NOT NULL`,
+    [storageKey, viewerId],
+  );
+  if (!Array.isArray(rows)) return [];
+  return (rows as CommunityPostPhotoKeyRow[]).map((row) => ({
+    // A NULL here can only come from a malformed row; read it as the
+    // refusing answer, so an unexpected shape never opens a photo.
+    isPostWithdrawn: row.isPostWithdrawn !== false,
+    communityId: row.communityId ?? null,
+    hasCommunityRow: row.hasCommunityRow === true,
+    accessTier: row.accessTier ?? null,
+    isArchived: row.isArchived !== false,
+    isSpace: row.isSpace === true,
+    isCommunityTakenDown: row.isCommunityTakenDown !== false,
+    isParentClosed: row.isParentClosed !== false,
+    viewerOwnRole: row.viewerOwnRole ?? null,
+    viewerParentRole: row.viewerParentRole ?? null,
+  }));
+}
+
+function asRosterRole(value: string | null): RosterRole | null {
+  return value !== null &&
+    (Object.values(RosterRole) as string[]).includes(value)
+    ? (value as RosterRole)
+    : null;
+}
+
+/**
+ * SEC-124: whether `viewer` may read the photo of one holding post, by the
+ * rules the community board applies (`CommunityPostsService.assertViewable`
+ * and `toCommunityPost`):
+ *
+ * - a withdrawn post shows no image to anyone;
+ * - the board is a signed-in surface, so a signed-out caller or an account
+ *   that is not active reads none;
+ * - a flat post belongs to no roster and is readable by any active member;
+ * - a community takedown closes the interior to everyone but the
+ *   community's own staff, an archive to everyone off the roster, and a
+ *   space whose parent is closed to everyone with no effective role;
+ * - every tier but `public` is readable only with an effective role.
+ */
+export function isCommunityPostPhotoReadable(
+  holder: CommunityPostPhotoKeyHolder,
+  viewer: CommunityPostPhotoViewer | null,
+): boolean {
+  if (holder.isPostWithdrawn) return false;
+  if (!viewer || !viewer.isActiveMember) return false;
+  if (holder.communityId === null) return true;
+  if (!holder.hasCommunityRow || holder.accessTier === null) return false;
+  const effectiveRole = resolveEffectiveRole({
+    isSpace: holder.isSpace,
+    ownRole: asRosterRole(holder.viewerOwnRole),
+    parentRole: asRosterRole(holder.viewerParentRole),
+  });
+  if (
+    holder.isCommunityTakenDown &&
+    !(
+      effectiveRole !== null &&
+      COMMUNITY_INTERIOR_STAFF_ROLES.has(effectiveRole)
+    )
+  ) {
+    return false;
+  }
+  if (holder.isArchived && effectiveRole === null) return false;
+  if (holder.isSpace && holder.isParentClosed && effectiveRole === null) {
+    return false;
+  }
+  if (isGatedTier(holder.accessTier as AccessTier) && effectiveRole === null) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * SEC-124: the verdict on a raw key community posts hold, or `null` when no
+ * community post holds it (the key keeps serving as before). When several
+ * posts hold the same key, the photo is readable only when every holder is,
+ * and withdrawn when any holder is: the refusing answer wins.
+ */
+export async function findCommunityPostPhotoKeyState(
+  runner: RawQueryRunner,
+  storageKey: string,
+  viewer: CommunityPostPhotoViewer | null,
+): Promise<CommunityPostPhotoKeyState | null> {
+  const holders = await findCommunityPostPhotoKeyHolders(
+    runner,
+    storageKey,
+    viewer?.userId ?? null,
+  );
+  if (holders.length === 0) return null;
+  return {
+    isWithdrawn: holders.some(
+      (holder) => holder.isPostWithdrawn || holder.isCommunityTakenDown,
+    ),
+    isReadableByViewer: holders.every((holder) =>
+      isCommunityPostPhotoReadable(holder, viewer),
+    ),
+  };
+}
+
+/** Which tables may hold a raw key of a given kind (SEC-125). */
+export interface RowPhotoKeyHolderTables {
+  /** Listing gallery, cover, shop items and menu file, and review photos.
+   *  These reads scan `listings` (its jsonb slots carry no index), so the
+   *  caller asks for them only for the listing kinds. */
+  includesListings: boolean;
+}
+
+/** What the raw key route decides about a key a row-photo slot holds. */
+export interface RowPhotoKeyState {
+  /**
+   * A holding surface is withdrawn for this viewer: the verdict
+   * `findRowPhotoState` gives the same slot's reference (a listing out of
+   * `live` or under a takedown, a review takedown, an event or community
+   * takedown). A listing's owner and its active co-managers are exempt for
+   * the listing's own slots, since their editor reads the raw keys.
+   */
+  isWithdrawn: boolean;
+}
+
+// TRUE when `$2` is the owner or an active co-manager of the listing aliased
+// `listing`: the members whose editor wire carries the listing's raw keys
+// (`toListingShopItemViews` and the cover and gallery views without a
+// reference id). FALSE for a signed-out caller.
+const LISTING_EDITOR_SQL = `(
+    $2::uuid IS NOT NULL
+    AND (
+      "listing"."owner_id" = $2::uuid
+      OR EXISTS (
+        SELECT 1 FROM "listing_co_managers" "listing_editor"
+        WHERE "listing_editor"."listing_id" = "listing"."id"
+          AND "listing_editor"."user_id" = $2::uuid
+          AND "listing_editor"."status" = 'active'
+      )
+    )
+  )`;
+
+// The listing slots that may store a raw key. A slot accepts any of the
+// member's own photo kinds (`isPublicPhotoKey`), so every slot is read.
+const LISTING_SLOT_HOLDS_KEY_SQL = `(
+    "listing"."photo_gallery" @> jsonb_build_array(jsonb_build_object('image', $1::text))
+    OR "listing"."cover_photo" ->> 'image' = $1::text
+    OR "listing"."shop_items" @> jsonb_build_array(
+      jsonb_build_object('photo', jsonb_build_object('image', $1::text))
+    )
+    OR "listing"."menu" -> 'file' ->> 'url' = $1::text
+  )`;
+
+/**
+ * SEC-125: the surfaces holding a raw key of a row-photo kind, reduced to
+ * whether any of them is withdrawn for `viewerId`, or `null` when no row
+ * holds the key (it keeps serving as before). One statement:
+ *
+ * - an event's `cover_image_url` (`IDX_events_cover_image_url`);
+ * - a community's `cover_image_url` or `avatar_image_url`
+ *   (`IDX_communities_cover_image_url`, `IDX_communities_avatar_image_url`);
+ * - with `includesListings`, a listing's gallery, cover, shop item or menu
+ *   file (a scan of `listings`, whose jsonb slots carry no index) and a
+ *   review's `photo` (`IDX_listing_reviews_photo`).
+ *
+ * When several rows hold the key, any withdrawn holder withdraws it.
+ */
+export async function findRowPhotoKeyState(
+  runner: RawQueryRunner,
+  storageKey: string,
+  viewerId: string | null,
+  tables: RowPhotoKeyHolderTables,
+): Promise<RowPhotoKeyState | null> {
+  const holderSelects = [
+    // Each `IS NOT NULL` (and the review's `<> ''`) repeats the predicate
+    // of the column's partial index, which the planner cannot infer from an
+    // equality on a bound parameter.
+    `SELECT ${EVENT_WITHDRAWN_SQL} AS "isWithdrawn"
+      FROM "events" "event"
+      WHERE "event"."cover_image_url" = $1::text
+        AND "event"."cover_image_url" IS NOT NULL`,
+    `SELECT ${COMMUNITY_TAKEN_DOWN_SQL} AS "isWithdrawn"
+      FROM "communities" "community"
+      WHERE ("community"."cover_image_url" = $1::text
+          AND "community"."cover_image_url" IS NOT NULL)
+        OR ("community"."avatar_image_url" = $1::text
+          AND "community"."avatar_image_url" IS NOT NULL)`,
+  ];
+  if (tables.includesListings) {
+    holderSelects.push(
+      `SELECT (${LISTING_WITHDRAWN_SQL} AND NOT ${LISTING_EDITOR_SQL}) AS "isWithdrawn"
+        FROM "listings" "listing"
+        WHERE ${LISTING_SLOT_HOLDS_KEY_SQL}`,
+      `SELECT (${REVIEW_TAKEN_DOWN_SQL} OR ${LISTING_WITHDRAWN_SQL}) AS "isWithdrawn"
+        FROM "listing_reviews" "review"
+        INNER JOIN "listings" "listing" ON "listing"."id" = "review"."listing_id"
+        WHERE "review"."photo" = $1::text AND "review"."photo" <> ''`,
+    );
+  }
+  // `$2` (the viewer) is read by the listing branch alone; Postgres refuses
+  // a bound parameter no branch references, so it is sent only with it.
+  const rows = await runner.query(
+    holderSelects.join('\nUNION ALL\n'),
+    tables.includesListings ? [storageKey, viewerId] : [storageKey],
+  );
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return {
+    // Anything but an explicit FALSE reads as withdrawn, so an unexpected
+    // NULL never opens a photo.
+    isWithdrawn: (rows as Array<{ isWithdrawn: unknown }>).some(
+      (row) => row.isWithdrawn !== false,
+    ),
+  };
 }

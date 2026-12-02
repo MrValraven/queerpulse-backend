@@ -340,6 +340,78 @@ export class EnvironmentVariables {
 export const DEV_SETUP_HINT =
   'Run `pnpm dev:setup`, which offers to fill in the missing or invalid values in .env.';
 
+// Every secret-valued variable a production boot checks for a placeholder.
+// REPORT_ANONYMOUS_FLOOD_PEPPER carries no decorator above (reports.config.ts
+// reads it straight from process.env), so the check reads the raw config.
+export const PRODUCTION_SECRET_VARIABLES = [
+  'JWT_ACCESS_SECRET',
+  'JWT_REFRESH_SECRET',
+  'GOOGLE_CLIENT_SECRET',
+  'MATCHED_MEMBER_KEY_SECRET',
+  'EMAIL_CODE_SECRET',
+  'RESEND_API_KEY',
+  'AWS_SECRET_ACCESS_KEY',
+  'MUX_TOKEN_SECRET',
+  'MUX_WEBHOOK_SECRET',
+  'MUX_SIGNING_PRIVATE_KEY',
+  'VAPID_PRIVATE_KEY',
+  'CARD_SIGNING_PRIVATE_KEY',
+  'BAN_EVASION_PEPPER',
+  'REPORT_ANONYMOUS_FLOOD_PEPPER',
+  'METRICS_TOKEN',
+] as const;
+
+// The secret values .env.example ships with, its commented MinIO block
+// included. Production refuses a secret equal to any of them.
+export const ENV_EXAMPLE_PLACEHOLDER_SECRETS: ReadonlySet<string> = new Set([
+  'dev-access-secret-change-me-0000000000000000',
+  'dev-refresh-secret-change-me-1111111111111111',
+  'your-google-client-secret',
+  'your-bucket-secret-access-key',
+  'queerpulse-dev-secret',
+]);
+
+// Lowercase starts that mark a value as a development stand-in, compared
+// case-insensitively. They also cover the docker-compose prod-image values
+// (`change-me-access-secret-...`, `change-me-refresh-secret-...`).
+export const PLACEHOLDER_SECRET_PREFIXES = [
+  'change-me',
+  'changeme',
+  'dev-',
+  'test-',
+  'example',
+  'your-',
+  'placeholder',
+  'secret-',
+] as const;
+
+// Names the placeholder problem with one secret's value, or returns null for a
+// value that looks real. Unset and empty values are left to the checks that
+// decide whether the variable is required.
+export function placeholderSecretProblem(
+  name: string,
+  value: unknown,
+): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmedValue = value.trim();
+  if (trimmedValue === '') {
+    return null;
+  }
+  if (ENV_EXAMPLE_PLACEHOLDER_SECRETS.has(trimmedValue)) {
+    return `${name} is still the .env.example placeholder; set a real secret before starting in production`;
+  }
+  const lowercaseValue = trimmedValue.toLowerCase();
+  const matchedPrefix = PLACEHOLDER_SECRET_PREFIXES.find((prefix) =>
+    lowercaseValue.startsWith(prefix),
+  );
+  if (matchedPrefix !== undefined) {
+    return `${name} starts with the development placeholder prefix "${matchedPrefix}"; set a real secret before starting in production`;
+  }
+  return null;
+}
+
 // Builds the boot-refusal error. Production output is exactly `message`; any
 // other NODE_ENV (including a missing or misspelled one, which is itself one
 // of the reported problems) gets the dev:setup hint on its own final line.
@@ -386,6 +458,19 @@ export function validate(
     problems.push(
       'JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be different values (identical secrets allow access/refresh token confusion)',
     );
+  }
+
+  // The length checks above pass the .env.example and docker-compose secrets,
+  // so a production deploy that copied one would sign real sessions with a
+  // value published in this repository. Development and test keep accepting
+  // them, so a fresh clone still boots.
+  if (validated.NODE_ENV === NodeEnv.Production) {
+    for (const name of PRODUCTION_SECRET_VARIABLES) {
+      const problem = placeholderSecretProblem(name, config[name]);
+      if (problem !== null) {
+        problems.push(problem);
+      }
+    }
   }
 
   if (validated.NODE_ENV === NodeEnv.Production && !validated.FRONTEND_URL) {

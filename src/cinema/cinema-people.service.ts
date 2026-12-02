@@ -41,9 +41,10 @@ const DIRECTOR_ROLES_SQL = CINEMA_DIRECTOR_ROLES.map(
 
 /** A filmmaker page persona: linkable, by handle (case-insensitive), clear of
  *  any block with the viewer, and either of kind filmmaker or a director or
- *  co-director on a title the viewer can see. A persona whose creator is
- *  blocked either way with the viewer answers as an unknown one. `$1` is the
- *  handle, `$2` the filmmaker kind, `$3` the viewer. */
+ *  co-director on a title the viewer can see. A linked persona whose creator
+ *  is blocked either way with the viewer answers as an unknown one; an
+ *  unlinked persona never consults the block (SEC-133). `$1` is the handle,
+ *  `$2` the filmmaker kind, `$3` the viewer. */
 export const FILMMAKER_PERSONA_SQL = `
 SELECT ${CINEMA_PERSONA_COLUMNS_SQL}, "persona"."bio", "persona"."cover_url"
   FROM "subprofiles" "persona"
@@ -75,8 +76,9 @@ SELECT "title"."id" AS "title_id", array_agg(DISTINCT "credit"."role") AS "roles
  ORDER BY "title"."year" DESC NULLS LAST, "title"."published_at" DESC, "title"."id" ASC`;
 
 /** A curator page persona: linkable, by handle (case-insensitive), of kind
- *  curator, clear of any block with the viewer (a blocked one answers as an
- *  unknown one). `$1` is the handle, `$2` the curator kind, `$3` the viewer. */
+ *  curator, clear of any block with the viewer (a blocked linked one answers
+ *  as an unknown one, an unlinked one never consults the block, SEC-133).
+ *  `$1` is the handle, `$2` the curator kind, `$3` the viewer. */
 export const CURATOR_PERSONA_SQL = `
 SELECT ${CINEMA_PERSONA_COLUMNS_SQL}, "persona"."bio", "persona"."cover_url"
   FROM "subprofiles" "persona"

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { LISTING_TEAM_LISTING_RECIPIENTS_SQL } from './listing-team-alerts.listener';
@@ -83,7 +84,11 @@ export class ListingTeamMemberAlertsListener {
         event.actingUserId,
       );
     } catch (error) {
-      this.logWarning(event, error);
+      reportBackgroundError(
+        this.logger,
+        'listing-team-member-invited-alert',
+        error,
+      );
     }
   }
 
@@ -135,7 +140,11 @@ export class ListingTeamMemberAlertsListener {
         event.actingUserId,
       );
     } catch (error) {
-      this.logWarning(event, error);
+      reportBackgroundError(
+        this.logger,
+        'listing-team-member-accepted-alert',
+        error,
+      );
     }
   }
 
@@ -148,11 +157,5 @@ export class ListingTeamMemberAlertsListener {
       [memberId, requiredStatus],
     );
     return rows[0];
-  }
-
-  private logWarning(event: ListingTeamMemberAlertEvent, error: unknown): void {
-    this.logger.warn(
-      `Team member alert failed for ${event.memberId}: ${String(error)}`,
-    );
   }
 }

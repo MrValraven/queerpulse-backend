@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { runWithConcurrency } from '../common/run-with-concurrency';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -266,12 +267,20 @@ export class StudioReleaseAlertsListener {
   async handleReleasePublished(
     event: StudioReleasePublishedEvent,
   ): Promise<void> {
-    const claim = await this.claimRelease(event.releaseId);
-    if (!claim) {
-      return;
+    try {
+      const claim = await this.claimRelease(event.releaseId);
+      if (!claim) {
+        return;
+      }
+      await this.sendAlerts(claim.claimed, claim.recipientRows);
+      await this.preSave(claim.claimed, claim.recipientRows);
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'studio-release-published-alert',
+        error,
+      );
     }
-    await this.sendAlerts(claim.claimed, claim.recipientRows);
-    await this.preSave(claim.claimed, claim.recipientRows);
   }
 
   /** The claim and the recipient read, or a later drop's reminder holders
@@ -301,8 +310,10 @@ export class StudioReleaseAlertsListener {
       );
       return { claimed, recipientRows };
     } catch (error) {
-      this.logger.warn(
-        `New-release alert failed for ${releaseId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-release-published-claim',
+        error,
       );
       return null;
     }
@@ -370,8 +381,10 @@ export class StudioReleaseAlertsListener {
         STUDIO_LIMITS.followerAlertConcurrentChunks,
       );
     } catch (error) {
-      this.logger.warn(
-        `New-release alert failed for ${claimed.release_id}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-release-published-send',
+        error,
       );
     }
   }
@@ -400,8 +413,10 @@ export class StudioReleaseAlertsListener {
         },
       );
     } catch (error) {
-      this.logger.warn(
-        `Pre-save failed for ${claimed.release_id}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-release-published-pre-save',
+        error,
       );
     }
   }

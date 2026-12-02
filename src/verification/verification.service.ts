@@ -10,6 +10,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, In, Repository } from 'typeorm';
+import { codedErrorBody } from '../common/coded-error';
 import { cursorPaginate, CursorKeyset } from '../common/cursor-pagination';
 import { escapeLikeTerm } from '../common/like-escape';
 import { MemberLookup, MemberRef } from '../common/member-ref';
@@ -17,6 +18,7 @@ import {
   optionalQueueAssigneeName,
   setQueueAssignment,
 } from '../common/queue-assignment';
+import { refuseSelfReview } from '../common/refuse-self-review';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
@@ -67,6 +69,11 @@ import {
   VerificationType,
 } from './verification-level';
 import { verificationRequestDueAt } from './verification-sla';
+import {
+  VERIFICATION_ERROR_CODE,
+  VERIFICATION_SELF_REVIEW_MESSAGE,
+  VERIFICATION_TARGET_OUTRANKS_ACTOR_MESSAGE,
+} from './verification.constants';
 
 /**
  * Machine-readable code the frontend keys the step-up prompt off. Emitted in
@@ -506,6 +513,10 @@ export class VerificationService {
     actorUserId: string,
     reason?: string,
   ): Promise<MemberVerification> {
+    // SEC-141. Before any read or write: a moderator cannot set their own
+    // level, and only an admin can move an admin's level either way.
+    await this.refuseUnreviewableTarget(actorUserId, userId);
+
     // Peeked BEFORE any write so the "downgrade needs a reason" guard can
     // throw without touching the row — `grantLevel` re-reads the row itself
     // (see its doc comment for why that duplicate read is fine here).
@@ -1081,6 +1092,11 @@ export class VerificationService {
       throw new NotFoundException('Verification request not found');
     }
 
+    // SEC-141. Every decision on a request (approve, reject, in review) is
+    // a review of the member behind it, so the same two refusals as
+    // `override` apply, ahead of the transition check and before any write.
+    await this.refuseUnreviewableTarget(actorUserId, request.userId);
+
     const targetStatus = this.targetStatusForAction(action);
     this.assertTransition(request.status, targetStatus);
 
@@ -1241,16 +1257,40 @@ export class VerificationService {
     });
     const requestById = new Map(found.map((request) => [request.id, request]));
 
-    // Partition in memory — an id not found, or whose current status can't
-    // legally reach `targetStatus`, is reported in `failed` (the same
-    // message `decideRequest`/`assertTransition` would have thrown for that
-    // one id) and never enters the transaction below.
-    const failed: { id: string; reason: string }[] = [];
+    // SEC-141. One role read for every member behind the batch, so the
+    // admin-outranks-actor check stays a single query.
+    const outrankingTargetIds = await this.adminTargetsOutrankingActor(
+      actorUserId,
+      found.map((request) => request.userId),
+    );
+
+    // Partition in memory. An id not found, a request the actor may not
+    // decide (their own, or an admin's when the actor is no admin), or one
+    // whose current status can't legally reach `targetStatus`, is reported in
+    // `failed` (the same message and code `decideRequest` would have thrown
+    // for that one id) and never enters the transaction below.
+    const failed: BulkDecideVerificationRequestsResultDTO['failed'] = [];
     const valid: VerificationRequest[] = [];
     for (const id of uniqueIds) {
       const request = requestById.get(id);
       if (!request) {
         failed.push({ id, reason: 'Verification request not found' });
+        continue;
+      }
+      if (request.userId === actorUserId) {
+        failed.push({
+          id,
+          reason: VERIFICATION_SELF_REVIEW_MESSAGE,
+          code: VERIFICATION_ERROR_CODE.VERIFICATION_SELF_REVIEW,
+        });
+        continue;
+      }
+      if (outrankingTargetIds.has(request.userId)) {
+        failed.push({
+          id,
+          reason: VERIFICATION_TARGET_OUTRANKS_ACTOR_MESSAGE,
+          code: VERIFICATION_ERROR_CODE.VERIFICATION_TARGET_OUTRANKS_ACTOR,
+        });
         continue;
       }
       if (!LEGAL_TRANSITIONS[request.status].includes(targetStatus)) {
@@ -1578,6 +1618,68 @@ export class VerificationService {
     }
 
     return { row: saved, changed };
+  }
+
+  /**
+   * SEC-141. Refuses (403, coded) a staff decision about `targetUserId` when
+   * the actor is that member (`VERIFICATION_SELF_REVIEW`), or when the member
+   * holds the Admin role and the actor does not
+   * (`VERIFICATION_TARGET_OUTRANKS_ACTOR`). Shared by `override` and
+   * `decideRequest`; `bulkDecide` applies the same two rules per item.
+   */
+  private async refuseUnreviewableTarget(
+    actorUserId: string,
+    targetUserId: string,
+  ): Promise<void> {
+    refuseSelfReview(
+      actorUserId,
+      [targetUserId],
+      VERIFICATION_ERROR_CODE.VERIFICATION_SELF_REVIEW,
+      VERIFICATION_SELF_REVIEW_MESSAGE,
+    );
+    const outrankingTargetIds = await this.adminTargetsOutrankingActor(
+      actorUserId,
+      [targetUserId],
+    );
+    if (outrankingTargetIds.has(targetUserId)) {
+      throw new ForbiddenException(
+        codedErrorBody(
+          VERIFICATION_ERROR_CODE.VERIFICATION_TARGET_OUTRANKS_ACTOR,
+          VERIFICATION_TARGET_OUTRANKS_ACTOR_MESSAGE,
+        ),
+      );
+    }
+  }
+
+  /**
+   * The subset of `targetUserIds` holding the Admin role, when the actor is
+   * not an Admin themselves (an empty set for an admin actor). One query for
+   * the actor and every target. An actor row that cannot be read counts as
+   * non-admin, so a missing row never widens what the actor may do.
+   */
+  private async adminTargetsOutrankingActor(
+    actorUserId: string,
+    targetUserIds: readonly string[],
+  ): Promise<Set<string>> {
+    const distinctTargetIds = [...new Set(targetUserIds)];
+    if (distinctTargetIds.length === 0) {
+      return new Set();
+    }
+    const userRows = await this.userRepo.find({
+      where: { id: In([...new Set([actorUserId, ...distinctTargetIds])]) },
+      select: ['id', 'role'],
+    });
+    const roleByUserId = new Map(
+      userRows.map((userRow) => [userRow.id, userRow.role]),
+    );
+    if (roleByUserId.get(actorUserId) === UserRole.Admin) {
+      return new Set();
+    }
+    return new Set(
+      distinctTargetIds.filter(
+        (targetUserId) => roleByUserId.get(targetUserId) === UserRole.Admin,
+      ),
+    );
   }
 
   /** Throws `ConflictException` (409) unless `to` is a legal next state from

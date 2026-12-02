@@ -38,17 +38,38 @@ function openEscalation(
 
 describe('BanEvasionEscalationsService', () => {
   let service: BanEvasionEscalationsService;
-  let escalations: { find: jest.Mock; findOne: jest.Mock; save: jest.Mock };
+  let escalations: {
+    findOne: jest.Mock;
+    save: jest.Mock;
+    createQueryBuilder: jest.Mock;
+  };
+  // The keyset page read `cursorPaginate` drives; chain methods return itself.
+  let pageQuery: {
+    where: jest.Mock;
+    andWhere: jest.Mock;
+    orderBy: jest.Mock;
+    addOrderBy: jest.Mock;
+    take: jest.Mock;
+    getMany: jest.Mock;
+  };
   let communities: { find: jest.Mock };
   let profiles: { find: jest.Mock; createQueryBuilder: jest.Mock };
   let banEvasion: { assessUsers: jest.Mock };
   let eventEmitter: { emit: jest.Mock };
 
   beforeEach(async () => {
+    pageQuery = {
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      addOrderBy: jest.fn().mockReturnThis(),
+      take: jest.fn().mockReturnThis(),
+      getMany: jest.fn().mockResolvedValue([openEscalation()]),
+    };
     escalations = {
-      find: jest.fn().mockResolvedValue([openEscalation()]),
       findOne: jest.fn().mockResolvedValue(openEscalation()),
       save: jest.fn().mockImplementation((row) => Promise.resolve(row)),
+      createQueryBuilder: jest.fn().mockReturnValue(pageQuery),
     };
     communities = {
       find: jest
@@ -120,22 +141,54 @@ describe('BanEvasionEscalationsService', () => {
   });
 
   describe('list', () => {
-    it('defaults to the open queue, newest first', async () => {
+    it('defaults to the open queue, newest first, one default page', async () => {
       await service.list();
 
-      expect(escalations.find).toHaveBeenCalledWith({
-        where: { status: BanEvasionEscalationStatus.Open },
-        order: { createdAt: 'DESC' },
-      });
+      expect(pageQuery.where).toHaveBeenCalledWith(
+        'escalation.status = :status',
+        { status: BanEvasionEscalationStatus.Open },
+      );
+      expect(pageQuery.orderBy).toHaveBeenCalledWith(
+        expect.stringContaining('created_at'),
+        'DESC',
+      );
+      // `cursorPaginate` reads one extra row to learn whether more exist.
+      expect(pageQuery.take).toHaveBeenCalledWith(26);
     });
 
     it('reads the history when asked for resolved ones', async () => {
       await service.list(BanEvasionEscalationStatus.Resolved);
 
-      expect(escalations.find).toHaveBeenCalledWith({
-        where: { status: BanEvasionEscalationStatus.Resolved },
-        order: { createdAt: 'DESC' },
+      expect(pageQuery.where).toHaveBeenCalledWith(
+        'escalation.status = :status',
+        { status: BanEvasionEscalationStatus.Resolved },
+      );
+    });
+
+    it('pages with a limit capped at 50 and hands back the next cursor', async () => {
+      pageQuery.getMany.mockResolvedValue([
+        openEscalation({ id: 'escalation-1' }),
+        openEscalation({
+          id: 'escalation-2',
+          createdAt: new Date('2026-08-30T10:00:00.000Z'),
+        }),
+      ]);
+
+      const page = await service.listPage(BanEvasionEscalationStatus.Resolved, {
+        limit: 1,
       });
+
+      expect(pageQuery.take).toHaveBeenCalledWith(2);
+      expect(page.data).toHaveLength(1);
+      expect(page.pageInfo.hasMore).toBe(true);
+      expect(page.pageInfo.nextCursor).toEqual(expect.any(String));
+      // Only the rows on the page are assessed.
+      expect(banEvasion.assessUsers).toHaveBeenCalledWith([APPLICANT_ID]);
+
+      await service.listPage(BanEvasionEscalationStatus.Resolved, {
+        limit: 500,
+      });
+      expect(pageQuery.take).toHaveBeenLastCalledWith(51);
     });
 
     it('attaches the full cross-community assessment inline', async () => {
@@ -155,7 +208,7 @@ describe('BanEvasionEscalationsService', () => {
     });
 
     it('assesses every applicant on the page in one batched call', async () => {
-      escalations.find.mockResolvedValue([
+      pageQuery.getMany.mockResolvedValue([
         openEscalation({ id: 'escalation-1', subjectUserId: APPLICANT_ID }),
         openEscalation({ id: 'escalation-2', subjectUserId: 'applicant-2' }),
         openEscalation({ id: 'escalation-3', subjectUserId: APPLICANT_ID }),
@@ -171,7 +224,7 @@ describe('BanEvasionEscalationsService', () => {
     });
 
     it('carries a null assessment once the applicant account is erased', async () => {
-      escalations.find.mockResolvedValue([
+      pageQuery.getMany.mockResolvedValue([
         openEscalation({ subjectUserId: null }),
       ]);
       banEvasion.assessUsers.mockResolvedValue([]);

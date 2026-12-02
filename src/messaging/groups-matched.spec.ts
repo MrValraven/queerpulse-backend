@@ -1,6 +1,6 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, IsNull, Repository } from 'typeorm';
 import { ConnectionsService } from '../connections/connections.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { GroupsService, MATCHED_GROUP_LOCKED_CODE } from './groups.service';
@@ -382,7 +382,7 @@ describe('GroupsService matched groups', () => {
 
     expect(manager.update).toHaveBeenCalledWith(
       ConversationParticipant,
-      { id: `p-${MEMBER_A_ID}` },
+      { id: `p-${MEMBER_A_ID}`, leftAt: IsNull() },
       { leftAt: expect.any(Date) },
     );
     expect(savedSystemEvents()).toEqual([

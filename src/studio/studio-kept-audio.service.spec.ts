@@ -348,15 +348,20 @@ describe('StudioKeptAudioService', () => {
       ).toEqual([[SECOND_KEPT_ID, KEPT_KEY]]);
     });
 
-    it('swallows every failure in the event handler', async () => {
+    it('swallows every failure in the event handler and reports it', async () => {
+      const errorLog = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation();
       query.mockRejectedValue(
         Object.assign(new Error('connection lost'), { code: '57P01' }),
       );
 
       await expect(service.copyPending()).resolves.toBeUndefined();
-      expect(warn.mock.calls).toEqual([
-        ['studio kept audio copy failed: Error (code 57P01)'],
+      expect(warn).not.toHaveBeenCalled();
+      expect(errorLog.mock.calls).toEqual([
+        ['studio-kept-audio-copy-pending failed: Error'],
       ]);
+      errorLog.mockRestore();
     });
   });
 

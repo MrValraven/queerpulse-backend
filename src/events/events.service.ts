@@ -406,8 +406,9 @@ interface LeadCommunityVisibility {
 
 /** What `buildUpcomingBrowseQuery` is scoped by besides the filters, read
  *  once per request by `resolveUpcomingBrowseScope`. `hostId` is set only
- *  for a `hostSlug` request. */
+ *  for a `hostSlug` request. `viewerId` drives the host block filter. */
 interface UpcomingBrowseScope {
+  viewerId: string;
   now: Date;
   visibilityClause: string;
   visibilityParams: Record<string, unknown>;
@@ -2123,7 +2124,7 @@ export class EventsService {
       // One join instead of "fetch my rsvp ids, then fetch events". Paginated.
       const status =
         filter === 'going' ? RsvpStatus.Going : RsvpStatus.Waitlisted;
-      events = await this.events
+      const attendingQb = this.events
         .createQueryBuilder('e')
         .innerJoin(EventRsvp, 'r', 'r.event_id = e.id')
         .where('r.user_id = :userId', { userId })
@@ -2134,7 +2135,11 @@ export class EventsService {
         // own dates would crowd the gatherings they are attending off the
         // first page. `IS DISTINCT FROM` keeps a gathering whose host erased
         // their account (NULL `host_id`) on its attendees' lists.
-        .andWhere('e.host_id IS DISTINCT FROM :userId', { userId })
+        .andWhere('e.host_id IS DISTINCT FROM :userId', { userId });
+      // SEC-111: an RSVP held from before a block stays off the list, since
+      // the event it points at now reads as missing to this member.
+      this.blockFilter.excludeBlocked(attendingQb, userId, '"e"."host_id"');
+      events = await attendingQb
         // Property path (`startAt`), not the DB column: with the join + skip/take
         // this goes through TypeORM's distinct-id pagination pass, which resolves
         // ORDER BY via `findColumnWithPropertyPath` and throws on a raw column.
@@ -2166,6 +2171,8 @@ export class EventsService {
         // The null-end arm matches `hasEnded`'s strict reading in
         // `event-timing.ts`.
         .andWhere(ENDED_SQL, { now });
+      // SEC-111: the same host block filter as the 'going' branch.
+      this.blockFilter.excludeBlocked(pastQb, userId, '"e"."host_id"');
       this.applyDiscoveryFilters(pastQb, {
         from: options?.from,
         to: options?.to,
@@ -2296,6 +2303,7 @@ export class EventsService {
       ? []
       : await hiddenCommunityIdsFor(this.events.manager, userId);
     return {
+      viewerId: userId,
       now,
       visibilityClause,
       visibilityParams,
@@ -2340,6 +2348,15 @@ export class EventsService {
       .andWhere(UPCOMING_OR_UNDERWAY_SQL, { now })
       .andWhere(visibilityClause, visibilityParams);
     this.excludeModeratedEvents(upcomingQb);
+    // SEC-111: an event whose host and the viewer blocked each other either
+    // way leaves the browse, its total and every facet count, the same rule
+    // the detail gate (`assertCanView`) applies. One `NOT EXISTS` over
+    // `blocks` in the query itself, so pages stay full.
+    this.blockFilter.excludeBlocked(
+      upcomingQb,
+      scope.viewerId,
+      '"e"."host_id"',
+    );
     if (scope.hostId) {
       upcomingQb.andWhere('e.host_id = :hostId', { hostId: scope.hostId });
     }
@@ -2525,6 +2542,8 @@ export class EventsService {
         { pattern },
       );
     this.excludeModeratedEvents(searchQb);
+    // SEC-111: the browse's host block filter, applied to search too.
+    this.blockFilter.excludeBlocked(searchQb, userId, '"e"."host_id"');
     const events = await searchQb
       .orderBy('e.start_at', 'DESC')
       .take(limit)
@@ -3121,6 +3140,9 @@ export class EventsService {
       // keeps open.
       .andWhere(UPCOMING_OR_UNDERWAY_SQL, { now });
     this.excludeModeratedEvents(qb);
+    // SEC-111: in-query, ahead of the over-fetch, so a blocked host's events
+    // never take a place in the lane.
+    this.blockFilter.excludeBlocked(qb, viewerId, '"e"."host_id"');
     const candidates = await qb
       .orderBy('e.start_at', 'ASC')
       .take(limit * EventsService.PULSE_OVER_FETCH_FACTOR)
@@ -3287,6 +3309,19 @@ export class EventsService {
     };
   }
 
+  /**
+   * Whether a moderator hid or removed this event (SEC-117). The same
+   * moderation state `assertCanView` reads, for callers that act as an
+   * organiser and so never pass through that gate's takedown check.
+   */
+  async isTakenDown(eventId: string): Promise<boolean> {
+    const moderation = await this.contentModeration.stateFor(
+      EventsService.SUBJECT_TYPE,
+      eventId,
+    );
+    return moderation.hidden || moderation.removed;
+  }
+
   async isOrganizer(eventId: string, userId: string): Promise<boolean> {
     const event = await this.events.findOne({ where: { id: eventId } });
     if (!event) return false;
@@ -3308,6 +3343,18 @@ export class EventsService {
         event.id,
       );
       if (moderation.hidden || moderation.removed) {
+        throw new NotFoundException('Event not found');
+      }
+      // SEC-111: a block in either direction between the viewer and the host
+      // makes the event read as missing, with the very exception an unknown
+      // slug gets (`loadEventOr404`), so the answer never tells the viewer a
+      // block exists. Organisers are exempt above, so a host or co-host
+      // always reaches their own event. An erased host (NULL `hostId`) has
+      // no block to honour.
+      if (
+        event.hostId !== null &&
+        (await this.blockFilter.isBlockedEitherWay(viewerId, event.hostId))
+      ) {
         throw new NotFoundException('Event not found');
       }
     }

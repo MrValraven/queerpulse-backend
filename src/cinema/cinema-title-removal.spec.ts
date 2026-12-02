@@ -21,6 +21,7 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     removedReasonCode: null,
     removedNote: null,
     removedById: null,
+    firstPublishedAt: null,
     ...overrides,
   } as CinemaTitle;
 }

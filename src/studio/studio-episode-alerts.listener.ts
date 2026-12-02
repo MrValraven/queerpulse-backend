@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { runWithConcurrency } from '../common/run-with-concurrency';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -103,11 +104,19 @@ export class StudioEpisodeAlertsListener {
   async handleEpisodePublished(
     event: StudioEpisodePublishedEvent,
   ): Promise<void> {
-    const claim = await this.claimEpisode(event.trackId);
-    if (!claim || !claim.recipientIds.length) {
-      return;
+    try {
+      const claim = await this.claimEpisode(event.trackId);
+      if (!claim || !claim.recipientIds.length) {
+        return;
+      }
+      await this.sendAlerts(claim.claimed, claim.recipientIds);
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'studio-episode-published-alert',
+        error,
+      );
     }
-    await this.sendAlerts(claim.claimed, claim.recipientIds);
   }
 
   /** The claim and the recipient read, or null when there is nobody to
@@ -139,8 +148,10 @@ export class StudioEpisodeAlertsListener {
         recipientIds: recipientRows.map((row) => row.recipient_id),
       };
     } catch (error) {
-      this.logger.warn(
-        `New-episode alert failed for ${trackId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-episode-published-claim',
+        error,
       );
       return null;
     }
@@ -180,8 +191,10 @@ export class StudioEpisodeAlertsListener {
         STUDIO_LIMITS.followerAlertConcurrentChunks,
       );
     } catch (error) {
-      this.logger.warn(
-        `New-episode alert failed for ${claimed.track_id}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-episode-published-send',
+        error,
       );
     }
   }

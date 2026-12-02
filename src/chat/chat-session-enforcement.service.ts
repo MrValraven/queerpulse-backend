@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Interval } from '@nestjs/schedule';
+import { reportBackgroundError } from '../common/report-background-error';
 import { UserStatus } from '../users/entities/user.entity';
 import { UsersService } from '../users/users.service';
 import { PresenceService } from './presence.service';
@@ -58,11 +59,11 @@ export class ChatSessionEnforcementService {
 
   @Interval('chat-session-revalidation', SESSION_SWEEP_INTERVAL_MS)
   async revalidateLiveSessions(): Promise<void> {
-    const onlineUserIds = this.presence.onlineUserIds();
-    if (!onlineUserIds.length) {
-      return;
-    }
     try {
+      const onlineUserIds = this.presence.onlineUserIds();
+      if (!onlineUserIds.length) {
+        return;
+      }
       const users = await this.users.findStatusesByIds(onlineUserIds);
       const activeIds = new Set(
         users
@@ -84,11 +85,7 @@ export class ChatSessionEnforcementService {
       }
     } catch (error) {
       // A sweep failure must never crash the scheduler; the next tick retries.
-      this.logger.error(
-        `Live-session revalidation failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-session-revalidation', error);
     }
   }
 }

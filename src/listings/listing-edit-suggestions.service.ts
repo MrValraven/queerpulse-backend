@@ -1,5 +1,7 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
@@ -8,11 +10,19 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
+import { codedErrorBody } from '../common/coded-error';
 import { MemberLookup } from '../common/member-ref';
 import { DEFAULT_LIST_LIMIT } from '../common/pagination';
+import { refuseSelfReview } from '../common/refuse-self-review';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Profile } from '../users/entities/profile.entity';
+import { UserRole } from '../users/entities/user.entity';
+import {
+  ListingCoManager,
+  ListingCoManagerStatus,
+} from './entities/listing-co-manager.entity';
+import { LISTING_ERROR_CODE } from './listings.constants';
 import { CreateEditSuggestionDto } from './dto/create-edit-suggestion.dto';
 import { ResolveEditSuggestionDto } from './dto/resolve-edit-suggestion.dto';
 import {
@@ -100,6 +110,26 @@ const ONLINE_ONLY_HOURS_TOO_LONG_MESSAGE = `This business is online only, so an 
 const ONLINE_ONLY_WEBSITE_MESSAGE =
   'This business is online only, so a website correction becomes its main link, which takes a web address (http or https) with no spaces or backslashes.';
 
+/**
+ * SEC-143. The targets a typed replacement value may write only when the
+ * resolver is a platform Admin. It mirrors the direct staff edit route,
+ * `PATCH /admin/listings/:ref` (`AdminListingsController.update`), which is
+ * Admin-only as a whole: every target below is a field its body
+ * (`AdminUpdateListingDto`) carries (`address`, `social.phone`,
+ * `social.website`, `hoursNote`, `tagline`). A Moderator or a
+ * `directory_moderator` grant holder can still accept a suggestion as filed;
+ * typing their own value is the same write the direct route keeps for admins.
+ * A target added to `AcceptedSuggestionTarget` later is a compile error here
+ * until someone decides which side it sits on.
+ */
+const IS_OVERRIDE_ADMIN_ONLY: Record<AcceptedSuggestionTarget, boolean> = {
+  address: true,
+  phone: true,
+  website: true,
+  hoursNote: true,
+  tagline: true,
+};
+
 export interface ListEditSuggestionsQueryInput {
   status?: ListingEditSuggestionStatus;
 }
@@ -146,6 +176,8 @@ export class ListingEditSuggestionsService {
     @InjectRepository(Profile) private readonly profiles: Repository<Profile>,
     @InjectRepository(ListingModerationEvent)
     private readonly moderationEvents: Repository<ListingModerationEvent>,
+    @InjectRepository(ListingCoManager)
+    private readonly coManagers: Repository<ListingCoManager>,
     private readonly notifications: NotificationsService,
     private readonly adminQueueNotifications: AdminQueueNotificationsService,
   ) {}
@@ -278,11 +310,18 @@ export class ListingEditSuggestionsService {
       .filter((dto): dto is EditSuggestionQueueDTO => dto !== null);
   }
 
-  /** Moderator/admin-only (`ListingsController.resolveEditSuggestion`'s
-   * `RolesGuard` gate): accept or dismiss a pending suggestion. Re-resolving
-   * an already-resolved row overwrites the prior decision (idempotent
-   * update, mirrors `ListingsService.replyToReview`'s overwrite semantics) —
-   * there's no narrower state machine in the spec's contract.
+  /** Moderator/admin-only (`AdminListingsController.resolveEditSuggestion`'s
+   * `RolesOrStaffGuard` gate): accept or dismiss a pending suggestion.
+   *
+   * SEC-143. A suggestion is decided once. A row that is no longer `pending`
+   * answers 409 `EDIT_SUGGESTION_ALREADY_DECIDED`, and the status write is a
+   * conditional UPDATE on `status = 'pending'`, so two reviewers racing on
+   * the same row cannot both apply a value: the second one's UPDATE matches
+   * no row and gets the same 409. The resolver may not be the member who
+   * filed it (`EDIT_SUGGESTION_SELF_REVIEW`), nor the listing's owner or an
+   * active co-manager (`EDIT_SUGGESTION_OWN_LISTING`), and a typed `value`
+   * needs the Admin account tier (`EDIT_SUGGESTION_OVERRIDE_NEEDS_ADMIN`, see
+   * `IS_OVERRIDE_ADMIN_ONLY`).
    *
    * Accepting used to only flip this row's own status — the listing itself
    * never changed and the owner was never told. It now also applies the
@@ -314,11 +353,20 @@ export class ListingEditSuggestionsService {
     id: string,
     moderatorUserId: string,
     dto: ResolveEditSuggestionDto,
+    // The resolver's ACCOUNT TIER, read off the authenticated user
+    // (`CurrentUserData.role`). A `directory_moderator` grant holder is a
+    // plain member here.
+    moderatorRole: string,
   ): Promise<EditSuggestionResult> {
     const suggestion = await this.suggestions.findOne({ where: { id } });
     if (!suggestion) {
       throw new NotFoundException('Edit suggestion not found');
     }
+    if (suggestion.status !== ListingEditSuggestionStatus.Pending) {
+      throw this.alreadyDecided();
+    }
+
+    await this.refuseStakeholderResolver(suggestion, moderatorUserId);
 
     const moderatorValue = dto.value?.trim() || null;
     if (moderatorValue !== null) {
@@ -327,20 +375,37 @@ export class ListingEditSuggestionsService {
         dto.status,
         moderatorValue,
       );
+      this.assertOverrideAllowedForRole(suggestion, moderatorRole);
       await this.assertModeratorValueFitsOnlineListing(
         suggestion,
         moderatorValue,
       );
     }
 
-    suggestion.status =
+    const decidedStatus =
       dto.status === 'accepted'
         ? ListingEditSuggestionStatus.Accepted
         : ListingEditSuggestionStatus.Dismissed;
-    suggestion.resolvedAt = new Date();
-    suggestion.resolvedByUserId = moderatorUserId;
+    const resolvedAt = new Date();
 
-    const saved = await this.suggestions.save(suggestion);
+    // Conditional on the row still being pending, so a second reviewer who
+    // loaded it before the first one's decision landed matches nothing here.
+    const decision = await this.suggestions.update(
+      { id: suggestion.id, status: ListingEditSuggestionStatus.Pending },
+      {
+        status: decidedStatus,
+        resolvedAt,
+        resolvedByUserId: moderatorUserId,
+      },
+    );
+    if (!decision.affected) {
+      throw this.alreadyDecided();
+    }
+
+    suggestion.status = decidedStatus;
+    suggestion.resolvedAt = resolvedAt;
+    suggestion.resolvedByUserId = moderatorUserId;
+    const saved = suggestion;
 
     if (saved.status === ListingEditSuggestionStatus.Accepted) {
       await this.applyAcceptedBestEffort(
@@ -351,6 +416,75 @@ export class ListingEditSuggestionsService {
     }
 
     return { id: saved.id, status: saved.status };
+  }
+
+  /** The 409 for a suggestion somebody already accepted or dismissed. */
+  private alreadyDecided(): ConflictException {
+    return new ConflictException(
+      codedErrorBody(
+        LISTING_ERROR_CODE.EDIT_SUGGESTION_ALREADY_DECIDED,
+        'This suggestion has already been accepted or dismissed.',
+      ),
+    );
+  }
+
+  /**
+   * SEC-143. Staff review exists so that a second person decides. Whoever
+   * filed the suggestion never resolves it, and neither does the listing's
+   * owner or an active co-manager, who would be approving a change to their
+   * own business page. Two codes, so the reviewer reads which of the two
+   * applies to them.
+   */
+  private async refuseStakeholderResolver(
+    suggestion: ListingEditSuggestion,
+    moderatorUserId: string,
+  ): Promise<void> {
+    refuseSelfReview(
+      moderatorUserId,
+      [suggestion.suggestedByUserId],
+      LISTING_ERROR_CODE.EDIT_SUGGESTION_SELF_REVIEW,
+      'You suggested this edit, so another reviewer has to decide it.',
+    );
+    const listing = await this.listings.findOne({
+      where: { id: suggestion.listingId },
+    });
+    const activeCoManagers = await this.coManagers.find({
+      where: {
+        listingId: suggestion.listingId,
+        status: ListingCoManagerStatus.Active,
+      },
+      select: { userId: true },
+    });
+    refuseSelfReview(
+      moderatorUserId,
+      [
+        listing?.ownerId,
+        ...activeCoManagers.map((coManager) => coManager.userId),
+      ],
+      LISTING_ERROR_CODE.EDIT_SUGGESTION_OWN_LISTING,
+      'You run this listing, so another reviewer has to decide edits to it.',
+    );
+  }
+
+  /**
+   * SEC-143. A typed replacement value on an Admin-only target needs the
+   * Admin account tier, the same tier the direct staff edit route asks for.
+   * Runs after `assertModeratorValueApplicable`, so the target is known to
+   * have a column.
+   */
+  private assertOverrideAllowedForRole(
+    suggestion: ListingEditSuggestion,
+    moderatorRole: string,
+  ): void {
+    const target = resolveAcceptedSuggestionTarget(suggestion.field);
+    if (target === null || !IS_OVERRIDE_ADMIN_ONLY[target]) return;
+    if ((moderatorRole as UserRole) === UserRole.Admin) return;
+    throw new ForbiddenException(
+      codedErrorBody(
+        LISTING_ERROR_CODE.EDIT_SUGGESTION_OVERRIDE_NEEDS_ADMIN,
+        'Only an admin can type a replacement value for this field. Accept the suggestion as filed, or ask an admin.',
+      ),
+    );
   }
 
   /**

@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { seconds } from '@nestjs/throttler';
 import type { ThrottlerRequest } from '@nestjs/throttler';
 import { createHash } from 'node:crypto';
+import { clientIpThrottleKey } from '../common/client-ip-key';
 import { HttpThrottlerGuard } from '../security/http-throttler.guard';
 
 /**
@@ -43,8 +44,9 @@ const REFRESH_WINDOW_MS = seconds(60);
  * key stable per credential while making it useless to anybody who reads it.
  * Nothing here logs the cookie or the hash.
  *
- * A request with no cookie falls back to the client IP. Those are rejected by
- * the handler before any work happens, and they carry nothing else to key on.
+ * A request with no cookie falls back to the client IP (IPv6 grouped by /64).
+ * Those are rejected by the handler before any work happens, and they carry
+ * nothing else to key on.
  *
  * Extends HttpThrottlerGuard to inherit its non-HTTP skip and its
  * `@SkipThrottle()` handling, then bound with @UseGuards on the refresh route.
@@ -62,7 +64,9 @@ export class RefreshSessionThrottlerGuard extends HttpThrottlerGuard {
       return Promise.resolve(`refresh-session:${fingerprint}`);
     }
     return Promise.resolve(
-      typeof req.ip === 'string' ? req.ip : 'refresh-unknown',
+      typeof req.ip === 'string'
+        ? clientIpThrottleKey(req.ip)
+        : 'refresh-unknown',
     );
   }
 

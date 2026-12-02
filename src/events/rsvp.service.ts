@@ -130,8 +130,8 @@ export class RsvpService {
     // LOC-08. A block was honoured when RENDERING an attendee list and never
     // checked on the way IN, so someone a member had blocked could still walk
     // onto their gathering's roster and simply not appear in the list they
-    // were standing next to. Checked in `assertMayRsvp` now, in both
-    // directions.
+    // were standing next to. Checked in `assertHostNotBlocked` now, in both
+    // directions, and answered like a missing event (SEC-111).
     private readonly blockFilter: BlockFilterService,
     // "Last few spots" (PRD-18). Called post-commit whenever a seat is taken or
     // freed. Owns its own at-most-once claim and swallows its own failures, so
@@ -264,6 +264,9 @@ export class RsvpService {
     if (!event) {
       throw new NotFoundException('Event not found');
     }
+    // SEC-111: ahead of every other answer, so a blocked member never learns
+    // the event's status, schedule or cutoff either.
+    await this.assertHostNotBlocked(manager, event, userId);
     if (event.status !== EventStatus.Published) {
       throw new BadRequestException('Event is not open for RSVPs');
     }
@@ -777,6 +780,9 @@ export class RsvpService {
     if (!event) {
       throw new NotFoundException('Event not found');
     }
+    // SEC-111: an RSVP held from before a block answers like a missing event
+    // too. Cancelling stays open (`cancelRsvp`), so a member can still leave.
+    await this.assertHostNotBlocked(this.dataSource.manager, event, userId);
     const rsvp = await this.rsvps.findOne({
       where: { eventId: event.id, userId },
     });
@@ -948,6 +954,29 @@ export class RsvpService {
     });
   }
 
+  // SEC-111 (LOC-08): a block in EITHER direction between this member and
+  // the host. A blocked member showing up in person is the failure that
+  // matters, so the RSVP is refused. The refusal is the exact answer a slug
+  // with no event behind it gets: the event detail already reads as missing
+  // to this member (`EventsService.assertCanView`), and any other answer
+  // would tell them the block exists. Organisers keep their own event: the
+  // host is never blocked from themself, and a co-host is let through after
+  // a single row check that only runs when a block was found.
+  private async assertHostNotBlocked(
+    manager: EntityManager,
+    event: Event,
+    userId: string,
+  ): Promise<void> {
+    if (event.hostId === null || event.hostId === userId) return;
+    const isBlocked = await this.blockFilter.isBlockedEitherWay(
+      userId,
+      event.hostId,
+    );
+    if (!isBlocked) return;
+    if (await this.isOrganizerOf(manager, event, userId)) return;
+    throw new NotFoundException('Event not found');
+  }
+
   // Manager-scoped organizer check (host or co-host) — mirrors
   // `EventsService.isOrganizer`/`assertOrganizer` but reads through the
   // SAME transaction/lock as the event row this call is gating, matching
@@ -1015,21 +1044,8 @@ export class RsvpService {
       throw new ForbiddenException('The host has removed you from this event');
     }
 
-    // A block, in EITHER direction, between this member and the host. The
-    // attendee list has always dropped blocked members from what a viewer
-    // sees; until now nothing stopped them joining it. A blocked member
-    // showing up in person is the failure that matters.
-    if (event.hostId !== null) {
-      const isBlocked = await this.blockFilter.isBlockedEitherWay(
-        userId,
-        event.hostId,
-      );
-      if (isBlocked) {
-        throw new ForbiddenException(
-          'You cannot RSVP to an event hosted by someone you have blocked, or who has blocked you',
-        );
-      }
-    }
+    // A block between this member and the host is refused earlier, by
+    // `assertHostNotBlocked`, before any of the checks above can answer.
 
     // Removed by the host earlier (LOC-08 hole 1). A cancelled row used to
     // read as "never RSVPed", so pressing the button again put the member

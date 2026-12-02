@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   COMMUNITY_MEMBER_JOINED,
   COMMUNITY_POST_CREATED,
@@ -33,8 +34,9 @@ export const OPPORTUNITY_COMMUNITY_SQL = `SELECT "community_id" FROM "volunteer_
  * Every handler catches its own failures, so a badge failure can never break
  * the flow that emitted the event. Reply, check-in and join route through
  * `safeEvaluate`; post and volunteer completion resolve their community first,
- * inside their own try block. A failure log names the subject the handler
- * holds: the community id, the post's community slug or the opportunity id.
+ * inside their own try block. A failure goes to `reportBackgroundError` under
+ * the handler's own job name. The log line carries the error class name only,
+ * since a driver message can echo member data; the full error goes to Sentry.
  */
 @Injectable()
 export class CommunityBadgeTriggersListener {
@@ -62,13 +64,18 @@ export class CommunityBadgeTriggersListener {
         shouldNotify: true,
       });
     } catch (error) {
-      this.logFailure(event.communitySlug, error);
+      reportBackgroundError(
+        this.logger,
+        'community-badge-on-post-created',
+        error,
+        { logErrorClassOnly: true },
+      );
     }
   }
 
   @OnEvent(COMMUNITY_REPLY_CREATED)
   async onReplyCreated(event: CommunityReplyCreatedEvent): Promise<void> {
-    await this.safeEvaluate({
+    await this.safeEvaluate('community-badge-on-reply-created', {
       communityId: event.communityId,
       userId: event.authorId,
       shouldNotify: true,
@@ -80,7 +87,7 @@ export class CommunityBadgeTriggersListener {
     if (event.communityId === null) {
       return;
     }
-    await this.safeEvaluate({
+    await this.safeEvaluate('community-badge-on-attendee-checked-in', {
       communityId: event.communityId,
       userId: event.userId,
       shouldNotify: true,
@@ -109,36 +116,38 @@ export class CommunityBadgeTriggersListener {
         shouldNotify: true,
       });
     } catch (error) {
-      this.logFailure(event.opportunityId, error);
+      reportBackgroundError(
+        this.logger,
+        'community-badge-on-volunteer-session-completed',
+        error,
+        { logErrorClassOnly: true },
+      );
     }
   }
 
   @OnEvent(COMMUNITY_MEMBER_JOINED)
   async onMemberJoined(event: CommunityMemberJoinedEvent): Promise<void> {
-    await this.safeEvaluate({
+    await this.safeEvaluate('community-badge-on-member-joined', {
       communityId: event.communityId,
       userId: event.userId,
       shouldNotify: false,
     });
   }
 
-  private async safeEvaluate(input: {
-    communityId: string;
-    userId: string;
-    shouldNotify: boolean;
-  }): Promise<void> {
+  private async safeEvaluate(
+    job: string,
+    input: {
+      communityId: string;
+      userId: string;
+      shouldNotify: boolean;
+    },
+  ): Promise<void> {
     try {
       await this.awarding.evaluateMember(input);
     } catch (error) {
-      this.logFailure(input.communityId, error);
+      reportBackgroundError(this.logger, job, error, {
+        logErrorClassOnly: true,
+      });
     }
-  }
-
-  private logFailure(subjectId: string, error: unknown): void {
-    const errorClass =
-      error instanceof Error ? error.constructor.name : typeof error;
-    this.logger.warn(
-      `Community badge evaluation failed for subject ${subjectId}: ${errorClass}`,
-    );
   }
 }

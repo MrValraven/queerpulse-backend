@@ -36,6 +36,7 @@ import { toBareKey } from '../storage/bare-key';
 import { StorageService } from '../storage/storage.service';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
 import { StudioAudioUploadsService } from '../storage/studio-audio-uploads.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { Subprofile } from '../subprofiles/entities/subprofile.entity';
 import { VolunteerOpportunity } from '../volunteering/entities/volunteer-opportunity.entity';
 import { VolunteerSignup } from '../volunteering/entities/volunteer-signup.entity';
@@ -1017,14 +1018,38 @@ export class MediaExportContributor implements DataExportContribution {
     // Studio v1: track audio a member uploaded lives under keys that name
     // nobody, recorded in `studio_audio_uploads`.
     private readonly studioAudioUploads: StudioAudioUploadsService,
+    // SEC-136: a new avatar lives under an owner-free key
+    // (`member-avatars/<uuid>/<uuid><ext>`) no prefix listing reaches,
+    // recorded in `member_storage_keys`.
+    private readonly memberStorageKeys: MemberStorageKeysService,
   ) {}
 
   async buildContribution(userId: string): Promise<ExportMediaContribution> {
     try {
+      const memberAvatarObjects =
+        await this.memberStorageKeys.listObjectsOf(userId);
+      // Between the re-key CLI's `--apply` and `--delete-old` runs the same
+      // avatar exists under its legacy key AND its owner-free copy. The copy
+      // is the one profiles now show, so the legacy object is left out and
+      // the archive holds each photo once.
+      const copiedLegacyKeys = new Set(
+        memberAvatarObjects
+          .map((object) => object.legacyKey)
+          .filter((legacyKey): legacyKey is string => legacyKey !== null),
+      );
+      const legacyObjects = (await this.storage.listUserObjects(userId)).filter(
+        (object) => !copiedLegacyKeys.has(toBareKey(object.key)),
+      );
       const objects = [
-        ...(await this.storage.listUserObjects(userId)),
+        ...legacyObjects,
         ...(await this.personaImageKeys.listObjectsUploadedBy(userId)),
         ...(await this.studioAudioUploads.listObjectsUploadedBy(userId)),
+        ...memberAvatarObjects.map((object) => ({
+          key: object.key,
+          size: object.size,
+          lastModified: object.lastModified,
+          uploadKind: object.uploadKind,
+        })),
       ];
       const messageIdByStorageKey = await this.messageIdsForStorageKeys(
         userId,

@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   CONNECTION_ACCEPTED,
   CONNECTION_REQUESTED,
@@ -94,57 +95,89 @@ export class NotificationsListener {
   // status, with no member behind them to filter on.
   @OnEvent(CONNECTION_REQUESTED)
   async onConnectionRequested(e: ConnectionRequestedEvent): Promise<void> {
-    await this.notifications.create(
-      e.addresseeId,
-      NotificationType.ConnectionRequest,
-      { connectionId: e.connectionId, fromUserId: e.requesterId },
-      e.requesterId,
-    );
-    if (e.introducedBy) {
+    try {
       await this.notifications.create(
-        e.introducedBy,
-        NotificationType.IntroductionMade,
-        {
-          connectionId: e.connectionId,
-          requesterId: e.requesterId,
-          addresseeId: e.addresseeId,
-        },
+        e.addresseeId,
+        NotificationType.ConnectionRequest,
+        { connectionId: e.connectionId, fromUserId: e.requesterId },
         e.requesterId,
+      );
+      if (e.introducedBy) {
+        await this.notifications.create(
+          e.introducedBy,
+          NotificationType.IntroductionMade,
+          {
+            connectionId: e.connectionId,
+            requesterId: e.requesterId,
+            addresseeId: e.addresseeId,
+          },
+          e.requesterId,
+        );
+      }
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-connection-requested',
+        error,
       );
     }
   }
 
   @OnEvent(CONNECTION_ACCEPTED)
   async onConnectionAccepted(e: ConnectionAcceptedEvent): Promise<void> {
-    await this.notifications.create(
-      e.requesterId,
-      NotificationType.ConnectionAccepted,
-      { connectionId: e.connectionId, byUserId: e.addresseeId },
-      e.addresseeId,
-    );
+    try {
+      await this.notifications.create(
+        e.requesterId,
+        NotificationType.ConnectionAccepted,
+        { connectionId: e.connectionId, byUserId: e.addresseeId },
+        e.addresseeId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-connection-accepted',
+        error,
+      );
+    }
   }
 
   @OnEvent(VOUCH_CREATED)
   async onVouchCreated(e: VouchCreatedEvent): Promise<void> {
-    // The voucher's id rides in the payload only for a NAMED vouch, so an
-    // anonymous vouch is never attributed in the bell or push (the row reads
-    // as "Someone"), while the block/mute gate still fires: the `actorId`
-    // argument is always the voucher. Same split `SafeSpaceVouch` uses.
-    await this.notifications.create(
-      e.voucheeId,
-      NotificationType.VouchReceived,
-      e.anonymous ? {} : { voucherId: e.voucherId },
-      e.voucherId,
-    );
+    try {
+      // The voucher's id rides in the payload only for a NAMED vouch, so an
+      // anonymous vouch is never attributed in the bell or push (the row reads
+      // as "Someone"), while the block/mute gate still fires: the `actorId`
+      // argument is always the voucher. Same split `SafeSpaceVouch` uses.
+      await this.notifications.create(
+        e.voucheeId,
+        NotificationType.VouchReceived,
+        e.anonymous ? {} : { voucherId: e.voucherId },
+        e.voucherId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-vouch-created',
+        error,
+      );
+    }
   }
 
   @OnEvent(USER_PROMOTED)
   async onUserPromoted(e: UserPromotedEvent): Promise<void> {
-    await this.notifications.create(
-      e.userId,
-      NotificationType.PromotedToMember,
-      {},
-    );
+    try {
+      await this.notifications.create(
+        e.userId,
+        NotificationType.PromotedToMember,
+        {},
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-user-promoted',
+        error,
+      );
+    }
   }
 
   // New direct messages deliberately do NOT create a bell notification: the
@@ -155,36 +188,52 @@ export class NotificationsListener {
 
   @OnEvent(EVENT_INVITED)
   async onEventInvited(e: EventInvitedEvent): Promise<void> {
-    await this.notifications.create(
-      e.inviteeId,
-      NotificationType.EventInvite,
-      {
-        source: 'event_invite',
-        eventId: e.eventId,
-        eventSlug: e.eventSlug,
-        inviteId: e.inviteId,
-        inviterId: e.inviterId,
-      },
-      e.inviterId,
-    );
+    try {
+      await this.notifications.create(
+        e.inviteeId,
+        NotificationType.EventInvite,
+        {
+          source: 'event_invite',
+          eventId: e.eventId,
+          eventSlug: e.eventSlug,
+          inviteId: e.inviteId,
+          inviterId: e.inviterId,
+        },
+        e.inviterId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-invited',
+        error,
+      );
+    }
   }
 
   // An invite-only event: the organisers decide, so each one gets a request
   // with the inviter as actor (block and mute apply through `actorId`).
   @OnEvent(EVENT_INVITE_REQUESTED)
   async onEventInviteRequested(e: EventInviteRequestedEvent): Promise<void> {
-    await this.notifications.createForRecipients(
-      e.organiserIds,
-      NotificationType.EventInviteRequest,
-      {
-        source: 'member_invite_request',
-        actorId: e.inviterId,
-        eventSlug: e.eventSlug,
-        eventTitle: e.eventTitle,
-        inviteId: e.inviteId,
-      },
-      e.inviterId,
-    );
+    try {
+      await this.notifications.createForRecipients(
+        e.organiserIds,
+        NotificationType.EventInviteRequest,
+        {
+          source: 'member_invite_request',
+          actorId: e.inviterId,
+          eventSlug: e.eventSlug,
+          eventTitle: e.eventTitle,
+          inviteId: e.inviteId,
+        },
+        e.inviterId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-invite-requested',
+        error,
+      );
+    }
   }
 
   // The host declined the request. The inviter hears it with no actor, so the
@@ -193,33 +242,49 @@ export class NotificationsListener {
   async onEventInviteRequestDeclined(
     e: EventInviteRequestDeclinedEvent,
   ): Promise<void> {
-    await this.notifications.create(
-      e.inviterId,
-      NotificationType.EventInviteRequestDeclined,
-      {
-        source: 'member_invite_reply',
-        eventSlug: e.eventSlug,
-        eventTitle: e.eventTitle,
-        inviteId: e.inviteId,
-      },
-    );
+    try {
+      await this.notifications.create(
+        e.inviterId,
+        NotificationType.EventInviteRequestDeclined,
+        {
+          source: 'member_invite_reply',
+          eventSlug: e.eventSlug,
+          eventTitle: e.eventTitle,
+          inviteId: e.inviteId,
+        },
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-invite-request-declined',
+        error,
+      );
+    }
   }
 
   // The invitee said yes; the inviter hears it with the invitee as actor.
   @OnEvent(EVENT_INVITE_ACCEPTED)
   async onEventInviteAccepted(e: EventInviteAcceptedEvent): Promise<void> {
-    await this.notifications.create(
-      e.inviterId,
-      NotificationType.EventInviteAccepted,
-      {
-        source: 'member_invite_reply',
-        actorId: e.inviteeId,
-        eventSlug: e.eventSlug,
-        eventTitle: e.eventTitle,
-        inviteId: e.inviteId,
-      },
-      e.inviteeId,
-    );
+    try {
+      await this.notifications.create(
+        e.inviterId,
+        NotificationType.EventInviteAccepted,
+        {
+          source: 'member_invite_reply',
+          actorId: e.inviteeId,
+          eventSlug: e.eventSlug,
+          eventTitle: e.eventTitle,
+          inviteId: e.inviteId,
+        },
+        e.inviteeId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-invite-accepted',
+        error,
+      );
+    }
   }
 
   // Deep-links via `payload.source === 'cohost_invite'`: its own discriminator
@@ -228,16 +293,24 @@ export class NotificationsListener {
   // gathering page that `event`/`event_rsvp` notifications resolve to.
   @OnEvent(EVENT_COHOST_INVITED)
   async onEventCohostInvited(e: EventCohostInvitedEvent): Promise<void> {
-    await this.notifications.create(
-      e.inviteeId,
-      NotificationType.EventCohostInvite,
-      {
-        source: 'cohost_invite',
-        eventSlug: e.eventSlug,
-        inviteId: e.inviteId,
-      },
-      e.inviterId,
-    );
+    try {
+      await this.notifications.create(
+        e.inviteeId,
+        NotificationType.EventCohostInvite,
+        {
+          source: 'cohost_invite',
+          eventSlug: e.eventSlug,
+          inviteId: e.inviteId,
+        },
+        e.inviterId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-cohost-invited',
+        error,
+      );
+    }
   }
 
   // Lineup invites (2026-10-06). `source: 'lineup_invite'` routes the row to
@@ -246,37 +319,53 @@ export class NotificationsListener {
   // organizer through `ACTOR_PAYLOAD_KEY` and stays off the client payload.
   @OnEvent(EVENT_LINEUP_INVITED)
   async onEventLineupInvited(e: EventLineupInvitedEvent): Promise<void> {
-    await this.notifications.create(
-      e.inviteeId,
-      NotificationType.EventLineupInvite,
-      {
-        actorId: e.inviterId,
-        source: 'lineup_invite',
-        eventSlug: e.eventSlug,
-        inviteId: e.entryId,
-        role: e.role,
-      },
-      e.inviterId,
-    );
+    try {
+      await this.notifications.create(
+        e.inviteeId,
+        NotificationType.EventLineupInvite,
+        {
+          actorId: e.inviterId,
+          source: 'lineup_invite',
+          eventSlug: e.eventSlug,
+          inviteId: e.entryId,
+          role: e.role,
+        },
+        e.inviterId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-lineup-invited',
+        error,
+      );
+    }
   }
 
   // The performer's answer reaches the organizer who invited them, with the
   // performer as actor, and opens the gathering's Manage page.
   @OnEvent(EVENT_LINEUP_ANSWERED)
   async onEventLineupAnswered(e: EventLineupAnsweredEvent): Promise<void> {
-    await this.notifications.create(
-      e.recipientId,
-      e.outcome === 'accepted'
-        ? NotificationType.EventLineupAccepted
-        : NotificationType.EventLineupDeclined,
-      {
-        actorId: e.performerId,
-        source: 'lineup_reply',
-        eventSlug: e.eventSlug,
-        role: e.role,
-      },
-      e.performerId,
-    );
+    try {
+      await this.notifications.create(
+        e.recipientId,
+        e.outcome === 'accepted'
+          ? NotificationType.EventLineupAccepted
+          : NotificationType.EventLineupDeclined,
+        {
+          actorId: e.performerId,
+          source: 'lineup_reply',
+          eventSlug: e.eventSlug,
+          role: e.role,
+        },
+        e.performerId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-lineup-answered',
+        error,
+      );
+    }
   }
 
   // Guest communities (2026-10-08). Every owner, co-owner and mod of the
@@ -289,24 +378,32 @@ export class NotificationsListener {
   async onEventCommunityInvited(
     invited: EventCommunityInvitedEvent,
   ): Promise<void> {
-    if (!invited.recipientUserIds.length) return;
-    await this.notifications.createForRecipients(
-      invited.recipientUserIds,
-      NotificationType.EventCommunityInvite,
-      {
-        actorId: invited.inviterId,
-        source: 'community_collab_invite',
-        inviteId: invited.inviteId,
-        eventSlug: invited.eventSlug,
-        eventTitle: invited.eventTitle,
-        communitySlug: invited.communitySlug,
-        communityName: invited.communityName,
-        ...(invited.leadCommunityName
-          ? { leadCommunityName: invited.leadCommunityName }
-          : {}),
-      },
-      invited.inviterId,
-    );
+    try {
+      if (!invited.recipientUserIds.length) return;
+      await this.notifications.createForRecipients(
+        invited.recipientUserIds,
+        NotificationType.EventCommunityInvite,
+        {
+          actorId: invited.inviterId,
+          source: 'community_collab_invite',
+          inviteId: invited.inviteId,
+          eventSlug: invited.eventSlug,
+          eventTitle: invited.eventTitle,
+          communitySlug: invited.communitySlug,
+          communityName: invited.communityName,
+          ...(invited.leadCommunityName
+            ? { leadCommunityName: invited.leadCommunityName }
+            : {}),
+        },
+        invited.inviterId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-community-invited',
+        error,
+      );
+    }
   }
 
   // The guest team's answer reaches the gathering's organisers (host and
@@ -316,102 +413,158 @@ export class NotificationsListener {
   async onEventCommunityInviteResponded(
     responded: EventCommunityInviteRespondedEvent,
   ): Promise<void> {
-    if (!responded.recipientUserIds.length) return;
-    await this.notifications.createForRecipients(
-      responded.recipientUserIds,
-      NotificationType.EventCommunityInviteResponse,
-      {
-        actorId: responded.responderId,
-        source: 'community_collab_response',
-        eventSlug: responded.eventSlug,
-        eventTitle: responded.eventTitle,
-        communitySlug: responded.communitySlug,
-        communityName: responded.communityName,
-        decision: responded.decision,
-      },
-      responded.responderId,
-    );
+    try {
+      if (!responded.recipientUserIds.length) return;
+      await this.notifications.createForRecipients(
+        responded.recipientUserIds,
+        NotificationType.EventCommunityInviteResponse,
+        {
+          actorId: responded.responderId,
+          source: 'community_collab_response',
+          eventSlug: responded.eventSlug,
+          eventTitle: responded.eventTitle,
+          communitySlug: responded.communitySlug,
+          communityName: responded.communityName,
+          decision: responded.decision,
+        },
+        responded.responderId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-community-invite-responded',
+        error,
+      );
+    }
   }
 
   @OnEvent(EVENT_WAITLIST_PROMOTED)
   async onWaitlistPromoted(e: EventWaitlistPromotedEvent): Promise<void> {
-    await this.notifications.create(
-      e.userId,
-      NotificationType.WaitlistPromoted,
-      { eventId: e.eventId, eventSlug: e.eventSlug },
-    );
+    try {
+      await this.notifications.create(
+        e.userId,
+        NotificationType.WaitlistPromoted,
+        { eventId: e.eventId, eventSlug: e.eventSlug },
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-waitlist-promoted',
+        error,
+      );
+    }
   }
 
   @OnEvent(EVENT_RSVPED)
   async onEventRsvped(e: EventRsvpedEvent): Promise<void> {
-    await this.notifications.create(
-      e.hostId,
-      NotificationType.EventRsvp,
-      {
-        actorId: e.rsvperId,
-        source: 'event',
-        eventId: e.eventId,
-        eventSlug: e.eventSlug,
-        eventTitle: e.eventTitle,
-      },
-      e.rsvperId,
-    );
+    try {
+      await this.notifications.create(
+        e.hostId,
+        NotificationType.EventRsvp,
+        {
+          actorId: e.rsvperId,
+          source: 'event',
+          eventId: e.eventId,
+          eventSlug: e.eventSlug,
+          eventTitle: e.eventTitle,
+        },
+        e.rsvperId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-event-rsvped',
+        error,
+      );
+    }
   }
 
   @OnEvent(INVITE_ACCEPTED)
   async onInviteAccepted(e: InviteAcceptedEvent): Promise<void> {
-    await this.notifications.create(
-      e.inviterId,
-      NotificationType.InviteAccepted,
-      { actorId: e.newMemberId },
-      e.newMemberId,
-    );
+    try {
+      await this.notifications.create(
+        e.inviterId,
+        NotificationType.InviteAccepted,
+        { actorId: e.newMemberId },
+        e.newMemberId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-invite-accepted',
+        error,
+      );
+    }
   }
 
   // The endorser and the follower stay out of the payload: the row names the
   // persona only, so the bell reads "someone endorsed <persona>".
   @OnEvent(SUBPROFILE_ENDORSED)
   async onSubprofileEndorsed(e: SubprofileEndorsedEvent): Promise<void> {
-    const subprofileName = await this.subprofileNameOf(e.subprofileId);
-    await this.notifications.create(
-      e.ownerId,
-      NotificationType.PersonaEndorsed,
-      {
-        subprofileId: e.subprofileId,
-        ...(subprofileName ? { subprofileName } : {}),
-      },
-      e.endorserId,
-    );
+    try {
+      const subprofileName = await this.subprofileNameOf(e.subprofileId);
+      await this.notifications.create(
+        e.ownerId,
+        NotificationType.PersonaEndorsed,
+        {
+          subprofileId: e.subprofileId,
+          ...(subprofileName ? { subprofileName } : {}),
+        },
+        e.endorserId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-subprofile-endorsed',
+        error,
+      );
+    }
   }
 
   @OnEvent(SUBPROFILE_FOLLOWED)
   async onSubprofileFollowed(e: SubprofileFollowedEvent): Promise<void> {
-    const subprofileName = await this.subprofileNameOf(e.subprofileId);
-    await this.notifications.create(
-      e.ownerId,
-      NotificationType.PersonaFollowed,
-      {
-        subprofileId: e.subprofileId,
-        ...(subprofileName ? { subprofileName } : {}),
-      },
-      e.followerId,
-    );
+    try {
+      const subprofileName = await this.subprofileNameOf(e.subprofileId);
+      await this.notifications.create(
+        e.ownerId,
+        NotificationType.PersonaFollowed,
+        {
+          subprofileId: e.subprofileId,
+          ...(subprofileName ? { subprofileName } : {}),
+        },
+        e.followerId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-subprofile-followed',
+        error,
+      );
+    }
   }
 
   @OnEvent(SUBPROFILE_INVITED)
   async onSubprofileInvited(e: SubprofileInvitedEvent): Promise<void> {
-    await this.notifications.create(
-      e.invitedUserId,
-      NotificationType.SubprofileInvite,
-      {
-        subprofileId: e.subprofileId,
-        // Written under the key the allowlist forwards and the bell copy
-        // interpolates.
-        subprofileName: e.displayName,
-        invitedByUserId: e.invitedByUserId,
-      },
-      e.invitedByUserId,
-    );
+    try {
+      await this.notifications.create(
+        e.invitedUserId,
+        NotificationType.SubprofileInvite,
+        {
+          subprofileId: e.subprofileId,
+          // Written under the key the allowlist forwards and the bell copy
+          // interpolates.
+          subprofileName: e.displayName,
+          invitedByUserId: e.invitedByUserId,
+        },
+        e.invitedByUserId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-subprofile-invited',
+        error,
+      );
+    }
   }
 
   // Fans out to every CURRENT co-owner of the persona except the member who
@@ -421,28 +574,36 @@ export class NotificationsListener {
   async onSubprofileInviteAccepted(
     e: SubprofileInviteAcceptedEvent,
   ): Promise<void> {
-    const members = await this.subprofileMembers.find({
-      where: { subprofileId: e.subprofileId },
-      select: { userId: true },
-    });
-    const recipientIds = members
-      .map((member) => member.userId)
-      .filter((userId) => userId !== e.joinedUserId);
-    if (!recipientIds.length) {
-      return;
+    try {
+      const members = await this.subprofileMembers.find({
+        where: { subprofileId: e.subprofileId },
+        select: { userId: true },
+      });
+      const recipientIds = members
+        .map((member) => member.userId)
+        .filter((userId) => userId !== e.joinedUserId);
+      if (!recipientIds.length) {
+        return;
+      }
+      // One name lookup for the whole fan-out, however many co-owners it has.
+      const subprofileName = await this.subprofileNameOf(e.subprofileId);
+      await this.notifications.createForRecipients(
+        recipientIds,
+        NotificationType.SubprofileCoOwnerJoined,
+        {
+          subprofileId: e.subprofileId,
+          joinedUserId: e.joinedUserId,
+          ...(subprofileName ? { subprofileName } : {}),
+        },
+        e.joinedUserId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-subprofile-invite-accepted',
+        error,
+      );
     }
-    // One name lookup for the whole fan-out, however many co-owners it has.
-    const subprofileName = await this.subprofileNameOf(e.subprofileId);
-    await this.notifications.createForRecipients(
-      recipientIds,
-      NotificationType.SubprofileCoOwnerJoined,
-      {
-        subprofileId: e.subprofileId,
-        joinedUserId: e.joinedUserId,
-        ...(subprofileName ? { subprofileName } : {}),
-      },
-      e.joinedUserId,
-    );
   }
 
   // A persona's creator deleted it — tell every co-owner (the creator is
@@ -451,15 +612,23 @@ export class NotificationsListener {
   // via the deleting creator as the actor.
   @OnEvent(SUBPROFILE_DELETED)
   async onSubprofileDeleted(e: SubprofileDeletedEvent): Promise<void> {
-    if (!e.coOwnerIds.length) {
-      return;
+    try {
+      if (!e.coOwnerIds.length) {
+        return;
+      }
+      await this.notifications.createForRecipients(
+        e.coOwnerIds,
+        NotificationType.SubprofileDeleted,
+        { subprofileName: e.displayName },
+        e.deletedByUserId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-subprofile-deleted',
+        error,
+      );
     }
-    await this.notifications.createForRecipients(
-      e.coOwnerIds,
-      NotificationType.SubprofileDeleted,
-      { subprofileName: e.displayName },
-      e.deletedByUserId,
-    );
   }
 
   // A persona's creator removed a co-owner — tell that one member. Mirrors
@@ -470,12 +639,20 @@ export class NotificationsListener {
   async onSubprofileMemberRemoved(
     e: SubprofileMemberRemovedEvent,
   ): Promise<void> {
-    await this.notifications.createForRecipients(
-      [e.removedUserId],
-      NotificationType.SubprofileMemberRemoved,
-      { subprofileName: e.displayName },
-      e.removedByUserId,
-    );
+    try {
+      await this.notifications.createForRecipients(
+        [e.removedUserId],
+        NotificationType.SubprofileMemberRemoved,
+        { subprofileName: e.displayName },
+        e.removedByUserId,
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-subprofile-member-removed',
+        error,
+      );
+    }
   }
 
   /**
@@ -496,16 +673,24 @@ export class NotificationsListener {
    */
   @OnEvent(SECURITY_NEW_SIGN_IN)
   async onSecurityNewSignIn(e: SecurityNewSignInEvent): Promise<void> {
-    await this.notifications.create(
-      e.userId,
-      NotificationType.SecurityNewSignIn,
-      {
-        source: 'security',
-        deviceLabel: e.deviceLabel,
-        signedInAt: e.signedInAt.toISOString(),
-        familyId: e.familyId,
-      },
-    );
+    try {
+      await this.notifications.create(
+        e.userId,
+        NotificationType.SecurityNewSignIn,
+        {
+          source: 'security',
+          deviceLabel: e.deviceLabel,
+          signedInAt: e.signedInAt.toISOString(),
+          familyId: e.familyId,
+        },
+      );
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-security-new-sign-in',
+        error,
+      );
+    }
   }
 
   /**
@@ -529,35 +714,43 @@ export class NotificationsListener {
   async onSubprofileCreatorChanged(
     e: SubprofileCreatorChangedEvent,
   ): Promise<void> {
-    const successorProfile = await this.profiles.findOne({
-      where: { userId: e.newCreatorUserId },
-    });
-    const newCreatorName = successorProfile
-      ? `${successorProfile.firstName} ${successorProfile.lastName}`.trim()
-      : 'Member';
-    const otherMemberIds = e.memberUserIds.filter(
-      (userId) => userId !== e.newCreatorUserId,
-    );
+    try {
+      const successorProfile = await this.profiles.findOne({
+        where: { userId: e.newCreatorUserId },
+      });
+      const newCreatorName = successorProfile
+        ? `${successorProfile.firstName} ${successorProfile.lastName}`.trim()
+        : 'Member';
+      const otherMemberIds = e.memberUserIds.filter(
+        (userId) => userId !== e.newCreatorUserId,
+      );
 
-    await this.notifications.createForRecipients(
-      [e.newCreatorUserId],
-      NotificationType.SubprofileCreatorChanged,
-      {
-        subprofileName: e.displayName,
-        newCreatorName,
-        isYou: true,
-      },
-    );
-
-    if (otherMemberIds.length) {
       await this.notifications.createForRecipients(
-        otherMemberIds,
+        [e.newCreatorUserId],
         NotificationType.SubprofileCreatorChanged,
         {
           subprofileName: e.displayName,
           newCreatorName,
-          isYou: false,
+          isYou: true,
         },
+      );
+
+      if (otherMemberIds.length) {
+        await this.notifications.createForRecipients(
+          otherMemberIds,
+          NotificationType.SubprofileCreatorChanged,
+          {
+            subprofileName: e.displayName,
+            newCreatorName,
+            isYou: false,
+          },
+        );
+      }
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-subprofile-creator-changed',
+        error,
       );
     }
   }
@@ -569,7 +762,7 @@ export class NotificationsListener {
    *
    * Every recipient of these rows owns or co-owns the persona, so its name is
    * already theirs to read. Best-effort: a persona gone by the time the event
-   * lands, or a failed read (logged as a warning), yields `null`, the payload
+   * lands, or a failed read (sent to `reportBackgroundError`), yields `null`, the payload
    * omits the field, and
    * the row falls back to its generic wording while still being delivered.
    */
@@ -584,10 +777,10 @@ export class NotificationsListener {
       );
       return subprofile?.displayName ?? null;
     } catch (error) {
-      this.logger.warn(
-        `Could not read the name of persona ${subprofileId} for its notification: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
+      reportBackgroundError(
+        this.logger,
+        'notifications-persona-name-read',
+        error,
       );
       return null;
     }

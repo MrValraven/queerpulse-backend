@@ -44,7 +44,12 @@ function makeProposal(
 
 describe('AdminReadingGroupProposalsService', () => {
   let service: AdminReadingGroupProposalsService;
-  let proposals: { findOne: jest.Mock; save: jest.Mock; update: jest.Mock };
+  let proposals: {
+    findOne: jest.Mock;
+    save: jest.Mock;
+    update: jest.Mock;
+    manager: { transaction: jest.Mock };
+  };
   let profiles: { find: jest.Mock };
   let communities: { create: jest.Mock };
   let notifications: { create: jest.Mock };
@@ -55,7 +60,14 @@ describe('AdminReadingGroupProposalsService', () => {
       findOne: jest.fn(),
       save: jest.fn((value: ReadingGroupProposal) => Promise.resolve(value)),
       update: jest.fn(),
+      manager: { transaction: jest.fn() },
     };
+    // The approve transaction hands its callback a manager whose repository
+    // is the same stub, so the locked read and the save land on `proposals`.
+    proposals.manager.transaction.mockImplementation(
+      (work: (manager: { getRepository: () => unknown }) => unknown) =>
+        work({ getRepository: () => proposals }),
+    );
     profiles = { find: jest.fn().mockResolvedValue([]) };
     communities = {
       create: jest.fn((_ownerId: string, input: CreateCommunityInput) =>
@@ -215,7 +227,19 @@ describe('AdminReadingGroupProposalsService', () => {
       expect(notifications.create).toHaveBeenCalledTimes(1);
     });
 
-    it('does not create a second community for a proposal that already carries a created slug', async () => {
+    it('reads the proposal under a pessimistic write lock inside a transaction', async () => {
+      proposals.findOne.mockResolvedValue(makeProposal());
+
+      await service.approve('proposal-1', 'admin-1');
+
+      expect(proposals.manager.transaction).toHaveBeenCalledTimes(1);
+      expect(proposals.findOne).toHaveBeenCalledWith({
+        where: { id: 'proposal-1' },
+        lock: { mode: 'pessimistic_write' },
+      });
+    });
+
+    it('answers 409 READING_GROUP_PROPOSAL_ALREADY_DECIDED and creates nothing for a proposal that already carries a created slug', async () => {
       proposals.findOne.mockResolvedValue(
         makeProposal({
           status: ReadingGroupProposalStatus.Approved,
@@ -223,9 +247,43 @@ describe('AdminReadingGroupProposalsService', () => {
         }),
       );
 
-      await service.approve('proposal-1', 'admin-1');
+      await expect(
+        service.approve('proposal-1', 'admin-1'),
+      ).rejects.toMatchObject({
+        response: { code: 'READING_GROUP_PROPOSAL_ALREADY_DECIDED' },
+      });
 
       expect(communities.create).not.toHaveBeenCalled();
+      expect(proposals.save).not.toHaveBeenCalled();
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ReadingGroupProposalStatus.Declined,
+      ReadingGroupProposalStatus.Archived,
+    ])(
+      'answers 409 and creates no community when the proposal is already %s',
+      async (status) => {
+        proposals.findOne.mockResolvedValue(makeProposal({ status }));
+
+        await expect(service.approve('proposal-1', 'admin-1')).rejects.toThrow(
+          ConflictException,
+        );
+
+        expect(communities.create).not.toHaveBeenCalled();
+        expect(proposals.save).not.toHaveBeenCalled();
+        expect(notifications.create).not.toHaveBeenCalled();
+      },
+    );
+
+    it('sends no notification when the community create fails', async () => {
+      proposals.findOne.mockResolvedValue(makeProposal());
+      communities.create.mockRejectedValueOnce(new Error('create failed'));
+
+      await expect(service.approve('proposal-1', 'admin-1')).rejects.toThrow(
+        'create failed',
+      );
+
       expect(proposals.save).not.toHaveBeenCalled();
       expect(notifications.create).not.toHaveBeenCalled();
     });

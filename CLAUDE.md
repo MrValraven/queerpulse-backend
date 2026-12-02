@@ -107,16 +107,20 @@ see the test-database safety guard below.
   timestamps between migrations are harmless — leave them alone rather than
   renumbering to break the tie. `1782800650000` is shared by `AddSubprofiles`
   and `AddProfileInterests` for exactly this reason.
-- **The `DO NOT RUN` banner on a migration file means "not applied yet", and
-  it comes off once the migration has run.** A newly authored migration opens
-  with `// DO NOT RUN: authored for review only; the maintainer runs
-  migrations.` so a reviewer knows the schema change is still pending. Delete
-  that line once the migration is applied. Leaving it on an applied file turns
-  every banner into noise that readers learn to skip, and believing an applied
-  file is pending is one step from renaming or renumbering it, which the bullet
-  above explains is the most damaging thing you can do in this directory. As of
-  2026-08-31 the 457 migrations up to `1795750000000` are all applied and none
-  of them carries a banner.
+- **The `PENDING` banner on a migration file means "has not run in
+  production yet", and it comes off once the migration has run.** A newly
+  authored migration opens with `// PENDING: merging this migration runs it on
+  the next deploy. Delete this line once it has run in production.` Merging a
+  migration means it runs on the next deploy: Railway's `preDeployCommand` runs
+  `migration:run:prod`, and the app's boot-time catch-up applies anything still
+  pending, both under the advisory lock. Review a migration as if merging it is
+  running it in production, irreversible ones included. Delete the banner once
+  the migration has run. Leaving it on an applied file turns every banner into
+  noise that readers learn to skip, and believing an applied file is pending is
+  one step from renaming or renumbering it, which the bullet above explains is
+  the most damaging thing you can do in this directory. As of 2026-12-02 only
+  the pending files listed by `grep -rln "^// PENDING: merging this migration"
+  src/migrations` carry the banner.
 - Guarding migration DDL with `IF [NOT] EXISTS` is **not** the fix for an
   "already exists" failure. It writes a second ledger row for work already
   recorded (making `down()` runnable twice against one application) and hides

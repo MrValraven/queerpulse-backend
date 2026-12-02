@@ -1,4 +1,5 @@
 import { Body, Controller, Post, UseGuards } from '@nestjs/common';
+import { Throttle, seconds } from '@nestjs/throttler';
 import {
   CurrentUser,
   CurrentUserData,
@@ -6,8 +7,13 @@ import {
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { Feature } from '../common/feature.decorator';
 import { CommissionInterestsService } from './commission-interests.service';
+import {
+  COMMISSION_INTEREST_THROTTLE_LIMIT,
+  COMMISSION_INTEREST_THROTTLE_TTL_SECONDS,
+} from './culture.constants';
 import { CreateCommissionInterestDto } from './dto/create-commission-interest.dto';
 import {
+  ApiConflictResponse,
   ApiCookieAuth,
   ApiCreatedResponse,
   ApiOperation,
@@ -35,8 +41,19 @@ export class CommissionInterestsController {
   ) {}
 
   @Post('interest')
+  // ENG-727: see `COMMISSION_INTEREST_THROTTLE_LIMIT` for the number.
+  @Throttle({
+    default: {
+      limit: COMMISSION_INTEREST_THROTTLE_LIMIT,
+      ttl: seconds(COMMISSION_INTEREST_THROTTLE_TTL_SECONDS),
+    },
+  })
   @ApiOperation({ summary: 'Express interest in a commission board project.' })
   @ApiCreatedResponse({ description: 'The recorded commission interest.' })
+  @ApiConflictResponse({
+    description:
+      'COMMISSION_INTEREST_ALREADY_PENDING when the member already expressed interest in this commission.',
+  })
   create(
     @CurrentUser() user: CurrentUserData,
     @Body() dto: CreateCommissionInterestDto,

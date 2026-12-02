@@ -24,6 +24,7 @@ import { parseCookie } from 'cookie';
 import { DefaultEventsMap, Namespace, Socket } from 'socket.io';
 import { IsNull, MoreThan, Repository } from 'typeorm';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   USER_SESSION_REVOKED,
   UserSessionRevokedEvent,
@@ -289,10 +290,18 @@ export class MagazineDeskPresenceGateway
    */
   @OnEvent(PLATFORM_LOCKDOWN_ENABLED)
   handleLockdownEnabled(payload: PlatformLockdownEnabledEvent): void {
-    this.logger.warn(
-      `Lockdown enabled by ${payload.actorId}: disconnecting desk presence sockets`,
-    );
-    this.namespace?.disconnectSockets(true);
+    try {
+      this.logger.warn(
+        `Lockdown enabled by ${payload.actorId}: disconnecting desk presence sockets`,
+      );
+      this.namespace?.disconnectSockets(true);
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'magazine-desk-presence-on-lockdown-enabled',
+        error,
+      );
+    }
   }
 
   /**
@@ -309,16 +318,24 @@ export class MagazineDeskPresenceGateway
    */
   @OnEvent(USER_SESSION_REVOKED)
   handleSessionRevoked(payload: UserSessionRevokedEvent): void {
-    for (const socket of [...(this.namespace?.sockets.values() ?? [])]) {
-      const deskSocket = socket as DeskSocket;
-      if (deskSocket.data.userId !== payload.userId) continue;
-      if (
-        !payload.sessionId ||
-        deskSocket.data.sessionId === undefined ||
-        deskSocket.data.sessionId === payload.sessionId
-      ) {
-        deskSocket.disconnect(true);
+    try {
+      for (const socket of [...(this.namespace?.sockets.values() ?? [])]) {
+        const deskSocket = socket as DeskSocket;
+        if (deskSocket.data.userId !== payload.userId) continue;
+        if (
+          !payload.sessionId ||
+          deskSocket.data.sessionId === undefined ||
+          deskSocket.data.sessionId === payload.sessionId
+        ) {
+          deskSocket.disconnect(true);
+        }
       }
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'magazine-desk-presence-on-session-revoked',
+        error,
+      );
     }
   }
 

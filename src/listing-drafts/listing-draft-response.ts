@@ -243,6 +243,30 @@ export function toListingDraftSummaryDTO(
   };
 }
 
+/**
+ * The three values `GET /listing-drafts` needs, read straight out of the
+ * jsonb in SQL by `ListingDraftsService.list` so the full payload never
+ * leaves Postgres for a summary (ENG-719). `wizardName` and `wizardStep` are
+ * the raw json values, type-checked here exactly as the payload mapper does.
+ */
+export interface ListingDraftSummaryRow {
+  id: string;
+  updatedAt: Date;
+  wizardName: unknown;
+  wizardStep: unknown;
+}
+
+export function toListingDraftSummaryFromRow(
+  row: ListingDraftSummaryRow,
+): ListingDraftSummaryDTO {
+  return {
+    id: row.id,
+    name: deriveListingDraftName({ draft: { name: row.wizardName } }),
+    step: readWizardStep({ step: row.wizardStep }),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
 export function toListingDraftDetailDTO(
   draft: ListingDraft,
 ): ListingDraftDetailDTO {

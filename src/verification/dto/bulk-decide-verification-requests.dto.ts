@@ -8,6 +8,7 @@ import {
   IsUUID,
   MaxLength,
 } from 'class-validator';
+import type { VerificationErrorCode } from '../verification.constants';
 
 /** The three moves a moderator can make on a request. Reused as a plain
  * string union rather than importing `VerificationRequestDecisionAction`
@@ -63,5 +64,11 @@ export class BulkDecideVerificationRequestsDto {
  */
 export interface BulkDecideVerificationRequestsResultDTO {
   succeeded: string[];
-  failed: { id: string; reason: string }[];
+  /**
+   * `code` (SEC-141) is present on a refusal the frontend maps to its own
+   * copy: `VERIFICATION_SELF_REVIEW` (the actor's own request) and
+   * `VERIFICATION_TARGET_OUTRANKS_ACTOR` (an admin's request decided by a
+   * non-admin). A missing or illegal-transition id carries `reason` only.
+   */
+  failed: { id: string; reason: string; code?: VerificationErrorCode }[];
 }

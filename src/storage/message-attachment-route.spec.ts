@@ -23,6 +23,7 @@ import {
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { User, UserStatus } from '../users/entities/user.entity';
 import { FilesController } from './files.controller';
+import { MemberStorageKeysService } from './member-storage-keys.service';
 import { PersonaImageKeysService } from './persona-image-keys.service';
 import {
   messageAttachmentReference,
@@ -218,6 +219,7 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
   let storage: {
     createPresignedDownload: jest.Mock;
     validateImageMagicBytes: jest.Mock;
+    validateImageMagicBytesWithMetadata: jest.Mock;
     openObjectStream: jest.Mock;
     headObject: jest.Mock;
   };
@@ -242,11 +244,20 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
 
   beforeEach(() => {
     (
-      FilesController as unknown as { validatedKeys: Set<string> }
+      FilesController as unknown as { validatedKeys: Map<string, number> }
     ).validatedKeys.clear();
+    const validateImageMagicBytes = jest.fn().mockResolvedValue('valid');
     storage = {
       createPresignedDownload: jest.fn(),
-      validateImageMagicBytes: jest.fn().mockResolvedValue('valid'),
+      validateImageMagicBytes,
+      // SEC-128: the route reads the verdict with the object's metadata; it
+      // answers what `validateImageMagicBytes` answers, for an object
+      // written a day ago (sealed).
+      validateImageMagicBytesWithMetadata: jest.fn(async (key: string) => ({
+        verdict: (await validateImageMagicBytes(key)) as string,
+        lastModified: new Date(Date.now() - 24 * 60 * 60 * 1000),
+        eTag: '"sealed-etag"',
+      })),
       openObjectStream: jest
         .fn()
         .mockImplementation(() =>
@@ -302,6 +313,10 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
       {
         exists: jest.fn().mockResolvedValue(false),
       } as unknown as Repository<UserStaffRole>,
+      // SEC-136: no owner-free member avatar key is served here.
+      {
+        findServingRegistration: jest.fn().mockResolvedValue(null),
+      } as unknown as MemberStorageKeysService,
     );
   });
 

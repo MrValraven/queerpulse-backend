@@ -12,6 +12,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle, seconds } from '@nestjs/throttler';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { Public } from '../auth/decorators/public.decorator';
@@ -59,9 +60,9 @@ const PLATFORM_STAFF_ROLES = [UserRole.Moderator, UserRole.Admin];
 // model: they return content keys, numbers, and non-translatable data
 // (names/initials), and the frontend resolves the translated prose from its
 // i18n catalogs.
-//   • `GET /governance/overview` — the non-financial page structure (health
+//   • `GET /governance/overview`: the non-financial page structure (health
 //     snapshot, moderation steps, advisory council, principles, decision log).
-//   • `GET /governance/finances` — the quarterly financial-transparency
+//   • `GET /governance/finances`: the quarterly financial-transparency
 //     snapshot (stats/income/expense/eventNotes) plus the reserve + partner
 //     disclosures rendered alongside it.
 //
@@ -134,7 +135,7 @@ export class GovernanceController {
   // ── Proposals & votes (COM-1) ────────────────────────────────────────────
   // Backs the "two-thirds community vote" (council removal) and "the
   // community will vote on it" (funding-policy change) promises made on the
-  // public Governance page — real member votes, tallied live from
+  // public Governance page: real member votes, tallied live from
   // `governance_votes`, modeled on `RoadmapController`'s vote routes.
 
   @Post('proposals')
@@ -184,7 +185,7 @@ export class GovernanceController {
   }
 
   // Voting is a governance write, so a member under an active moderation
-  // restriction (`ModActionCode.restrict`) must not cast or re-cast a vote —
+  // restriction (`ModActionCode.restrict`) must not cast or re-cast a vote:
   // mirrors the method-level `NotRestrictedGuard` other member-facing writes use
   // (e.g. messaging `send`). A restriction keeps the member `active` (so the
   // class-level `ActiveMemberGuard` alone would let them through), which is
@@ -224,7 +225,7 @@ export class GovernanceController {
   // its way onto a ballot: ten members must put their names to it (the
   // proposer counts as the first), which moves it to `screening`, and only
   // then does an admin decide whether it goes to a vote and in what window.
-  // The threshold is the point — it keeps the ballot from filling with motions
+  // The threshold is the point: it keeps the ballot from filling with motions
   // one person cared about, without letting staff quietly bin a motion the
   // community clearly wanted (a refusal is a recorded, reasoned act that the
   // proposer is told about).
@@ -238,6 +239,9 @@ export class GovernanceController {
   // the class-level `ActiveMemberGuard` alone would let them file and sign.
 
   @Post('motions')
+  // ENG-704: filing is rare (at most three motions stand at once), so a tight
+  // route budget stops a burst of filings before it reaches the cap lock.
+  @Throttle({ default: { limit: 5, ttl: seconds(60) } })
   @ApiUnauthorizedResponse({
     description: 'Not authenticated as an active member.',
   })

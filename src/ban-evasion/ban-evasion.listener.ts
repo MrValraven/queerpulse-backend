@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   ACCOUNT_REINSTATED,
   ACCOUNT_REMOVED,
@@ -40,9 +41,10 @@ export class BanEvasionListener {
         removedAt: event.removedAt,
       });
     } catch (error) {
-      this.logger.error(
-        `Could not record a ban-evasion signal for a removed account (${event.removalKind}).`,
-        error instanceof Error ? error.stack : undefined,
+      reportBackgroundError(
+        this.logger,
+        'ban-evasion-record-removed-account',
+        error,
       );
     }
   }
@@ -63,9 +65,10 @@ export class BanEvasionListener {
         communityId: event.communityId,
       });
     } catch (error) {
-      this.logger.error(
-        `Could not retire a ban-evasion signal for a reinstated account (${event.removalKind}).`,
-        error instanceof Error ? error.stack : undefined,
+      reportBackgroundError(
+        this.logger,
+        'ban-evasion-retire-reinstated-account',
+        error,
       );
     }
   }

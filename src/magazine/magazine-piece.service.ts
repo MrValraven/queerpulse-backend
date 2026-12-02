@@ -807,8 +807,6 @@ export class MagazinePieceService {
     dto: PublishPieceDto,
     actorId: string,
   ): Promise<PieceRecordFull> {
-    const piece = await this.loadPieceOr404(pieceId);
-
     // An explicit `null` means the same as omitting the field: publish now.
     // Taking a piece back down is `unpublishPiece`, never a null here, so the
     // gated act and the ungated one can never be confused for one another.
@@ -827,50 +825,72 @@ export class MagazinePieceService {
         ? currentPublishedAt
         : new Date());
 
-    this.assertCareGateClear(piece);
+    // ENG-731: the article or deck row, the piece stage and the audit rows
+    // commit together or not at all, so a failure partway can never leave
+    // content live while the desk's stage and history say it is not. The
+    // writer's bell is collected inside the transaction, rung after it
+    // commits: a bell that did not ring must never roll back a publish, and a
+    // rolled-back publish must never ring one.
+    const published = await this.dataSource.transaction(async (manager) => {
+      const piece = await this.loadPieceOr404(pieceId, manager);
 
-    let slug: string;
-    let wasLive: boolean;
-    let nextPublishedAt: Date;
+      this.assertCareGateClear(piece);
 
-    if (piece.format === 'deck') {
-      const deck =
-        piece.deckId === null
-          ? null
-          : await this.decks.findOne({ where: { id: piece.deckId } });
-      if (deck === null) {
-        this.assertFormatReady(['The deck has not been started yet.']);
-        // `assertFormatReady` always throws on a non-empty list; this is here
-        // only so the compiler can see `deck` narrowed below.
-        throw new BadRequestException(
-          codedErrorBody(
-            MAGAZINE_ERROR_CODE.MAGAZINE_PUBLISH_NOT_READY,
-            'This piece is not ready to publish.',
-          ),
+      let slug: string;
+      let wasLive: boolean;
+      let nextPublishedAt: Date;
+
+      if (piece.format === 'deck') {
+        const deckRepository = manager.getRepository(MagazineDeck);
+        const deck =
+          piece.deckId === null
+            ? null
+            : await deckRepository.findOne({ where: { id: piece.deckId } });
+        if (deck === null) {
+          this.assertFormatReady(['The deck has not been started yet.']);
+          // `assertFormatReady` always throws on a non-empty list; this is
+          // here only so the compiler can see `deck` narrowed below.
+          throw new BadRequestException(
+            codedErrorBody(
+              MAGAZINE_ERROR_CODE.MAGAZINE_PUBLISH_NOT_READY,
+              'This piece is not ready to publish.',
+            ),
+          );
+        }
+        this.assertFormatReady(deckPublishBlockers(deck));
+        wasLive = isLiveInstant(deck.publishedAt);
+        nextPublishedAt = resolvePublishedAt(deck.publishedAt);
+        deck.publishedAt = nextPublishedAt;
+        await deckRepository.save(deck);
+        slug = deck.slug;
+      } else {
+        const article = await this.ensureArticleForPiece(
+          piece,
+          actorId,
+          manager,
         );
+        this.assertFormatReady(articlePublishBlockers(article));
+        wasLive = isLiveInstant(article.publishedAt);
+        nextPublishedAt = resolvePublishedAt(article.publishedAt);
+        article.publishedAt = nextPublishedAt;
+        await manager.getRepository(MagazineArticle).save(article);
+        slug = article.slug;
       }
-      this.assertFormatReady(deckPublishBlockers(deck));
-      wasLive = isLiveInstant(deck.publishedAt);
-      nextPublishedAt = resolvePublishedAt(deck.publishedAt);
-      deck.publishedAt = nextPublishedAt;
-      await this.decks.save(deck);
-      slug = deck.slug;
-    } else {
-      const article = await this.ensureArticleForPiece(piece, actorId);
-      this.assertFormatReady(articlePublishBlockers(article));
-      wasLive = isLiveInstant(article.publishedAt);
-      nextPublishedAt = resolvePublishedAt(article.publishedAt);
-      article.publishedAt = nextPublishedAt;
-      await this.articles.save(article);
-      slug = article.slug;
-    }
 
-    await this.applyPublishSideEffects(piece, {
-      actorId,
-      publishedAt: nextPublishedAt,
-      wasLive,
-      slug,
+      const shouldNotifyWriter = await this.recordPublishStageAndEvent(
+        piece,
+        { actorId, publishedAt: nextPublishedAt, wasLive },
+        manager,
+      );
+      return { piece, slug, shouldNotifyWriter };
     });
+
+    if (published.shouldNotifyWriter) {
+      await this.notifyWriterOfPublishedPiece(published.piece, {
+        actorId,
+        slug: published.slug,
+      });
+    }
 
     return this.getPieceRecordFull(pieceId);
   }
@@ -895,51 +915,69 @@ export class MagazinePieceService {
     actorId: string,
     targetStage?: UnpublishTargetStage,
   ): Promise<PieceRecordFull> {
-    const piece = await this.loadPieceOr404(pieceId);
-    let hadPublishDate = false;
+    // ENG-731: the takedown of the article or deck row, the piece stage and
+    // the audit rows commit together or not at all, so a failure partway can
+    // never leave content down while the desk's stage and history say it is
+    // live. A takedown rings no bell, so nothing waits for the commit.
+    await this.dataSource.transaction(async (manager) => {
+      const piece = await this.loadPieceOr404(pieceId, manager);
+      let hadPublishDate = false;
 
-    if (piece.format === 'deck') {
-      const deck =
-        piece.deckId === null
-          ? null
-          : await this.decks.findOne({ where: { id: piece.deckId } });
-      if (deck !== null && deck.publishedAt !== null) {
-        hadPublishDate = true;
-        deck.publishedAt = null;
-        await this.decks.save(deck);
+      if (piece.format === 'deck') {
+        const deckRepository = manager.getRepository(MagazineDeck);
+        const deck =
+          piece.deckId === null
+            ? null
+            : await deckRepository.findOne({ where: { id: piece.deckId } });
+        if (deck !== null && deck.publishedAt !== null) {
+          hadPublishDate = true;
+          deck.publishedAt = null;
+          await deckRepository.save(deck);
+        }
+      } else {
+        const articleRepository = manager.getRepository(MagazineArticle);
+        const article =
+          piece.articleId === null
+            ? null
+            : await articleRepository.findOne({
+                where: { id: piece.articleId },
+              });
+        if (article !== null && article.publishedAt !== null) {
+          hadPublishDate = true;
+          article.publishedAt = null;
+          await articleRepository.save(article);
+        }
       }
-    } else {
-      const article =
-        piece.articleId === null
-          ? null
-          : await this.articles.findOne({ where: { id: piece.articleId } });
-      if (article !== null && article.publishedAt !== null) {
-        hadPublishDate = true;
-        article.publishedAt = null;
-        await this.articles.save(article);
+
+      const wasPublishedStage = piece.stage === 'published';
+      const nextStage: PieceStage | null =
+        targetStage !== undefined && (hadPublishDate || wasPublishedStage)
+          ? targetStage
+          : wasPublishedStage
+            ? 'ready'
+            : null;
+      const isStageChange = nextStage !== null && nextStage !== piece.stage;
+      if (nextStage !== null && isStageChange) {
+        piece.stage = nextStage;
+        await manager.getRepository(MagazinePiece).save(piece);
       }
-    }
 
-    const wasPublishedStage = piece.stage === 'published';
-    const nextStage: PieceStage | null =
-      targetStage !== undefined && (hadPublishDate || wasPublishedStage)
-        ? targetStage
-        : wasPublishedStage
-          ? 'ready'
-          : null;
-    const isStageChange = nextStage !== null && nextStage !== piece.stage;
-    if (nextStage !== null && isStageChange) {
-      piece.stage = nextStage;
-      await this.pieces.save(piece);
-    }
-
-    await this.recordEvent(pieceId, actorId, 'article_unpublished');
-    // The stage-entry clock reads `stage_changed` rows for every stage but
-    // `ready` (`STAGE_ENTRY_ACTIONS`), so a piece sent back to drafting or
-    // review needs its own row to show the right days in stage.
-    if (isStageChange && targetStage !== undefined) {
-      await this.recordEvent(pieceId, actorId, 'stage_changed', targetStage);
-    }
+      await this.recordEvent(
+        pieceId,
+        actorId,
+        'article_unpublished',
+        undefined,
+        { manager },
+      );
+      // The stage-entry clock reads `stage_changed` rows for every stage but
+      // `ready` (`STAGE_ENTRY_ACTIONS`), so a piece sent back to drafting or
+      // review needs its own row to show the right days in stage.
+      if (isStageChange && targetStage !== undefined) {
+        await this.recordEvent(pieceId, actorId, 'stage_changed', targetStage, {
+          manager,
+        });
+      }
+    });
 
     return this.getPieceRecordFull(pieceId);
   }
@@ -1042,6 +1080,31 @@ export class MagazinePieceService {
       slug: string;
     },
   ): Promise<void> {
+    const shouldNotifyWriter = await this.recordPublishStageAndEvent(
+      piece,
+      change,
+    );
+    if (shouldNotifyWriter) {
+      await this.notifyWriterOfPublishedPiece(piece, change);
+    }
+  }
+
+  /**
+   * The written half of `applyPublishSideEffects`: the audit event and the
+   * piece's own `stage`. Given a transaction `manager` (ENG-731), both rows
+   * are written through it, so they commit with the article or deck write.
+   * Resolves to whether the writer should hear that the piece went live; the
+   * caller rings that bell, after its transaction commits when it has one.
+   */
+  private async recordPublishStageAndEvent(
+    piece: MagazinePiece,
+    change: {
+      actorId: string;
+      publishedAt: Date | null;
+      wasLive: boolean;
+    },
+    manager?: EntityManager,
+  ): Promise<boolean> {
     const isScheduledForFuture =
       change.publishedAt !== null && change.publishedAt.getTime() > Date.now();
     const publishEvent =
@@ -1050,11 +1113,13 @@ export class MagazinePieceService {
         : isScheduledForFuture
           ? 'article_scheduled'
           : 'article_published';
-    // Its own distinct, un-merged audit row — never collapsed into the
+    // Its own distinct, un-merged audit row that stays apart from the
     // autosave's `mergeWhileLatest` edit entry, so the desk timeline keeps a
     // clear record of exactly when the piece went live/was scheduled/came
     // down.
-    await this.recordEvent(piece.id, change.actorId, publishEvent);
+    await this.recordEvent(piece.id, change.actorId, publishEvent, undefined, {
+      manager,
+    });
 
     const isLiveNow = change.publishedAt !== null && !isScheduledForFuture;
     const isAlreadyAtPublishedStage = piece.stage === 'published';
@@ -1068,17 +1133,25 @@ export class MagazinePieceService {
         : null;
     if (nextStage !== null && nextStage !== piece.stage) {
       piece.stage = nextStage;
-      await this.pieces.save(piece);
+      const pieceRepository =
+        manager?.getRepository(MagazinePiece) ?? this.pieces;
+      await pieceRepository.save(piece);
     }
 
-    if (isLiveNow && (!change.wasLive || !isAlreadyAtPublishedStage)) {
-      await this.notifyWriterOfPiece(
-        piece,
-        change.actorId,
-        NotificationType.MagazinePiecePublished,
-        { href: toPiecePublicHref(piece.format, change.slug) },
-      );
-    }
+    return isLiveNow && (!change.wasLive || !isAlreadyAtPublishedStage);
+  }
+
+  /** The writer's "your piece is live" bell, best-effort (PRD-121). */
+  private async notifyWriterOfPublishedPiece(
+    piece: MagazinePiece,
+    change: { actorId: string; slug: string },
+  ): Promise<void> {
+    await this.notifyWriterOfPiece(
+      piece,
+      change.actorId,
+      NotificationType.MagazinePiecePublished,
+      { href: toPiecePublicHref(piece.format, change.slug) },
+    );
   }
 
   /**
@@ -3898,10 +3971,14 @@ export class MagazinePieceService {
     actorId: string | null,
     action: string,
     detail?: string | null,
-    options?: { mergeWhileLatest?: boolean },
+    // `manager` (ENG-731) writes the row through the caller's transaction, so
+    // it commits or rolls back with the change it records.
+    options?: { mergeWhileLatest?: boolean; manager?: EntityManager },
   ): Promise<void> {
+    const eventRepository =
+      options?.manager?.getRepository(MagazinePieceEvent) ?? this.pieceEvents;
     if (options?.mergeWhileLatest) {
-      const latestOnPiece = await this.pieceEvents.findOne({
+      const latestOnPiece = await eventRepository.findOne({
         where: { pieceId },
         order: { createdAt: 'DESC' },
       });
@@ -3912,18 +3989,18 @@ export class MagazinePieceService {
       ) {
         latestOnPiece.detail = detail ?? null;
         latestOnPiece.createdAt = new Date();
-        await this.pieceEvents.save(latestOnPiece);
+        await eventRepository.save(latestOnPiece);
         return;
       }
     }
 
-    const event = this.pieceEvents.create({
+    const event = eventRepository.create({
       pieceId,
       actorId,
       action,
       detail: detail ?? null,
     });
-    await this.pieceEvents.save(event);
+    await eventRepository.save(event);
   }
 
   /**
@@ -4070,8 +4147,13 @@ export class MagazinePieceService {
     });
   }
 
-  private async loadPieceOr404(id: string): Promise<MagazinePiece> {
-    const piece = await this.pieces.findOne({ where: { id } });
+  private async loadPieceOr404(
+    id: string,
+    manager?: EntityManager,
+  ): Promise<MagazinePiece> {
+    const piece = await (
+      manager?.getRepository(MagazinePiece) ?? this.pieces
+    ).findOne({ where: { id } });
     if (!piece) {
       throw new NotFoundException(
         codedErrorBody(
@@ -4308,8 +4390,13 @@ export class MagazinePieceService {
     }
   }
 
-  private async loadArticleOr404(id: string): Promise<MagazineArticle> {
-    const article = await this.articles.findOne({ where: { id } });
+  private async loadArticleOr404(
+    id: string,
+    manager?: EntityManager,
+  ): Promise<MagazineArticle> {
+    const article = await (
+      manager?.getRepository(MagazineArticle) ?? this.articles
+    ).findOne({ where: { id } });
     if (!article) {
       throw new NotFoundException(
         codedErrorBody(
@@ -4404,27 +4491,39 @@ export class MagazinePieceService {
    * called from a read (`getArticleDraft`) — the auto-create audit event is
    * then system-attributed rather than crediting whoever happened to load
    * the page first.
+   *
+   * ENG-731: given a transaction `manager`, every read and write here (the
+   * author row, the article, the piece link and the `article_created` row)
+   * goes through it, so a lazily created draft commits or rolls back with
+   * the caller's change.
    */
   private async ensureArticleForPiece(
     piece: MagazinePiece,
     actorId: string | null,
+    manager?: EntityManager,
   ): Promise<MagazineArticle> {
     if (piece.articleId !== null) {
-      return this.loadArticleOr404(piece.articleId);
+      return this.loadArticleOr404(piece.articleId, manager);
     }
 
-    const authorId = await this.resolveAuthorId(piece.byline, piece.writerId);
+    const articleRepository =
+      manager?.getRepository(MagazineArticle) ?? this.articles;
+    const authorId = await this.resolveAuthorId(
+      piece.byline,
+      piece.writerId,
+      manager,
+    );
     const slug = await allocateUniqueSlug(
       slugify(piece.title, 'draft'),
       async (candidate) => {
-        const existing = await this.articles.findOne({
+        const existing = await articleRepository.findOne({
           where: { slug: candidate },
         });
         return existing !== null;
       },
     );
 
-    const article = this.articles.create({
+    const article = articleRepository.create({
       slug,
       title: piece.title,
       dek: '',
@@ -4443,11 +4542,13 @@ export class MagazinePieceService {
       // version, not `undefined`, for the guarded save to match on.
       version: 0,
     });
-    await this.articles.save(article);
+    await articleRepository.save(article);
 
     piece.articleId = article.id;
-    await this.pieces.save(piece);
-    await this.recordEvent(piece.id, actorId, 'article_created');
+    await (manager?.getRepository(MagazinePiece) ?? this.pieces).save(piece);
+    await this.recordEvent(piece.id, actorId, 'article_created', undefined, {
+      manager,
+    });
 
     return article;
   }
@@ -4470,30 +4571,35 @@ export class MagazinePieceService {
   private async resolveAuthorId(
     byline: string,
     writerUserId: string | null,
+    // ENG-731: given, the author row is read and written through the
+    // caller's transaction.
+    manager?: EntityManager,
   ): Promise<string> {
+    const authorRepository =
+      manager?.getRepository(MagazineAuthor) ?? this.authors;
     const name = byline.trim().length > 0 ? byline.trim() : 'Staff writer';
     const slug = slugify(name, 'staff-writer');
     const memberUserId = await this.bylineMemberUserId(slug, writerUserId);
 
-    const existing = await this.authors.findOne({ where: { slug } });
+    const existing = await authorRepository.findOne({ where: { slug } });
     if (existing) {
       // Backfill only: an existing link is left alone, so a staff editor's
       // deliberate link/unlink is never silently reversed by the next piece.
       if (memberUserId !== null && existing.userId === null) {
         existing.userId = memberUserId;
-        await this.authors.save(existing);
+        await authorRepository.save(existing);
       }
       return existing.id;
     }
 
-    const author = this.authors.create({
+    const author = authorRepository.create({
       slug,
       name,
       bio: null,
       avatarUrl: null,
       userId: memberUserId,
     });
-    await this.authors.save(author);
+    await authorRepository.save(author);
     return author.id;
   }
 

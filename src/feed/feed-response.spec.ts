@@ -4,10 +4,13 @@ import {
   Community,
   CommunityKind,
 } from '../communities/entities/community.entity';
+import type { CinemaNewFilmsGroup } from '../cinema/cinema-feed-source.service';
+import type { CinemaTitleCard } from '../cinema/cinema-response';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import type { MemberPhotoFraming } from '../profiles/member-photo-framing';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import {
+  cinemaNewFilmsToFeedItem,
   communityNewMemberToFeedItem,
   communityPostToFeedItem,
   forumThreadToFeedItem,
@@ -77,6 +80,20 @@ const FRAMING: MemberPhotoFraming = { focusX: 0.25, focusY: 0.4, zoom: 1.5 };
 
 const STUDIO_ORIGINS = ['https://queerpulse.test'];
 const STUDIO_TRACK_ID = '0f8a3c2e-5b1d-4e6f-9a7b-1c2d3e4f5a6b';
+const GROUP_AT = new Date('2026-12-02T10:00:00.000Z');
+
+const filmCard = (id: string, slug: string, title: string): CinemaTitleCard =>
+  ({ id, slug, title }) as CinemaTitleCard;
+
+const filmGroup = (
+  overrides: Partial<CinemaNewFilmsGroup> = {},
+): CinemaNewFilmsGroup => ({
+  lisbonDay: '2026-12-02',
+  groupAt: GROUP_AT,
+  titleIds: ['t2', 't1'],
+  filmCount: 2,
+  ...overrides,
+});
 
 describe('feed-response mappers', () => {
   describe('forumThreadToFeedItem', () => {
@@ -311,6 +328,134 @@ describe('feed-response mappers', () => {
 
     it('sets no Studio link on a forum thread', () => {
       expect(forumThreadToFeedItem(baseThread(), author).studioLink).toBeNull();
+    });
+  });
+
+  describe('cinemaNewFilmsToFeedItem (New on Cinema)', () => {
+    it('renders a group of two as one item that links to Cinema', () => {
+      const item = cinemaNewFilmsToFeedItem(
+        filmGroup(),
+        new Map([
+          ['t2', filmCard('t2', 'second-film', 'Second Film')],
+          ['t1', filmCard('t1', 'night-swim', 'Night Swim')],
+        ]),
+      );
+
+      expect(item).toMatchObject({
+        id: 't2',
+        type: 'cinema_new_films',
+        createdAt: '2026-12-02T10:00:00.000Z',
+        title: '2 new films on Cinema',
+        summary: '',
+        link: '/cinema',
+        actor: null,
+        studioLink: null,
+        cinemaLink: null,
+        cinemaNewFilms: { day: '2026-12-02', filmCount: 2 },
+      });
+      expect(item?.cinemaNewFilms?.films.map((film) => film.id)).toEqual([
+        't2',
+        't1',
+      ]);
+    });
+
+    it('renders a group whose other films dropped as the single layout', () => {
+      const item = cinemaNewFilmsToFeedItem(
+        filmGroup(),
+        new Map([['t1', filmCard('t1', 'night-swim', 'Night Swim')]]),
+      );
+
+      expect(item).toMatchObject({
+        id: 't1',
+        title: 'Night Swim',
+        link: '/cinema/films/night-swim',
+        cinemaNewFilms: { filmCount: 1 },
+      });
+    });
+
+    it('keeps the day count of films beyond the ones listed', () => {
+      const item = cinemaNewFilmsToFeedItem(
+        filmGroup({ titleIds: ['t2', 't1'], filmCount: 9 }),
+        new Map([
+          ['t2', filmCard('t2', 'second-film', 'Second Film')],
+          ['t1', filmCard('t1', 'night-swim', 'Night Swim')],
+        ]),
+      );
+
+      expect(item).toMatchObject({
+        title: '9 new films on Cinema',
+        cinemaNewFilms: { filmCount: 9 },
+      });
+    });
+
+    it('leaves out a group with no visible film', () => {
+      expect(cinemaNewFilmsToFeedItem(filmGroup(), new Map())).toBeNull();
+    });
+  });
+
+  describe('communityPostToFeedItem Cinema link', () => {
+    it('carries the first film link of a post as cinemaLink and takes it out of the summary', () => {
+      const item = communityPostToFeedItem(
+        basePost({
+          body: 'watch https://queerpulse.test/cinema/films/night-swim tonight',
+        }),
+        null,
+        author,
+        STUDIO_ORIGINS,
+      );
+
+      expect(item).toMatchObject({
+        cinemaLink: '/cinema/films/night-swim',
+        summary: 'watch tonight',
+        studioLink: null,
+      });
+    });
+
+    it('carries a Studio link and a film link together', () => {
+      const item = communityPostToFeedItem(
+        basePost({
+          body: `listen https://queerpulse.test/studio/track?id=${STUDIO_TRACK_ID} then watch https://queerpulse.test/cinema/films/night-swim`,
+        }),
+        null,
+        author,
+        STUDIO_ORIGINS,
+      );
+
+      expect(item.studioLink).toBe(`/studio/track?id=${STUDIO_TRACK_ID}`);
+      expect(item.cinemaLink).toBe('/cinema/films/night-swim');
+      expect(item.summary).not.toContain('https://');
+      expect(item.summary).not.toContain('/cinema/');
+    });
+
+    it('keeps a non-film Cinema link in the summary', () => {
+      const body = 'meet her https://queerpulse.test/cinema/filmmakers/ana';
+      const item = communityPostToFeedItem(
+        basePost({ body }),
+        null,
+        author,
+        STUDIO_ORIGINS,
+      );
+
+      expect(item.cinemaLink).toBeNull();
+      expect(item.summary).toBe(body);
+    });
+
+    it('carries no cinemaLink on a blanked post or any other item type', () => {
+      const blanked = communityPostToFeedItem(
+        basePost({
+          body: 'https://queerpulse.test/cinema/films/night-swim',
+          deletedAt: new Date('2026-07-11T00:00:00.000Z'),
+        }),
+        null,
+        author,
+        STUDIO_ORIGINS,
+      );
+
+      expect(blanked.cinemaLink).toBeNull();
+      expect(forumThreadToFeedItem(baseThread(), author).cinemaLink).toBeNull();
+      expect(
+        newMemberToFeedItem(profileWith(), refWith()).cinemaLink,
+      ).toBeNull();
     });
   });
 

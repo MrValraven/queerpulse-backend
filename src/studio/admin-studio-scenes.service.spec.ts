@@ -230,6 +230,28 @@ describe('AdminStudioScenesService', () => {
       );
     });
 
+    // SEC-136: an owner-free member avatar key names no user id, yet it is
+    // still a member's upload, so it is copied to the scene scope too.
+    it('copies an owner-free member avatar cover to a scene-scoped key', async () => {
+      const memberAvatarCover =
+        'member-avatars/f2000000-0000-4000-8000-000000000001/f2000000-0000-4000-8000-000000000002.jpg';
+      query.mockResolvedValue([{ ...sceneRow, cover_key: SCENE_COVER }]);
+
+      await service.create(STAFF_ID, {
+        name: 'Porto nights',
+        city: 'Porto',
+        coverKey: memberAvatarCover,
+      });
+
+      expect(storage.copyObjectToStudioSceneScope).toHaveBeenCalledWith(
+        memberAvatarCover,
+      );
+      expect(manager.create).toHaveBeenCalledWith(
+        StudioScene,
+        expect.objectContaining({ coverKey: SCENE_COVER }),
+      );
+    });
+
     it('refuses an explicit slug another scene holds', async () => {
       manager.query.mockImplementation((sql: string) =>
         Promise.resolve(sql.includes('"slug" = $1') ? [{ found: 1 }] : []),

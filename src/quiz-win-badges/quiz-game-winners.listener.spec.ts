@@ -344,7 +344,7 @@ describe('QuizGameWinnersListener', () => {
     expect(QUIZ_WIN_RECORD_RETRY_DELAYS_MS).toEqual([500, 2_000, 10_000]);
   });
 
-  it('retries three times after each wait and then logs the session id and code only', async () => {
+  it('retries three times after each wait and then reports the error class only', async () => {
     jest.useFakeTimers();
     dataSource.transaction.mockRejectedValue(databaseError('08006'));
 
@@ -368,7 +368,7 @@ describe('QuizGameWinnersListener', () => {
       ['Quiz win record attempt 4 of 4 failed for session session-1 (08006)'],
     ]);
     expect(errorSpy.mock.calls).toEqual([
-      ['Quiz win record failed for session session-1 (08006)'],
+      ['quiz-game-winners-record failed: Error'],
     ]);
     const loggedCalls = [
       ...(warnSpy.mock.calls as unknown[][]),
@@ -382,7 +382,7 @@ describe('QuizGameWinnersListener', () => {
     expect(awarding.notifyNewWins).not.toHaveBeenCalled();
   });
 
-  it('logs the code of the last failure on the final line', async () => {
+  it('logs the code of the last failure on the final attempt line', async () => {
     jest.useFakeTimers();
     dataSource.transaction
       .mockRejectedValueOnce(databaseError('40P01'))
@@ -394,8 +394,11 @@ describe('QuizGameWinnersListener', () => {
     await jest.advanceTimersByTimeAsync(12_500);
     await expect(finished).resolves.toBeUndefined();
 
+    expect(warnSpy).toHaveBeenLastCalledWith(
+      'Quiz win record attempt 4 of 4 failed for session session-1 (57P01)',
+    );
     expect(errorSpy).toHaveBeenCalledWith(
-      'Quiz win record failed for session session-1 (57P01)',
+      'quiz-game-winners-record failed: Error',
     );
   });
 

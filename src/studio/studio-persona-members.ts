@@ -45,6 +45,25 @@ export function blockedWithAnyPersonaMemberSql(
 }
 
 /**
+ * SEC-151: true when the user hid their profile from any member of the
+ * persona ("hide my profile from this person", `hidden_from_members`, where
+ * `owner_id` placed the hide and `hidden_from_user_id` is the person it hides
+ * from). Owner-side reads use it to keep that user's account card away from
+ * the persona members they hid from. A NULL user id reads as not hidden.
+ */
+export function hiddenFromAnyPersonaMemberSql(
+  userIdExpression: string,
+  personaIdExpression: string,
+): string {
+  return `EXISTS (
+    SELECT 1
+    FROM "hidden_from_members" "persona_member_hidden_from"
+    WHERE "persona_member_hidden_from"."owner_id" = ${userIdExpression}
+      AND "persona_member_hidden_from"."hidden_from_user_id" IN ${personaMemberUserIdsSql(personaIdExpression)}
+  )`;
+}
+
+/**
  * SEC-02: `blockedWithAnyPersonaMemberSql` for a read the LISTENER sees. True
  * only when the persona is linked and the user is blocked either way with
  * any of its members. An unlinked persona answers every listener alike, so a

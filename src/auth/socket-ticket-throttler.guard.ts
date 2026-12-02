@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { seconds } from '@nestjs/throttler';
 import type { ThrottlerRequest } from '@nestjs/throttler';
+import { clientIpThrottleKey } from '../common/client-ip-key';
 import { HttpThrottlerGuard } from '../security/http-throttler.guard';
 import { CurrentUserData } from './decorators/current-user.decorator';
 
@@ -55,9 +56,11 @@ export class SocketTicketThrottlerGuard extends HttpThrottlerGuard {
     // Should be unreachable (the global JwtAuthGuard already refused an
     // unauthenticated request before this guard ever runs), but a tracker
     // must always resolve to SOMETHING rather than throw. Falls back to the
-    // client IP, matching `RefreshSessionThrottlerGuard`'s own fallback.
+    // client IP (IPv6 grouped by /64), matching `RefreshSessionThrottlerGuard`.
     return Promise.resolve(
-      typeof req.ip === 'string' ? req.ip : 'socket-ticket-unknown',
+      typeof req.ip === 'string'
+        ? clientIpThrottleKey(req.ip)
+        : 'socket-ticket-unknown',
     );
   }
 

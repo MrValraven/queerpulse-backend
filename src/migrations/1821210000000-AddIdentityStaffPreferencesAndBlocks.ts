@@ -1,6 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 /**
  * Two small companions to `identities`. `identity_staff_preferences` carries a
  * row only when a staff member has changed the naming default, so absence

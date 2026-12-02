@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
@@ -19,6 +19,7 @@ import {
   Community,
   CommunityKind,
 } from '../communities/entities/community.entity';
+import { reportBackgroundError } from '../common/report-background-error';
 import { EVENT_RSVPED, EventRsvpedEvent } from '../events/event.events';
 import { EventVisibility } from '../events/entities/event.entity';
 import {
@@ -109,6 +110,8 @@ export interface SubprofilePublishedEvent {
  */
 @Injectable()
 export class ActivityListener {
+  private readonly logger = new Logger(ActivityListener.name);
+
   constructor(
     private readonly activity: ActivityService,
     @InjectRepository(Activity)
@@ -123,79 +126,99 @@ export class ActivityListener {
 
   @OnEvent(EVENT_RSVPED)
   async onEventRsvped(event: EventRsvpedEvent): Promise<void> {
-    // Only a public event's attendance is a public fact. A members-only or
-    // invite-only event is a space the member may not want advertised, and its
-    // very existence could out them, so it is never recorded.
-    if (event.eventVisibility !== EventVisibility.Public) {
-      return;
+    try {
+      // Only a public event's attendance is a public fact. A members-only or
+      // invite-only event is a space the member may not want advertised, and its
+      // very existence could out them, so it is never recorded.
+      if (event.eventVisibility !== EventVisibility.Public) {
+        return;
+      }
+      await this.activity.record({
+        userId: event.rsvperId,
+        kind: ActivityKind.Event,
+        title: `${RSVP_TITLE_PREFIX}${event.eventTitle}`,
+        sub: null,
+        toLink: gatheringPath(event.eventSlug),
+        subjectKind: ActivitySubjectKind.Event,
+        subjectId: event.eventSlug,
+      });
+    } catch (error) {
+      reportBackgroundError(this.logger, 'activity-event-rsvped', error);
     }
-    await this.activity.record({
-      userId: event.rsvperId,
-      kind: ActivityKind.Event,
-      title: `${RSVP_TITLE_PREFIX}${event.eventTitle}`,
-      sub: null,
-      toLink: gatheringPath(event.eventSlug),
-      subjectKind: ActivitySubjectKind.Event,
-      subjectId: event.eventSlug,
-    });
   }
 
   @OnEvent(FORUM_THREAD_CREATED)
   async onForumThreadCreated(event: ForumThreadCreatedEvent): Promise<void> {
-    await this.activity.record({
-      userId: event.authorId,
-      kind: ActivityKind.Post,
-      title: `${THREAD_TITLE_PREFIX}${event.title}`,
-      sub: 'In the forum',
-      toLink: threadPath(event.threadSlug),
-      // The thread is re-checked on every read: it can be withdrawn, sit
-      // behind a schedule or review, or live in a community that turns
-      // private after this row is written (`ActivityVisibilityService`).
-      subjectKind: ActivitySubjectKind.ForumThread,
-      subjectId: event.threadSlug,
-    });
+    try {
+      await this.activity.record({
+        userId: event.authorId,
+        kind: ActivityKind.Post,
+        title: `${THREAD_TITLE_PREFIX}${event.title}`,
+        sub: 'In the forum',
+        toLink: threadPath(event.threadSlug),
+        // The thread is re-checked on every read: it can be withdrawn, sit
+        // behind a schedule or review, or live in a community that turns
+        // private after this row is written (`ActivityVisibilityService`).
+        subjectKind: ActivitySubjectKind.ForumThread,
+        subjectId: event.threadSlug,
+      });
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'activity-forum-thread-created',
+        error,
+      );
+    }
   }
 
   @OnEvent(COMMUNITY_POST_CREATED)
   async onCommunityPostCreated(
     event: CommunityPostCreatedEvent,
   ): Promise<void> {
-    // A post only counts as public activity when the community itself is
-    // public; request/invite/private communities are private spaces and their
-    // posts must never surface on a profile (see the event's doc comment).
-    if (event.accessTier !== AccessTier.Public) {
-      return;
+    try {
+      // A post only counts as public activity when the community itself is
+      // public; request/invite/private communities are private spaces and their
+      // posts must never surface on a profile (see the event's doc comment).
+      if (event.accessTier !== AccessTier.Public) {
+        return;
+      }
+      // A space is skipped outright, the same way `onCommunityMemberJoined`
+      // skips a space join below: "Posted in X" on a profile names a
+      // community, and naming a space would show the exact space membership a profile must
+      // never reveal. The event carries no `parentId` of its own (only
+      // `communitySlug`/`communityName`/`accessTier`), so this is the one
+      // extra lookup that check costs; a community that no longer resolves by
+      // slug falls through unchanged, matching this handler's prior behaviour.
+      const community = await this.communities.findOne({
+        where: { slug: event.communitySlug },
+        select: { parentId: true, kind: true },
+      });
+      if (community?.parentId) {
+        return;
+      }
+      await this.activity.record({
+        userId: event.authorId,
+        kind: ActivityKind.Post,
+        title: `${COMMUNITY_POST_TITLE_PREFIX}${event.communityName}`,
+        sub: event.excerpt || null,
+        toLink: communityPostPathFor(
+          community?.kind ?? CommunityKind.Community,
+          event.communitySlug,
+          event.postId,
+        ),
+        // The COMMUNITY is the subject to re-check: the post's readability is
+        // entirely a function of the community's access tier, and a community
+        // turning private must take every post row with it.
+        subjectKind: ActivitySubjectKind.Community,
+        subjectId: event.communitySlug,
+      });
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'activity-community-post-created',
+        error,
+      );
     }
-    // A space is skipped outright, the same way `onCommunityMemberJoined`
-    // skips a space join below: "Posted in X" on a profile names a
-    // community, and naming a space would show the exact space membership a profile must
-    // never reveal. The event carries no `parentId` of its own (only
-    // `communitySlug`/`communityName`/`accessTier`), so this is the one
-    // extra lookup that check costs; a community that no longer resolves by
-    // slug falls through unchanged, matching this handler's prior behaviour.
-    const community = await this.communities.findOne({
-      where: { slug: event.communitySlug },
-      select: { parentId: true, kind: true },
-    });
-    if (community?.parentId) {
-      return;
-    }
-    await this.activity.record({
-      userId: event.authorId,
-      kind: ActivityKind.Post,
-      title: `${COMMUNITY_POST_TITLE_PREFIX}${event.communityName}`,
-      sub: event.excerpt || null,
-      toLink: communityPostPathFor(
-        community?.kind ?? CommunityKind.Community,
-        event.communitySlug,
-        event.postId,
-      ),
-      // The COMMUNITY is the subject to re-check: the post's readability is
-      // entirely a function of the community's access tier, and a community
-      // turning private must take every post row with it.
-      subjectKind: ActivitySubjectKind.Community,
-      subjectId: event.communitySlug,
-    });
   }
 
   /**
@@ -214,27 +237,35 @@ export class ActivityListener {
   async onCommunityMemberJoined(
     event: CommunityMemberJoinedEvent,
   ): Promise<void> {
-    const community = await this.communities.findOne({
-      where: { id: event.communityId },
-    });
-    if (
-      !community ||
-      community.accessTier !== AccessTier.Public ||
-      community.archivedAt ||
-      community.parentId !== null ||
-      !community.rosterVisible
-    ) {
-      return;
+    try {
+      const community = await this.communities.findOne({
+        where: { id: event.communityId },
+      });
+      if (
+        !community ||
+        community.accessTier !== AccessTier.Public ||
+        community.archivedAt ||
+        community.parentId !== null ||
+        !community.rosterVisible
+      ) {
+        return;
+      }
+      await this.activity.record({
+        userId: event.userId,
+        kind: ActivityKind.Community,
+        title: `${JOIN_TITLE_PREFIX}${community.name}`,
+        sub: null,
+        toLink: communityPathFor(community.kind, community.slug),
+        subjectKind: ActivitySubjectKind.Community,
+        subjectId: community.slug,
+      });
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'activity-community-member-joined',
+        error,
+      );
     }
-    await this.activity.record({
-      userId: event.userId,
-      kind: ActivityKind.Community,
-      title: `${JOIN_TITLE_PREFIX}${community.name}`,
-      sub: null,
-      toLink: communityPathFor(community.kind, community.slug),
-      subjectKind: ActivitySubjectKind.Community,
-      subjectId: community.slug,
-    });
   }
 
   /**
@@ -246,18 +277,26 @@ export class ActivityListener {
    */
   @OnEvent(COMMUNITY_MEMBER_LEFT)
   async onCommunityMemberLeft(event: CommunityMemberLeftEvent): Promise<void> {
-    const community = await this.communities.findOne({
-      where: { id: event.communityId },
-    });
-    if (!community) {
-      return;
+    try {
+      const community = await this.communities.findOne({
+        where: { id: event.communityId },
+      });
+      if (!community) {
+        return;
+      }
+      await this.activities.delete({
+        userId: event.userId,
+        kind: ActivityKind.Community,
+        subjectKind: ActivitySubjectKind.Community,
+        subjectId: community.slug,
+      });
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'activity-community-member-left',
+        error,
+      );
     }
-    await this.activities.delete({
-      userId: event.userId,
-      kind: ActivityKind.Community,
-      subjectKind: ActivitySubjectKind.Community,
-      subjectId: community.slug,
-    });
   }
 
   /**
@@ -268,30 +307,38 @@ export class ActivityListener {
    */
   @OnEvent(SUBPROFILE_PUBLISHED)
   async onSubprofilePublished(event: SubprofilePublishedEvent): Promise<void> {
-    const persona = await this.subprofiles.findOne({
-      where: {
-        id: event.subprofileId,
-        status: SubprofileStatus.Published,
-        visibility: SubprofileVisibility.Open,
-        removedAt: IsNull(),
-      },
-    });
-    if (!persona) {
-      return;
+    try {
+      const persona = await this.subprofiles.findOne({
+        where: {
+          id: event.subprofileId,
+          status: SubprofileStatus.Published,
+          visibility: SubprofileVisibility.Open,
+          removedAt: IsNull(),
+        },
+      });
+      if (!persona) {
+        return;
+      }
+      const link = await this.personaLink(persona);
+      if (!link) {
+        return;
+      }
+      await this.activity.record({
+        userId: persona.userId,
+        kind: ActivityKind.Persona,
+        title: `${PERSONA_TITLE_PREFIX}${persona.displayName}`,
+        sub: null,
+        toLink: link,
+        subjectKind: ActivitySubjectKind.Persona,
+        subjectId: persona.id,
+      });
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'activity-subprofile-published',
+        error,
+      );
     }
-    const link = await this.personaLink(persona);
-    if (!link) {
-      return;
-    }
-    await this.activity.record({
-      userId: persona.userId,
-      kind: ActivityKind.Persona,
-      title: `${PERSONA_TITLE_PREFIX}${persona.displayName}`,
-      sub: null,
-      toLink: link,
-      subjectKind: ActivitySubjectKind.Persona,
-      subjectId: persona.id,
-    });
   }
 
   /**

@@ -54,6 +54,8 @@ import { dropLeadAssignmentsOfUser } from '../leads/lead-assignee-access';
 import { dropCulturalTaskAssignmentsOfUser } from '../cultural-production/cultural-task-assignee-access';
 import { Invite, InviteStatus } from '../membership/entities/invite.entity';
 import { ModAuditLog } from '../moderation/entities/mod-audit-log.entity';
+import { promotionTargetRestricted } from '../moderation/enforcement-refusals';
+import { isRestrictionInForce } from '../moderation/restriction-in-force';
 import {
   Report,
   ReportStatus,
@@ -983,7 +985,7 @@ export class AdminMembersService {
       const users = manager.getRepository(User);
       const targetUser = await users.findOne({
         where: { id: targetUserId },
-        select: ['id', 'role', 'isSystem'],
+        select: ['id', 'role', 'isSystem', 'restricted', 'restrictedUntil'],
       });
       if (!targetUser) {
         throw new NotFoundException('Member not found');
@@ -1003,6 +1005,16 @@ export class AdminMembersService {
       if (previousRole === targetRole) {
         // Nothing changed — return without writing an audit row for a no-op.
         return previousRole;
+      }
+
+      // SEC-146: a member under an active restriction can't be moved up a
+      // tier. Lifting the restriction stays its own audited act, so staff
+      // lift it first and then promote.
+      const isPromotion =
+        STAFF_ROSTER_TIER_RANK[targetRole] <
+        STAFF_ROSTER_TIER_RANK[previousRole];
+      if (isPromotion && isRestrictionInForce(targetUser)) {
+        throw promotionTargetRestricted();
       }
 
       // Demoting an admin: never let the final admin lose the role, or the
@@ -1209,7 +1221,7 @@ export class AdminMembersService {
         const users = manager.getRepository(User);
         const targetUser = await users.findOne({
           where: { id: targetUserId },
-          select: ['id', 'isSystem'],
+          select: ['id', 'isSystem', 'restricted', 'restrictedUntil'],
         });
         if (!targetUser) {
           throw new NotFoundException('Member not found');
@@ -1235,6 +1247,11 @@ export class AdminMembersService {
           where: { userId: targetUserId, role },
         });
         if (!alreadyHeld) {
+          // SEC-146: a staff grant to a member under an active restriction is
+          // refused; an idempotent re-grant above stays a no-op.
+          if (isRestrictionInForce(targetUser)) {
+            throw promotionTargetRestricted();
+          }
           await grants.save(
             grants.create({
               userId: targetUserId,

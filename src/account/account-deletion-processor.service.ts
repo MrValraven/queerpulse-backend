@@ -26,6 +26,9 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { toBareKey } from '../storage/bare-key';
 import { StorageService } from '../storage/storage.service';
 import { StudioAudioUploadsService } from '../storage/studio-audio-uploads.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import { describeMuxFailure } from '../cinema/cinema-submission-video.service';
+import { MuxService } from '../cinema/mux.service';
 import { restoreTracksHeldByClaimantWithin } from '../studio/studio-claim-store';
 import { forgetBuyerPurchaseDetails } from '../studio/studio-purchases-erasure';
 import { withoutKeysHeldByKeptCopies } from '../studio/studio-kept-tracks';
@@ -34,11 +37,13 @@ import { Handle, HandleOwnerKind } from '../handles/entities/handle.entity';
 import { releaseHandleWithin } from '../handles/handles.service';
 import { Subprofile } from '../subprofiles/entities/subprofile.entity';
 import { ContentOwnerErasureService } from './content-owner-erasure.service';
+import { reportBackgroundError } from '../common/report-background-error';
 import { forumThreadVisibleSql } from '../forum/forum-threads.service';
 import { User } from '../users/entities/user.entity';
 import { PersonaStorageKey } from '../storage/entities/persona-storage-key.entity';
 import {
   isHomepageLandingScopedKey,
+  isMemberAvatarKey,
   isPersonaScopedKey,
 } from '../storage/storage-key';
 import {
@@ -79,6 +84,29 @@ export const CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL = `UPDATE "landing_feature"
   WHERE "copy"->>'photoConsentedBy' = $1`;
 
 /**
+ * Step 2k, second half (ENG-716): removes the erased member's id from every
+ * homepage slot they created as staff (`$1` is the member). `created_by` has
+ * no FK to `users`, so nothing clears it on the user delete; the slot stays
+ * (it features somebody else) and the creator becomes unknown. Needs
+ * `NullableLandingFeatureCreatedBy1841540000000`, which drops the column's
+ * NOT NULL.
+ */
+export const CLEAR_ERASED_STAFF_LANDING_CREATOR_SQL = `UPDATE "landing_feature"
+  SET "created_by" = NULL
+  WHERE "created_by" = $1`;
+
+/**
+ * Step 2m (SEC-136): clears the legacy `avatars/<userId>/...` key the re-key
+ * CLI recorded on each of the erased member's owner-free avatar rows
+ * (`$1` is the member). A row step 4 keeps, because a surviving row still
+ * shows its avatar, then carries no string naming the member once step 3
+ * sets its `user_id` null.
+ */
+export const CLEAR_ERASED_MEMBER_AVATAR_LEGACY_KEYS_SQL = `UPDATE "member_storage_keys"
+  SET "legacy_key" = NULL
+  WHERE "user_id" = $1`;
+
+/**
  * Step 2i: empties the identity tags on every Cinema credit of a persona the
  * erased member still creates (`$1` is the member). Run after step 0c, so
  * `subprofiles.user_id = $1` names exactly the personas step 3 cascades away.
@@ -90,6 +118,21 @@ export const CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL = `UPDATE "landing_feature"
 export const CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL = `UPDATE "cinema_title_credits" SET "identity_tags" = '{}'
  WHERE "persona_id" IN (SELECT "id" FROM "subprofiles" WHERE "user_id" = $1)
    AND "identity_tags" <> '{}'`;
+
+/**
+ * Step 2l: the Mux ids of the erased member's Cinema submission film files,
+ * read inside the erasure transaction before step 3 cascades the rows away
+ * (`submitter_user_id` is `ON DELETE CASCADE`). Each row can hold the live
+ * asset (`mux_asset_id`), an asset a replacement upload is about to retire
+ * (`replaced_mux_asset_id`) and a direct upload still waiting for its file
+ * (`mux_upload_id`). Null columns are skipped. Mux ids are never logged.
+ */
+export const CINEMA_SUBMISSION_ASSETS_OF_USER_SQL = `SELECT "mux_asset_id", "replaced_mux_asset_id", "mux_upload_id"
+  FROM "cinema_submissions"
+ WHERE "submitter_user_id" = $1
+   AND ("mux_asset_id" IS NOT NULL
+     OR "replaced_mux_asset_id" IS NOT NULL
+     OR "mux_upload_id" IS NOT NULL)`;
 
 /**
  * Executes the right to erasure. `POST /account/deletion-request` only *writes*
@@ -104,6 +147,10 @@ export const CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL = `UPDATE "cinema_title_cred
 @Injectable()
 export class AccountDeletionProcessorService {
   private readonly logger = new Logger(AccountDeletionProcessorService.name);
+
+  /** Step 4d: milliseconds to wait before each retry of a Mux release call,
+   *  so the call runs `length + 1` times at most. Specs set it to zeros. */
+  muxReleaseBackoffMs: readonly number[] = [250, 1000];
 
   /** Answers "is this storage key still referenced by any DB row?" for step 4.
    *  Assigned in the constructor. See the note there for why it is built
@@ -149,6 +196,15 @@ export class AccountDeletionProcessorService {
     // SEC-14: holds the pepper the suppression row's HMAC key is derived from
     // (`suppressionKeyForNewRow`). Global, so no module wiring.
     private readonly config: ConfigService,
+    // Releases the member's Cinema submission film files on Mux after commit
+    // (step 4d). It depends only on `ConfigService`, so `AccountModule`
+    // provides it directly and does not import `CinemaModule`.
+    private readonly mux: MuxService,
+    // SEC-136: the registry of owner-free member avatar keys
+    // (`member-avatars/<uuid>/<uuid><ext>`). Step 0d reads the member's keys
+    // from it and step 4 forgets the ones it deletes. `StorageModule` exports
+    // it and `AccountModule` already imports `StorageModule`.
+    private readonly memberStorageKeys: MemberStorageKeysService,
   ) {}
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
@@ -156,12 +212,12 @@ export class AccountDeletionProcessorService {
     // @nestjs/schedule does not wrap handlers, so an escaping rejection becomes
     // an unhandledRejection — which, absent a Sentry listener, takes the process
     // down. A DB blip must not restart the server; the next tick retries.
+    // ENG-729: a failure is logged AND sent to Sentry, tagged with the job, so
+    // a statutory erasure sweep cannot fail night after night in silence.
     try {
       await this.eraseDueAccounts();
     } catch (err) {
-      this.logger.error(
-        `Account erasure sweep failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
-      );
+      reportBackgroundError(this.logger, 'account-erasure-sweep', err);
     }
     // Warn AFTER erasing, in its own try: the two sweeps are independent, and a
     // failure to warn must never stop an erasure the member has a statutory
@@ -171,9 +227,7 @@ export class AccountDeletionProcessorService {
     try {
       await this.warnUpcomingDeletions();
     } catch (err) {
-      this.logger.error(
-        `Account deletion warning sweep failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
-      );
+      reportBackgroundError(this.logger, 'account-deletion-warning-sweep', err);
     }
   }
 
@@ -284,9 +338,13 @@ export class AccountDeletionProcessorService {
         );
         this.logger.log(`Erased account for deletion request ${request.id}`);
       } catch (err) {
+        // ENG-729: the parked row needs a human, so the failure also goes to
+        // Sentry. The request id stays in the log line only: as a Sentry tag
+        // it would split one failing job into a group per request.
         this.logger.error(
-          `Erasure failed for deletion request ${request.id}: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+          `Erasure failed for deletion request ${request.id}; the request stays in processing`,
         );
+        reportBackgroundError(this.logger, 'account-erasure', err);
       }
     }
   }
@@ -391,6 +449,12 @@ export class AccountDeletionProcessorService {
         select: { storageKey: true },
       })
     ).map((row) => row.storageKey);
+    //     SEC-136: the same holds for the member's owner-free avatars
+    //     (`member-avatars/<uuid>/<uuid><ext>`): `member_storage_keys.user_id`
+    //     is set null with the user row in step 3, so read them now too.
+    //     Avatars still under the legacy `avatars/<userId>/...` prefix are
+    //     found by step 4's per-prefix listing, as before.
+    const memberAvatarKeys = await this.memberStorageKeys.listKeysOf(userId);
 
     // Step 2f fills this inside the transaction; step 4b deletes the objects
     // after commit.
@@ -398,6 +462,12 @@ export class AccountDeletionProcessorService {
     // Step 2j fills this inside the transaction; step 4c deletes the objects
     // after commit.
     let homepageLandingPhotoKeys: string[] = [];
+    // Step 2l fills this inside the transaction; step 4d releases the Mux
+    // assets and cancels the pending uploads after commit.
+    let cinemaSubmissionMuxIds: { assetIds: string[]; uploadIds: string[] } = {
+      assetIds: [],
+      uploadIds: [],
+    };
 
     await this.dataSource.transaction(async (manager) => {
       // `addSelect('user.email')` re-includes the `select: false` email column:
@@ -555,6 +625,28 @@ export class AccountDeletionProcessorService {
       //     whose photo this member confirmed consent for keeps its photo and
       //     its consent instant; the stored staff id naming this member goes.
       await manager.query(CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL, [userId]);
+      //     The same goes for the staff id on every slot this member created
+      //     (ENG-716): `created_by` is set to NULL and the slot stays.
+      await manager.query(CLEAR_ERASED_STAFF_LANDING_CREATOR_SQL, [userId]);
+
+      // 2l. Cinema submission film files (Art. 17). Step 3 cascades the
+      //     member's `cinema_submissions` rows away (`submitter_user_id` is
+      //     ON DELETE CASCADE), which would leave the uploaded films on Mux
+      //     attached to nothing, still stored and billed. Read the Mux ids
+      //     here while the rows exist; step 4d releases them after commit.
+      cinemaSubmissionMuxIds = await this.cinemaSubmissionMuxIdsOf(
+        manager,
+        userId,
+      );
+
+      // 2m. Owner-free member avatars (SEC-136). Step 3 sets
+      //     `member_storage_keys.user_id` null, and step 4 keeps the rows of
+      //     the avatars a surviving row still shows so they go on serving.
+      //     Their `legacy_key` would still name the member
+      //     (`avatars/<userId>/...`), so it is cleared here while `user_id`
+      //     still finds the rows. The legacy objects themselves are found by
+      //     step 4's per-prefix listing.
+      await manager.query(CLEAR_ERASED_MEMBER_AVATAR_LEGACY_KEYS_SQL, [userId]);
 
       // 3. Hard-delete the user. Every other member-owned table carries an
       //    `ON DELETE CASCADE` FK to `users("id")` and goes with it — 70+ FKs
@@ -699,7 +791,11 @@ export class AccountDeletionProcessorService {
     //    item an operator (or the nightly orphan sweep) can clear. Correctness
     //    is unaffected.
     try {
-      await this.eraseUnreferencedStorageObjects(userId, personaStorageKeys);
+      await this.eraseUnreferencedStorageObjects(
+        userId,
+        personaStorageKeys,
+        memberAvatarKeys,
+      );
     } catch (err) {
       this.logger.error(
         `Storage object erasure failed for account ${userId} (DB erasure already committed): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
@@ -743,6 +839,137 @@ export class AccountDeletionProcessorService {
         );
       }
     }
+
+    // 4d. Release the Cinema submission film files step 2l read, after commit
+    //     because Mux holds the files outside the database and a rolled-back
+    //     erasure must not delete a still-live member's films. Each asset
+    //     deletion and each pending upload release is its own best-effort
+    //     call: a failure is logged at error level with the account, the cause
+    //     code `cinema_mux_unavailable` and `describeMuxFailure` (never the Mux
+    //     id, the error message or a URL) and the committed erasure stays
+    //     committed. `cancelDirectUpload` is a no-op once an upload has left
+    //     `waiting`, and Mux may already have created the asset while the
+    //     asset-created webhook had not landed (it finds no row after the
+    //     cascade). So after each cancel the upload is read back, and an asset
+    //     it created that step 2l did not collect is deleted too (the same
+    //     release the submission video service runs for a closed submission).
+    //     Each Mux call is retried a bounded number of times first
+    //     (`retryMuxRelease`), so a brief Mux outage does not leave a film
+    //     behind; the error log below is written only after the last attempt.
+    for (const assetId of cinemaSubmissionMuxIds.assetIds) {
+      try {
+        await this.retryMuxRelease(() => this.mux.deleteAsset(assetId));
+      } catch (err) {
+        this.logger.error(
+          `cinema_mux_unavailable: submission film deletion failed for account ${userId} (DB erasure already committed): ${describeMuxFailure(err)}`,
+        );
+      }
+    }
+    for (const uploadId of cinemaSubmissionMuxIds.uploadIds) {
+      try {
+        await this.retryMuxRelease(() => this.mux.cancelDirectUpload(uploadId));
+        const createdAssetId = await this.retryMuxRelease(() =>
+          this.createdAssetIdOfUpload(uploadId),
+        );
+        if (
+          createdAssetId !== null &&
+          !cinemaSubmissionMuxIds.assetIds.includes(createdAssetId)
+        ) {
+          await this.retryMuxRelease(() =>
+            this.mux.deleteAsset(createdAssetId),
+          );
+        }
+      } catch (err) {
+        this.logger.error(
+          `cinema_mux_unavailable: submission upload release failed for account ${userId} (DB erasure already committed): ${describeMuxFailure(err)}`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Step 4d: runs one Mux release call with a bounded retry. One attempt per
+   * entry of `muxReleaseBackoffMs` plus a last one (3 in total by default),
+   * waiting that many milliseconds before each retry. A 404 means Mux no
+   * longer holds the thing, so it counts as done and resolves null. A 4xx
+   * other than 404 or 429 will not change on a second try and is thrown at
+   * once. Any other failure (5xx, 429, a network error with no status) is
+   * retried; after the last attempt the failure is thrown for the caller's
+   * error-level log.
+   */
+  private async retryMuxRelease<T>(
+    operation: () => Promise<T>,
+  ): Promise<T | null> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await operation();
+      } catch (err) {
+        const status = (err as { status?: unknown } | null)?.status;
+        if (status === 404) {
+          return null;
+        }
+        const isPermanentClientError =
+          typeof status === 'number' &&
+          status >= 400 &&
+          status < 500 &&
+          status !== 429;
+        const backoffMs = this.muxReleaseBackoffMs[attempt];
+        if (isPermanentClientError || backoffMs === undefined) {
+          throw err;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
+      }
+    }
+  }
+
+  /**
+   * Step 4d: the asset Mux created from a direct upload, or null when the
+   * upload made none or Mux no longer knows it (404). Any other failure is
+   * thrown for the caller's per-item handling.
+   */
+  private async createdAssetIdOfUpload(
+    uploadId: string,
+  ): Promise<string | null> {
+    try {
+      const upload = await this.mux.getUpload(uploadId);
+      return upload.assetId;
+    } catch (err) {
+      if ((err as { status?: unknown } | null)?.status === 404) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Step 2l of `eraseAccount`: the Mux asset and upload ids of the member's
+   * Cinema submissions, read inside the erasure transaction before step 3.
+   * `assetIds` holds every live and replaced asset, `uploadIds` every direct
+   * upload; both are de-duplicated and never contain null.
+   */
+  private async cinemaSubmissionMuxIdsOf(
+    manager: EntityManager,
+    userId: string,
+  ): Promise<{ assetIds: string[]; uploadIds: string[] }> {
+    const rows: {
+      mux_asset_id: string | null;
+      replaced_mux_asset_id: string | null;
+      mux_upload_id: string | null;
+    }[] = await manager.query(CINEMA_SUBMISSION_ASSETS_OF_USER_SQL, [userId]);
+    const assetIds = new Set<string>();
+    const uploadIds = new Set<string>();
+    for (const row of rows) {
+      if (row.mux_asset_id) {
+        assetIds.add(row.mux_asset_id);
+      }
+      if (row.replaced_mux_asset_id) {
+        assetIds.add(row.replaced_mux_asset_id);
+      }
+      if (row.mux_upload_id) {
+        uploadIds.add(row.mux_upload_id);
+      }
+    }
+    return { assetIds: [...assetIds], uploadIds: [...uploadIds] };
   }
 
   /**
@@ -1069,13 +1296,17 @@ export class AccountDeletionProcessorService {
   private async eraseUnreferencedStorageObjects(
     userId: string,
     personaStorageKeys: readonly string[] = [],
+    memberAvatarKeys: readonly string[] = [],
   ): Promise<void> {
     // T17: the member's persona-scoped images (read in step 0d) go through
     // the same reference gate: one a handed-over persona still shows is
-    // kept, the rest are deleted with their registry rows.
+    // kept, the rest are deleted with their registry rows. SEC-136: so do
+    // the member's owner-free avatars (also read in step 0d). One a
+    // surviving row still shows is kept WITH its registry row, which goes on
+    // serving it with no owner; the rest are deleted and forgotten.
     const objects = [
       ...(await this.storage.listUserObjects(userId)),
-      ...personaStorageKeys.map((key) => ({
+      ...[...personaStorageKeys, ...memberAvatarKeys].map((key) => ({
         key,
         size: 0,
         lastModified: null,
@@ -1117,6 +1348,9 @@ export class AccountDeletionProcessorService {
             await this.dataSource
               .getRepository(PersonaStorageKey)
               .delete({ storageKey: object.key });
+          }
+          if (isMemberAvatarKey(object.key)) {
+            await this.memberStorageKeys.forgetDeletedKeys([object.key]);
           }
           deletedCount += 1;
         } catch (err) {

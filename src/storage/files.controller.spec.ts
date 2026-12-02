@@ -23,6 +23,7 @@ import {
 import { notModeratedMessagePredicate } from '../messaging/message-visibility-predicates';
 import { FilesController } from './files.controller';
 import { mediaReferenceVersion } from './media-reference-version';
+import { MemberStorageKeysService } from './member-storage-keys.service';
 import { PersonaImageKeysService } from './persona-image-keys.service';
 import {
   contentTypeForStorageKey,
@@ -44,6 +45,9 @@ const MESSAGE_IMAGE_KEY = `message-images/${USER_SEGMENT}/${FILE_SEGMENT}.jpg`;
 const MESSAGE_DOCUMENT_KEY = `message-documents/${USER_SEGMENT}/${FILE_SEGMENT}.pdf`;
 
 const LOGGED_IN = { userId: USER_SEGMENT, email: 'member@example.com' };
+// SEC-128: an object written a day ago, long past every presigned PUT that
+// could still overwrite it.
+const SEALED_LAST_MODIFIED = new Date(Date.now() - 24 * 60 * 60 * 1000);
 const EXPECTED_HISTORY_FLOOR_CLAUSE = `NOT ${mailboxStaffHistoryFloorCoversPredicate('message.created_at', 'participant')}`;
 // PRD-400: the requester's group join floor.
 const EXPECTED_JOIN_FLOOR_CLAUSE = `NOT ${groupJoinHistoryFloorCoversPredicate('message.created_at', 'participant')}`;
@@ -64,6 +68,7 @@ describe('FilesController', () => {
   let storage: {
     createPresignedDownload: jest.Mock;
     validateImageMagicBytes: jest.Mock;
+    validateImageMagicBytesWithMetadata: jest.Mock;
     openObjectStream: jest.Mock;
   };
   let users: { findOne: jest.Mock; query: jest.Mock };
@@ -75,6 +80,7 @@ describe('FilesController', () => {
   };
   let messages: { createQueryBuilder: jest.Mock };
   let personaImageKeys: { findServingRegistration: jest.Mock };
+  let memberStorageKeys: { findServingRegistration: jest.Mock };
   // The staff grants each user id holds, read by the VJ key branch.
   let grantsByUserId: Map<string, string[]>;
   let staffRoles: { exists: jest.Mock };
@@ -85,12 +91,22 @@ describe('FilesController', () => {
     // (an earlier `'valid'` verdict would otherwise let a later test skip the
     // magic-byte check for the same key).
     (
-      FilesController as unknown as { validatedKeys: Set<string> }
+      FilesController as unknown as { validatedKeys: Map<string, number> }
     ).validatedKeys.clear();
+    // Default: bytes match the declared image type, so serving proceeds.
+    const validateImageMagicBytes = jest.fn().mockResolvedValue('valid');
     storage = {
       createPresignedDownload: jest.fn().mockResolvedValue(PRESIGNED_DOWNLOAD),
-      // Default: bytes match the declared image type, so serving proceeds.
-      validateImageMagicBytes: jest.fn().mockResolvedValue('valid'),
+      validateImageMagicBytes,
+      // SEC-128: the route reads the verdict with the object's metadata. By
+      // default it answers whatever `validateImageMagicBytes` answers, for
+      // an object written long before its presigned PUT expired (sealed),
+      // so the tests that drive the plain verdict keep working unchanged.
+      validateImageMagicBytesWithMetadata: jest.fn(async (key: string) => ({
+        verdict: (await validateImageMagicBytes(key)) as string,
+        lastModified: SEALED_LAST_MODIFIED,
+        eTag: '"sealed-etag"',
+      })),
       openObjectStream: jest
         .fn()
         .mockImplementation(() =>
@@ -122,6 +138,10 @@ describe('FilesController', () => {
     personaImageKeys = {
       findServingRegistration: jest.fn().mockResolvedValue(null),
     };
+    // SEC-136: default: no owner-free member avatar key is registered.
+    memberStorageKeys = {
+      findServingRegistration: jest.fn().mockResolvedValue(null),
+    };
     // Default: nobody holds a staff grant.
     grantsByUserId = new Map();
     staffRoles = {
@@ -142,6 +162,7 @@ describe('FilesController', () => {
       messages as unknown as Repository<Message>,
       personaImageKeys as unknown as PersonaImageKeysService,
       staffRoles as unknown as Repository<UserStaffRole>,
+      memberStorageKeys as unknown as MemberStorageKeysService,
     );
   });
 
@@ -1185,6 +1206,98 @@ describe('FilesController', () => {
     });
   });
 
+  // SEC-136: a new member avatar lives under `member-avatars/<uuid>/<uuid>`,
+  // which names nobody; its `member_storage_keys` row stands in for the
+  // owner segment.
+  describe('owner-free member avatar keys', () => {
+    const MEMBER_AVATAR_KEY = `member-avatars/${FILE_SEGMENT}/${FILE_SEGMENT}.jpg`;
+
+    it('redirects a registered key without a session, from one registry read', async () => {
+      memberStorageKeys.findServingRegistration.mockResolvedValue({
+        userId: USER_SEGMENT,
+        ownerStatus: 'active',
+      });
+
+      await serve(MEMBER_AVATAR_KEY, null);
+
+      expect(memberStorageKeys.findServingRegistration).toHaveBeenCalledWith(
+        MEMBER_AVATAR_KEY,
+      );
+      expect(users.findOne).not.toHaveBeenCalled();
+      expect(personaImageKeys.findServingRegistration).not.toHaveBeenCalled();
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        expect.stringContaining('max-age='),
+      );
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('404s a key no row names', async () => {
+      await expect(serve(MEMBER_AVATAR_KEY, LOGGED_IN)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(storage.validateImageMagicBytes).not.toHaveBeenCalled();
+      expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    });
+
+    it("404s to other members while the key's owner is suspended", async () => {
+      memberStorageKeys.findServingRegistration.mockResolvedValue({
+        userId: USER_SEGMENT,
+        ownerStatus: 'suspended',
+      });
+
+      await expect(
+        serve(MEMBER_AVATAR_KEY, OTHER_MEMBER),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(serve(MEMBER_AVATAR_KEY, null)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
+
+    it('still serves the suspended owner their own avatar', async () => {
+      memberStorageKeys.findServingRegistration.mockResolvedValue({
+        userId: USER_SEGMENT,
+        ownerStatus: 'suspended',
+      });
+
+      await serve(MEMBER_AVATAR_KEY, LOGGED_IN);
+
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it("serves staff a suspended owner's avatar", async () => {
+      memberStorageKeys.findServingRegistration.mockResolvedValue({
+        userId: USER_SEGMENT,
+        ownerStatus: 'suspended',
+      });
+
+      await serve(MEMBER_AVATAR_KEY, {
+        ...OTHER_MEMBER,
+        role: 'moderator',
+      });
+
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('serves a key whose owner was erased', async () => {
+      memberStorageKeys.findServingRegistration.mockResolvedValue({
+        userId: null,
+        ownerStatus: null,
+      });
+
+      await serve(MEMBER_AVATAR_KEY, OTHER_MEMBER);
+
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('keeps serving a legacy avatars/<userId> key without a registry read', async () => {
+      await serve(AVATAR_KEY, null);
+
+      expect(memberStorageKeys.findServingRegistration).not.toHaveBeenCalled();
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+  });
+
   // SEC-01 / SEC-04 / SEC-42: photos addressed by a public media reference
   // are looked up from their row and streamed, so neither the response nor a
   // redirect carries the uploader id; a raw forum key is refused on a
@@ -1533,10 +1646,18 @@ describe('FilesController', () => {
       );
     });
 
-    it('checks a raw work image against the photo rows alone', async () => {
+    it('checks a raw work image against the forum photo rows and the community posts', async () => {
       query.mockResolvedValue([]);
       await serve(WORK_KEY, OTHER_MEMBER);
-      expect(query).toHaveBeenCalledTimes(1);
+      // The forum's indexed photo rows (no legacy column read), then the
+      // community posts holding the key (SEC-124).
+      expect(query).toHaveBeenCalledTimes(2);
+      const [communitySql, communityParameters] = query.mock.calls[1] as [
+        string,
+        unknown[],
+      ];
+      expect(communitySql).toContain('FROM "community_posts" p');
+      expect(communityParameters).toEqual([WORK_KEY, OTHER_MEMBER.userId]);
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
     });
 
@@ -1834,6 +1955,272 @@ describe('FilesController', () => {
       );
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
       expect(response.redirect).not.toHaveBeenCalled();
+    });
+  });
+
+  // SEC-128: a presigned PUT can be replayed on its key until it expires, so
+  // a pass is memoised only once the object can no longer be overwritten.
+  describe('magic-byte memo and replayed uploads (SEC-128)', () => {
+    const withMetadata = (verdict: string, lastModified: Date | null) => ({
+      verdict,
+      lastModified,
+      eTag: '"etag"',
+    });
+
+    it('re-validates every serve while the presigned PUT could still be replayed', async () => {
+      storage.validateImageMagicBytesWithMetadata.mockResolvedValue(
+        withMetadata('valid', new Date()),
+      );
+      await serve(AVATAR_KEY, null);
+      await serve(AVATAR_KEY, null);
+      expect(storage.validateImageMagicBytesWithMetadata).toHaveBeenCalledTimes(
+        2,
+      );
+    });
+
+    it('refuses bytes swapped in by a replay after a clean first serve', async () => {
+      storage.validateImageMagicBytesWithMetadata
+        .mockResolvedValueOnce(withMetadata('valid', new Date()))
+        // A JPEG carrying a GPS block (SEC-43) answers `mismatch` too.
+        .mockResolvedValueOnce(withMetadata('mismatch', new Date()));
+      await serve(AVATAR_KEY, null);
+      await expect(serve(AVATAR_KEY, null)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
+
+    it('never memoises an object whose bucket sent no LastModified', async () => {
+      storage.validateImageMagicBytesWithMetadata.mockResolvedValue(
+        withMetadata('valid', null),
+      );
+      await serve(AVATAR_KEY, null);
+      await serve(AVATAR_KEY, null);
+      expect(storage.validateImageMagicBytesWithMetadata).toHaveBeenCalledTimes(
+        2,
+      );
+    });
+
+    it('memoises a sealed object, and reads it again once the memo expires', async () => {
+      const now = jest
+        .spyOn(Date, 'now')
+        .mockReturnValue(Date.parse('2026-12-02T12:00:00Z'));
+      try {
+        storage.validateImageMagicBytesWithMetadata.mockResolvedValue(
+          withMetadata('valid', new Date('2026-12-02T11:00:00Z')),
+        );
+        await serve(AVATAR_KEY, null);
+        await serve(AVATAR_KEY, null);
+        expect(
+          storage.validateImageMagicBytesWithMetadata,
+        ).toHaveBeenCalledTimes(1);
+        now.mockReturnValue(Date.parse('2026-12-02T12:11:00Z'));
+        await serve(AVATAR_KEY, null);
+        expect(
+          storage.validateImageMagicBytesWithMetadata,
+        ).toHaveBeenCalledTimes(2);
+      } finally {
+        now.mockRestore();
+      }
+    });
+  });
+
+  // SEC-124: a raw key a community post holds follows the community
+  // board's read rules on the key route.
+  describe('community post photos on the key route (SEC-124)', () => {
+    const ACTIVE_READER = { ...OTHER_MEMBER, status: 'active', role: 'member' };
+    const STAFF_VIEWER = { ...ACTIVE_READER, role: 'moderator' };
+    let query: jest.Mock;
+
+    const postHolder = (overrides: Record<string, unknown> = {}) => ({
+      isPostWithdrawn: false,
+      communityId: 'cccccccc-1111-4111-8111-cccccccccccc',
+      hasCommunityRow: true,
+      accessTier: 'public',
+      isArchived: false,
+      isSpace: false,
+      isCommunityTakenDown: false,
+      isParentClosed: false,
+      viewerOwnRole: null,
+      viewerParentRole: null,
+      ...overrides,
+    });
+
+    // The forum lookup finds nothing; the community lookup answers `rows`.
+    function answerCommunityPosts(rows: unknown[]): void {
+      query.mockImplementation((sql: string) =>
+        Promise.resolve(sql.includes('FROM "community_posts" p') ? rows : []),
+      );
+    }
+
+    beforeEach(() => {
+      query = jest.fn().mockResolvedValue([]);
+      (users as unknown as { query: jest.Mock }).query = query;
+    });
+
+    it('keeps serving a key no community post holds', async () => {
+      await serve(WORK_KEY, null);
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('refuses the photo of a deleted or taken-down post to a member', async () => {
+      answerCommunityPosts([postHolder({ isPostWithdrawn: true })]);
+      await expect(serve(WORK_KEY, ACTIVE_READER)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    });
+
+    it('refuses a signed-out caller a post photo', async () => {
+      answerCommunityPosts([postHolder()]);
+      await expect(serve(WORK_KEY, null)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
+
+    it('refuses a non-member a photo from a private community', async () => {
+      answerCommunityPosts([postHolder({ accessTier: 'private' })]);
+      await expect(serve(WORK_KEY, ACTIVE_READER)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
+
+    it('serves a member a photo from a private community', async () => {
+      answerCommunityPosts([
+        postHolder({ accessTier: 'private', viewerOwnRole: 'member' }),
+      ]);
+      await serve(WORK_KEY, ACTIVE_READER);
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('refuses a member once the community is taken down, and serves its staff', async () => {
+      answerCommunityPosts([
+        postHolder({ isCommunityTakenDown: true, viewerOwnRole: 'member' }),
+      ]);
+      await expect(serve(WORK_KEY, ACTIVE_READER)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      answerCommunityPosts([
+        postHolder({ isCommunityTakenDown: true, viewerOwnRole: 'mod' }),
+      ]);
+      await serve(WORK_KEY, ACTIVE_READER);
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('refuses when any of several holding posts is withdrawn', async () => {
+      answerCommunityPosts([
+        postHolder(),
+        postHolder({ isPostWithdrawn: true }),
+      ]);
+      await expect(serve(WORK_KEY, ACTIVE_READER)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
+
+    it('serves platform staff a withdrawn post photo kept out of every cache', async () => {
+      answerCommunityPosts([postHolder({ isPostWithdrawn: true })]);
+      await serve(WORK_KEY, STAFF_VIEWER);
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, no-store',
+      );
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('serves the uploader with no community lookup', async () => {
+      answerCommunityPosts([postHolder({ isPostWithdrawn: true })]);
+      await serve(WORK_KEY, LOGGED_IN);
+      expect(query).not.toHaveBeenCalled();
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+  });
+
+  // SEC-125: a raw listing, review, event or community photo key gets the
+  // takedown verdict its opaque reference gets.
+  describe('row photo keys on the key route (SEC-125)', () => {
+    const LISTING_PHOTO_KEY = `listing-photos/${USER_SEGMENT}/${FILE_SEGMENT}.webp`;
+    const EVENT_COVER_KEY = `event-covers/${USER_SEGMENT}/${FILE_SEGMENT}.webp`;
+    const COMMUNITY_AVATAR_KEY = `community-avatars/${USER_SEGMENT}/${FILE_SEGMENT}.webp`;
+    const STAFF_VIEWER = { ...OTHER_MEMBER, role: 'admin' };
+    let query: jest.Mock;
+
+    beforeEach(() => {
+      query = jest.fn().mockResolvedValue([]);
+      (users as unknown as { query: jest.Mock }).query = query;
+    });
+
+    it('keeps serving a key no row holds', async () => {
+      await serve(EVENT_COVER_KEY, null);
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it.each([
+      ['a listing photo', LISTING_PHOTO_KEY],
+      ['an event cover', EVENT_COVER_KEY],
+      ['a community avatar', COMMUNITY_AVATAR_KEY],
+    ])('refuses %s whose holding surface is withdrawn', async (_label, key) => {
+      query.mockResolvedValue([{ isWithdrawn: true }]);
+      await expect(serve(key, OTHER_MEMBER)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      await expect(serve(key, null)).rejects.toBeInstanceOf(NotFoundException);
+      expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    });
+
+    it('refuses when any of several holders is withdrawn', async () => {
+      query.mockResolvedValue([{ isWithdrawn: false }, { isWithdrawn: true }]);
+      await expect(
+        serve(LISTING_PHOTO_KEY, OTHER_MEMBER),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('serves a live surface with the ordinary private cache', async () => {
+      query.mockResolvedValue([{ isWithdrawn: false }]);
+      await serve(LISTING_PHOTO_KEY, OTHER_MEMBER);
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        expect.stringMatching(/^private, max-age=\d+$/),
+      );
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('reads the listing tables with the viewer for the listing kinds alone', async () => {
+      await serve(LISTING_PHOTO_KEY, OTHER_MEMBER);
+      const [listingSql, listingParameters] = query.mock.calls[0] as [
+        string,
+        unknown[],
+      ];
+      expect(listingSql).toContain('FROM "listings" "listing"');
+      expect(listingSql).toContain('"listing_co_managers"');
+      expect(listingParameters).toEqual([
+        LISTING_PHOTO_KEY,
+        OTHER_MEMBER.userId,
+      ]);
+
+      query.mockClear();
+      await serve(EVENT_COVER_KEY, OTHER_MEMBER);
+      const [eventSql, eventParameters] = query.mock.calls[0] as [
+        string,
+        unknown[],
+      ];
+      expect(eventSql).not.toContain('FROM "listings" "listing"');
+      expect(eventParameters).toEqual([EVENT_COVER_KEY]);
+    });
+
+    it('serves platform staff a withdrawn surface kept out of every cache', async () => {
+      query.mockResolvedValue([{ isWithdrawn: true }]);
+      await serve(EVENT_COVER_KEY, STAFF_VIEWER);
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, no-store',
+      );
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('serves the uploader with no holder lookup', async () => {
+      query.mockResolvedValue([{ isWithdrawn: true }]);
+      await serve(LISTING_PHOTO_KEY, LOGGED_IN);
+      expect(query).not.toHaveBeenCalled();
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
     });
   });
 });

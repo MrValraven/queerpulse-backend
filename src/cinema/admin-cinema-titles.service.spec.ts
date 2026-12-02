@@ -62,6 +62,7 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     hasPhotosensitivityWarning: false,
     createdAt: EARLIER,
     updatedAt: EARLIER,
+    firstPublishedAt: null,
     ...overrides,
   } as CinemaTitle;
 }
@@ -313,6 +314,36 @@ describe('AdminCinemaTitlesService', () => {
     await service.publish('staff-1', 'title-1');
     expect(savedTitle().publishedAt).toEqual(NOW);
     expect(eventEmitter.emit).not.toHaveBeenCalled();
+  });
+
+  it('stamps first_published_at on the first publish only', async () => {
+    lockedTitle = makeTitle({ publishedAt: null, firstPublishedAt: null });
+    await service.publish('staff-1', 'title-1');
+    expect(savedTitle().firstPublishedAt).toEqual(NOW);
+    expect(savedTitle().firstPublishedAt).toEqual(savedTitle().publishedAt);
+
+    await service.unpublish('staff-1', 'title-1');
+    expect(lockedTitle.firstPublishedAt).toEqual(NOW);
+
+    jest.setSystemTime(new Date('2026-12-05T10:00:00.000Z'));
+    await service.publish('staff-1', 'title-1');
+    expect(savedTitle().publishedAt).toEqual(
+      new Date('2026-12-05T10:00:00.000Z'),
+    );
+    expect(savedTitle().firstPublishedAt).toEqual(NOW);
+  });
+
+  it('stamps first_published_at from the kept published_at of a title that predates the column', async () => {
+    lockedTitle = makeTitle({ publishedAt: EARLIER, firstPublishedAt: null });
+    await service.publish('staff-1', 'title-1');
+    expect(savedTitle().firstPublishedAt).toEqual(EARLIER);
+  });
+
+  it('leaves first_published_at alone on unpublish', async () => {
+    lockedTitle = makeTitle({ firstPublishedAt: EARLIER });
+    await service.unpublish('staff-1', 'title-1');
+    expect(savedTitle().publishedAt).toBeNull();
+    expect(savedTitle().firstPublishedAt).toEqual(EARLIER);
   });
 
   it('unpublishes with an audit, and writes nothing for an unpublished title', async () => {

@@ -50,10 +50,16 @@ export class PushController {
   ) {}
 
   // A device (re)subscribes rarely; a modest cap keeps the endpoint from being
-  // used to churn subscription rows without disrupting legitimate use.
+  // used to churn subscription rows without disrupting legitimate use. The
+  // service also caps how many devices one member keeps and which hosts an
+  // endpoint may name (SEC-120).
   @ApiOperation({ summary: 'Register a Web Push subscription for the caller' })
   @ApiCreatedResponse({
     description: 'The subscription was saved (`{ ok: true }`).',
+  })
+  @ApiBadRequestResponse({
+    description:
+      'Malformed body, or `code: PUSH_ENDPOINT_HOST_NOT_ALLOWED` when the endpoint is not an https URL on a known browser push service host (SEC-120).',
   })
   @ApiUnauthorizedResponse({ description: 'Missing or invalid session.' })
   @ApiForbiddenResponse({ description: 'Caller is not an active member.' })

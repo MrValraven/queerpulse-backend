@@ -5,6 +5,7 @@ import {
   toAdminListingDraftDetailDTO,
   toAdminListingDraftDTO,
   toListingDraftSummaryDTO,
+  toListingDraftSummaryFromRow,
 } from './listing-draft-response';
 
 const createdAt = new Date('2026-09-01T10:00:00.000Z');
@@ -90,6 +91,43 @@ describe('toListingDraftSummaryDTO', () => {
     );
     expect(serialised).not.toContain('secret-token');
     expect(serialised).not.toContain('Private bio');
+  });
+});
+
+describe('toListingDraftSummaryFromRow', () => {
+  it('builds the same summary from the SQL-extracted values', () => {
+    expect(
+      toListingDraftSummaryFromRow({
+        id: 'draft-1',
+        updatedAt,
+        wizardName: '  Café Rosa ',
+        wizardStep: 3,
+      }),
+    ).toEqual({
+      id: 'draft-1',
+      name: 'Café Rosa',
+      step: 3,
+      updatedAt: updatedAt.toISOString(),
+    });
+  });
+
+  it('falls back to the placeholder and step 0 for missing or malformed values', () => {
+    expect(
+      toListingDraftSummaryFromRow({
+        id: 'draft-1',
+        updatedAt,
+        wizardName: null,
+        wizardStep: '4',
+      }),
+    ).toMatchObject({ name: 'Untitled listing', step: 0 });
+    expect(
+      toListingDraftSummaryFromRow({
+        id: 'draft-1',
+        updatedAt,
+        wizardName: { nested: 'object' },
+        wizardStep: -1,
+      }),
+    ).toMatchObject({ name: 'Untitled listing', step: 0 });
   });
 });
 

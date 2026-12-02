@@ -2848,12 +2848,130 @@ describe('ListingsService', () => {
     });
   });
 
+  describe('setQueerOwnedVerified', () => {
+    it('refuses a moderator granting the badge to their own listing (SEC-144)', async () => {
+      listings.findOne.mockResolvedValue(baseListing({ ownerId: 'mod-1' }));
+
+      await expect(
+        service.setQueerOwnedVerified('QPL-2026-0001', 'mod-1', {
+          verified: true,
+        }),
+      ).rejects.toMatchObject({
+        response: { code: 'LISTING_BADGE_SELF_REVIEW' },
+      });
+      expect(listings.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses a moderator granting the badge to a listing they co-manage (SEC-144)', async () => {
+      listings.findOne.mockResolvedValue(baseListing({ ownerId: 'owner-1' }));
+      coManagers.isActiveCoManager.mockResolvedValue(true);
+
+      await expect(
+        service.setQueerOwnedVerified('QPL-2026-0001', 'mod-1', {
+          verified: true,
+        }),
+      ).rejects.toMatchObject({
+        response: { code: 'LISTING_BADGE_SELF_REVIEW' },
+      });
+      expect(listings.save).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('setOperatingState', () => {
+    const SUCCESSOR_ID = '6f1c2a34-5b6d-4e7f-8a9b-0c1d2e3f4a5b';
+
+    it('refuses a successor listing somebody else runs (SEC-148)', async () => {
+      listings.findOne
+        .mockResolvedValueOnce(baseListing({ ownerId: 'owner-1' }))
+        .mockResolvedValueOnce(
+          baseListing({
+            id: SUCCESSOR_ID,
+            ownerId: 'competitor-1',
+            status: ListingStatus.Live,
+          }),
+        );
+
+      await expect(
+        service.setOperatingState('QPL-2026-0001', 'owner-1', {
+          state: ListingOperatingState.Moved,
+          movedToAddress: 'Rua Nova 1',
+          movedToListingId: SUCCESSOR_ID,
+        }),
+      ).rejects.toMatchObject({
+        response: { code: 'MOVED_TO_LISTING_NOT_YOURS' },
+      });
+      expect(listings.save).not.toHaveBeenCalled();
+    });
+
+    it('answers a successor id that does not exist the same way (SEC-148)', async () => {
+      listings.findOne
+        .mockResolvedValueOnce(baseListing({ ownerId: 'owner-1' }))
+        .mockResolvedValueOnce(null);
+
+      await expect(
+        service.setOperatingState('QPL-2026-0001', 'owner-1', {
+          state: ListingOperatingState.Moved,
+          movedToAddress: 'Rua Nova 1',
+          movedToListingId: SUCCESSOR_ID,
+        }),
+      ).rejects.toMatchObject({
+        response: { code: 'MOVED_TO_LISTING_NOT_YOURS' },
+      });
+      expect(listings.save).not.toHaveBeenCalled();
+    });
+  });
+
   describe('setStatus', () => {
     it('404s an unknown ref', async () => {
       listings.findOne.mockResolvedValue(null);
       await expect(
         service.setStatus('QPL-2026-9999', ListingStatus.Live, 'mod-1'),
       ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('refuses a moderator setting their own listing live (SEC-144)', async () => {
+      listings.findOne.mockResolvedValue(
+        baseListing({ status: ListingStatus.Review, ownerId: 'mod-1' }),
+      );
+
+      await expect(
+        service.setStatus('QPL-2026-0001', ListingStatus.Live, 'mod-1'),
+      ).rejects.toMatchObject({
+        response: { code: 'LISTING_STATUS_SELF_REVIEW' },
+      });
+      expect(transactionManager.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses a moderator setting the status of a listing they co-manage (SEC-144)', async () => {
+      listings.findOne.mockResolvedValue(
+        baseListing({ status: ListingStatus.Review, ownerId: 'owner-1' }),
+      );
+      coManagers.isActiveCoManager.mockResolvedValue(true);
+
+      await expect(
+        service.setStatus('QPL-2026-0001', ListingStatus.Live, 'mod-1'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(coManagers.isActiveCoManager).toHaveBeenCalledWith(
+        'listing-1',
+        'mod-1',
+      );
+      expect(transactionManager.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses a moderator approving a listing they suggested (SEC-144)', async () => {
+      listings.findOne.mockResolvedValue(
+        baseListing({
+          status: ListingStatus.Review,
+          ownerId: null,
+          suggestedByUserId: 'mod-1',
+        }),
+      );
+
+      await expect(
+        service.setStatus('QPL-2026-0001', ListingStatus.Live, 'mod-1'),
+      ).rejects.toMatchObject({
+        response: { code: 'LISTING_STATUS_SELF_REVIEW' },
+      });
     });
 
     it('transitions review -> live, records a status_changed event, and creates the ListingApproved notification (not a DM)', async () => {
@@ -3498,10 +3616,11 @@ describe('ListingsService', () => {
       });
 
       it('does not notify a co-manager who replied to their own review', async () => {
-        // Reachable: `DirectoryService.addReview` blocks only the OWNER from
-        // reviewing, so a co-manager can review the listing they help run. The
-        // notifier guards it too, off `blockGateActorId`, but this service is
-        // where a reader learns the case exists, so it is caught here as well.
+        // Still reachable: `DirectoryService.addReview` refuses the owner and
+        // active co-managers (SEC-147), but a member who reviewed the listing
+        // before taking a seat keeps that review. The notifier guards it too,
+        // off `blockGateActorId`, but this service is where a reader learns
+        // the case exists, so it is caught here as well.
         listings.findOne.mockResolvedValue(baseListing({ ownerId: 'owner-1' }));
         coManagers.isActiveCoManager.mockResolvedValue(true);
         reviews.findOne.mockResolvedValue({
@@ -3701,6 +3820,38 @@ describe('ListingsService', () => {
   });
 
   describe('bulkSetStatus', () => {
+    it('refuses the whole batch when it holds a listing the actor runs, naming that ref (SEC-144)', async () => {
+      listings.find.mockResolvedValue([
+        baseListing({
+          id: 'listing-1',
+          ref: 'QPL-2026-0001',
+          ownerId: 'owner-1',
+          status: ListingStatus.Review,
+        }),
+        baseListing({
+          id: 'listing-2',
+          ref: 'QPL-2026-0002',
+          ownerId: 'owner-2',
+          status: ListingStatus.Review,
+        }),
+      ]);
+      coManagers.listingIdsCoManagedBy.mockResolvedValue(['listing-2']);
+
+      await expect(
+        service.bulkSetStatus(
+          ['QPL-2026-0001', 'QPL-2026-0002'],
+          ListingStatus.Live,
+          'mod-1',
+        ),
+      ).rejects.toMatchObject({
+        response: {
+          code: 'LISTING_STATUS_SELF_REVIEW',
+          refs: ['QPL-2026-0002'],
+        },
+      });
+      expect(listings.save).not.toHaveBeenCalled();
+    });
+
     it('bulk-approves found refs to Live: records a bulk_status event, creates the ListingApproved notification (not a DM), and reports unknown refs as failed', async () => {
       const listing = baseListing({
         ref: 'QPL-2026-0001',

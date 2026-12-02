@@ -1,12 +1,26 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { FindOptionsWhere, IsNull, Repository } from 'typeorm';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
+import { codedErrorBody } from '../common/coded-error';
 import { MemberLookup } from '../common/member-ref';
+import {
+  lockPendingSubmission,
+  normalisedSubmissionName,
+  sameSubmissionName,
+} from '../common/pending-submission-lock';
 import { Profile } from '../users/entities/profile.entity';
 import { CreateChangemakerNominationDto } from './dto/create-changemaker-nomination.dto';
-import { ChangemakerNomination } from './entities/changemaker-nomination.entity';
+import {
+  ChangemakerNomination,
+  ChangemakerNominationStatus,
+} from './entities/changemaker-nomination.entity';
+import { CHANGEMAKER_ERROR_CODE } from './changemakers.constants';
 import {
   ChangemakerNominationResponseDTO,
   toChangemakerNominationResponse,
@@ -26,14 +40,56 @@ export class ChangemakerNominationsService {
     dto: CreateChangemakerNominationDto,
   ): Promise<ChangemakerNominationResponseDTO> {
     const nomineeUserId = await this.resolveNominee(nominatorId, dto);
-    const saved = await this.changemakerNominations.save(
-      this.changemakerNominations.create({
-        nominatorId,
-        nomineeName: dto.nomineeName.trim(),
-        reason: dto.reason.trim(),
-        nomineeUserId,
-        nomineeContact: dto.nomineeContact?.trim() || null,
-      }),
+    const nomineeName = dto.nomineeName.trim();
+    // ENG-720: one pending nomination per nominator per nominee. A picked
+    // member is the nominee by id; a typed name with no pick is the nominee by
+    // its normalised name. The lock makes the check and the insert one step.
+    const nomineeKey = nomineeUserId
+      ? `member:${nomineeUserId}`
+      : `name:${normalisedSubmissionName(nomineeName)}`;
+    const sameNomineeWhere: FindOptionsWhere<ChangemakerNomination> =
+      nomineeUserId
+        ? { nomineeUserId }
+        : {
+            nomineeUserId: IsNull(),
+            nomineeName: sameSubmissionName(nomineeName),
+          };
+    const saved = await this.changemakerNominations.manager.transaction(
+      async (manager) => {
+        await lockPendingSubmission(
+          manager,
+          'changemaker_nomination',
+          nominatorId,
+          nomineeKey,
+        );
+        const nominationsInTransaction = manager.getRepository(
+          ChangemakerNomination,
+        );
+        const hasPendingNomination = await nominationsInTransaction.exists({
+          where: {
+            nominatorId,
+            status: ChangemakerNominationStatus.Pending,
+            ...sameNomineeWhere,
+          },
+        });
+        if (hasPendingNomination) {
+          throw new ConflictException(
+            codedErrorBody(
+              CHANGEMAKER_ERROR_CODE.CHANGEMAKER_NOMINATION_ALREADY_PENDING,
+              'You already nominated this person and the nomination is waiting for review',
+            ),
+          );
+        }
+        return nominationsInTransaction.save(
+          nominationsInTransaction.create({
+            nominatorId,
+            nomineeName,
+            reason: dto.reason.trim(),
+            nomineeUserId,
+            nomineeContact: dto.nomineeContact?.trim() || null,
+          }),
+        );
+      },
     );
     // Tell whoever works the changemaker-nomination queue that a nomination
     // landed. Awaited, but safe to await: `announce` catches everything

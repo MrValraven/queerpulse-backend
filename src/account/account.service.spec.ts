@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -27,10 +28,25 @@ import {
   DeletionRequest,
   DeletionRequestStatus,
 } from './entities/deletion-request.entity';
+import { DeactivateDto } from './dto/deactivate.dto';
+import { RequestDeletionDto } from './dto/request-deletion.dto';
 import { DsarRequest } from './entities/dsar-request.entity';
 
 const sha256 = (value: string) =>
   createHash('sha256').update(value).digest('hex');
+
+/** The machine `code` on the refusal `pending` rejects with (ENG-735). */
+async function refusalCode(pending: Promise<unknown>): Promise<unknown> {
+  try {
+    await pending;
+  } catch (error) {
+    if (error instanceof HttpException) {
+      return (error.getResponse() as { code?: unknown }).code;
+    }
+    throw error;
+  }
+  throw new Error('expected the call to be refused');
+}
 
 describe('AccountService', () => {
   let service: AccountService;
@@ -314,6 +330,76 @@ describe('AccountService', () => {
       ).rejects.toBeInstanceOf(ConflictException);
     });
 
+    it('requestDeletion names an open request with DELETION_ALREADY_SCHEDULED and keeps the token', async () => {
+      reauthTokens.findOne.mockResolvedValue({
+        id: 'reauth-1',
+        userId: 'u1',
+        token: sha256('tok'),
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      deletionRequests.findOne.mockResolvedValue({
+        id: 'del-1',
+        userId: 'u1',
+        status: DeletionRequestStatus.Grace,
+      });
+
+      await expect(
+        refusalCode(service.requestDeletion('u1', { reauthToken: 'tok' })),
+      ).resolves.toBe('DELETION_ALREADY_SCHEDULED');
+      // ENG-735: the refusal was certain before the step-up was checked, so
+      // the member's confirmation is still there for the next attempt.
+      expect(reauthTokens.findOne).not.toHaveBeenCalled();
+      expect(reauthTokens.delete).not.toHaveBeenCalled();
+      expect(deletionRequests.save).not.toHaveBeenCalled();
+    });
+
+    it('requestDeletion still refuses inside the transaction when a request lands after the pre-check', async () => {
+      reauthTokens.findOne.mockResolvedValue({
+        id: 'reauth-1',
+        userId: 'u1',
+        token: sha256('tok'),
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      // The pre-check sees nothing open; a concurrent request opens one
+      // before the write's own transaction reads again.
+      deletionRequests.findOne.mockResolvedValueOnce(null).mockResolvedValue({
+        id: 'del-2',
+        userId: 'u1',
+        status: DeletionRequestStatus.Grace,
+      });
+
+      await expect(
+        refusalCode(service.requestDeletion('u1', { reauthToken: 'tok' })),
+      ).resolves.toBe('DELETION_ALREADY_SCHEDULED');
+      expect(deletionRequests.save).not.toHaveBeenCalled();
+    });
+
+    it('requestDeletion refuses a sole admin with SOLE_ADMIN before spending the token', async () => {
+      reauthTokens.findOne.mockResolvedValue({
+        id: 'reauth-1',
+        userId: 'u1',
+        token: sha256('tok'),
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      users.u1.role = UserRole.Admin;
+      usersService.countOtherActiveAdmins.mockResolvedValue(0);
+
+      await expect(
+        refusalCode(service.requestDeletion('u1', { reauthToken: 'tok' })),
+      ).resolves.toBe('SOLE_ADMIN');
+      expect(reauthTokens.delete).not.toHaveBeenCalled();
+      expect(deletionRequests.save).not.toHaveBeenCalled();
+      expect(users.u1.status).toBe(UserStatus.Active);
+    });
+
+    it('requestDeletion names a missing step-up token with REAUTH_REQUIRED', async () => {
+      await expect(
+        // A body with no token at all: the DTO requires one, so the cast is the
+        // point of the test (the service must refuse it on its own).
+        refusalCode(service.requestDeletion('u1', {} as RequestDeletionDto)),
+      ).resolves.toBe('REAUTH_REQUIRED');
+    });
+
     it('getDeletionRequest returns null when none is pending', async () => {
       deletionRequests.findOne.mockResolvedValue(null);
       await expect(service.getDeletionRequest('u1')).resolves.toBeNull();
@@ -344,6 +430,9 @@ describe('AccountService', () => {
       await expect(service.cancelDeletionRequest('u1')).rejects.toBeInstanceOf(
         NotFoundException,
       );
+      await expect(
+        refusalCode(service.cancelDeletionRequest('u1')),
+      ).resolves.toBe('NO_PENDING_DELETION');
     });
 
     it('cancelDeletionRequest cancels EVERY open grace row, not just one', async () => {
@@ -387,6 +476,9 @@ describe('AccountService', () => {
       await expect(service.cancelDeletionRequest('u1')).rejects.toBeInstanceOf(
         ConflictException,
       );
+      await expect(
+        refusalCode(service.cancelDeletionRequest('u1')),
+      ).resolves.toBe('DELETION_ALREADY_PROCESSING');
     });
 
     it('requestDeletion hides the member by setting status Deactivated', async () => {
@@ -492,6 +584,40 @@ describe('AccountService', () => {
         service.deactivate('u1', { reauthToken: 'tok' }),
       ).rejects.toBeInstanceOf(UnauthorizedException);
     });
+
+    it('names every step-up refusal REAUTH_REQUIRED (missing, unknown, expired, raced)', async () => {
+      // No token at all (cast past the DTO on purpose, as above).
+      await expect(
+        refusalCode(service.deactivate('u1', {} as DeactivateDto)),
+      ).resolves.toBe('REAUTH_REQUIRED');
+
+      reauthTokens.findOne.mockResolvedValue(null);
+      await expect(
+        refusalCode(service.deactivate('u1', { reauthToken: 'bogus' })),
+      ).resolves.toBe('REAUTH_REQUIRED');
+
+      reauthTokens.findOne.mockResolvedValue({
+        ...liveReauthRow(),
+        expiresAt: new Date(Date.now() - 1_000),
+      });
+      await expect(
+        refusalCode(service.deactivate('u1', { reauthToken: 'tok' })),
+      ).resolves.toBe('REAUTH_REQUIRED');
+
+      reauthTokens.findOne.mockResolvedValue(liveReauthRow());
+      reauthTokens.delete.mockResolvedValue({ affected: 0 });
+      await expect(
+        refusalCode(service.deactivate('u1', { reauthToken: 'tok' })),
+      ).resolves.toBe('REAUTH_REQUIRED');
+    });
+
+    it('consumes the token exactly once per successful action', async () => {
+      reauthTokens.findOne.mockResolvedValue(liveReauthRow());
+
+      await service.deactivate('u1', { reauthToken: 'tok' });
+
+      expect(reauthTokens.delete).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('deactivate', () => {
@@ -545,6 +671,45 @@ describe('AccountService', () => {
       await expect(
         service.deactivate('u1', { reauthToken: 'tok' }),
       ).rejects.toBeInstanceOf(ConflictException);
+      expect(deactivations.save).not.toHaveBeenCalled();
+      expect(users.u1.status).toBe(UserStatus.Active);
+    });
+
+    it('names the sole-admin refusal SOLE_ADMIN and leaves the step-up token unspent', async () => {
+      reauthTokens.findOne.mockResolvedValue({
+        id: 'reauth-1',
+        userId: 'u1',
+        token: sha256('tok'),
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      users.u1.role = UserRole.Admin;
+      usersService.countOtherActiveAdmins.mockResolvedValue(0);
+
+      await expect(
+        refusalCode(service.deactivate('u1', { reauthToken: 'tok' })),
+      ).resolves.toBe('SOLE_ADMIN');
+      // ENG-735: refused before the token was looked up or consumed.
+      expect(reauthTokens.findOne).not.toHaveBeenCalled();
+      expect(reauthTokens.delete).not.toHaveBeenCalled();
+    });
+
+    it('still refuses inside the transaction when the other admin leaves after the pre-check', async () => {
+      reauthTokens.findOne.mockResolvedValue({
+        id: 'reauth-1',
+        userId: 'u1',
+        token: sha256('tok'),
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      users.u1.role = UserRole.Admin;
+      // SEC-35: the pre-check still counts one other admin, who leaves before
+      // the write's own locked count runs.
+      usersService.countOtherActiveAdmins
+        .mockResolvedValueOnce(1)
+        .mockResolvedValue(0);
+
+      await expect(
+        refusalCode(service.deactivate('u1', { reauthToken: 'tok' })),
+      ).resolves.toBe('SOLE_ADMIN');
       expect(deactivations.save).not.toHaveBeenCalled();
       expect(users.u1.status).toBe(UserStatus.Active);
     });
@@ -648,6 +813,27 @@ describe('AccountService', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
       // Nothing arbitrary is persisted on the job row.
       expect(exportJobs.save).not.toHaveBeenCalled();
+    });
+
+    it('requestExport names an unknown category EXPORT_CATEGORY_UNKNOWN and keeps the token', async () => {
+      reauthTokens.findOne.mockResolvedValue({
+        id: 'reauth-1',
+        userId: 'u1',
+        token: sha256('tok'),
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+
+      await expect(
+        refusalCode(
+          service.requestExport('u1', {
+            categories: ['not-a-category'],
+            format: 'json',
+            reauthToken: 'tok',
+          }),
+        ),
+      ).resolves.toBe('EXPORT_CATEGORY_UNKNOWN');
+      // ENG-735: the refusal comes before the step-up token is spent.
+      expect(reauthTokens.delete).not.toHaveBeenCalled();
     });
 
     it('requestExport reuses a ready job instead of rebuilding an identical archive', async () => {
@@ -1222,6 +1408,9 @@ describe('AccountService', () => {
       await expect(service.revokeSession('u1', 'fam-x')).rejects.toBeInstanceOf(
         NotFoundException,
       );
+      await expect(
+        refusalCode(service.revokeSession('u1', 'fam-x')),
+      ).resolves.toBe('SESSION_NOT_FOUND');
     });
 
     it('revokeSession revokes every live row in the family, scoped to the caller', async () => {
@@ -1329,6 +1518,9 @@ describe('AccountService', () => {
       await expect(service.revokeOtherSessions('u1')).rejects.toBeInstanceOf(
         UnauthorizedException,
       );
+      await expect(
+        refusalCode(service.revokeOtherSessions('u1')),
+      ).resolves.toBe('SESSION_UNIDENTIFIED');
       expect(refreshTokens.save).not.toHaveBeenCalled();
       expect(refreshTokens.update).not.toHaveBeenCalled();
       expect(events.emit).not.toHaveBeenCalled();

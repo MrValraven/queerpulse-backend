@@ -6,6 +6,7 @@ import {
   normalizeMbwayNumber,
 } from '../communities/community-giving-rules';
 import { toStoredPlainTextOrNull } from '../communities/community-plain-text';
+import { SubprofileLinkVisibility } from '../subprofiles/entities/subprofile.entity';
 import { ReplaceStudioPaymentMethodsDto } from './dto/replace-studio-payment-methods.dto';
 import { StudioPaymentMethodKind } from './entities/studio-payment-method.entity';
 import {
@@ -39,6 +40,12 @@ export const PERSONA_PAYMENT_METHODS_SQL = `SELECT "method"."id" AS "id",
 
 /** `$1` persona (subprofile) id. */
 export const PERSONA_KIND_SQL = `SELECT "persona"."kind"::text AS "kind"
+   FROM "subprofiles" "persona"
+  WHERE "persona"."id" = $1`;
+
+/** `$1` persona (subprofile) id. True for an unlinked persona, whose MB WAY
+ *  number or IBAN holder name shows a buyer who runs it (SEC-149). */
+export const PERSONA_IS_UNLINKED_SQL = `SELECT ("persona"."link_visibility" = '${SubprofileLinkVisibility.Unlinked}') AS "is_unlinked"
    FROM "subprofiles" "persona"
   WHERE "persona"."id" = $1`;
 
@@ -108,9 +115,21 @@ function toResponseRow(row: PaymentMethodRow): StudioPaymentMethodResponse {
   };
 }
 
+async function personaIsUnlinked(
+  queryable: Pick<EntityManager, 'query'>,
+  subprofileId: string,
+): Promise<boolean> {
+  const rows: { is_unlinked: boolean }[] = await queryable.query(
+    PERSONA_IS_UNLINKED_SQL,
+    [subprofileId],
+  );
+  return rows[0]?.is_unlinked === true;
+}
+
 function toResponse(
   rows: PaymentMethodRow[],
   hasItemsForSale: boolean,
+  isPersonaUnlinked: boolean,
 ): StudioPaymentMethods {
   const latest = rows.reduce<Date | null>(
     (newest, row) =>
@@ -121,6 +140,7 @@ function toResponse(
     methods: rows.map(toResponseRow),
     hasItemsForSale,
     updatedAt: latest === null ? null : latest.toISOString(),
+    isPersonaUnlinked,
   };
 }
 
@@ -171,7 +191,11 @@ export class StudioPaymentMethodsService {
       this.dataSource,
       subprofileId,
     );
-    return toResponse(rows, hasItemsForSale);
+    const isPersonaUnlinked = await personaIsUnlinked(
+      this.dataSource,
+      subprofileId,
+    );
+    return toResponse(rows, hasItemsForSale, isPersonaUnlinked);
   }
 
   /** Replaces the whole list in array order (contract 2.3). */
@@ -198,10 +222,11 @@ export class StudioPaymentMethodsService {
       if (drafts.length === 0 && hasItemsForSale) {
         throw studioError('studio_payment_methods_needed_for_sale');
       }
+      const isPersonaUnlinked = await personaIsUnlinked(manager, subprofileId);
 
       const stored = await this.readRows(manager, subprofileId);
       if (isUnchanged(stored, drafts)) {
-        return toResponse(stored, hasItemsForSale);
+        return toResponse(stored, hasItemsForSale, isPersonaUnlinked);
       }
 
       await manager.query(DELETE_PERSONA_PAYMENT_METHODS_SQL, [subprofileId]);
@@ -222,7 +247,7 @@ export class StudioPaymentMethodsService {
         );
       }
       const fresh = await this.readRows(manager, subprofileId);
-      return toResponse(fresh, hasItemsForSale);
+      return toResponse(fresh, hasItemsForSale, isPersonaUnlinked);
     });
   }
 

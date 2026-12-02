@@ -5,6 +5,7 @@ import { EventAudienceGateService } from './event-audience-gate.service';
 import { EventBookmark } from './entities/event-bookmark.entity';
 import { EventCohost } from './entities/event-cohost.entity';
 import { Event } from './entities/event.entity';
+import { BlockFilterService } from '../social/block-filter.service';
 
 /**
  * Event bookmarks ("saved events"). Kept out of the already-large
@@ -25,6 +26,9 @@ export class EventBookmarksService {
     @InjectRepository(EventCohost)
     private readonly cohosts: Repository<EventCohost>,
     private readonly audienceGate: EventAudienceGateService,
+    // SEC-111: the saved list drops an event whose host and the viewer
+    // blocked each other, as the detail and the browse do.
+    private readonly blockFilter: BlockFilterService,
   ) {}
 
   /**
@@ -119,10 +123,13 @@ export class EventBookmarksService {
     skip: number,
     take: number,
   ): Promise<Event[]> {
-    const events = await this.events
+    const savedQb = this.events
       .createQueryBuilder('e')
       .innerJoin(EventBookmark, 'b', 'b.event_id = e.id')
-      .where('b.user_id = :userId', { userId })
+      .where('b.user_id = :userId', { userId });
+    // SEC-111: in-query, so a page of saved events comes back full.
+    this.blockFilter.excludeBlocked(savedQb, userId, '"e"."host_id"');
+    const events = await savedQb
       // Order by the bookmark's own timestamp — "most-recently-saved first".
       // Raw column (`b.created_at`), resolved directly in the main query's SQL;
       // no distinct-pass property-path translation is involved (see below).

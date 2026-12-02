@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { isFeatureLaunched } from '../launchedFeatures';
 import { STUDIO_LISTENING_RETENTION_INTERVAL } from './studio-listening-history';
 
@@ -61,7 +62,11 @@ export class StudioListeningPruneService {
       const prunedCount = await this.pruneOnce();
       this.logger.log(`Pruned ${prunedCount} listening history rows`);
     } catch (error) {
-      this.logger.warn(`Listening history prune failed: ${String(error)}`);
+      reportBackgroundError(
+        this.logger,
+        'studio-listening-history-prune',
+        error,
+      );
     } finally {
       try {
         if (hasLock) {

@@ -1,4 +1,5 @@
 import { Body, Controller, Post, UseGuards } from '@nestjs/common';
+import { Throttle, seconds } from '@nestjs/throttler';
 import {
   CurrentUser,
   CurrentUserData,
@@ -6,9 +7,14 @@ import {
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { Feature } from '../common/feature.decorator';
 import { ChangemakerNominationsService } from './changemaker-nominations.service';
+import {
+  CHANGEMAKER_NOMINATION_THROTTLE_LIMIT,
+  CHANGEMAKER_NOMINATION_THROTTLE_TTL_SECONDS,
+} from './changemakers.constants';
 import { CreateChangemakerNominationDto } from './dto/create-changemaker-nomination.dto';
 import {
   ApiBadRequestResponse,
+  ApiConflictResponse,
   ApiCookieAuth,
   ApiCreatedResponse,
   ApiOperation,
@@ -31,11 +37,22 @@ export class ChangemakerNominationsController {
   ) {}
 
   @Post('nominations')
+  // ENG-720: see `CHANGEMAKER_NOMINATION_THROTTLE_LIMIT` for the number.
+  @Throttle({
+    default: {
+      limit: CHANGEMAKER_NOMINATION_THROTTLE_LIMIT,
+      ttl: seconds(CHANGEMAKER_NOMINATION_THROTTLE_TTL_SECONDS),
+    },
+  })
   @ApiOperation({ summary: 'Nominate someone as a changemaker.' })
   @ApiCreatedResponse({
     description: 'The nomination was recorded; echoes the submitted nominee.',
   })
   @ApiBadRequestResponse({ description: 'The nomination payload is invalid.' })
+  @ApiConflictResponse({
+    description:
+      'CHANGEMAKER_NOMINATION_ALREADY_PENDING when the member already has a pending nomination of this person.',
+  })
   @ApiUnauthorizedResponse({ description: 'Not authenticated.' })
   create(
     @CurrentUser() user: CurrentUserData,

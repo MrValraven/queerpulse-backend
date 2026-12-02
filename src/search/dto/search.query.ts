@@ -26,6 +26,9 @@ export enum SearchResultType {
   Resource = 'resource',
   Subprofile = 'subprofile',
   Topic = 'topic',
+  // Cinema films the viewer's grant lets them see. Members without a Cinema
+  // grant get no film rows.
+  Film = 'film',
 }
 
 export class SearchQuery {

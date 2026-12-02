@@ -1,6 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 /**
  * A partial index on `conversations.claimed_by_user_id`.
  * `1821250000000-AddConversationClaim.ts` added the column with an

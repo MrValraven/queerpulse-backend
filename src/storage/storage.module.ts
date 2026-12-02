@@ -10,6 +10,8 @@ import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { StorageMaintenanceService } from './storage-maintenance.service';
 import { PersonaStorageKey } from './entities/persona-storage-key.entity';
 import { StudioAudioUpload } from './entities/studio-audio-upload.entity';
+import { MemberStorageKey } from './entities/member-storage-key.entity';
+import { MemberStorageKeysService } from './member-storage-keys.service';
 import { PersonaImageKeysService } from './persona-image-keys.service';
 import { PresignByteQuotaService } from './presign-byte-quota.service';
 import { StorageService } from './storage.service';
@@ -34,12 +36,15 @@ import { UserPresignThrottlerGuard } from './user-presign-throttler.guard';
   // controllers and written by `PersonaImageKeysService`. `StudioAudioUpload`
   // (Studio v1) records which persona each Studio audio key was presigned for,
   // written by `StudioAudioUploadsService` and read by the Studio module.
+  // `MemberStorageKey` (SEC-136) records which member each owner-free
+  // avatar key belongs to, written and read by `MemberStorageKeysService`.
   imports: [
     TypeOrmModule.forFeature([
       User,
       Message,
       PersonaStorageKey,
       StudioAudioUpload,
+      MemberStorageKey,
       // Read-only: both controllers ask whether a caller who is not an Admin
       // holds the `vj_operator` grant that opens the VJ upload kinds and the
       // VJ keys they serve.
@@ -53,12 +58,18 @@ import { UserPresignThrottlerGuard } from './user-presign-throttler.guard';
     StorageService,
     PersonaImageKeysService,
     StudioAudioUploadsService,
+    MemberStorageKeysService,
     StorageMaintenanceService,
     UserPresignThrottlerGuard,
     OptionalJwtAuthGuard,
     // SEC-44: the per-member daily presign byte allowance, in memory.
     PresignByteQuotaService,
   ],
-  exports: [StorageService, PersonaImageKeysService, StudioAudioUploadsService],
+  exports: [
+    StorageService,
+    PersonaImageKeysService,
+    StudioAudioUploadsService,
+    MemberStorageKeysService,
+  ],
 })
 export class StorageModule {}

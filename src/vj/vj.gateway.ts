@@ -76,6 +76,7 @@ import {
 } from '../chat/ws-error';
 import { TokenBucketLimiter } from '../chat/ws-rate-limiter';
 import { DEFAULT_LOCKDOWN_MESSAGE } from '../common/lockdown.constants';
+import { reportBackgroundError } from '../common/report-background-error';
 import { VALIDATION_PIPE_OPTIONS } from '../common/validation-pipe.options';
 import {
   resolveAllowedOrigins,
@@ -542,21 +543,25 @@ export class VjGateway
    */
   @OnEvent(USER_SESSION_REVOKED)
   handleSessionRevoked(payload: UserSessionRevokedEvent): void {
-    const frame = buildChatWsErrorFrame(
-      'SESSION_REVOKED',
-      'This device was signed out',
-    );
-    for (const socket of [...(this.namespace?.sockets.values() ?? [])]) {
-      const memberSocket = socket as VjSocket;
-      if (memberSocket.data.userId !== payload.userId) continue;
-      if (!payload.sessionId) {
-        memberSocket.disconnect(true);
-      } else if (memberSocket.data.familyId === payload.sessionId) {
-        memberSocket.emit('exception', frame);
-        memberSocket.disconnect(true);
-      } else if (memberSocket.data.familyId === undefined) {
-        memberSocket.disconnect(true);
+    try {
+      const frame = buildChatWsErrorFrame(
+        'SESSION_REVOKED',
+        'This device was signed out',
+      );
+      for (const socket of [...(this.namespace?.sockets.values() ?? [])]) {
+        const memberSocket = socket as VjSocket;
+        if (memberSocket.data.userId !== payload.userId) continue;
+        if (!payload.sessionId) {
+          memberSocket.disconnect(true);
+        } else if (memberSocket.data.familyId === payload.sessionId) {
+          memberSocket.emit('exception', frame);
+          memberSocket.disconnect(true);
+        } else if (memberSocket.data.familyId === undefined) {
+          memberSocket.disconnect(true);
+        }
       }
+    } catch (error) {
+      reportBackgroundError(this.logger, 'vj-on-session-revoked', error);
     }
   }
 
@@ -568,25 +573,29 @@ export class VjGateway
    */
   @OnEvent(PLATFORM_LOCKDOWN_ENABLED)
   async handleLockdownEnabled(): Promise<void> {
-    const grantSockets = [...(this.namespace?.sockets.values() ?? [])].filter(
-      (socket) => (socket as VjSocket).data.isAdmittedByGrant === true,
-    );
-    if (grantSockets.length === 0) return;
-    this.logger.warn(
-      `Lockdown enabled: disconnecting ${grantSockets.length} VJ operator sockets`,
-    );
-    let lockdownMessage = DEFAULT_LOCKDOWN_MESSAGE;
     try {
-      lockdownMessage =
-        (await this.platformSettings.get()).lockdownMessage ||
-        DEFAULT_LOCKDOWN_MESSAGE;
-    } catch {
-      // The drop matters more than the wording; the default copy stands in.
-    }
-    const frame = buildChatWsErrorFrame('PLATFORM_LOCKED', lockdownMessage);
-    for (const socket of grantSockets) {
-      socket.emit('exception', frame);
-      socket.disconnect(true);
+      const grantSockets = [...(this.namespace?.sockets.values() ?? [])].filter(
+        (socket) => (socket as VjSocket).data.isAdmittedByGrant === true,
+      );
+      if (grantSockets.length === 0) return;
+      this.logger.warn(
+        `Lockdown enabled: disconnecting ${grantSockets.length} VJ operator sockets`,
+      );
+      let lockdownMessage = DEFAULT_LOCKDOWN_MESSAGE;
+      try {
+        lockdownMessage =
+          (await this.platformSettings.get()).lockdownMessage ||
+          DEFAULT_LOCKDOWN_MESSAGE;
+      } catch {
+        // The drop matters more than the wording; the default copy stands in.
+      }
+      const frame = buildChatWsErrorFrame('PLATFORM_LOCKED', lockdownMessage);
+      for (const socket of grantSockets) {
+        socket.emit('exception', frame);
+        socket.disconnect(true);
+      }
+    } catch (error) {
+      reportBackgroundError(this.logger, 'vj-on-lockdown-enabled', error);
     }
   }
 
@@ -600,7 +609,8 @@ export class VjGateway
    * of each set list it names that a stage has active (sequences 5.9), so
    * every stage with that set list active follows; a failed read logs the
    * kind and the ids only and the change applies with the reads that came
-   * back. Never rejects.
+   * back. Any other failure logs the error class name only (a message can
+   * echo library names) and sends the full error to Sentry. Never rejects.
    */
   @OnEvent(VJ_LIBRARY_CHANGED)
   async handleLibraryChanged(change: VjLibraryChange): Promise<void> {
@@ -626,8 +636,10 @@ export class VjGateway
       )) {
         this.broadcastOnNextTick(adminUserId, frame);
       }
-    } catch {
-      this.logger.error(`VJ library change apply failed: ${relayed.kind}`);
+    } catch (error) {
+      reportBackgroundError(this.logger, 'vj-on-library-changed', error, {
+        logErrorClassOnly: true,
+      });
     }
   }
 

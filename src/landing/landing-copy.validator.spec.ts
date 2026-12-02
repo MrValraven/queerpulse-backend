@@ -1,10 +1,26 @@
 import { BadRequestException, HttpException } from '@nestjs/common';
 import { LandingSection } from './entities/landing-feature.entity';
 import {
+  LANDING_BLURB_MAX_LENGTH,
+  LANDING_CAUSE_MAX_LENGTH,
   LANDING_KICKER_MAX_LENGTH,
+  LANDING_QUOTE_MAX_LENGTH,
   LANDING_SUBTITLE_MAX_LENGTH,
+  LANDING_TAG_MAX_LENGTH,
+  LANDING_TAGS_MAX_COUNT,
   validateLandingCopy,
 } from './landing-copy.validator';
+
+/** Runs `run`, expects a `BadRequestException`, and returns its body. */
+function refusalBody(run: () => unknown): Record<string, unknown> {
+  try {
+    run();
+  } catch (error) {
+    expect(error).toBeInstanceOf(BadRequestException);
+    return (error as HttpException).getResponse() as Record<string, unknown>;
+  }
+  throw new Error('Expected validateLandingCopy to throw');
+}
 
 /** Runs `run`, expects it to throw a `BadRequestException`, and returns the
  *  reason code its body carries. */
@@ -115,5 +131,81 @@ describe('validateLandingCopy', () => {
 
   it('allows an empty community blurb (optional)', () => {
     expect(validateLandingCopy(LandingSection.Community, {})).toEqual({});
+  });
+
+  it('refuses an overlong member quote naming the quote field', () => {
+    expect(
+      refusalBody(() =>
+        validateLandingCopy(LandingSection.Member, {
+          quote: 'x'.repeat(LANDING_QUOTE_MAX_LENGTH + 1),
+        }),
+      ),
+    ).toMatchObject({
+      code: 'LANDING_COPY_TOO_LONG',
+      field: 'quote',
+      maxLength: LANDING_QUOTE_MAX_LENGTH,
+    });
+  });
+
+  it('refuses an overlong changemaker cause and blurb, each by name', () => {
+    expect(
+      refusalBody(() =>
+        validateLandingCopy(LandingSection.Changemaker, {
+          cause: 'x'.repeat(LANDING_CAUSE_MAX_LENGTH + 1),
+          blurb: 'y',
+        }),
+      ),
+    ).toMatchObject({ code: 'LANDING_COPY_TOO_LONG', field: 'cause' });
+    expect(
+      refusalBody(() =>
+        validateLandingCopy(LandingSection.Changemaker, {
+          cause: 'x',
+          blurb: 'y'.repeat(LANDING_BLURB_MAX_LENGTH + 1),
+        }),
+      ),
+    ).toMatchObject({ code: 'LANDING_COPY_TOO_LONG', field: 'blurb' });
+  });
+
+  it('refuses too many changemaker tags and an overlong tag', () => {
+    expect(
+      refusalBody(() =>
+        validateLandingCopy(LandingSection.Changemaker, {
+          cause: 'x',
+          blurb: 'y',
+          tags: Array.from(
+            { length: LANDING_TAGS_MAX_COUNT + 1 },
+            (_value, index) => `tag-${index}`,
+          ),
+        }),
+      ),
+    ).toMatchObject({
+      code: 'LANDING_COPY_TOO_MANY_TAGS',
+      field: 'tags',
+      maxCount: LANDING_TAGS_MAX_COUNT,
+    });
+    expect(
+      refusalBody(() =>
+        validateLandingCopy(LandingSection.Changemaker, {
+          cause: 'x',
+          blurb: 'y',
+          tags: ['t'.repeat(LANDING_TAG_MAX_LENGTH + 1)],
+        }),
+      ),
+    ).toMatchObject({ code: 'LANDING_COPY_TOO_LONG', field: 'tag' });
+  });
+
+  it('refuses an overlong community blurb and keeps one at the cap', () => {
+    expect(
+      refusalBody(() =>
+        validateLandingCopy(LandingSection.Community, {
+          blurb: 'x'.repeat(LANDING_BLURB_MAX_LENGTH + 1),
+        }),
+      ),
+    ).toMatchObject({ code: 'LANDING_COPY_TOO_LONG', field: 'blurb' });
+    expect(
+      validateLandingCopy(LandingSection.Community, {
+        blurb: 'x'.repeat(LANDING_BLURB_MAX_LENGTH),
+      }),
+    ).toEqual({ blurb: 'x'.repeat(LANDING_BLURB_MAX_LENGTH) });
   });
 });

@@ -4,7 +4,9 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { CinemaCaptionAttachService } from './cinema-caption-attach.service';
+import { revokeRemovedTitlePlayback } from './cinema-playback-revocation';
 import { CinemaReconciliationService } from './cinema-reconciliation.service';
+import { CinemaSubmissionVideoService } from './cinema-submission-video.service';
 import { CinemaService } from './cinema.service';
 import {
   CinemaTitle,
@@ -12,6 +14,10 @@ import {
   TitleStatus,
 } from './entities/cinema-title.entity';
 import { MuxService } from './mux.service';
+
+jest.mock('./cinema-playback-revocation', () => ({
+  revokeRemovedTitlePlayback: jest.fn().mockResolvedValue('revoked'),
+}));
 
 function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
   return {
@@ -48,19 +54,22 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     createdBy: null,
     createdAt: new Date('2026-06-30T00:00:00Z'),
     updatedAt: new Date('2026-06-30T00:00:00Z'),
+    firstPublishedAt: null,
     ...overrides,
   };
 }
 
 describe('CinemaReconciliationService', () => {
   let service: CinemaReconciliationService;
-  let titles: { find: jest.Mock; findOne: jest.Mock };
+  let titles: { find: jest.Mock; findOne: jest.Mock; update: jest.Mock };
   let cinema: {
     onUploadAssetCreated: jest.Mock;
     onAssetReady: jest.Mock;
     onAssetErrored: jest.Mock;
     onUploadFailed: jest.Mock;
+    releaseWithdrawnTitleAssets: jest.Mock;
   };
+  let submissionVideo: { sweepSubmissionVideos: jest.Mock };
   let mux: { getUpload: jest.Mock; getAsset: jest.Mock };
   let captions: { sweepPendingTracks: jest.Mock };
   let configValues: Record<string, string | undefined>;
@@ -85,12 +94,17 @@ describe('CinemaReconciliationService', () => {
     titles = {
       find: jest.fn().mockResolvedValue([]),
       findOne: jest.fn().mockResolvedValue(null),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
     cinema = {
       onUploadAssetCreated: jest.fn(),
       onAssetReady: jest.fn(),
       onAssetErrored: jest.fn(),
       onUploadFailed: jest.fn(),
+      releaseWithdrawnTitleAssets: jest.fn().mockResolvedValue(true),
+    };
+    submissionVideo = {
+      sweepSubmissionVideos: jest.fn().mockResolvedValue(undefined),
     };
     mux = { getUpload: jest.fn(), getAsset: jest.fn() };
     captions = { sweepPendingTracks: jest.fn().mockResolvedValue(undefined) };
@@ -110,6 +124,7 @@ describe('CinemaReconciliationService', () => {
           provide: DataSource,
           useValue: { createQueryRunner: jest.fn(() => lockRunner) },
         },
+        { provide: CinemaSubmissionVideoService, useValue: submissionVideo },
       ],
     }).compile();
     service = module.get(CinemaReconciliationService);
@@ -168,7 +183,7 @@ describe('CinemaReconciliationService', () => {
     captions.sweepPendingTracks.mockRejectedValue(new Error('db down'));
     await expect(service.reconcile()).resolves.toBeUndefined();
     expect(errorLog).toHaveBeenCalledWith(
-      expect.stringContaining('Caption reconciliation failed'),
+      expect.stringContaining('cinema-reconciliation-captions failed'),
     );
     expect(lockRunner.query).toHaveBeenCalledWith(
       expect.stringContaining('pg_advisory_unlock'),
@@ -297,6 +312,241 @@ describe('CinemaReconciliationService', () => {
       playbackId: 'pb-2',
       durationSeconds: 100,
       aspectRatio: null,
+    });
+  });
+
+  describe('submission videos and withdrawn title assets (C8.3)', () => {
+    // The stuck-title sweep reads first; the withdrawn-title sweep reads the
+    // titles a second time.
+    const withdrawnTitleQuery = () =>
+      (
+        titles.find.mock.calls as [
+          {
+            where?: Record<string, unknown>[];
+            select?: unknown;
+            order?: unknown;
+            take?: number;
+          },
+        ][]
+      )[1]![0];
+
+    it('sweeps submission videos and withdrawn title assets inside the lock', async () => {
+      titles.find
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: 'title-1' }]);
+      await service.reconcile();
+      expect(submissionVideo.sweepSubmissionVideos).toHaveBeenCalledTimes(1);
+      expect(cinema.releaseWithdrawnTitleAssets).toHaveBeenCalledWith(
+        'title-1',
+      );
+      const lockCallOrders = lockRunner.query.mock.invocationCallOrder;
+      const unlockOrder = lockCallOrders[lockCallOrders.length - 1]!;
+      const captionOrder =
+        captions.sweepPendingTracks.mock.invocationCallOrder[0]!;
+      const submissionOrder =
+        submissionVideo.sweepSubmissionVideos.mock.invocationCallOrder[0]!;
+      const releaseOrder =
+        cinema.releaseWithdrawnTitleAssets.mock.invocationCallOrder[0]!;
+      expect(lockCallOrders[0]).toBeLessThan(captionOrder);
+      expect(captionOrder).toBeLessThan(submissionOrder);
+      expect(submissionOrder).toBeLessThan(releaseOrder);
+      expect(releaseOrder).toBeLessThan(unlockOrder);
+    });
+
+    it('reads only titles withdrawn by their filmmaker that still hold an asset', async () => {
+      await service.reconcile();
+      const query = withdrawnTitleQuery();
+      expect(query.where).toHaveLength(3);
+      for (const clause of query.where ?? []) {
+        expect(clause).toMatchObject({
+          removedReasonCode: 'filmmaker_withdrawn',
+        });
+      }
+      expect(query.where?.[0]).toHaveProperty('muxAssetId');
+      expect(query.where?.[1]).toHaveProperty('pendingMuxAssetId');
+      expect(query.where?.[2]).toHaveProperty('pendingMuxUploadId');
+      expect(query.order).toEqual({
+        updatedAt: { direction: 'ASC', nulls: 'FIRST' },
+        id: 'ASC',
+      });
+      expect(query.take).toBe(200);
+    });
+
+    it('moves a withdrawn title whose release failed to the back of the order', async () => {
+      titles.find
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([
+          { id: 'title-1' },
+          { id: 'title-2' },
+          { id: 'title-3' },
+        ]);
+      cinema.releaseWithdrawnTitleAssets
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true)
+        .mockRejectedValueOnce(new Error('unexpected'));
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      await service.reconcile();
+      expect(titles.update).toHaveBeenCalledTimes(2);
+      expect(titles.update).toHaveBeenCalledWith(
+        { id: 'title-1' },
+        { updatedAt: expect.any(Date) as Date },
+      );
+      expect(titles.update).toHaveBeenCalledWith(
+        { id: 'title-3' },
+        { updatedAt: expect.any(Date) as Date },
+      );
+      expect(titles.update).not.toHaveBeenCalledWith(
+        { id: 'title-2' },
+        expect.anything(),
+      );
+      warn.mockRestore();
+    });
+
+    it('runs every later sweep when the stuck title read fails', async () => {
+      const errorLog = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      titles.find
+        .mockRejectedValueOnce(new Error('db down'))
+        .mockResolvedValueOnce([{ id: 'title-1' }]);
+      await expect(service.reconcile()).resolves.toBeUndefined();
+      expect(captions.sweepPendingTracks).toHaveBeenCalledTimes(1);
+      expect(submissionVideo.sweepSubmissionVideos).toHaveBeenCalledTimes(1);
+      expect(cinema.releaseWithdrawnTitleAssets).toHaveBeenCalledWith(
+        'title-1',
+      );
+      expect(errorLog).toHaveBeenCalledWith(
+        expect.stringContaining('cinema-reconciliation-stuck-titles failed'),
+      );
+      expect(lockRunner.query).toHaveBeenCalledWith(
+        expect.stringContaining('pg_advisory_unlock'),
+        expect.anything(),
+      );
+      errorLog.mockRestore();
+    });
+
+    it('keeps the title sweep running when the submission sweep throws', async () => {
+      const errorLog = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      submissionVideo.sweepSubmissionVideos.mockRejectedValue(
+        Object.assign(new Error('https://storage.mux.example/upload?sig=1'), {
+          status: 500,
+        }),
+      );
+      titles.find
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: 'title-1' }]);
+      await expect(service.reconcile()).resolves.toBeUndefined();
+      expect(cinema.releaseWithdrawnTitleAssets).toHaveBeenCalledWith(
+        'title-1',
+      );
+      expect(errorLog).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'cinema-reconciliation-submission-videos failed',
+        ),
+      );
+      expect(JSON.stringify(errorLog.mock.calls)).not.toContain('https://');
+      expect(lockRunner.query).toHaveBeenCalledWith(
+        expect.stringContaining('pg_advisory_unlock'),
+        expect.anything(),
+      );
+      errorLog.mockRestore();
+    });
+
+    it("retries a withdrawn title's assets", async () => {
+      titles.find
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: 'title-1' }, { id: 'title-2' }]);
+      cinema.releaseWithdrawnTitleAssets
+        .mockRejectedValueOnce(new Error('unexpected'))
+        .mockResolvedValueOnce(true);
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      await service.reconcile();
+      expect(cinema.releaseWithdrawnTitleAssets).toHaveBeenCalledWith(
+        'title-1',
+      );
+      expect(cinema.releaseWithdrawnTitleAssets).toHaveBeenCalledWith(
+        'title-2',
+      );
+      warn.mockRestore();
+    });
+
+    it('runs neither new sweep when another replica holds the lock', async () => {
+      isLockAvailable = false;
+      await service.reconcile();
+      expect(submissionVideo.sweepSubmissionVideos).not.toHaveBeenCalled();
+      expect(cinema.releaseWithdrawnTitleAssets).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('taken down title playback ids (SEC-127)', () => {
+    const revoke = revokeRemovedTitlePlayback as jest.Mock;
+
+    // Stuck titles, withdrawn titles, then taken down titles.
+    const removedTitleQuery = () =>
+      (
+        titles.find.mock.calls as [
+          {
+            where?: Record<string, unknown>;
+            order?: unknown;
+            take?: number;
+          },
+        ][]
+      )[2]![0];
+
+    beforeEach(() => {
+      revoke.mockReset().mockResolvedValue('revoked');
+    });
+
+    it('reads taken down titles that still hold a playback id and an asset', async () => {
+      await service.reconcile();
+      const query = removedTitleQuery();
+      expect(query.where).toHaveProperty('removedAt');
+      expect(query.where).toHaveProperty('muxPlaybackId');
+      expect(query.where).toHaveProperty('muxAssetId');
+      expect(query.order).toEqual({
+        updatedAt: { direction: 'ASC', nulls: 'FIRST' },
+        id: 'ASC',
+      });
+      expect(query.take).toBe(200);
+    });
+
+    it('revokes each one and moves a failing title to the back of the order', async () => {
+      titles.find
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: 'title-1' }, { id: 'title-2' }]);
+      revoke
+        .mockRejectedValueOnce(
+          Object.assign(new Error('down'), { status: 503 }),
+        )
+        .mockResolvedValueOnce('revoked');
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      await service.reconcile();
+      expect(revoke).toHaveBeenCalledWith(expect.anything(), mux, 'title-1');
+      expect(revoke).toHaveBeenCalledWith(expect.anything(), mux, 'title-2');
+      expect(titles.update).toHaveBeenCalledTimes(1);
+      expect(titles.update).toHaveBeenCalledWith(
+        { id: 'title-1' },
+        { updatedAt: expect.any(Date) as Date },
+      );
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('taken down title title-1'),
+      );
+      warn.mockRestore();
+    });
+
+    it('does not revoke when another replica holds the lock', async () => {
+      isLockAvailable = false;
+      await service.reconcile();
+      expect(revoke).not.toHaveBeenCalled();
     });
   });
 

@@ -21,6 +21,7 @@ import {
   CurrentUserData,
 } from '../auth/decorators/current-user.decorator';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
+import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
 import { Feature } from '../common/feature.decorator';
 import { UpdatePartnerProfileDto } from './dto/update-partner-profile.dto';
 import { PartnersService } from './partners.service';
@@ -39,9 +40,11 @@ import { PartnersService } from './partners.service';
  *    `/partners/mine` segment would have to be declared before it forever.
  *    `my-partners` cannot collide with anything.
  *
- * `ActiveMemberGuard` and nothing more: ownership is not a role, it is a fact
+ * `ActiveMemberGuard` on the class: ownership is not a role, it is a fact
  * about a row, and it is checked inside the service against the SESSION's user
- * id. No route here takes an owner id from the wire.
+ * id. No route here takes an owner id from the wire. The profile edit also
+ * carries `NotRestrictedGuard` (SEC-148): it rewrites a page every visitor
+ * reads, so a member under a moderation restriction cannot change it.
  */
 @Feature('partners')
 @ApiTags('Partners')
@@ -64,11 +67,15 @@ export class PartnerOwnerController {
   }
 
   @Patch(':id')
+  // SEC-148: public text, so a restricted member is refused
+  // (`ACCOUNT_RESTRICTED`), the same as every other content edit.
+  @UseGuards(NotRestrictedGuard)
   @ApiOperation({ summary: "Update the caller's own partner profile" })
   @ApiOkResponse({ description: 'The updated partner profile.' })
   @ApiUnauthorizedResponse({ description: 'Authentication is required.' })
   @ApiForbiddenResponse({
-    description: 'The profile is not published, so it cannot be edited.',
+    description:
+      'The profile is not published, so it cannot be edited; or ACCOUNT_RESTRICTED when the member is under a moderation restriction.',
   })
   @ApiNotFoundResponse({
     description: 'No partner with that id that this member owns.',

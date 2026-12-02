@@ -14,7 +14,7 @@ const OWNER_ID = 'c9000000-0000-4000-8000-000000000002';
 describe('StudioFollowerMilestonesListener', () => {
   let query: jest.Mock;
   let listener: StudioFollowerMilestonesListener;
-  let warnSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
   const event: SubprofileFollowedEvent = {
     subprofileId: PERSONA_ID,
     followerId: FOLLOWER_ID,
@@ -26,13 +26,13 @@ describe('StudioFollowerMilestonesListener', () => {
     listener = new StudioFollowerMilestonesListener({
       query,
     } as unknown as DataSource);
-    warnSpy = jest
-      .spyOn(Logger.prototype, 'warn')
+    errorSpy = jest
+      .spyOn(Logger.prototype, 'error')
       .mockImplementation(() => undefined);
   });
 
   afterEach(() => {
-    warnSpy.mockRestore();
+    errorSpy.mockRestore();
   });
 
   it('writes every follower threshold at or below the new count', async () => {
@@ -122,7 +122,7 @@ describe('StudioFollowerMilestonesListener', () => {
       listener.recordFollowerMilestones(event),
     ).resolves.toBeUndefined();
 
-    expect(warnSpy).toHaveBeenCalledWith(
+    expect(errorSpy).toHaveBeenCalledWith(
       expect.stringContaining('connection lost'),
     );
   });
@@ -138,7 +138,7 @@ describe('StudioFollowerMilestonesListener', () => {
       listener.recordFollowerMilestones(event),
     ).resolves.toBeUndefined();
 
-    expect(warnSpy).toHaveBeenCalledWith(
+    expect(errorSpy).toHaveBeenCalledWith(
       expect.stringContaining('deadlock detected'),
     );
   });

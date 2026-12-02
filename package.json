@@ -33,6 +33,8 @@
     "migration:run:prod": "typeorm -d dist/data-source.js migration:run",
     "migration:revert:prod": "typeorm -d dist/data-source.js migration:revert",
     "storage:cors": "node scripts/set-bucket-cors.mjs",
+    "storage:rekey-avatars": "ts-node -r tsconfig-paths/register src/storage/member-avatar-rekey-cli.ts",
+    "storage:rekey-avatars:prod": "node dist/storage/member-avatar-rekey-cli.js",
     "seed": "ts-node -r tsconfig-paths/register src/database/seed.ts",
     "recognition:rebase": "ts-node -r tsconfig-paths/register src/recognition/recognition-xp-rebase-cli.ts",
     "go-together:tune": "ts-node -r tsconfig-paths/register src/go-together/go-together-tune-weights-cli.ts",
@@ -85,7 +87,7 @@
     "socket.io": "^4.8.3",
     "typeorm": "^0.3.30",
     "typeorm-naming-strategies": "^4.1.0",
-    "undici": "^6.21.0",
+    "undici": "^6.29.1",
     "web-push": "^3.6.7"
   },
   "devDependencies": {
@@ -119,6 +121,14 @@
     "tsconfig-paths": "^4.2.0",
     "typescript": "~6.0.2",
     "typescript-eslint": "^8.59.2"
+  },
+  "pnpm": {
+    "overrides": {
+      "body-parser": "^2.4.0",
+      "engine.io": "^6.6.12",
+      "socket.io-parser": "^4.2.7",
+      "ws": "^8.23.0"
+    }
   },
   "jest": {
     "moduleFileExtensions": [

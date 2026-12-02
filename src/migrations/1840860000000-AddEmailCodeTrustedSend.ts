@@ -1,4 +1,4 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
+// PENDING: merging this migration runs it on the next deploy. Delete this line once it has run in production.
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**

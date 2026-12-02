@@ -45,6 +45,7 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     sourceSubmissionId: null,
     createdAt: CREATED_AT,
     updatedAt: UPDATED_AT,
+    firstPublishedAt: null,
     ...overrides,
   } as CinemaTitle;
 }

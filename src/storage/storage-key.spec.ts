@@ -5,10 +5,14 @@ import {
 } from '../common/image-url';
 import {
   HOMEPAGE_LANDING_SCOPED_KIND_SPEC,
+  MEMBER_AVATAR_PREFIX,
+  MEMBER_AVATAR_SCOPED_KIND_SPEC,
   PERSONA_SCOPED_KIND_SPEC,
   STUDIO_AUDIO_KEY_PATTERN,
   STUDIO_LANDING_SCOPED_KIND_SPEC,
   isHomepageLandingScopedKey,
+  isMemberAvatarKey,
+  isMemberScopedKey,
   isPersonaScopedKey,
   isStorageKey,
   isStudioAudioKey,
@@ -160,6 +164,79 @@ describe('persona-scoped keys', () => {
         'persona-covers/11111111-2222-3333-4444-555555555555/66666666-7777-8888-9999-000000000000.jpg',
       ),
     ).toBe(false);
+  });
+});
+
+// SEC-136: a new member avatar lives under `member-avatars/<uuid>/<uuid>`,
+// where neither segment names anyone; `member_storage_keys` records the
+// owner. Legacy `avatars/<userId>/...` keys keep parsing with their owner.
+describe('owner-free member avatar keys', () => {
+  const MEMBER_AVATAR_KEY =
+    'member-avatars/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.jpg';
+
+  it('parses to the public member avatar spec with the avatar cap', () => {
+    expect(parseStorageKey(MEMBER_AVATAR_KEY)).toBe(
+      MEMBER_AVATAR_SCOPED_KIND_SPEC,
+    );
+    expect(MEMBER_AVATAR_SCOPED_KIND_SPEC.prefix).toBe(MEMBER_AVATAR_PREFIX);
+    expect(MEMBER_AVATAR_SCOPED_KIND_SPEC.requiresSession).toBe(false);
+    expect(MEMBER_AVATAR_SCOPED_KIND_SPEC.maxBytes).toBe(
+      UPLOAD_KIND_SPECS.avatar.maxBytes,
+    );
+    expect(isStorageKey(MEMBER_AVATAR_KEY)).toBe(true);
+    expect(isMemberAvatarKey(MEMBER_AVATAR_KEY)).toBe(true);
+  });
+
+  it('has no owner segment', () => {
+    expect(storageKeyOwnerId(MEMBER_AVATAR_KEY)).toBeNull();
+  });
+
+  it('still answers the user id of a legacy avatars/<uid>/<uuid>.jpg key', () => {
+    expect(storageKeyOwnerId(VALID_AVATAR_KEY)).toBe(
+      '11111111-2222-3333-4444-555555555555',
+    );
+    expect(parseStorageKey(VALID_AVATAR_KEY)).toBe(UPLOAD_KIND_SPECS.avatar);
+    expect(isMemberAvatarKey(VALID_AVATAR_KEY)).toBe(false);
+  });
+
+  it('accepts images only', () => {
+    expect(isMemberAvatarKey(MEMBER_AVATAR_KEY.replace('.jpg', '.pdf'))).toBe(
+      false,
+    );
+    expect(parseStorageKey(MEMBER_AVATAR_KEY.replace('.jpg', '.pdf'))).toBe(
+      null,
+    );
+  });
+
+  it.each([
+    ['a traversal attempt', 'member-avatars/../../etc/passwd'],
+    ['a non-uuid segment', 'member-avatars/user-1/file.jpg'],
+    [
+      'an extra segment',
+      'member-avatars/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.jpg',
+    ],
+    ['a non-string', 42 as unknown as string],
+  ])('refuses %s', (_label, candidate) => {
+    expect(isMemberAvatarKey(candidate)).toBe(false);
+    expect(parseStorageKey(candidate)).toBeNull();
+  });
+
+  it('counts both member key shapes as member-scoped, and nothing else', () => {
+    expect(isMemberScopedKey(MEMBER_AVATAR_KEY)).toBe(true);
+    expect(isMemberScopedKey(VALID_AVATAR_KEY)).toBe(true);
+    expect(isMemberScopedKey(VALID_GATHERING_KEY)).toBe(true);
+    expect(
+      isMemberScopedKey(
+        'persona/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.jpg',
+      ),
+    ).toBe(false);
+    expect(
+      isMemberScopedKey('https://lh3.googleusercontent.com/a/photo.jpg'),
+    ).toBe(false);
+  });
+
+  it('is not confused with a persona-scoped key', () => {
+    expect(isPersonaScopedKey(MEMBER_AVATAR_KEY)).toBe(false);
   });
 });
 

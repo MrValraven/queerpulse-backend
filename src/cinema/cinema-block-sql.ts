@@ -1,3 +1,4 @@
+import { SubprofileLinkVisibility } from '../subprofiles/entities/subprofile.entity';
 import { CINEMA_DIRECTOR_ROLES } from './cinema.constants';
 
 /*
@@ -12,11 +13,23 @@ import { CINEMA_DIRECTOR_ROLES } from './cinema.constants';
  * `creditPersonaCreatorIdSql`: one co-owner must not be able to erase a
  * shared persona for a viewer (`SubprofilePublicReadService`).
  *
+ * SEC-133: a block with the creator counts only for a LINKED persona, the
+ * Cinema twin of SEC-02 (`isCreatorBlockConsulted` in
+ * `subprofiles/persona-creator-gates.ts`). Only a linked persona names its
+ * creator, so only there does a block of the creator tell the viewer
+ * something the persona page already shows. An UNLINKED persona answers
+ * every viewer the same, whoever they blocked or were blocked by: its Films
+ * section, Cinema link, filmmaker or curator page, search matches, feed card
+ * and every film it directs stay put. Hiding them on a block of the creator
+ * turned blocking into an ownership test: block a suspect, watch an unlinked
+ * persona's films disappear, unblock. Every predicate below reads
+ * `personaCreatorBlockedSql`, so this one rule covers all of Cinema.
+ *
  * 1. A film is hidden from the viewer when any director or co-director credit
- *    names a persona whose creator is blocked either way with the viewer
- *    (`titleVisibleThroughBlocksSql`).
- * 2. On a film that stays visible, any other credit, curator or persona whose
- *    creator is blocked either way is dropped
+ *    names a linked persona whose creator is blocked either way with the
+ *    viewer (`titleVisibleThroughBlocksSql`).
+ * 2. On a film that stays visible, any other credit, curator or linked
+ *    persona whose creator is blocked either way is dropped
  *    (`personaCreatorClearOfBlocksSql`).
  *
  * The viewer's own personas never hide from the viewer (rule 5): a persona
@@ -29,8 +42,8 @@ import { CINEMA_DIRECTOR_ROLES } from './cinema.constants';
  * Every alias and column passed here is a literal from Cinema's own query
  * builders, never member input, and the viewer always travels as a bound
  * parameter: a positional `$n` for raw queries or a TypeORM `:name` for a
- * query builder. Both are checked so a mistake fails loudly at build time of
- * the query rather than splicing text.
+ * query builder. Both are checked so a mistake throws while the query is
+ * built and no text is ever spliced.
  */
 
 const SQL_IDENTIFIER_PATTERN = /^[a-z_][a-z0-9_]*$/;
@@ -63,10 +76,11 @@ function assertAlias(alias: string): void {
   }
 }
 
-/** True when the creator of the persona at `personaIdColumn` (a quoted
- *  `"alias"."column"` holding a persona id) is blocked either way with the
- *  viewer and the viewer is not a member of that persona. A NULL persona id
- *  never matches, so an unlinked credit or a pick with no curator stays. */
+/** True when the persona at `personaIdColumn` (a quoted `"alias"."column"`
+ *  holding a persona id) is linked, its creator is blocked either way with
+ *  the viewer and the viewer is not a member of that persona. An unlinked
+ *  persona never matches (SEC-133), and neither does a NULL persona id, so a
+ *  credit with no persona or a pick with no curator stays. */
 export function personaCreatorBlockedSql(
   personaIdColumn: string,
   viewerPlaceholder: string,
@@ -79,6 +93,7 @@ export function personaCreatorBlockedSql(
           ON ("cinema_block"."blocker_id" = ${viewerPlaceholder} AND "cinema_block"."blocked_id" = "cinema_block_creator"."user_id")
           OR ("cinema_block"."blocked_id" = ${viewerPlaceholder} AND "cinema_block"."blocker_id" = "cinema_block_creator"."user_id")
        WHERE "cinema_block_creator"."id" = ${personaIdColumn}
+         AND "cinema_block_creator"."link_visibility" = '${SubprofileLinkVisibility.Linked}'
          AND NOT EXISTS (
            SELECT 1 FROM "subprofile_members" "cinema_block_own_member"
             WHERE "cinema_block_own_member"."subprofile_id" = "cinema_block_creator"."id"
@@ -97,7 +112,8 @@ export function personaCreatorClearOfBlocksSql(
 }
 
 /** True when the title at `titleAlias` holds a director or co-director credit
- *  whose persona creator is blocked either way with the viewer, and no
+ *  on a linked persona whose creator is blocked either way with the viewer
+ *  (an unlinked director never hides a film, SEC-133), and no
  *  director or co-director credit on it names a persona the viewer is a
  *  member of. A film the viewer co-directed stays visible to them even when
  *  the other co-director's creator is blocked with them, so it matches what

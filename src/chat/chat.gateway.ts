@@ -28,6 +28,7 @@ import { In, IsNull, MoreThan, Repository } from 'typeorm';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
 import { socketTicketService } from '../auth/socket-ticket.service';
 import { DEFAULT_LOCKDOWN_MESSAGE } from '../common/lockdown.constants';
+import { reportBackgroundError } from '../common/report-background-error';
 import { VALIDATION_PIPE_OPTIONS } from '../common/validation-pipe.options';
 import {
   resolveAllowedOrigins,
@@ -1305,8 +1306,10 @@ export class ChatGateway
 
   @OnEvent(MESSAGE_CREATED)
   handleMessageCreated(payload: MessageCreatedEvent): Promise<void> {
-    return this.enqueueRelay(payload.conversationId, () =>
-      this.relayMessageCreated(payload),
+    return this.enqueueRelay(
+      payload.conversationId,
+      'chat-on-message-created',
+      () => this.relayMessageCreated(payload),
     );
   }
 
@@ -1362,11 +1365,7 @@ export class ChatGateway
         ]);
       }
     } catch (err) {
-      this.logger.error(
-        `Failed to resolve the live audience for message:new: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-relay-message-created', err);
       return;
     }
     // Broadcast the frontend-contract `response` (not the internal `MessageView`)
@@ -1493,10 +1492,10 @@ export class ChatGateway
           });
       }
     } catch (err) {
-      this.logger.error(
-        `Failed to fan out conversation:message: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
+      reportBackgroundError(
+        this.logger,
+        'chat-fan-out-conversation-message',
+        err,
       );
     }
   }
@@ -1585,8 +1584,10 @@ export class ChatGateway
 
   @OnEvent(MESSAGE_UPDATED)
   handleMessageUpdated(payload: MessageUpdatedEvent): Promise<void> {
-    return this.enqueueRelay(payload.conversationId, () =>
-      this.relayMessageUpdated(payload),
+    return this.enqueueRelay(
+      payload.conversationId,
+      'chat-on-message-updated',
+      () => this.relayMessageUpdated(payload),
     );
   }
 
@@ -1636,11 +1637,7 @@ export class ChatGateway
         ]);
       }
     } catch (err) {
-      this.logger.error(
-        `Failed to relay message:updated: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-relay-message-updated', err);
       return;
     }
     const parentOnlyFlooredUserIds = [...parentJoinFlooredUserIds].filter(
@@ -1686,17 +1683,23 @@ export class ChatGateway
    */
   @OnEvent(CONVERSATION_CREATED)
   handleConversationCreated(payload: ConversationCreatedEvent): void {
-    for (const memberUserId of payload.memberUserIds) {
-      this.namespace
-        ?.to(`user:${memberUserId}`)
-        .emit('conversation:new', { conversationId: payload.conversationId });
+    try {
+      for (const memberUserId of payload.memberUserIds) {
+        this.namespace
+          ?.to(`user:${memberUserId}`)
+          .emit('conversation:new', { conversationId: payload.conversationId });
+      }
+    } catch (error) {
+      reportBackgroundError(this.logger, 'chat-on-conversation-created', error);
     }
   }
 
   @OnEvent(MESSAGE_READ)
   handleMessageRead(payload: MessageReadEvent): Promise<void> {
-    return this.enqueueRelay(payload.conversationId, () =>
-      this.relayMessageRead(payload),
+    return this.enqueueRelay(
+      payload.conversationId,
+      'chat-on-message-read',
+      () => this.relayMessageRead(payload),
     );
   }
 
@@ -1754,18 +1757,16 @@ export class ChatGateway
           userId: frameMemberRef(audience, payload.userId),
         });
     } catch (err) {
-      this.logger.error(
-        `Failed to relay a read receipt: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-relay-read-receipt', err);
     }
   }
 
   @OnEvent(MESSAGE_DELIVERED)
   handleMessageDelivered(payload: MessageDeliveredEvent): Promise<void> {
-    return this.enqueueRelay(payload.conversationId, () =>
-      this.relayMessageDelivered(payload),
+    return this.enqueueRelay(
+      payload.conversationId,
+      'chat-on-message-delivered',
+      () => this.relayMessageDelivered(payload),
     );
   }
 
@@ -1809,11 +1810,7 @@ export class ChatGateway
         payload.userId,
       );
     } catch (err) {
-      this.logger.error(
-        `Failed to relay a delivered receipt: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-relay-delivered-receipt', err);
       return;
     }
     // Relayed to the whole conversation room; the SENDER's client uses the
@@ -1832,8 +1829,10 @@ export class ChatGateway
 
   @OnEvent(MESSAGE_REACTION)
   handleMessageReaction(payload: MessageReactionEvent): Promise<void> {
-    return this.enqueueRelay(payload.conversationId, () =>
-      this.relayMessageReaction(payload),
+    return this.enqueueRelay(
+      payload.conversationId,
+      'chat-on-message-reaction',
+      () => this.relayMessageReaction(payload),
     );
   }
 
@@ -1887,11 +1886,7 @@ export class ChatGateway
         ...[...flooredUserIds].map((flooredUserId) => `user:${flooredUserId}`),
       ];
     } catch (err) {
-      this.logger.error(
-        `Failed to relay a reaction: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-relay-reaction', err);
       return;
     }
     this.namespace
@@ -1908,13 +1903,16 @@ export class ChatGateway
   handleMessageDeleted(payload: MessageDeletedEvent): Promise<void> {
     // Task 13e: through the same relay queue and audience as every other
     // frame, see `relayToThreadAudience`.
-    return this.enqueueRelay(payload.conversationId, () =>
-      this.relayToThreadAudience(
-        payload.conversationId,
-        'message:deleted',
-        payload,
-        { messageId: payload.messageId, shouldIncludeDeletedMessage: true },
-      ),
+    return this.enqueueRelay(
+      payload.conversationId,
+      'chat-on-message-deleted',
+      () =>
+        this.relayToThreadAudience(
+          payload.conversationId,
+          'message:deleted',
+          payload,
+          { messageId: payload.messageId, shouldIncludeDeletedMessage: true },
+        ),
     );
   }
 
@@ -1924,13 +1922,16 @@ export class ChatGateway
     // refresh the pinned-messages banner (and patch the message's pin state) —
     // no blanket thread invalidation. Task 13e: on a mailbox thread "the
     // whole room" is the thread's audience, see `relayToThreadAudience`.
-    return this.enqueueRelay(payload.conversationId, () =>
-      this.relayToThreadAudience(
-        payload.conversationId,
-        'message:pinned',
-        payload,
-        { messageId: payload.messageId, shouldIncludeDeletedMessage: false },
-      ),
+    return this.enqueueRelay(
+      payload.conversationId,
+      'chat-on-message-pinned',
+      () =>
+        this.relayToThreadAudience(
+          payload.conversationId,
+          'message:pinned',
+          payload,
+          { messageId: payload.messageId, shouldIncludeDeletedMessage: false },
+        ),
     );
   }
 
@@ -1968,16 +1969,15 @@ export class ChatGateway
    */
   private enqueueRelay(
     conversationId: string,
+    job: string,
     relay: () => Promise<void>,
   ): Promise<void> {
     const previousRelay =
       this.relayQueueByConversation.get(conversationId) ?? Promise.resolve();
+    // ENG-729: `job` names the `@OnEvent` handler that queued this relay, so
+    // a failure that escapes it reaches Sentry tagged with that handler.
     const queuedRelay = previousRelay.then(relay).catch((error: unknown) => {
-      this.logger.error(
-        `A live relay failed: ${
-          error instanceof Error ? error.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, job, error);
     });
     this.relayQueueByConversation.set(conversationId, queuedRelay);
     void queuedRelay.then(() => {
@@ -2048,11 +2048,7 @@ export class ChatGateway
         ].map((flooredUserId) => `user:${flooredUserId}`);
       }
     } catch (err) {
-      this.logger.error(
-        `Failed to relay ${event}: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-relay-thread-frame', err);
       return;
     }
     this.namespace
@@ -2082,8 +2078,18 @@ export class ChatGateway
   handleConversationMembershipRevoked(
     payload: ConversationMembershipRevokedEvent,
   ): void {
-    for (const userId of payload.userIds) {
-      this.namespace?.in(`user:${userId}`).socketsLeave(payload.conversationId);
+    try {
+      for (const userId of payload.userIds) {
+        this.namespace
+          ?.in(`user:${userId}`)
+          .socketsLeave(payload.conversationId);
+      }
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'chat-on-conversation-membership-revoked',
+        error,
+      );
     }
   }
 
@@ -2111,11 +2117,7 @@ export class ChatGateway
         this.handleConversationMembershipRevoked(eviction);
       }
     } catch (error) {
-      this.logger.error(
-        `Failed to evict a blocked business's threads from their rooms: ${
-          error instanceof Error ? error.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-on-identity-blocked', error);
     }
   }
 
@@ -2151,11 +2153,7 @@ export class ChatGateway
           .socketsLeave(conversationId);
       }
     } catch (err) {
-      this.logger.error(
-        `Failed to evict blocked pair from their DM room: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-on-member-blocked-direct', err);
     }
     // Task 13e: `directConversationIdsBetween` leaves business mailbox
     // threads out, since a block there removes only the blocked staff
@@ -2173,11 +2171,7 @@ export class ChatGateway
         this.namespace?.in(`user:${userId}`).socketsLeave(conversationId);
       }
     } catch (err) {
-      this.logger.error(
-        `Failed to evict a blocked staff member from a mailbox thread: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-on-member-blocked-mailbox', err);
     }
   }
 
@@ -2202,12 +2196,16 @@ export class ChatGateway
     // there; passing `undefined` keeps this handler query-free (it does no DB
     // work), matching the raw-entity relay it replaces (which carried no
     // resolved actor either).
-    this.namespace
-      ?.to(`user:${payload.userId}`)
-      .emit(
-        'notification:new',
-        toNotificationResponse(payload.notification, undefined),
-      );
+    try {
+      this.namespace
+        ?.to(`user:${payload.userId}`)
+        .emit(
+          'notification:new',
+          toNotificationResponse(payload.notification, undefined),
+        );
+    } catch (error) {
+      reportBackgroundError(this.logger, 'chat-on-notification-created', error);
+    }
   }
 
   /**
@@ -2227,9 +2225,17 @@ export class ChatGateway
    */
   @OnEvent(NOTIFICATION_STATE_CHANGED)
   handleNotificationStateChanged(payload: NotificationStateChangedEvent): void {
-    this.namespace
-      ?.to(`user:${payload.userId}`)
-      .emit('notification:changed', {});
+    try {
+      this.namespace
+        ?.to(`user:${payload.userId}`)
+        .emit('notification:changed', {});
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'chat-on-notification-state-changed',
+        error,
+      );
+    }
   }
 
   /**
@@ -2282,24 +2288,28 @@ export class ChatGateway
    */
   @OnEvent(USER_SESSION_REVOKED)
   async handleSessionRevoked(payload: UserSessionRevokedEvent): Promise<void> {
-    const room = `user:${payload.userId}`;
-    if (!payload.sessionId) {
-      this.namespace?.in(room).disconnectSockets(true);
-      return;
-    }
-    const frame = buildChatWsErrorFrame(
-      'SESSION_REVOKED',
-      'This device was signed out',
-    );
-    const sockets = await this.namespace?.in(room).fetchSockets();
-    for (const socket of sockets ?? []) {
-      const socketSessionId = (socket.data as ChatSocketData).sessionId;
-      if (socketSessionId === payload.sessionId) {
-        socket.emit('exception', frame);
-        socket.disconnect(true);
-      } else if (socketSessionId === undefined) {
-        socket.disconnect(true);
+    try {
+      const room = `user:${payload.userId}`;
+      if (!payload.sessionId) {
+        this.namespace?.in(room).disconnectSockets(true);
+        return;
       }
+      const frame = buildChatWsErrorFrame(
+        'SESSION_REVOKED',
+        'This device was signed out',
+      );
+      const sockets = await this.namespace?.in(room).fetchSockets();
+      for (const socket of sockets ?? []) {
+        const socketSessionId = (socket.data as ChatSocketData).sessionId;
+        if (socketSessionId === payload.sessionId) {
+          socket.emit('exception', frame);
+          socket.disconnect(true);
+        } else if (socketSessionId === undefined) {
+          socket.disconnect(true);
+        }
+      }
+    } catch (error) {
+      reportBackgroundError(this.logger, 'chat-on-session-revoked', error);
     }
   }
 
@@ -2335,10 +2345,14 @@ export class ChatGateway
    */
   @OnEvent(PLATFORM_LOCKDOWN_ENABLED)
   handleLockdownEnabled(payload: PlatformLockdownEnabledEvent): void {
-    this.logger.warn(
-      `Lockdown enabled by ${payload.actorId} — disconnecting all live sockets`,
-    );
-    this.namespace?.disconnectSockets(true);
+    try {
+      this.logger.warn(
+        `Lockdown enabled by ${payload.actorId}: disconnecting all live sockets`,
+      );
+      this.namespace?.disconnectSockets(true);
+    } catch (error) {
+      reportBackgroundError(this.logger, 'chat-on-lockdown-enabled', error);
+    }
   }
 
   // --- internals ---
@@ -3557,11 +3571,7 @@ export class ChatGateway
         await this.forceBroadcastPresence(payload.userId, false);
       }
     } catch (err) {
-      this.logger.error(
-        `Failed to apply a live sharePresence change: ${
-          err instanceof Error ? err.message : 'unknown error'
-        }`,
-      );
+      reportBackgroundError(this.logger, 'chat-on-share-presence-changed', err);
     }
   }
 }

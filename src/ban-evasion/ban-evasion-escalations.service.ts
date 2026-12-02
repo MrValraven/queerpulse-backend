@@ -8,6 +8,7 @@ import {
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { CursorPage, cursorPaginate } from '../common/cursor-pagination';
 import { MemberLookup, MemberRef } from '../common/member-ref';
 import { toStoredPlainTextOrNull } from '../communities/community-plain-text';
 import { Community } from '../communities/entities/community.entity';
@@ -19,6 +20,10 @@ import {
 } from './ban-evasion.events';
 import { BanEvasionService } from './ban-evasion.service';
 import { BanEvasionEscalationDTO } from './community-ban-evasion-response';
+import {
+  BAN_EVASION_ESCALATIONS_DEFAULT_LIMIT,
+  BAN_EVASION_ESCALATIONS_MAX_LIMIT,
+} from './dto/list-ban-evasion-escalations.query';
 import {
   BanEvasionEscalation,
   BanEvasionEscalationStatus,
@@ -58,17 +63,43 @@ export class BanEvasionEscalationsService {
   ) {}
 
   /**
-   * The queue, newest first. Defaults to the open ones, which is what staff are
-   * on shift for; `status=resolved` reads the history.
+   * One page of the queue, newest first. Defaults to the open ones, which is
+   * what staff are on shift for; `status=resolved` reads the history.
+   *
+   * Paged by the shared keyset (`cursorPaginate`, `(createdAt, id)` DESC) so
+   * the resolved history can grow without every read growing with it, and
+   * each read assesses at most `BAN_EVASION_ESCALATIONS_MAX_LIMIT` applicants
+   * (ENG-717).
+   */
+  async listPage(
+    status: BanEvasionEscalationStatus = BanEvasionEscalationStatus.Open,
+    paging: { limit?: number; cursor?: string } = {},
+  ): Promise<CursorPage<BanEvasionEscalationDTO>> {
+    const limit = Math.min(
+      Math.max(paging.limit ?? BAN_EVASION_ESCALATIONS_DEFAULT_LIMIT, 1),
+      BAN_EVASION_ESCALATIONS_MAX_LIMIT,
+    );
+    const queryBuilder = this.escalations
+      .createQueryBuilder('escalation')
+      .where('escalation.status = :status', { status });
+    const { rows, nextCursor, hasMore } = await cursorPaginate(
+      queryBuilder,
+      paging.cursor,
+      limit,
+      'escalation',
+    );
+    return { data: await this.toDTOs(rows), pageInfo: { nextCursor, hasMore } };
+  }
+
+  /**
+   * The first page of the queue as a bare array: the shape this route had
+   * before paging, kept for a caller that names neither `limit` nor `cursor`.
    */
   async list(
     status: BanEvasionEscalationStatus = BanEvasionEscalationStatus.Open,
   ): Promise<BanEvasionEscalationDTO[]> {
-    const rows = await this.escalations.find({
-      where: { status },
-      order: { createdAt: 'DESC' },
-    });
-    return this.toDTOs(rows);
+    const page = await this.listPage(status);
+    return page.data;
   }
 
   /**

@@ -1,6 +1,9 @@
+import { ParseUUIDPipe } from '@nestjs/common';
+import { GUARDS_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { Test, TestingModule } from '@nestjs/testing';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
+import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { RolesOrStaffGuard } from '../auth/guards/roles-or-staff.guard';
 import { CreateListingDto } from './dto/create-listing.dto';
@@ -38,6 +41,7 @@ describe('ListingsController', () => {
   };
   let ownerPendingService: { getPendingForOwner: jest.Mock };
   let mySuggestedListingsService: { listMine: jest.Mock };
+  let editSuggestionsService: { resolve: jest.Mock };
 
   const user: CurrentUserData = {
     userId: 'owner-1',
@@ -64,11 +68,15 @@ describe('ListingsController', () => {
     };
     ownerPendingService = { getPendingForOwner: jest.fn() };
     mySuggestedListingsService = { listMine: jest.fn() };
+    editSuggestionsService = { resolve: jest.fn() };
     const module: TestingModule = await Test.createTestingModule({
       controllers: [ListingsController, AdminListingsController],
       providers: [
         { provide: ListingsService, useValue: service },
-        { provide: ListingEditSuggestionsService, useValue: {} },
+        {
+          provide: ListingEditSuggestionsService,
+          useValue: editSuggestionsService,
+        },
         { provide: ListingClaimsService, useValue: {} },
         // The admin delegation panel's nomination and co-manager seats; none
         // of the routes below reach them.
@@ -347,4 +355,52 @@ describe('ListingsController', () => {
     );
     expect(result).toBe(updated);
   });
+
+  it('keeps restricted members off PATCH /:ref/operating-state (SEC-148)', () => {
+    const handler = Object.getOwnPropertyDescriptor(
+      ListingsController.prototype,
+      'setOperatingState',
+    )?.value as (...args: never[]) => unknown;
+    const guards =
+      (Reflect.getMetadata(GUARDS_METADATA, handler) as
+        unknown[] | undefined) ?? [];
+
+    expect(guards).toContain(NotRestrictedGuard);
+  });
+
+  it('PATCH admin/listings/edit-suggestions/:id passes the caller account tier to the service (SEC-143)', async () => {
+    const moderator: CurrentUserData = { ...user, role: 'moderator' };
+    editSuggestionsService.resolve.mockResolvedValue({
+      id: 'sugg-1',
+      status: 'accepted',
+    });
+
+    await adminController.resolveEditSuggestion(moderator, 'sugg-1', {
+      status: 'accepted',
+      value: '123 New Street',
+    });
+
+    expect(editSuggestionsService.resolve).toHaveBeenCalledWith(
+      'sugg-1',
+      'owner-1',
+      { status: 'accepted', value: '123 New Street' },
+      'moderator',
+    );
+  });
+
+  it.each(['resolveEditSuggestion', 'reviewClaim'])(
+    'parses the admin %s id as a uuid, so a malformed id is a 400 (ENG-721)',
+    (handlerName) => {
+      const routeArguments = Reflect.getMetadata(
+        ROUTE_ARGS_METADATA,
+        AdminListingsController,
+        handlerName,
+      ) as Record<string, { data?: unknown; pipes?: unknown[] }>;
+      const idArgument = Object.values(routeArguments).find(
+        (argument) => argument.data === 'id',
+      );
+
+      expect(idArgument?.pipes).toContain(ParseUUIDPipe);
+    },
+  );
 });

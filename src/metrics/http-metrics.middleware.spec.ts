@@ -83,4 +83,25 @@ describe('HttpMetricsMiddleware', () => {
     expect(metrics.observeHttpRequest).not.toHaveBeenCalled();
     expect(next).toHaveBeenCalledTimes(1);
   });
+
+  it('records nothing for a film search', () => {
+    const metrics = { observeHttpRequest: jest.fn() };
+    const middleware = new HttpMetricsMiddleware(metrics as never);
+    const next = jest.fn();
+    const listeners: Record<string, () => void> = {};
+    const response = {
+      statusCode: 200,
+      on: (name: string, listener: () => void) => {
+        listeners[name] = listener;
+      },
+    };
+    middleware.use(
+      { originalUrl: '/search?q=a&type=film', method: 'GET' } as never,
+      response as never,
+      next,
+    );
+    expect(listeners.finish).toBeUndefined();
+    expect(metrics.observeHttpRequest).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledTimes(1);
+  });
 });

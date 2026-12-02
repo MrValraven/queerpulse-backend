@@ -14,6 +14,10 @@
 # shell and from the .env file next to this one, which is this app's own .env,
 # so the QP_* overrides can live there.
 #
+# Every published port binds to 127.0.0.1, so the dev passwords below and the
+# Node inspector on 9229 stay reachable from this machine only, and closed to
+# the local network.
+#
 # The production image is still here as `app`, behind the `prod-image` profile,
 # so a plain `up` never builds it:
 #   docker compose --profile prod-image up app
@@ -30,7 +34,7 @@ services:
     ports:
       # QP_POSTGRES_PORT moves the host side for engineers who already run
       # Postgres.app on 5432; DATABASE_URL in .env then uses that port.
-      - '${QP_POSTGRES_PORT:-5432}:5432'
+      - '127.0.0.1:${QP_POSTGRES_PORT:-5432}:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
       # Runs once on an EMPTY volume only, to add `queerpulse_test` beside
@@ -61,8 +65,8 @@ services:
       MINIO_ROOT_USER: queerpulse
       MINIO_ROOT_PASSWORD: queerpulse-dev-secret
     ports:
-      - '${QP_MINIO_PORT:-9000}:9000'
-      - '${QP_MINIO_CONSOLE_PORT:-9001}:9001'
+      - '127.0.0.1:${QP_MINIO_PORT:-9000}:9000'
+      - '127.0.0.1:${QP_MINIO_CONSOLE_PORT:-9001}:9001'
     volumes:
       - miniodata:/data
     healthcheck:
@@ -103,8 +107,8 @@ services:
       - api-node-modules:/app/node_modules
       - pnpm-store:/pnpm/store
     ports:
-      - '${QP_API_PORT:-3000}:3000'
-      - '${QP_API_DEBUG_PORT:-9229}:9229'
+      - '127.0.0.1:${QP_API_PORT:-3000}:3000'
+      - '127.0.0.1:${QP_API_DEBUG_PORT:-9229}:9229'
     # The engineer's own .env, when there is one, for secrets such as the
     # Google OAuth keys. `required: false` needs Compose 2.24 or newer; older
     # versions reject the long `env_file` syntax.
@@ -193,7 +197,7 @@ services:
       FRONTEND_URL: http://localhost:5173
     ports:
       # 3001 on the host, so it never clashes with `api` on 3000.
-      - '${QP_PROD_IMAGE_PORT:-3001}:3000'
+      - '127.0.0.1:${QP_PROD_IMAGE_PORT:-3001}:3000'
     # Deploy order: preflight, run migrations, apply the bucket CORS policy,
     # then start the server — the order README "Deployment" documents.
     # `migration:preflight` drops a leftover INVALID index from an interrupted

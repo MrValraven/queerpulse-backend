@@ -23,6 +23,10 @@ const MEMBER_AVATAR_KEY =
   'avatars/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
 const PERSONA_KEY =
   'persona/dd000000-0000-4000-8000-000000000001/dd000000-0000-4000-8000-000000000002.jpg';
+// SEC-136: an owner-free member avatar key names no user id, yet only its
+// owner's linked personas may show it.
+const OWNER_FREE_AVATAR_KEY =
+  'member-avatars/dd000000-0000-4000-8000-000000000003/dd000000-0000-4000-8000-000000000004.jpg';
 
 describe('Studio landing SQL', () => {
   it('reads an artist kind, a listenable persona and an active creator', () => {
@@ -159,6 +163,18 @@ describe('Studio landing SQL', () => {
         MEMBER_AVATAR_KEY,
         'linked',
         `${API_BASE}/files/${MEMBER_AVATAR_KEY}`,
+      ],
+      [
+        'an owner-free member avatar key on an unlinked persona',
+        OWNER_FREE_AVATAR_KEY,
+        'unlinked',
+        null,
+      ],
+      [
+        'an owner-free member avatar key on a linked persona',
+        OWNER_FREE_AVATAR_KEY,
+        'linked',
+        `${API_BASE}/files/${OWNER_FREE_AVATAR_KEY}`,
       ],
       [
         'a persona-scoped key',

@@ -329,6 +329,8 @@ export type QuizshowPersistOperation =
       type: 'finish';
       podium: QuizshowStoredPodiumEntry[];
       placings: Record<string, number>;
+      /** The host's "Count this game": numbers an event game fewer than two members played. */
+      shouldCountGame: boolean;
     }
   | { type: 'abandon' };
 

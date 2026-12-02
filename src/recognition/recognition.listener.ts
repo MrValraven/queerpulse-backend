@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   COMMUNITY_POST_CREATED,
   CommunityPostCreatedEvent,
@@ -46,33 +47,45 @@ export class RecognitionListener {
     // GIVEN, mirroring the "vouch for someone else" getting-started step —
     // see recognition-awarding.service.ts's gatherSignals), so it's the
     // voucher's own stats that change here, not the vouchee's.
-    await this.safeRecompute(event.voucherId);
+    await this.safeRecompute('recognition-on-vouch-created', event.voucherId);
   }
 
   @OnEvent(CONNECTION_ACCEPTED)
   async onConnectionAccepted(event: ConnectionAcceptedEvent): Promise<void> {
     // connectionCount changes for both sides of the new connection.
     await Promise.all([
-      this.safeRecompute(event.requesterId),
-      this.safeRecompute(event.addresseeId),
+      this.safeRecompute(
+        'recognition-on-connection-accepted',
+        event.requesterId,
+      ),
+      this.safeRecompute(
+        'recognition-on-connection-accepted',
+        event.addresseeId,
+      ),
     ]);
   }
 
   @OnEvent(EVENT_RSVPED)
   async onEventRsvped(event: EventRsvpedEvent): Promise<void> {
-    await this.safeRecompute(event.rsvperId);
+    await this.safeRecompute('recognition-on-event-rsvped', event.rsvperId);
   }
 
   @OnEvent(COMMUNITY_POST_CREATED)
   async onCommunityPostCreated(
     event: CommunityPostCreatedEvent,
   ): Promise<void> {
-    await this.safeRecompute(event.authorId);
+    await this.safeRecompute(
+      'recognition-on-community-post-created',
+      event.authorId,
+    );
   }
 
   @OnEvent(FORUM_THREAD_CREATED)
   async onForumThreadCreated(event: ForumThreadCreatedEvent): Promise<void> {
-    await this.safeRecompute(event.authorId);
+    await this.safeRecompute(
+      'recognition-on-forum-thread-created',
+      event.authorId,
+    );
   }
 
   /**
@@ -89,16 +102,17 @@ export class RecognitionListener {
   async onVolunteerSessionCompleted(
     event: VolunteerSessionCompletedEvent,
   ): Promise<void> {
-    await this.safeRecompute(event.volunteerId);
+    await this.safeRecompute(
+      'recognition-on-volunteer-session-completed',
+      event.volunteerId,
+    );
   }
 
-  private async safeRecompute(userId: string): Promise<void> {
+  private async safeRecompute(job: string, userId: string): Promise<void> {
     try {
       await this.awarding.recomputeByUserId(userId);
     } catch (error) {
-      this.logger.warn(
-        `recognition recompute failed for ${userId}: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, job, error);
     }
   }
 }

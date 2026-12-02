@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { FeatureUsageDaily } from './entities/feature-usage-daily.entity';
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -43,10 +44,7 @@ export class FeatureUsageRetentionService {
         .where('day < :cutoff', { cutoff })
         .execute();
     } catch (error) {
-      this.logger.error(
-        'Failed to purge old feature usage rows',
-        error instanceof Error ? error.stack : String(error),
-      );
+      reportBackgroundError(this.logger, 'feature-usage-retention', error);
     }
   }
 }

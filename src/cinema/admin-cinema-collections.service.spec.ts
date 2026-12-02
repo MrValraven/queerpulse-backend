@@ -58,6 +58,7 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     viewCount: 0,
     createdAt: CREATED_AT,
     updatedAt: CREATED_AT,
+    firstPublishedAt: null,
     ...overrides,
   } as CinemaTitle;
 }

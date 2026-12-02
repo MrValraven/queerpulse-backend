@@ -14,6 +14,7 @@ import { EventAudienceGateService } from '../events/event-audience-gate.service'
 import { EventsService } from '../events/events.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { BlockFilterService } from '../social/block-filter.service';
 import { Profile } from '../users/entities/profile.entity';
 import {
   OptInDto,
@@ -29,7 +30,7 @@ import {
   parseHostAnswers,
   unansweredHostQuestionIds,
 } from './go-together-answers';
-import { computeCardState } from './go-together-card';
+import { computeCardState, isOpenToPairInvites } from './go-together-card';
 import {
   GoTogetherEligibilityService,
   effectiveCutoffAt,
@@ -84,6 +85,13 @@ function notWaitingError(): ConflictException {
   });
 }
 
+/**
+ * SEC-118: the one answer for a friend who cannot be invited at all: an
+ * unknown slug, the caller themself, someone who is not a connection, or a
+ * block either way. A block reads exactly like the other three. A connection
+ * the caller may invite never gets it, whatever their RSVP: that invite is
+ * stored and stays dormant until they could answer it.
+ */
 function partnerUnavailableError(): ConflictException {
   return new ConflictException({
     statusCode: 409,
@@ -120,6 +128,7 @@ export class GoTogetherEntryService {
     private readonly profileService: GoTogetherProfileService,
     private readonly connections: ConnectionsService,
     private readonly notifications: NotificationsService,
+    private readonly blockFilter: BlockFilterService,
   ) {}
 
   async card(slug: string, userId: string): Promise<GoTogetherCardResponse> {
@@ -145,12 +154,12 @@ export class GoTogetherEntryService {
       existing?.pairStatus === 'accepted' ? existing.pairPartnerId : null;
 
     if (dto.mode === 'pair') {
-      const { partnerId, partnerEntry } = await this.resolvePartner(
-        event,
-        userId,
-        dto.partnerSlug,
-      );
+      const { partnerId, partnerEntry, isPartnerOpen } =
+        await this.resolvePartner(event, userId, dto.partnerSlug);
+      // SEC-118: only a friend who could answer right now can complete a
+      // crossing invite; anyone else gets the same stored, dormant invite.
       const isPartnerPairingWithCaller =
+        isPartnerOpen &&
         partnerEntry !== null &&
         partnerEntry.status === 'waiting' &&
         partnerEntry.pairPartnerId === userId &&
@@ -193,7 +202,9 @@ export class GoTogetherEntryService {
           userId,
           answeredQuestions,
         );
-        if (isStillOpen && !isRepeatInvite) {
+        // SEC-118: a dormant invite sends nothing; the friend finds it on
+        // their card once they could answer it.
+        if (isStillOpen && !isRepeatInvite && isPartnerOpen) {
           await this.notifications.create(
             partnerId,
             NotificationType.GoTogetherPairInvite,
@@ -237,7 +248,12 @@ export class GoTogetherEntryService {
   ): Promise<GoTogetherCardResponse> {
     const event = await this.loadViewable(slug, userId);
     const inviter = await this.findIncomingInvite(event.id, userId);
-    if (!inviter) throw new NotFoundException('That invite is no longer open');
+    // SEC-118: acceptance revalidates the pair itself as well. A connection
+    // that ended or a block either way since the invite reads exactly like an
+    // invite that is no longer open.
+    if (!inviter || !(await this.isInvitablePair(userId, inviter.userId))) {
+      throw new NotFoundException('That invite is no longer open');
+    }
     const { hostAnswers, answeredQuestions, lens, existing } =
       await this.assertMayJoin(event, userId, dto);
     this.assertSameLens(lens, inviter.lens);
@@ -410,11 +426,16 @@ export class GoTogetherEntryService {
       (await this.eligibility.memberBlockers(event.id, [userId], now)).get(
         userId,
       ) ?? null;
-    const [entry, incoming, profile] = await Promise.all([
+    const [entry, storedIncoming, profile] = await Promise.all([
       this.entries.findOne({ where: { eventId: event.id, userId } }),
       this.findIncomingInvite(event.id, userId),
       this.profileService.getMine(userId),
     ]);
+    // SEC-118: a dormant invite stays off this member's card until they
+    // could answer it.
+    const incoming = isOpenToPairInvites(memberBlocker, entry)
+      ? storedIncoming
+      : null;
     const hasProfile = profile.questionnaireVersion !== null;
     const isFeedbackOpen = feedbackWindow(config, now).isOpen;
     const activeEntry = entry?.status === 'withdrawn' ? null : entry;
@@ -652,36 +673,60 @@ export class GoTogetherEntryService {
     });
   }
 
-  /** The friend when they can be invited, with their entry, else a 409. */
+  /** A connection with no block either way: the only pair test the invite
+   *  call answers (SEC-118). */
+  private async isInvitablePair(
+    userId: string,
+    partnerId: string,
+  ): Promise<boolean> {
+    const [isConnected, isBlocked] = await Promise.all([
+      this.connections.areConnected(userId, partnerId),
+      this.blockFilter.isBlockedEitherWay(userId, partnerId),
+    ]);
+    return isConnected && !isBlocked;
+  }
+
+  /**
+   * The friend for a pair invite, with their entry, else a 409.
+   *
+   * SEC-118: the call refuses only what the inviter already knows (unknown
+   * slug, themself, someone outside their connections) plus a block either
+   * way, all with one
+   * `partnerUnavailableError`. The friend's RSVP, verification, grouping and
+   * pairing never change the answer: `isPartnerOpen` only decides whether the
+   * stored invite is live for them now or stays dormant, and the caller's
+   * response reads the same in both cases.
+   */
   private async resolvePartner(
     event: Event,
     userId: string,
     partnerSlug: string | undefined,
-  ): Promise<{ partnerId: string; partnerEntry: EventMatchEntry | null }> {
+  ): Promise<{
+    partnerId: string;
+    partnerEntry: EventMatchEntry | null;
+    isPartnerOpen: boolean;
+  }> {
     if (!partnerSlug) throw partnerUnavailableError();
     const partnerProfile = await this.profiles.findOne({
       where: { slug: partnerSlug },
     });
     const partnerId = partnerProfile?.userId;
     if (!partnerId || partnerId === userId) throw partnerUnavailableError();
-    if (!(await this.connections.areConnected(userId, partnerId))) {
+    if (!(await this.isInvitablePair(userId, partnerId))) {
       throw partnerUnavailableError();
     }
-    const partnerBlockers = await this.eligibility.memberBlockers(event.id, [
-      partnerId,
+    const [partnerBlockers, partnerEntry] = await Promise.all([
+      this.eligibility.memberBlockers(event.id, [partnerId]),
+      this.entries.findOne({
+        where: { eventId: event.id, userId: partnerId },
+      }),
     ]);
-    if (partnerBlockers.has(partnerId)) throw partnerUnavailableError();
-    const partnerEntry = await this.entries.findOne({
-      where: { eventId: event.id, userId: partnerId },
-    });
-    const isPartnerGrouped = partnerEntry?.status === 'grouped';
-    const isPartnerPairedElsewhere =
-      partnerEntry?.pairStatus === 'accepted' &&
-      partnerEntry.pairPartnerId !== userId;
-    if (isPartnerGrouped || isPartnerPairedElsewhere) {
-      throw partnerUnavailableError();
-    }
-    return { partnerId, partnerEntry };
+    const isPartnerOpen = isOpenToPairInvites(
+      partnerBlockers.get(partnerId) ?? null,
+      partnerEntry,
+      userId,
+    );
+    return { partnerId, partnerEntry, isPartnerOpen };
   }
 
   /** Puts a former partner back to waiting alone, when they still point at

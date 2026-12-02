@@ -23,6 +23,9 @@ import {
   EventVenueConfirmation,
   EventVisibility,
 } from '../events/entities/event.entity';
+import type { CinemaNewFilmsGroup } from '../cinema/cinema-feed-source.service';
+import { CinemaFeedSourceService } from '../cinema/cinema-feed-source.service';
+import type { CinemaTitleCard } from '../cinema/cinema-response';
 import { emptyAccessibilityAnswers } from '../listings/listing-accessibility';
 import { ConnectionsService } from '../connections/connections.service';
 import { ConnectionStatus } from '../connections/entities/connection.entity';
@@ -39,6 +42,7 @@ import { TopicFollow } from '../topics/entities/topic-follow.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { UserStatus } from '../users/entities/user.entity';
 import { FeedTab } from './dto/get-feed.query';
+import { CINEMA_FEED_SOURCE_ID } from './entities/feed-source-mute.entity';
 import { FeedInteractionsService } from './feed-interactions.service';
 import { FeedMuteService } from './feed-mute.service';
 import { decodeRankedCursor } from './feed-ranked-cursor';
@@ -514,6 +518,7 @@ describe('FeedService', () => {
   let connectionsService: { allAcceptedConnectionUserIds: jest.Mock };
   let feedInteractions: { forPosts: jest.Mock };
   let feedMutes: { mutedSources: jest.Mock };
+  let cinemaFeedSource: { newFilmGroups: jest.Mock; loadFilmCards: jest.Mock };
 
   beforeEach(async () => {
     communityPosts = { createQueryBuilder: jest.fn(() => qbStub()) };
@@ -577,6 +582,12 @@ describe('FeedService', () => {
         .fn()
         .mockResolvedValue({ communityIds: [], forumThreadIds: [] }),
     };
+    // "New on Cinema": no film groups by default, which is a member with no
+    // Cinema grant, so every pre-existing test sees the same items it always did.
+    cinemaFeedSource = {
+      newFilmGroups: jest.fn().mockResolvedValue([]),
+      loadFilmCards: jest.fn().mockResolvedValue(new Map()),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -612,9 +623,186 @@ describe('FeedService', () => {
         { provide: ConnectionsService, useValue: connectionsService },
         { provide: FeedInteractionsService, useValue: feedInteractions },
         { provide: FeedMuteService, useValue: feedMutes },
+        { provide: CinemaFeedSourceService, useValue: cinemaFeedSource },
       ],
     }).compile();
     service = module.get(FeedService);
+  });
+
+  describe('New on Cinema', () => {
+    const GROUP_AT = new Date('2026-12-02T10:00:00.000Z');
+    const EARLIER_GROUP_AT = new Date('2026-12-01T10:00:00.000Z');
+
+    const groups = (list: CinemaNewFilmsGroup[]) =>
+      cinemaFeedSource.newFilmGroups.mockResolvedValue(list);
+    const cards = (ids: string[]) =>
+      cinemaFeedSource.loadFilmCards.mockResolvedValue(
+        new Map(
+          ids.map((id) => [
+            id,
+            { id, slug: `film-${id}`, title: `Film ${id}` } as CinemaTitleCard,
+          ]),
+        ),
+      );
+    const cinemaItems = (page: { data: FeedItem[] }) =>
+      page.data.filter((entry) => entry.type === 'cinema_new_films');
+
+    it('asks the Cinema source on the All tab with the window ceiling', async () => {
+      await service.getFeed('viewer-1', undefined, undefined, 10);
+
+      const calls = cinemaFeedSource.newFilmGroups.mock.calls as [
+        string,
+        { createdAtAtMost: unknown; limit: number },
+      ][];
+      expect(calls[0]?.[0]).toBe('viewer-1');
+      expect(calls[0]?.[1].createdAtAtMost).toBeInstanceOf(Date);
+    });
+
+    it.each([
+      'communities',
+      'connections',
+      'gatherings',
+      'posts',
+      'people',
+    ] as const)('never asks the Cinema source on the %s tab', async (tab) => {
+      connectionsService.allAcceptedConnectionUserIds.mockResolvedValue([
+        'friend-1',
+      ]);
+
+      await service.getFeed('viewer-1', tab, undefined, 10);
+
+      expect(cinemaFeedSource.newFilmGroups).not.toHaveBeenCalled();
+      expect(cinemaFeedSource.loadFilmCards).not.toHaveBeenCalled();
+    });
+
+    it('skips New on Cinema for a member who muted it', async () => {
+      feedMutes.mutedSources.mockResolvedValue({
+        communityIds: [],
+        forumThreadIds: [],
+        isCinemaMuted: true,
+      });
+
+      await service.getFeed('viewer-1', 'all', undefined, 10);
+
+      expect(cinemaFeedSource.newFilmGroups).not.toHaveBeenCalled();
+    });
+
+    it('skips New on Cinema when the sexuality and identity filter is on', async () => {
+      memberPreferences.findOne.mockResolvedValue({
+        hideDatingContent: false,
+        hideMentalHealthContent: false,
+        hideSexualityIdentityContent: true,
+      });
+
+      await service.getFeed('viewer-1', 'all', undefined, 10);
+
+      expect(cinemaFeedSource.newFilmGroups).not.toHaveBeenCalled();
+    });
+
+    it('still asks the Cinema source when only the dating filter is on', async () => {
+      memberPreferences.findOne.mockResolvedValue({
+        hideDatingContent: true,
+        hideMentalHealthContent: false,
+        hideSexualityIdentityContent: false,
+      });
+
+      await service.getFeed('viewer-1', 'all', undefined, 10);
+
+      expect(cinemaFeedSource.newFilmGroups).toHaveBeenCalledTimes(1);
+    });
+
+    it('maps a group of three into one grouped item', async () => {
+      groups([
+        {
+          lisbonDay: '2026-12-02',
+          groupAt: GROUP_AT,
+          titleIds: ['t3', 't2', 't1'],
+          filmCount: 3,
+        },
+      ]);
+      cards(['t3', 't2', 't1']);
+
+      const [item] = cinemaItems(
+        await service.getFeed('viewer-1', 'all', undefined, 10),
+      );
+
+      expect(item).toMatchObject({
+        id: 't3',
+        title: '3 new films on Cinema',
+        link: '/cinema',
+        actor: null,
+        cinemaLink: null,
+        source: {
+          kind: 'cinema',
+          id: CINEMA_FEED_SOURCE_ID,
+          name: 'New on Cinema',
+          parentName: null,
+        },
+        reason: 'recent',
+        cinemaNewFilms: { day: '2026-12-02', filmCount: 3 },
+      });
+    });
+
+    it('leaves out a group whose films are all gone by the card read', async () => {
+      groups([
+        {
+          lisbonDay: '2026-12-02',
+          groupAt: GROUP_AT,
+          titleIds: ['t1'],
+          filmCount: 1,
+        },
+      ]);
+      cards([]);
+
+      const page = await service.getFeed('viewer-1', 'all', undefined, 10);
+
+      expect(cinemaItems(page)).toHaveLength(0);
+    });
+
+    it("loads every group's cards in one call", async () => {
+      groups([
+        {
+          lisbonDay: '2026-12-02',
+          groupAt: GROUP_AT,
+          titleIds: ['t3', 't2'],
+          filmCount: 2,
+        },
+        {
+          lisbonDay: '2026-12-01',
+          groupAt: EARLIER_GROUP_AT,
+          titleIds: ['s1'],
+          filmCount: 1,
+        },
+      ]);
+      cards(['t3', 't2', 's1']);
+
+      const page = await service.getFeed('viewer-1', 'all', undefined, 10);
+
+      expect(cinemaItems(page)).toHaveLength(2);
+      expect(cinemaFeedSource.loadFilmCards).toHaveBeenCalledTimes(1);
+      expect(cinemaFeedSource.loadFilmCards).toHaveBeenCalledWith('viewer-1', [
+        't3',
+        't2',
+        's1',
+      ]);
+    });
+
+    it('keeps a New on Cinema candidate through the block filter', async () => {
+      groups([
+        {
+          lisbonDay: '2026-12-02',
+          groupAt: GROUP_AT,
+          titleIds: ['t1'],
+          filmCount: 1,
+        },
+      ]);
+      cards(['t1']);
+
+      const page = await service.getFeed('viewer-1', 'all', undefined, 10);
+
+      expect(cinemaItems(page)).toHaveLength(1);
+      expect(blockFilter.hiddenUserIds).toHaveBeenCalledWith('viewer-1', []);
+    });
   });
 
   describe('moderator takedowns (BE-MSG-05)', () => {

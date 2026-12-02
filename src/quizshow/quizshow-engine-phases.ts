@@ -954,10 +954,16 @@ function afterQuestion(
   return effects;
 }
 
-/** Ends the night on its podium. A practice session keeps no placings, so persistence writes no results row (contract 6.9). */
+/**
+ * Ends the night on its podium. A practice session keeps no placings, so
+ * persistence writes no results row (contract 6.9). `shouldCountGame` is the
+ * host's "Count this game": persistence numbers an event game fewer than two
+ * members played only with it.
+ */
 function finishSession(
   state: QuizshowLiveState,
   now: number,
+  shouldCountGame: boolean,
 ): QuizshowEngineEffect[] {
   const podium = buildPodium(state);
   const placings = state.isPractice ? {} : buildPlacings(state);
@@ -981,7 +987,12 @@ function finishSession(
   return [
     { kind: 'phase_changed' },
     checkpoint(),
-    persist({ type: 'finish', podium: storedPodium, placings }),
+    persist({
+      type: 'finish',
+      podium: storedPodium,
+      placings,
+      shouldCountGame,
+    }),
     { kind: 'timer_cleared' },
     { kind: 'session_ended', status: 'finished' },
   ];
@@ -1494,6 +1505,7 @@ function nextEffects(
   state: QuizshowLiveState,
   now: number,
   random: QuizshowRandom,
+  shouldCountGame = false,
 ): QuizshowEngineEffect[] | null {
   const { phase, roundIndex } = state.cursor;
   switch (phase) {
@@ -1524,17 +1536,22 @@ function nextEffects(
     case 'wheel':
       return startWheelPick(state, now);
     case 'podium':
-      return revealNextPodiumStep(state, now) ?? finishSession(state, now);
+      return (
+        revealNextPodiumStep(state, now) ??
+        finishSession(state, now, shouldCountGame)
+      );
     default:
       return null;
   }
 }
 
+/** `shouldCountGame` matters only on the podium's last step, where the command finishes the night. */
 export function hostNext(
   state: QuizshowLiveState,
   phaseId: string,
   now: number,
   random: QuizshowRandom = CRYPTO_RANDOM,
+  shouldCountGame = false,
 ): QuizshowHostOutcome {
   noteHostCommand(state, now);
   const movingCheck = checkMovingCommand(state, phaseId);
@@ -1553,7 +1570,7 @@ export function hostNext(
       return refuse('quizshow_wheel_spinning', state, false);
     }
   }
-  const effects = nextEffects(state, now, random);
+  const effects = nextEffects(state, now, random, shouldCountGame);
   if (effects === null) {
     const code =
       state.cursor.phase === 'lobby'
@@ -2158,10 +2175,12 @@ export function hostRenameTeam(
   );
 }
 
+/** `shouldCountGame` matters only on the podium, where the command finishes the night. */
 export function hostEnd(
   state: QuizshowLiveState,
   phaseId: string,
   now: number,
+  shouldCountGame = false,
 ): QuizshowHostOutcome {
   noteHostCommand(state, now);
   const movingCheck = checkMovingCommand(state, phaseId);
@@ -2172,7 +2191,12 @@ export function hostEnd(
     return refuse('quizshow_session_ended', state, true);
   }
   if (state.cursor.phase === 'podium') {
-    return hostActed(state, now, finishSession(state, now), false);
+    return hostActed(
+      state,
+      now,
+      finishSession(state, now, shouldCountGame),
+      false,
+    );
   }
   if (state.status === 'lobby' || !state.hasScoredQuestion) {
     return hostActed(state, now, abandonSession(state, now), false);

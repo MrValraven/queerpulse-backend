@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { seconds } from '@nestjs/throttler';
 import type { ThrottlerRequest } from '@nestjs/throttler';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import { requestClientIpThrottleKey } from '../common/client-ip-key';
 import { HttpThrottlerGuard } from '../security/http-throttler.guard';
 
 /**
@@ -36,9 +37,12 @@ export class EventBatchThrottlerGuard extends HttpThrottlerGuard {
       return Promise.resolve(`event-batch:${user.userId}`);
     }
     // Unreachable after the global JwtAuthGuard, but a tracker must always
-    // resolve to something, so it falls back to the client address.
+    // resolve to something, so it falls back to the client network (an IPv6
+    // client keys by its /64, SEC-106).
     return Promise.resolve(
-      typeof request.ip === 'string' ? request.ip : 'event-batch-unknown',
+      typeof request.ip === 'string'
+        ? requestClientIpThrottleKey(request)
+        : 'event-batch-unknown',
     );
   }
 

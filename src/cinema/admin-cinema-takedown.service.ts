@@ -11,6 +11,8 @@ import {
 } from './admin-cinema-title-reader.service';
 import { writeCinemaAudit } from './cinema-audit';
 import { claimCreditNoticesWithin } from './cinema-credit-notices';
+import { revokeRemovedTitlePlayback } from './cinema-playback-revocation';
+import { describeMuxFailure } from './cinema-submission-video.service';
 import { stampTitleRemovedWithin } from './cinema-title-removal';
 import { CINEMA_AUDIT_ACTIONS, cinemaError } from './cinema.constants';
 import {
@@ -20,7 +22,7 @@ import {
 import { CinemaService } from './cinema.service';
 import type { CinemaTakedownDto } from './dto/admin-cinema-title.dto';
 import { CinemaCaptionTrack } from './entities/cinema-caption-track.entity';
-import { CinemaTitle } from './entities/cinema-title.entity';
+import { CinemaTitle, TitleStatus } from './entities/cinema-title.entity';
 import { MuxService } from './mux.service';
 
 /**
@@ -29,9 +31,11 @@ import { MuxService } from './mux.service';
  * A take down stamps the four `removed_*` columns and keeps `published_at`,
  * the Mux assets, the credits and the caption tracks, so members lose the
  * film at once through the visibility rule and a restore brings it back as
- * it was. Each change writes its audit row inside its transaction; reporter
- * receipts, credit notices, Mux deletion and object deletion run after
- * commit.
+ * it was. After commit the take down also deletes the title's Mux playback
+ * id (SEC-127), so signed URLs minted before it stop streaming; a restore
+ * mints a fresh signed playback id. Each change writes its audit row inside
+ * its transaction; reporter receipts, credit notices, playback revocation,
+ * Mux deletion and object deletion run after commit.
  */
 @Injectable()
 export class AdminCinemaTakedownService {
@@ -94,7 +98,44 @@ export class AdminCinemaTakedownService {
       resolvedReports,
       actorId,
     );
+    await this.revokePlaybackBestEffort(titleId);
     return this.reader.getTitle(titleId);
+  }
+
+  // SEC-127: the take down has committed, so the film is already hidden on
+  // the platform whatever Mux answers. A failure keeps mux_playback_id, the
+  // marker the hourly reconciliation sweep retries on.
+  private async revokePlaybackBestEffort(titleId: string): Promise<void> {
+    try {
+      await revokeRemovedTitlePlayback(this.dataSource, this.mux, titleId);
+    } catch (error) {
+      this.logger.warn(
+        `Could not delete the Mux playback id of taken down title ${titleId}, the hourly sweep retries: ${describeMuxFailure(error)}`,
+      );
+    }
+  }
+
+  // A restored ready title whose playback id was revoked at take down gets a
+  // fresh signed one before it becomes visible again. Mux refusing answers
+  // 502 `cinema_mux_unavailable` and the title stays taken down.
+  private async mintRestoredPlaybackId(title: CinemaTitle): Promise<void> {
+    if (
+      title.muxPlaybackId !== null ||
+      title.muxAssetId === null ||
+      title.status !== TitleStatus.Ready
+    ) {
+      return;
+    }
+    try {
+      title.muxPlaybackId = await this.mux.createSignedPlaybackId(
+        title.muxAssetId,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Could not mint a Mux playback id to restore title ${title.id}: ${describeMuxFailure(error)}`,
+      );
+      throw cinemaError('cinema_mux_unavailable');
+    }
   }
 
   async restore(actorId: string, titleId: string): Promise<AdminCinemaTitle> {
@@ -106,6 +147,7 @@ export class AdminCinemaTakedownService {
       if (title.removedReasonCode === 'filmmaker_withdrawn') {
         throw cinemaError('cinema_restore_filmmaker_withdrawn');
       }
+      await this.mintRestoredPlaybackId(title);
       title.removedAt = null;
       title.removedReasonCode = null;
       title.removedNote = null;

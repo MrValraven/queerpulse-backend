@@ -1,6 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 /**
  * Adds the sender-identity axis to messaging, nullable, and backfills it to
  * each row's own profile identity so existing threads describe themselves

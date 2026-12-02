@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { reportBackgroundError } from '../common/report-background-error';
 import { GovernanceProposalService } from './governance-proposal.service';
 
 /**
@@ -37,9 +38,10 @@ export class GovernanceMotionSweeperService {
    * NOT wrap cron handlers, so a rejection escaping this method becomes an
    * unhandledRejection and takes the process down with it. A motion left one
    * day longer at `gathering` is not worth the API going offline, so the error
-   * is logged and the next run tries again. The real work lives in
-   * `GovernanceProposalService.lapseExpiredMotions`, which stays separately
-   * callable (a backfill, a test) without going through the scheduler.
+   * is logged, reported to Sentry, and the next run tries again. The real
+   * work lives in `GovernanceProposalService.lapseExpiredMotions`, which stays
+   * separately callable (a backfill, a test) without going through the
+   * scheduler.
    */
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
   async sweepExpiredMotions(): Promise<void> {
@@ -54,13 +56,7 @@ export class GovernanceMotionSweeperService {
         );
       }
     } catch (error) {
-      this.logger.error(
-        `Member motion lapse sweep failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
-      );
+      reportBackgroundError(this.logger, 'governance-motion-lapse', error);
     }
   }
 }

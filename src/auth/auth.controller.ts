@@ -2,9 +2,11 @@ import {
   Body,
   Controller,
   Get,
+  Logger,
   Post,
   Req,
   Res,
+  ServiceUnavailableException,
   UnauthorizedException,
   UseFilters,
   UseGuards,
@@ -19,6 +21,7 @@ import {
   ApiFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiServiceUnavailableResponse,
   ApiTags,
   ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
@@ -65,6 +68,7 @@ import {
   signInErrorUrl,
 } from './safe-redirect';
 import { LockdownExempt } from '../common/lockdown-exempt.decorator';
+import { codedErrorBody } from '../common/coded-error';
 import { toImageUrl } from '../common/image-url';
 import { photoFramingBeside } from '../profiles/member-photo-framing';
 import {
@@ -74,6 +78,12 @@ import {
 import { cropFor } from '../media-crops/crop-response';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { FeatureAccessService } from '../early-access/feature-access.service';
+
+/**
+ * SEC-155: `POST /auth/logout-all` answers 503 with this code when the
+ * database revoke failed. The sessions page maps it to its own copy.
+ */
+export const SESSIONS_NOT_REVOKED_CODE = 'SESSIONS_NOT_REVOKED';
 
 /** Same ceiling `PushSubscribeDto.endpoint` stores, so no longer value can match a row. */
 const PUSH_ENDPOINT_MAX_LENGTH = 1024;
@@ -121,6 +131,8 @@ export function signedOutPushEndpoint(body: unknown): string | null {
 @LockdownExempt()
 @Controller({ path: 'auth' })
 export class AuthController {
+  private readonly logger = new Logger(AuthController.name);
+
   constructor(
     private readonly authService: AuthService,
     private readonly usersService: UsersService,
@@ -479,6 +491,15 @@ export class AuthController {
   // `USER_SESSION_REVOKED` needs no emit here: `revokeAllForUser` delegates to
   // `revokeAllUserSessions`, which emits it once per call, exactly as
   // `AccountService.revokeOtherSessions` does for its narrower sweep.
+  //
+  // A failed revoke is an error the member must see (SEC-155). Someone ending
+  // the sessions of a lost or stolen device needs to know whether it worked,
+  // and clearing this browser's cookies while the other sessions stay live
+  // would show "signed out everywhere" when nothing ended. So on failure this
+  // route logs the cause, keeps every cookie (the member stays signed in here
+  // and can retry from the same page) and answers 503 with
+  // `SESSIONS_NOT_REVOKED`. Single-device `logout` stays best-effort because
+  // clearing its own cookies is the whole of what it promises.
   @ApiOperation({
     summary: 'Sign out every session including this one, and clear cookies.',
   })
@@ -487,6 +508,10 @@ export class AuthController {
     description: 'Every session revoked; auth cookies cleared.',
   })
   @ApiUnauthorizedResponse({ description: 'Not authenticated.' })
+  @ApiServiceUnavailableResponse({
+    description:
+      'The sessions could not be revoked (code SESSIONS_NOT_REVOKED). No cookie was cleared, so this device stays signed in and can retry.',
+  })
   @Version(VERSION_NEUTRAL)
   @Post('logout-all')
   async logoutAll(
@@ -495,9 +520,19 @@ export class AuthController {
   ): Promise<{ ok: true }> {
     try {
       await this.authService.revokeAllForUser(current.userId);
-    } catch {
-      // Best-effort, matching `logout`: a failed revocation must not leave the
-      // member still signed in on this device. The cookies go regardless.
+    } catch (error) {
+      // No token value reaches this line: only the member id and the cause.
+      this.logger.error(
+        `Sign out everywhere failed to revoke sessions: userId=${current.userId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      throw new ServiceUnavailableException(
+        codedErrorBody(
+          SESSIONS_NOT_REVOKED_CODE,
+          'Your other sessions could not be signed out. You are still signed in on this device. Try again.',
+        ),
+        { cause: error },
+      );
     }
     clearAuthCookies(res, this.cookieOpts());
     clearCsrfCookie(res);

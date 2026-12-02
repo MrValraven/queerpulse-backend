@@ -1,4 +1,8 @@
+// Failures are asserted on what reaches Sentry, so the SDK is a spy.
+jest.mock('@sentry/node', () => ({ captureException: jest.fn() }));
+
 import { Logger } from '@nestjs/common';
+import * as Sentry from '@sentry/node';
 import { DataSource, EntityManager } from 'typeorm';
 import { PURCHASE_EXPIRY_LOCK_KEY } from '../studio/studio-purchase-expiry.service';
 import { CommunityBadgeAwardingService } from './community-badge-awarding.service';
@@ -39,12 +43,15 @@ describe('CommunityBadgeJobsService', () => {
   let awardCommunity: jest.Mock;
   let service: CommunityBadgeJobsService;
   let logSpy: jest.SpyInstance;
-  let warnSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
+  const captureException = Sentry.captureException as jest.Mock;
 
   beforeEach(() => {
     isLockFree = true;
+    captureException.mockReset();
     logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
-    warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     jest.spyOn(Logger.prototype, 'debug').mockImplementation();
     manager = { query: jest.fn().mockResolvedValue([]) };
     transaction = jest.fn(
@@ -152,9 +159,8 @@ describe('CommunityBadgeJobsService', () => {
         { id: 'badge-1', community_id: 'c1' },
         { id: 'badge-2', community_id: 'c2' },
       ]);
-      awardCommunity
-        .mockRejectedValueOnce(new TypeError('secret detail c1'))
-        .mockResolvedValueOnce(4);
+      const failure = new TypeError('secret detail');
+      awardCommunity.mockRejectedValueOnce(failure).mockResolvedValueOnce(4);
 
       await service.runBackfill();
 
@@ -164,12 +170,15 @@ describe('CommunityBadgeJobsService', () => {
       expect(manager.query).toHaveBeenCalledWith(CLEAR_BACKFILL_SQL, [
         ['badge-2'],
       ]);
-      expect(warnSpy).toHaveBeenCalledWith(
-        'Community badge backfill failed for one community: TypeError',
+      expect(errorSpy).toHaveBeenCalledWith(
+        'community-badge-backfill-community failed: TypeError',
       );
-      const warnedText = warnSpy.mock.calls.flat().join(' ');
-      expect(warnedText).not.toContain('secret detail');
-      expect(warnedText).not.toContain('c1');
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(
+        'secret detail',
+      );
+      expect(captureException).toHaveBeenCalledWith(failure, {
+        tags: { background_job: 'community-badge-backfill-community' },
+      });
     });
 
     it('awards and clears nothing when no badge is flagged', async () => {
@@ -221,13 +230,20 @@ describe('CommunityBadgeJobsService', () => {
     });
 
     it('releases the lock when the transaction throws', async () => {
-      transaction.mockRejectedValueOnce(new RangeError('boom'));
+      const failure = new RangeError('secret detail');
+      transaction.mockRejectedValueOnce(failure);
 
       await expect(service.runBackfill()).resolves.toBeUndefined();
 
-      expect(warnSpy).toHaveBeenCalledWith(
-        'Community badge backfill failed: RangeError',
+      expect(errorSpy).toHaveBeenCalledWith(
+        'community-badge-backfill failed: RangeError',
       );
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(
+        'secret detail',
+      );
+      expect(captureException).toHaveBeenCalledWith(failure, {
+        tags: { background_job: 'community-badge-backfill' },
+      });
       expect(lockRunner.query).toHaveBeenCalledWith(
         'SELECT pg_advisory_unlock($1)',
         [COMMUNITY_BADGE_BACKFILL_LOCK_KEY],
@@ -276,9 +292,10 @@ describe('CommunityBadgeJobsService', () => {
       poolQuery
         .mockResolvedValueOnce(firstPageIds.map((id) => ({ id })))
         .mockResolvedValueOnce(secondPageIds.map((id) => ({ id })));
+      const failure = new SyntaxError('secret detail');
       awardCommunity.mockImplementation((input: { communityId: string }) => {
         if (input.communityId === firstPageIds[1]) {
-          return Promise.reject(new SyntaxError('detail with an id'));
+          return Promise.reject(failure);
         }
         return Promise.resolve(1);
       });
@@ -299,12 +316,16 @@ describe('CommunityBadgeJobsService', () => {
       expect(awardCommunity).toHaveBeenCalledWith(
         expect.objectContaining({ communityId: secondPageIds[1] }),
       );
-      expect(warnSpy).toHaveBeenCalledWith(
-        'Community badge sweep failed for one community: SyntaxError',
+      expect(errorSpy).toHaveBeenCalledWith(
+        'community-badge-sweep-community failed: SyntaxError',
       );
-      const warnedText = warnSpy.mock.calls.flat().join(' ');
-      expect(warnedText).not.toContain('detail with an id');
-      expect(warnedText).not.toContain(firstPageIds[1]);
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(
+        'secret detail',
+      );
+      expect(captureException).toHaveBeenCalledTimes(1);
+      expect(captureException).toHaveBeenCalledWith(failure, {
+        tags: { background_job: 'community-badge-sweep-community' },
+      });
       expect(logSpy).toHaveBeenCalledWith(
         'Community badge sweep: 201 communities, 201 awards, 1 failed',
       );

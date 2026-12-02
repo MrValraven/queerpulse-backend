@@ -2,7 +2,7 @@ import { SearchService } from './search.service';
 import { SearchResultType } from './dto/search.query';
 import { isResultTypeLaunched } from './search-features';
 
-// Direct construction (mirrors `mention-notification.service.spec.ts`): the 12
+// Direct construction (mirrors `mention-notification.service.spec.ts`): the 13
 // federated resources are injected verbatim, so each is a minimal fake exposing
 // only the one method `SearchService` calls on it. The real `*ToResult` mappers
 // run against the rows these fakes return.
@@ -21,6 +21,7 @@ function build() {
   const resources = { searchByText: jest.fn().mockResolvedValue([]) };
   const subprofiles = { searchByText: jest.fn().mockResolvedValue([]) };
   const topics = { searchByText: jest.fn().mockResolvedValue([]) };
+  const cinemaSearch = { searchByText: jest.fn().mockResolvedValue([]) };
 
   const service = new SearchService(
     profiles as never,
@@ -35,6 +36,7 @@ function build() {
     resources as never,
     subprofiles as never,
     topics as never,
+    cinemaSearch as never,
   );
 
   return {
@@ -51,6 +53,7 @@ function build() {
     resources,
     subprofiles,
     topics,
+    cinemaSearch,
   };
 }
 
@@ -127,6 +130,63 @@ describe('SearchService.search', () => {
       6,
       0,
     );
+  });
+
+  it('asks Cinema with the probe limit and the real offset for ?type=film', async () => {
+    const bag = build();
+
+    await bag.service.search(
+      'viewer-1',
+      'night',
+      SearchResultType.Film,
+      20,
+      20,
+    );
+
+    expect(bag.cinemaSearch.searchByText).toHaveBeenCalledWith(
+      'viewer-1',
+      'night',
+      21,
+      20,
+    );
+    expect(bag.profiles.searchMembers).not.toHaveBeenCalled();
+  });
+
+  it('groups films after personas and before topics', async () => {
+    const bag = build();
+    bag.subprofiles.searchByText.mockResolvedValue([
+      {
+        handle: 'night-owl',
+        displayName: 'Night Owl',
+        tagline: null,
+        kind: 'musician',
+      },
+    ]);
+    bag.cinemaSearch.searchByText.mockResolvedValue([
+      {
+        slug: 'night-swim',
+        title: 'Night Swim',
+        year: 2025,
+        coverImageUrl: null,
+        directorNames: ['Ana Lima'],
+      },
+    ]);
+    bag.topics.searchByText.mockResolvedValue([
+      { tag: 'night', totalPosts: 3 },
+    ]);
+
+    const result = await bag.service.search(
+      'viewer-1',
+      'night',
+      undefined,
+      undefined,
+    );
+
+    expect(result.results.map((row) => row.type)).toEqual([
+      'subprofile',
+      'film',
+      'topic',
+    ]);
   });
 
   it('a type filter narrows to exactly that one resource', async () => {
@@ -402,6 +462,7 @@ describe('SearchService.search', () => {
       [SearchResultType.Resource]: (bag) => bag.resources.searchByText,
       [SearchResultType.Subprofile]: (bag) => bag.subprofiles.searchByText,
       [SearchResultType.Topic]: (bag) => bag.topics.searchByText,
+      [SearchResultType.Film]: (bag) => bag.cinemaSearch.searchByText,
     };
 
     const allResultTypes = Object.values(SearchResultType);
@@ -411,7 +472,7 @@ describe('SearchService.search', () => {
 
       await bag.service.search('viewer-1', 'pride', undefined, undefined);
 
-      // Asserted in both directions for all twelve types, so this stays a real
+      // Asserted in both directions for all thirteen types, so this stays a real
       // assertion whichever way a flag is flipped in `launchedFeatures.ts`.
       for (const resultType of allResultTypes) {
         const wasQueried = queryFor[resultType](bag).mock.calls.length > 0;
@@ -519,6 +580,7 @@ describe('SearchService.search', () => {
                   handle: 'backend-engineer',
                   tag: 'hiring',
                   title: 'Backend Engineer',
+                  directorNames: [],
                   threadTitle: 'Backend Engineer',
                   name: 'Backend Engineer',
                   category: 'Engineering',

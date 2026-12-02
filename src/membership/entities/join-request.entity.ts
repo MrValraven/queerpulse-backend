@@ -24,6 +24,13 @@ export enum PlatformJoinRequestStatus {
   Approved = 'approved',
   Declined = 'declined',
   Waitlisted = 'waitlisted',
+  /**
+   * SEC-157. A pending request whose address nobody proved (`emailVerifiedAt`
+   * NULL), closed by `JoinRequestsService.submit` when the address's real
+   * owner filed through the email-code flow. Terminal: no review acts on it.
+   * Added by `AddJoinRequestEmailVerifiedAt1841510000000`.
+   */
+  Superseded = 'superseded',
 }
 
 /**
@@ -288,6 +295,23 @@ export class PlatformJoinRequest extends QueueAssignmentColumns {
    */
   @Column({ type: 'timestamptz', nullable: true })
   welcomeEmailLastSentAt!: Date | null;
+
+  /**
+   * SEC-157. When the applicant proved they hold `email` by typing the code
+   * `POST /auth/email-code/join-request/verify` sent to it (SEC-10). Stamped
+   * by `JoinRequestsService.submit`, whose one caller is that verify route.
+   *
+   * NULL means NOBODY PROVED THE ADDRESS: every row filed before the email-code
+   * flow existed carries NULL (`AddJoinRequestEmailVerifiedAt1841510000000`).
+   * Such a row can sit in the queue, but it can never block the real owner (a
+   * verified filing for the same address supersedes a pending one, and an
+   * unverified decline starts no cooldown) and it can never receive a welcome
+   * email (`WelcomeInviteService` refuses with `email_not_verified`).
+   * STAFF-ONLY as a flag: the admin view shows `emailVerified`, and no
+   * applicant-facing view carries it.
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  emailVerifiedAt!: Date | null;
 
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt!: Date;

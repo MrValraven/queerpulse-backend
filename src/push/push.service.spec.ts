@@ -2,15 +2,18 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Brackets, ObjectLiteral, WhereExpressionBuilder } from 'typeorm';
 import {
+  MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER,
+  PUSH_ENDPOINT_HOST_NOT_ALLOWED,
   PushService,
   READ_DISMISS_TAG_PREFIX,
+  isAllowedPushEndpoint,
   isApplePushEndpoint,
   pushRetryDelayMs,
 } from './push.service';
 
-// The SSRF guard resolves DNS for hostnames. Apple endpoints resolve to a
-// fixed public address here so the specs need no network; every other URL
-// (the IP literals the specs use) goes through the real guard.
+// The SSRF guard resolves DNS for hostnames. Push service endpoints (Apple and
+// FCM, the hosts these specs use) resolve to a fixed public address here so
+// the specs need no network; every other URL goes through the real guard.
 jest.mock('../link-preview/ssrf', () => {
   const actual = jest.requireActual<typeof import('../link-preview/ssrf')>(
     '../link-preview/ssrf',
@@ -18,7 +21,8 @@ jest.mock('../link-preview/ssrf', () => {
   return {
     ...actual,
     assertPublicUrl: (rawUrl: string) =>
-      new URL(rawUrl).hostname.endsWith('push.apple.com')
+      new URL(rawUrl).hostname.endsWith('push.apple.com') ||
+      new URL(rawUrl).hostname.endsWith('fcm.googleapis.com')
         ? Promise.resolve({
             url: new URL(rawUrl),
             address: '8.8.4.4',
@@ -43,6 +47,8 @@ interface DeliveryReadBuilder {
   select: jest.Mock;
   addSelect: jest.Mock;
   where: jest.Mock;
+  andWhere: jest.Mock;
+  limit: jest.Mock;
   getRawMany: jest.Mock;
 }
 
@@ -60,11 +66,15 @@ function makeDeliveryReadBuilder(rows: unknown[]): DeliveryReadBuilder {
     select: jest.fn(),
     addSelect: jest.fn(),
     where: jest.fn(),
+    andWhere: jest.fn(),
+    limit: jest.fn(),
     getRawMany: jest.fn().mockResolvedValue(rows),
   };
   builder.select.mockReturnValue(builder);
   builder.addSelect.mockReturnValue(builder);
   builder.where.mockReturnValue(builder);
+  builder.andWhere.mockReturnValue(builder);
+  builder.limit.mockReturnValue(builder);
   return builder;
 }
 
@@ -86,7 +96,7 @@ function makeEndedSessionDeleteBuilder(): EndedSessionDeleteBuilder {
 function makeRepo(rows: unknown[] = []) {
   const readBuilder = makeDeliveryReadBuilder(rows);
   const endedSessionDeleteBuilder = makeEndedSessionDeleteBuilder();
-  return {
+  const repo = {
     find: jest.fn().mockResolvedValue(rows),
     findOne: jest.fn().mockResolvedValue(null),
     update: jest.fn().mockResolvedValue(undefined),
@@ -98,7 +108,21 @@ function makeRepo(rows: unknown[] = []) {
     createQueryBuilder: jest.fn((alias?: string) =>
       alias ? readBuilder : endedSessionDeleteBuilder,
     ),
+    // The subscribe transaction: its raw statements land on `query`, and its
+    // repository is this same mock so the upsert assertions read one place.
+    transactionQuery: jest.fn().mockResolvedValue([]),
+    manager: {
+      transaction: jest.fn(),
+    },
   };
+  repo.manager.transaction.mockImplementation(
+    (work: (manager: unknown) => Promise<unknown>) =>
+      work({
+        query: repo.transactionQuery,
+        getRepository: () => repo,
+      }),
+  );
+  return repo;
 }
 
 const config = {
@@ -124,8 +148,18 @@ beforeEach(() => {
 
 it('sends a notification to each of the user’s subscriptions', async () => {
   const repo = makeRepo([
-    { id: 's1', endpoint: 'https://8.8.8.8/e1', p256dh: 'k1', auth: 'a1' },
-    { id: 's2', endpoint: 'https://8.8.8.8/e2', p256dh: 'k2', auth: 'a2' },
+    {
+      id: 's1',
+      endpoint: 'https://fcm.googleapis.com/fcm/send/e1',
+      p256dh: 'k1',
+      auth: 'a1',
+    },
+    {
+      id: 's2',
+      endpoint: 'https://fcm.googleapis.com/fcm/send/e2',
+      p256dh: 'k2',
+      auth: 'a2',
+    },
   ]);
   const service = new PushService(repo as never, config);
   service.onModuleInit();
@@ -141,7 +175,12 @@ it('sends a notification to each of the user’s subscriptions', async () => {
 
 it('prunes a subscription when the push service returns 410 Gone', async () => {
   const repo = makeRepo([
-    { id: 's1', endpoint: 'https://8.8.8.8/e1', p256dh: 'k1', auth: 'a1' },
+    {
+      id: 's1',
+      endpoint: 'https://fcm.googleapis.com/fcm/send/e1',
+      p256dh: 'k1',
+      auth: 'a1',
+    },
   ]);
   const service = new PushService(repo as never, config);
   service.onModuleInit();
@@ -179,14 +218,14 @@ describe('sendToUsers and rows whose session ended', () => {
     const repo = makeRepo([
       {
         id: 's-live',
-        endpoint: 'https://8.8.8.8/live',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/live',
         p256dh: 'k1',
         auth: 'a1',
         is_session_ended: false,
       },
       {
         id: 's-ended',
-        endpoint: 'https://8.8.8.8/ended',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/ended',
         p256dh: 'k2',
         auth: 'a2',
         is_session_ended: true,
@@ -202,7 +241,9 @@ describe('sendToUsers and rows whose session ended', () => {
     const [subscription] = sendNotification.mock.calls[0] as [
       { endpoint: string },
     ];
-    expect(subscription.endpoint).toBe('https://8.8.8.8/live');
+    expect(subscription.endpoint).toBe(
+      'https://fcm.googleapis.com/fcm/send/live',
+    );
     const deleteBuilder = repo.endedSessionDeleteBuilder;
     expect(deleteBuilder.delete).toHaveBeenCalled();
     expect(deleteBuilder.where).toHaveBeenCalledWith('id IN (:...rowIds)', {
@@ -218,14 +259,14 @@ describe('sendToUsers and rows whose session ended', () => {
     const repo = makeRepo([
       {
         id: 's-live',
-        endpoint: 'https://8.8.8.8/live',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/live',
         p256dh: 'k1',
         auth: 'a1',
         is_session_ended: false,
       },
       {
         id: 's-ended',
-        endpoint: 'https://8.8.8.8/ended',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/ended',
         p256dh: 'k2',
         auth: 'a2',
         is_session_ended: true,
@@ -250,7 +291,8 @@ describe('sendToUsers and rows whose session ended', () => {
 });
 
 describe('saveSubscription', () => {
-  const input = { endpoint: 'e1', keys: { p256dh: 'k1', auth: 'a1' } };
+  const endpoint = 'https://fcm.googleapis.com/fcm/send/e1';
+  const input = { endpoint, keys: { p256dh: 'k1', auth: 'a1' } };
 
   it('upserts by endpoint without warning when the owner is unchanged', async () => {
     const repo = makeRepo();
@@ -261,7 +303,7 @@ describe('saveSubscription', () => {
     await service.saveSubscription('user-1', input);
 
     expect(repo.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: 'user-1', endpoint: 'e1' }),
+      expect.objectContaining({ userId: 'user-1', endpoint }),
       ['endpoint'],
     );
     expect(warn).not.toHaveBeenCalled();
@@ -277,7 +319,7 @@ describe('saveSubscription', () => {
     expect(repo.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
         userId: 'user-1',
-        endpoint: 'e1',
+        endpoint,
         sessionFamilyId: 'family-1',
         lastUsedAt: expect.any(Date) as unknown,
       }),
@@ -310,8 +352,161 @@ describe('saveSubscription', () => {
     );
     // The transfer still happens — shared-device account switches must keep working.
     expect(repo.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: 'attacker', endpoint: 'e1' }),
+      expect.objectContaining({ userId: 'attacker', endpoint }),
       ['endpoint'],
+    );
+    warn.mockRestore();
+  });
+
+  it('upserts and evicts in one transaction under the member’s lock (SEC-120)', async () => {
+    const repo = makeRepo();
+    const order: string[] = [];
+    repo.transactionQuery.mockImplementation((sql: string) => {
+      order.push(sql.includes('pg_advisory_xact_lock') ? 'lock' : 'evict');
+      return Promise.resolve([]);
+    });
+    repo.upsert.mockImplementation(() => {
+      order.push('upsert');
+      return Promise.resolve(undefined);
+    });
+    const service = new PushService(repo as never, config);
+
+    await service.saveSubscription('user-1', input);
+
+    expect(repo.manager.transaction).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['lock', 'upsert', 'evict']);
+    expect(repo.transactionQuery).toHaveBeenCalledWith(
+      expect.stringContaining('pg_advisory_xact_lock'),
+      ['user-1'],
+    );
+    const transactionCalls = repo.transactionQuery.mock.calls as [
+      string,
+      unknown[],
+    ][];
+    const evictCall = transactionCalls.find(([sql]) =>
+      sql.startsWith('DELETE FROM push_subscriptions'),
+    );
+    expect(evictCall?.[0]).toContain(
+      'ORDER BY COALESCE(kept.last_used_at, kept.created_at) DESC',
+    );
+    expect(evictCall?.[1]).toEqual([
+      'user-1',
+      MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER,
+    ]);
+  });
+
+  it.each([
+    'https://fcm.googleapis.com.attacker.example/e1',
+    'https://notfcm.googleapis.com/e1',
+    'https://attacker.example/e1',
+    'http://fcm.googleapis.com/fcm/send/e1',
+    'https://fcm.googleapis.com:8443/fcm/send/e1',
+    'https://user:secret@fcm.googleapis.com/fcm/send/e1',
+  ])(
+    'refuses %s with PUSH_ENDPOINT_HOST_NOT_ALLOWED and saves nothing (SEC-120)',
+    async (refusedEndpoint) => {
+      const repo = makeRepo();
+      const service = new PushService(repo as never, config);
+
+      await expect(
+        service.saveSubscription('user-1', {
+          endpoint: refusedEndpoint,
+          keys: { p256dh: 'k1', auth: 'a1' },
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        response: expect.objectContaining({
+          code: PUSH_ENDPOINT_HOST_NOT_ALLOWED,
+        }) as unknown,
+      });
+      expect(repo.upsert).not.toHaveBeenCalled();
+      expect(repo.manager.transaction).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('isAllowedPushEndpoint (SEC-120)', () => {
+  it.each([
+    'https://fcm.googleapis.com/fcm/send/abc',
+    'https://fcm.googleapis.com/wp/abc',
+    'https://android.googleapis.com/gcm/send/abc',
+    'https://updates.push.services.mozilla.com/wpush/v2/abc',
+    'https://web.push.apple.com/QAbc123',
+    'https://wns2-par02p.notify.windows.com/w/?token=abc',
+    'https://fcm.googleapis.com:443/fcm/send/abc',
+  ])('allows %s', (endpoint) => {
+    expect(isAllowedPushEndpoint(endpoint)).toBe(true);
+  });
+
+  it.each([
+    'https://fcm.googleapis.com.attacker.example/abc',
+    'https://notfcm.googleapis.com/abc',
+    'https://googleapis.com/abc',
+    'https://push.apple.com.example.org/abc',
+    'https://evilpush.apple.com/abc',
+    'https://notify.windows.com.attacker.example/abc',
+    'http://updates.push.services.mozilla.com/wpush/v2/abc',
+    'https://fcm.googleapis.com:8080/fcm/send/abc',
+    'https://user@fcm.googleapis.com/fcm/send/abc',
+    'https://8.8.8.8/abc',
+    'not a url',
+  ])('refuses %s', (endpoint) => {
+    expect(isAllowedPushEndpoint(endpoint)).toBe(false);
+  });
+});
+
+describe('sendToUsers per-recipient cap and host allowlist (SEC-120)', () => {
+  it('reads at most the cap of each recipient’s newest rows', async () => {
+    const repo = makeRepo([]);
+    const service = new PushService(repo as never, config);
+    service.onModuleInit();
+
+    await service.sendToUsers(['user-1', 'user-2'], payload);
+
+    expect(repo.readBuilder.andWhere).toHaveBeenCalledWith(
+      expect.stringContaining('ROW_NUMBER() OVER (PARTITION BY'),
+      {
+        userIds: ['user-1', 'user-2'],
+        maxDevicesPerRecipient: MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER,
+      },
+    );
+    expect(repo.readBuilder.limit).toHaveBeenCalledWith(
+      2 * MAX_PUSH_SUBSCRIPTIONS_PER_MEMBER,
+    );
+  });
+
+  it('skips a stored row on a host that is no push service and keeps it', async () => {
+    const repo = makeRepo([
+      {
+        id: 's-allowed',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/e1',
+        p256dh: 'k1',
+        auth: 'a1',
+      },
+      {
+        id: 's-crafted',
+        endpoint: 'https://attacker.example/e2',
+        p256dh: 'k2',
+        auth: 'a2',
+      },
+    ]);
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const service = new PushService(repo as never, config);
+    service.onModuleInit();
+    sendNotification.mockResolvedValue(undefined);
+
+    await service.sendToUsers(['user-1'], payload);
+
+    expect(sendNotification).toHaveBeenCalledTimes(1);
+    const [subscription] = sendNotification.mock.calls[0] as [
+      { endpoint: string },
+    ];
+    expect(subscription.endpoint).toBe(
+      'https://fcm.googleapis.com/fcm/send/e1',
+    );
+    expect(repo.delete).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('no known push service'),
     );
     warn.mockRestore();
   });
@@ -417,7 +612,12 @@ describe('pushRetryDelayMs', () => {
 describe('deliverToSubscription failure handling', () => {
   const oneRow = () =>
     makeRepo([
-      { id: 's1', endpoint: 'https://8.8.8.8/e1', p256dh: 'k1', auth: 'a1' },
+      {
+        id: 's1',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/e1',
+        p256dh: 'k1',
+        auth: 'a1',
+      },
     ]);
   // `Retry-After: 0` keeps the retry's wait at zero so the spec needs no
   // fake timers.
@@ -681,23 +881,35 @@ describe('handleSessionRevoked', () => {
       ...makeRepo(),
       createQueryBuilder: jest.fn().mockReturnValue(builder),
     };
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     const service = new PushService(repo as never, config);
 
     await expect(
       service.handleSessionRevoked({ userId: 'user-1' }),
     ).resolves.toBeUndefined();
 
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('user-1'));
-    warn.mockRestore();
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('push-on-session-revoked failed'),
+    );
+    errorSpy.mockRestore();
   });
 });
 
 describe('handleMessageRead (PRD-335)', () => {
   it('fans a silent, content-free read-dismissal push to every one of the reader’s own subscriptions, tagged for that conversation', async () => {
     const repo = makeRepo([
-      { id: 's1', endpoint: 'https://8.8.8.8/e1', p256dh: 'k1', auth: 'a1' },
-      { id: 's2', endpoint: 'https://8.8.8.8/e2', p256dh: 'k2', auth: 'a2' },
+      {
+        id: 's1',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/e1',
+        p256dh: 'k1',
+        auth: 'a1',
+      },
+      {
+        id: 's2',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/e2',
+        p256dh: 'k2',
+        auth: 'a2',
+      },
     ]);
     const service = new PushService(repo as never, config);
     service.onModuleInit();
@@ -738,7 +950,12 @@ describe('handleMessageRead (PRD-335)', () => {
     // `sendNotification` (the one wire-level send point) receives EXACTLY
     // the payload above, never a generic-copy variant.
     const repo = makeRepo([
-      { id: 's1', endpoint: 'https://8.8.8.8/e1', p256dh: 'k1', auth: 'a1' },
+      {
+        id: 's1',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/e1',
+        p256dh: 'k1',
+        auth: 'a1',
+      },
     ]);
     const service = new PushService(repo as never, config);
     service.onModuleInit();
@@ -757,7 +974,12 @@ describe('handleMessageRead (PRD-335)', () => {
 
   it('sends to a non-Apple subscription and skips an Apple one', async () => {
     const repo = makeRepo([
-      { id: 's1', endpoint: 'https://8.8.8.8/e1', p256dh: 'k1', auth: 'a1' },
+      {
+        id: 's1',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/e1',
+        p256dh: 'k1',
+        auth: 'a1',
+      },
       {
         id: 's2',
         endpoint: 'https://web.push.apple.com/e2',
@@ -779,13 +1001,15 @@ describe('handleMessageRead (PRD-335)', () => {
     const [subscription] = sendNotification.mock.calls[0] as [
       { endpoint: string },
     ];
-    expect(subscription.endpoint).toBe('https://8.8.8.8/e1');
+    expect(subscription.endpoint).toBe(
+      'https://fcm.googleapis.com/fcm/send/e1',
+    );
   });
 
   it('logs and swallows a failure instead of throwing from the listener', async () => {
     const repo = makeRepo();
     repo.readBuilder.getRawMany.mockRejectedValueOnce(new Error('db down'));
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     const service = new PushService(repo as never, config);
     service.onModuleInit();
 
@@ -797,8 +1021,10 @@ describe('handleMessageRead (PRD-335)', () => {
       }),
     ).resolves.toBeUndefined();
 
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('conv-1'));
-    warn.mockRestore();
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('push-on-message-read failed'),
+    );
+    errorSpy.mockRestore();
   });
 });
 

@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { isFeatureLaunched } from '../launchedFeatures';
 import {
   STUDIO_RELEASE_PUBLISHED,
@@ -106,7 +107,11 @@ export class StudioScheduledReleasesService {
       hasLock = true;
       await this.publishDue();
     } catch (error) {
-      this.logger.warn(`Scheduled drop failed: ${String(error)}`);
+      reportBackgroundError(
+        this.logger,
+        'studio-scheduled-releases-publish',
+        error,
+      );
     } finally {
       try {
         if (hasLock) {

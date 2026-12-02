@@ -1514,6 +1514,7 @@ describe('Pulse Live engine phases', () => {
         { place: 2, kind: 'team', entrantId: 'team-b', score: 900 },
       ],
       placings: { 'player-1': 1, 'player-2': 1, 'player-3': 2 },
+      shouldCountGame: false,
     });
     expect(effectKinds(finished.effects)).toEqual(
       expect.arrayContaining(['timer_cleared', 'session_ended']),
@@ -1558,6 +1559,49 @@ describe('Pulse Live engine phases', () => {
         (entry) => entry.place,
       ),
     ).toEqual([1, 1, 3]);
+  });
+
+  it("carries the host's count choice from the podium into the finish write", () => {
+    const endState = stateWithQuiz({
+      rounds: [quizRound('round-one', ['question-1'])],
+    });
+    addPlayer(endState, 'player-1');
+    startGame(endState, NOW);
+    playerOf(endState, 'player-1').score = 1000;
+    endState.hasScoredQuestion = true;
+    expectSuccess(hostEnd(endState, endState.cursor.phaseId, NOW + 1000, true));
+    expect(endState.cursor.phase).toBe('podium');
+
+    const endFinished = expectSuccess(
+      hostEnd(endState, endState.cursor.phaseId, NOW + 2000, true),
+    );
+    expect(findPersist(endFinished.effects, 'finish')?.shouldCountGame).toBe(
+      true,
+    );
+
+    const nextState = stateWithQuiz({
+      rounds: [quizRound('round-one', ['question-1'])],
+    });
+    addPlayer(nextState, 'player-1');
+    startGame(nextState, NOW);
+    playerOf(nextState, 'player-1').score = 1000;
+    nextState.hasScoredQuestion = true;
+    expectSuccess(hostEnd(nextState, nextState.cursor.phaseId, NOW + 1000));
+    // One place, so one reveal step before host:next finishes.
+    nextPhase(nextState, NOW + 2000);
+    const nextFinished = expectSuccess(
+      hostNext(
+        nextState,
+        nextState.cursor.phaseId,
+        NOW + 3000,
+        seededRandom(),
+        true,
+      ),
+    );
+    expect(nextState.status).toBe('finished');
+    expect(findPersist(nextFinished.effects, 'finish')?.shouldCountGame).toBe(
+      true,
+    );
   });
 
   it('ends a game with no scored question as abandoned and one with scores at the podium', () => {

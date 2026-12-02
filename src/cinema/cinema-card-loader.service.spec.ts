@@ -41,6 +41,7 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     durationSeconds: 600,
     publishedAt: new Date('2026-11-01T00:00:00Z'),
     createdAt: new Date('2026-10-01T00:00:00Z'),
+    firstPublishedAt: null,
     ...overrides,
   } as CinemaTitle;
 }

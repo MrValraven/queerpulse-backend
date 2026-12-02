@@ -10,6 +10,7 @@ import {
 } from './quiz-badge-awarding.service';
 import {
   DELETE_EVENT_SLOT_SQL,
+  FREE_REVOKED_GAME_NUMBER_SQL,
   INSERT_EVENT_SLOT_SQL,
   LOAD_QUIZ_BADGE_EVENT_SQL,
   QuizEventBadgesService,
@@ -83,6 +84,8 @@ interface FakeDatabase {
   searchRows: Record<string, unknown>[];
   /** What the share-locked re-read sees; null reads the same definitions. */
   definitionsAtLock: DefinitionFixture[] | null;
+  /** The game number a revoke frees; null keeps the number. */
+  freeableGameNumber: number | null;
 }
 
 function definitionRow(
@@ -225,6 +228,10 @@ describe('QuizEventBadgesService', () => {
           }));
       case READ_WINNER_REVOKED_AT_SQL:
         return [{ revoked_at: REVOKED_AT }];
+      case FREE_REVOKED_GAME_NUMBER_SQL:
+        return database.freeableGameNumber === null
+          ? []
+          : [{ freed_game_number: database.freeableGameNumber }];
       default:
         throw new Error(`Unexpected query: ${sql}`);
     }
@@ -269,6 +276,7 @@ describe('QuizEventBadgesService', () => {
       eventWinners: [],
       searchRows: [],
       definitionsAtLock: null,
+      freeableGameNumber: null,
     };
     dataSource = {
       query: jest.fn((sql: string, params?: unknown[]) =>
@@ -1056,6 +1064,7 @@ describe('QuizEventBadgesService', () => {
         winnerId: WINNER_ID,
         revokedBadgeKeys: [],
         removedAwardKeys: [],
+        freedGameNumber: null,
       });
     });
 
@@ -1130,7 +1139,11 @@ describe('QuizEventBadgesService', () => {
         winnerId: WINNER_ID,
         revokedBadgeKeys: [`quiz:${DEF_1}`, `quiz:${DEF_2}`],
         removedAwardKeys: [`quiz:${DEF_1}`],
+        freedGameNumber: null,
       });
+      expect(queriesOf(manager.query, FREE_REVOKED_GAME_NUMBER_SQL)).toEqual([
+        [FREE_REVOKED_GAME_NUMBER_SQL, [WINNER_ID, EVENT_ID]],
+      ]);
       expect(manager.query.mock.calls[0]).toEqual([
         QUIZ_EVENT_BADGES_LOCK_SQL,
         [EVENT_ID],
@@ -1152,6 +1165,43 @@ describe('QuizEventBadgesService', () => {
         'user-1',
       );
       expect(awarding.notifyNewWins).not.toHaveBeenCalled();
+    });
+
+    it('names the game number the revoke freed for the next game', async () => {
+      awarding.revokeGameWin.mockResolvedValueOnce({
+        userId: 'user-1',
+        eventId: EVENT_ID,
+        revokedBadgeKeys: [`quiz:${DEF_1}`],
+        removedAwardKeys: [`quiz:${DEF_1}`],
+      });
+      database.freeableGameNumber = 1;
+
+      const response = await service.revokeWinner(
+        'admin-1',
+        EVENT_ID,
+        WINNER_ID,
+        { reason: 'Host trial run' },
+      );
+
+      expect(response.freedGameNumber).toBe(1);
+    });
+
+    it('frees a game number only when nothing is built on it', () => {
+      expect(FREE_REVOKED_GAME_NUMBER_SQL).toContain(
+        '"later"."event_game_number" > "session"."event_game_number"',
+      );
+      expect(FREE_REVOKED_GAME_NUMBER_SQL).toContain(
+        '"live"."session_id" = "session"."id" AND "live"."revoked_at" IS NULL',
+      );
+      expect(FREE_REVOKED_GAME_NUMBER_SQL).toContain(
+        'FROM "quiz_badge_wins" "win" WHERE "win"."session_id" = "session"."id"',
+      );
+      expect(FREE_REVOKED_GAME_NUMBER_SQL).toContain(
+        'SET "event_game_number" = NULL',
+      );
+      expect(FREE_REVOKED_GAME_NUMBER_SQL).not.toContain(
+        'quiz_event_badge_slots',
+      );
     });
   });
 });

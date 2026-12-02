@@ -16,10 +16,14 @@ import { FEATURE_KEY } from '../common/feature.decorator';
 import { CinemaTakedownReportService } from '../moderation/cinema-takedown-report.service';
 import { ModAuditService } from '../moderation/mod-audit.service';
 import { ModerationModule } from '../moderation/moderation.module';
+import { FeedModule } from '../feed/feed.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { SearchModule } from '../search/search.module';
 import { NotificationsService } from '../notifications/notifications.service';
 import { StorageModule } from '../storage/storage.module';
 import { StorageService } from '../storage/storage.service';
+import { SubprofilePublicReadService } from '../subprofiles/subprofile-public-read.service';
+import { SubprofilesModule } from '../subprofiles/subprofiles.module';
 import { Profile } from '../users/entities/profile.entity';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { User, UserRole } from '../users/entities/user.entity';
@@ -56,10 +60,15 @@ import { CinemaCreditsController } from './cinema-credits.controller';
 import { CinemaCreditsService } from './cinema-credits.service';
 import { CinemaHomeService } from './cinema-home.service';
 import { CinemaMeController } from './cinema-me.controller';
+import { CinemaFeedSourceService } from './cinema-feed-source.service';
 import { CinemaPeopleService } from './cinema-people.service';
+import { CinemaPersonaFilmsController } from './cinema-persona-films.controller';
+import { CinemaPersonaFilmsService } from './cinema-persona-films.service';
 import { CinemaPlaybackService } from './cinema-playback.service';
 import { CinemaReadsController } from './cinema-reads.controller';
 import { CinemaReconciliationService } from './cinema-reconciliation.service';
+import { CinemaSearchService } from './cinema-search.service';
+import { CinemaSubmissionVideoService } from './cinema-submission-video.service';
 import { CinemaSubmissionAlertsListener } from './cinema-submission-alerts.listener';
 import { CinemaSubmissionsController } from './cinema-submissions.controller';
 import { CinemaSubmissionsService } from './cinema-submissions.service';
@@ -173,6 +182,7 @@ const expectedControllers = [
   CinemaCreditsController,
   CinemaTitlesController,
   CinemaReadsController,
+  CinemaPersonaFilmsController,
   CinemaSubmissionsController,
   AdminCinemaAccessController,
   AdminCinemaAccessRequestsController,
@@ -191,6 +201,7 @@ const expectedProviders = [
   MuxService,
   CinemaReconciliationService,
   CinemaCaptionAttachService,
+  CinemaSubmissionVideoService,
   CinemaAccessService,
   CinemaAccessGuard,
   CinemaAccessRequestsService,
@@ -203,6 +214,9 @@ const expectedProviders = [
   CinemaHomeService,
   CinemaCollectionsReadService,
   CinemaPeopleService,
+  CinemaPersonaFilmsService,
+  CinemaSearchService,
+  CinemaFeedSourceService,
   AdminCinemaTitlesService,
   AdminCinemaTakedownService,
   AdminCinemaCreditsService,
@@ -246,6 +260,7 @@ const externallyProvided: unknown[] = [
   CinemaTakedownReportService,
   NotificationsService,
   StorageService,
+  SubprofilePublicReadService,
 ];
 
 describe('CinemaModule wiring', () => {
@@ -264,6 +279,7 @@ describe('CinemaModule wiring', () => {
     for (const controller of [
       CinemaTitlesController,
       CinemaReadsController,
+      CinemaPersonaFilmsController,
       CinemaSubmissionsController,
     ]) {
       expect(guardsOf(controller)).toContain(CinemaAccessGuard);
@@ -278,6 +294,7 @@ describe('CinemaModule wiring', () => {
     const grantedControllers: unknown[] = [
       CinemaTitlesController,
       CinemaReadsController,
+      CinemaPersonaFilmsController,
       CinemaSubmissionsController,
     ];
     for (const controller of expectedControllers) {
@@ -287,6 +304,13 @@ describe('CinemaModule wiring', () => {
       // controller would gate one route the contract leaves open.
       expect(handlerGuardsOf(controller)).not.toContain(CinemaAccessGuard);
     }
+  });
+
+  it('binds CinemaAccessGuard on CinemaPersonaFilmsController', () => {
+    expect(guardsOf(CinemaPersonaFilmsController)).toEqual([
+      ActiveMemberGuard,
+      CinemaAccessGuard,
+    ]);
   });
 
   it.each([
@@ -335,6 +359,23 @@ describe('CinemaModule wiring', () => {
     );
     expect(exportsOf(NotificationsModule)).toContain(NotificationsService);
     expect(exportsOf(StorageModule)).toContain(StorageService);
+  });
+
+  it('imports SubprofilesModule for the persona read rule', () => {
+    expect(moduleImports()).toContain(SubprofilesModule);
+    expect(exportsOf(SubprofilesModule)).toContain(SubprofilePublicReadService);
+  });
+
+  it('exports exactly the services search and the feed read', () => {
+    expect(exportsOf(CinemaModule)).toEqual([
+      CinemaSearchService,
+      CinemaFeedSourceService,
+    ]);
+  });
+
+  it('keeps SearchModule and FeedModule out of the Cinema import graph', () => {
+    expect(importGraphReaches(CinemaModule, SearchModule)).toBe(false);
+    expect(importGraphReaches(CinemaModule, FeedModule)).toBe(false);
   });
 
   it('keeps the import graph acyclic (no imported module reaches CinemaModule)', () => {

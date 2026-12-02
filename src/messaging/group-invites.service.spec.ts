@@ -1,4 +1,8 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, Repository } from 'typeorm';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -674,6 +678,30 @@ describe('GroupInvitesService (messaging scan section 8)', () => {
       ).rejects.toMatchObject({
         response: expect.objectContaining({ code: INVITE_LINK_INVALID_CODE }),
       });
+    });
+
+    // SEC-122: a direct join call answers a block with the identical
+    // status, code and message body the preview gives an unknown token.
+    it('answers a block on join with the same 404 body as an unknown link, seating nobody', async () => {
+      blockFilter.blockedAgainstAnyOf.mockResolvedValue(new Set([INVITEE_ID]));
+      conversations.findOne.mockResolvedValueOnce(null);
+      const unknownLinkError = await service
+        .joinByToken('bad-token', INVITEE_ID)
+        .catch((error: unknown) => error);
+
+      const blockedError = await service
+        .joinByToken('tok123', INVITEE_ID)
+        .catch((error: unknown) => error);
+
+      expect(blockedError).toBeInstanceOf(NotFoundException);
+      expect((blockedError as NotFoundException).getStatus()).toBe(404);
+      expect((blockedError as NotFoundException).getResponse()).toEqual(
+        (unknownLinkError as NotFoundException).getResponse(),
+      );
+      expect((blockedError as NotFoundException).getResponse()).toEqual(
+        expect.objectContaining({ code: INVITE_LINK_INVALID_CODE }),
+      );
+      expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
     it('previews successfully for a caller with no removal or block', async () => {

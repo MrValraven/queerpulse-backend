@@ -2,9 +2,11 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   UseGuards,
@@ -15,6 +17,7 @@ import {
   ApiForbiddenResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
+  ApiBadGatewayResponse,
   ApiOperation,
   ApiTags,
   ApiUnauthorizedResponse,
@@ -31,6 +34,7 @@ import { Feature } from '../common/feature.decorator';
 import type { Paginated } from '../common/pagination';
 import { UserRole } from '../users/entities/user.entity';
 import { AdminCinemaSubmissionsService } from './admin-cinema-submissions.service';
+import type { CinemaPlaybackSession } from './cinema-response';
 import type {
   AdminCinemaSubmission,
   AdminCinemaSubmissionRow,
@@ -51,6 +55,7 @@ import {
  *   POST /admin/cinema/submissions/:id/status      -> AdminCinemaSubmission (200)
  *   POST /admin/cinema/submissions/:id/accept      -> AdminCinemaSubmission (200)
  *   POST /admin/cinema/submissions/:id/decline     -> AdminCinemaSubmission (200)
+ *   POST /admin/cinema/submissions/:id/playback    -> CinemaPlaybackSession (200, isPreview true)
  */
 @Feature('cinema')
 @ApiTags('Admin: Cinema')
@@ -111,7 +116,14 @@ export class AdminCinemaSubmissionsController {
   })
   @ApiOkResponse({ description: '`AdminCinemaSubmission`.' })
   @ApiNotFoundResponse({ description: '`cinema_submission_not_found`.' })
-  @ApiConflictResponse({ description: '`cinema_submission_not_open`.' })
+  @ApiConflictResponse({
+    description:
+      '`cinema_submission_not_open`, `cinema_submission_video_processing` (the film file is still uploading or processing), `cinema_submission_file_needs_draft` (a ready file needs a draft film), `cinema_submission_no_film` (no ready file and no screener link).',
+  })
+  @ApiForbiddenResponse({
+    description:
+      'Requires a moderator or admin role, or the `editorial` staff role. `cinema_submission_self_review`: the submitter cannot accept their own film.',
+  })
   accept(
     @CurrentUser() user: CurrentUserData,
     @Param('id') submissionId: string,
@@ -125,14 +137,43 @@ export class AdminCinemaSubmissionsController {
   @ApiOperation({
     summary: 'Decline an open submission with a note the submitter reads.',
   })
-  @ApiOkResponse({ description: '`AdminCinemaSubmission`.' })
+  @ApiOkResponse({
+    description:
+      '`AdminCinemaSubmission`. The film file, if any, is released after the decline commits.',
+  })
   @ApiNotFoundResponse({ description: '`cinema_submission_not_found`.' })
   @ApiConflictResponse({ description: '`cinema_submission_not_open`.' })
+  @ApiForbiddenResponse({
+    description:
+      'Requires a moderator or admin role, or the `editorial` staff role. `cinema_submission_self_review`: the submitter cannot decline their own film.',
+  })
   decline(
     @CurrentUser() user: CurrentUserData,
     @Param('id') submissionId: string,
     @Body() dto: DeclineCinemaSubmissionDto,
   ): Promise<AdminCinemaSubmission> {
     return this.submissions.decline(user.userId, submissionId, dto);
+  }
+
+  @Post(':id/playback')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary:
+      'A signed staff playback session for the submitted film file. Records no progress, view or audit row.',
+  })
+  @ApiOkResponse({
+    description: '`CinemaPlaybackSession` with isPreview true.',
+  })
+  @ApiNotFoundResponse({ description: '`cinema_submission_not_found`.' })
+  @ApiConflictResponse({
+    description:
+      '`cinema_submission_video_not_ready` (no ready film file, or it moved to a film).',
+  })
+  @ApiBadGatewayResponse({ description: '`cinema_mux_unavailable`.' })
+  playback(
+    @Param('id', ParseUUIDPipe) submissionId: string,
+  ): Promise<CinemaPlaybackSession> {
+    return this.submissions.createPlaybackSession(submissionId);
   }
 }

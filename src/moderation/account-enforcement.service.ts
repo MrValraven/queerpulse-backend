@@ -29,8 +29,12 @@ import { ReportSubjectResolverService } from './report-subject-resolver.service'
 import {
   enforcementTargetProtected,
   enforcementTargetUnresolved,
+  RESTRICTION_LIFT_SELF_CODE,
+  RESTRICTION_LIFT_SELF_MESSAGE,
   type EnforcementTargetProblem,
 } from './enforcement-refusals';
+import { isRestrictionInForce } from './restriction-in-force';
+import { refuseSelfReview } from '../common/refuse-self-review';
 import {
   BAN_INTERIM_SUSPENSION,
   BanRatification,
@@ -228,11 +232,9 @@ export class AccountEnforcementService {
     if (!user) {
       throw new NotFoundException('Member not found.');
     }
-    const hasLapsed =
-      user.restrictedUntil !== null && user.restrictedUntil <= new Date();
     return {
       userId: user.id,
-      restricted: user.restricted && !hasLapsed,
+      restricted: isRestrictionInForce(user),
       restrictedUntil: user.restrictedUntil,
     };
   }
@@ -263,6 +265,15 @@ export class AccountEnforcementService {
     restrictedUntil: Date | null;
   }> {
     const state = await this.restrictionState(userId);
+    // SEC-146. Before the idempotent early return and before any write: a
+    // staff member never lifts their own restriction. Their way out is an
+    // appeal decided by someone else, or the restriction lapsing.
+    refuseSelfReview(
+      actorId,
+      [state.userId],
+      RESTRICTION_LIFT_SELF_CODE,
+      RESTRICTION_LIFT_SELF_MESSAGE,
+    );
     if (!state.restricted) {
       return state;
     }

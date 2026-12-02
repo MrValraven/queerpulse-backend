@@ -52,6 +52,15 @@ export class WelcomeInviteService {
   /**
    * Answers with a `WelcomeInviteRefusedError` carrying one reason code:
    *  - `join_request_not_found` (404): no request has this id;
+   *  - `email_not_verified` (409, SEC-157): nobody proved they hold the
+   *    request's address (`emailVerifiedAt` is NULL, which every request filed
+   *    before the email-code flow carries). Emailing it could reach a stranger
+   *    and out the applicant, so nothing is sent. The applicant confirms the
+   *    address by filing again through `POST /auth/email-code/join-request/verify`:
+   *    that filing is stamped verified and goes to the queue, and when the old
+   *    row is still pending it is closed as `superseded` in the same
+   *    transaction. A reviewer then approves the verified filing, and its
+   *    welcome email can go out;
    *  - `invite_not_usable` (409): the request has no invite, or it is revoked,
    *    accepted or expired (the same resolved status reissue and revoke read);
    *  - `welcome_email_not_configured` (503): no API key, or no template id for
@@ -73,6 +82,11 @@ export class WelcomeInviteService {
     });
     if (!request) {
       throw new WelcomeInviteRefusedError('join_request_not_found');
+    }
+    // SEC-157. Checked before anything else about the request, so no path
+    // below can reach the mailer with an address nobody proved.
+    if (!request.emailVerifiedAt) {
+      throw new WelcomeInviteRefusedError('email_not_verified');
     }
     if (
       request.status !== PlatformJoinRequestStatus.Approved ||

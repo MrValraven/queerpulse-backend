@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   Conversation,
   ConversationKind,
@@ -71,8 +72,10 @@ export class GroupNotificationsListener {
         event.actorUserId,
       );
     } catch (error) {
-      this.logger.warn(
-        `group_added notification failed for conversation ${event.conversationId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-group-members-added',
+        error,
       );
     }
   }
@@ -109,8 +112,10 @@ export class GroupNotificationsListener {
         event.inviterUserId,
       );
     } catch (error) {
-      this.logger.warn(
-        `group_invite notification failed for conversation ${event.conversationId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'notifications-on-group-invite-created',
+        error,
       );
     }
   }

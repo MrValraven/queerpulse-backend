@@ -253,3 +253,16 @@ export function excludedContentTags(
     itemTags: itemTagsFor(sensitivities),
   };
 }
+
+/**
+ * Whether the member switched this sensitivity off: true when any tag of the
+ * sensitivity is in the excluded community tags.
+ */
+export function isSensitivityExcluded(
+  excludedTags: ExcludedContentTags,
+  sensitivity: ContentSensitivity,
+): boolean {
+  if (!excludedTags.communityTags.length) return false;
+  const excluded = new Set(excludedTags.communityTags);
+  return communityTagsFor([sensitivity]).some((tag) => excluded.has(tag));
+}

@@ -449,18 +449,23 @@ export class ListingsController {
   // why it lives here and not on `AdminListingsController` next to the
   // moderation `status` routes. It never moves `status` and never sends the
   // listing back for review.
+  //
+  // SEC-148. It publishes a note and a forwarding address on the public
+  // page, so a restricted member is refused like on `PATCH :ref`.
   @Patch(':ref/operating-state')
+  @UseGuards(NotRestrictedGuard)
   @ApiOperation({
     summary: "Set a listing's operating state (open, closed, moved)",
   })
   @ApiOkResponse({ description: 'The listing with its new operating state.' })
   @ApiNotFoundResponse({ description: 'No listing with that reference.' })
   @ApiForbiddenResponse({
-    description: 'The listing is not owned by the caller.',
+    description:
+      'The listing is not owned by the caller, or the caller is restricted.',
   })
   @ApiBadRequestResponse({
     description:
-      'A moved listing needs a destination, and any successor listing must be a different, live listing.',
+      'A moved listing needs a destination. Any successor listing must be a different listing the caller owns or co-manages (`code: MOVED_TO_LISTING_NOT_YOURS`, also for one that does not exist) and must be live (`code: MOVED_TO_LISTING_NOT_LIVE`).',
   })
   @ApiUnauthorizedResponse({
     description: 'Not an authenticated active member.',

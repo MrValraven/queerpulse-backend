@@ -65,6 +65,7 @@ import { UsersModule } from '../users/users.module';
 import { VolunteerOpportunity } from '../volunteering/entities/volunteer-opportunity.entity';
 import { VolunteerSignup } from '../volunteering/entities/volunteer-signup.entity';
 import { Vouch } from '../vouch/entities/vouch.entity';
+import { LandingFeature } from '../landing/entities/landing-feature.entity';
 import { AccountDeletionProcessorService } from './account-deletion-processor.service';
 import { ErasedSenderMessageReleaseService } from './erased-sender-message-release.service';
 import { AccountExportService } from './account-export.service';
@@ -89,6 +90,7 @@ import { Ambassador } from '../ambassadors/entities/ambassador.entity';
 import { BarterListing } from '../barter/entities/barter-listing.entity';
 import { BarterProposal } from '../barter/entities/barter-proposal.entity';
 import { ChangemakerNomination } from '../changemakers/entities/changemaker-nomination.entity';
+import { MuxService } from '../cinema/mux.service';
 import { WatchProgress } from '../cinema/entities/watch-progress.entity';
 import { CollectionItem } from '../collections/entities/collection-item.entity';
 import { Collection } from '../collections/entities/collection.entity';
@@ -294,6 +296,9 @@ import { SubprofileAffiliation } from '../subprofiles/entities/subprofile-affili
       Connection,
       Vouch,
       Activity,
+      // ENG-713: the member's homepage slots, read for the `profile` export.
+      // `LandingModule` keeps its own `forFeature`.
+      LandingFeature,
       // Read-only sources for the newer-domain export contributors
       // (see data-export-contributors.ts). Same cross-module registration
       // pattern as the entities above — the owning module keeps its own
@@ -504,6 +509,10 @@ import { SubprofileAffiliation } from '../subprofiles/entities/subprofile-affili
     // Cron-only; registering it starts the daily release of messages an
     // erasure held for an open report (ENG-243).
     ErasedSenderMessageReleaseService,
+    // Injected by the erasure sweep to delete an erased member's Cinema
+    // submission film files on Mux. It depends only on `ConfigService`, so
+    // AccountModule provides it directly and never imports `CinemaModule`.
+    MuxService,
     // The newer-domain export contributors + the registry token that collects
     // them. Adding a domain to the Art. 20 archive is exactly: implement a
     // DataExportContribution and add it here.

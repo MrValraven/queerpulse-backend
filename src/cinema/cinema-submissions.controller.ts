@@ -2,14 +2,17 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
   UseGuards,
 } from '@nestjs/common';
 import {
+  ApiBadGatewayResponse,
   ApiConflictResponse,
   ApiCookieAuth,
   ApiCreatedResponse,
@@ -21,19 +24,26 @@ import {
   ApiUnauthorizedResponse,
   ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
+import { Throttle, seconds } from '@nestjs/throttler';
 import {
   CurrentUser,
   CurrentUserData,
 } from '../auth/decorators/current-user.decorator';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { Feature } from '../common/feature.decorator';
+import { UserPresignThrottlerGuard } from '../storage/user-presign-throttler.guard';
 import { CinemaAccessGuard } from './cinema-access.guard';
 import type { CinemaSubmissionMine } from './cinema-submission-response';
 import {
   CinemaSubmissionsService,
+  type CinemaSubmissionVideoUpload,
   type CinemaTerms,
 } from './cinema-submissions.service';
-import { CreateCinemaSubmissionDto } from './dto/cinema-submission.dto';
+import {
+  CinemaSubmissionVideoUploadDto,
+  CreateCinemaSubmissionDto,
+  UpdateCinemaSubmissionScreenerDto,
+} from './dto/cinema-submission.dto';
 
 /**
  * Member submissions (Granted). The submission body holds a screener URL and
@@ -66,7 +76,7 @@ export class CinemaSubmissionsController {
   @ApiCreatedResponse({ description: '`CinemaSubmissionMine`.' })
   @ApiUnprocessableEntityResponse({
     description:
-      '`cinema_rights_not_confirmed`, `cinema_upload_wrong_kind` or `cinema_submission_persona_kind`.',
+      '`cinema_rights_not_confirmed`, `cinema_screener_url_required`, `cinema_upload_wrong_kind` or `cinema_submission_persona_kind`.',
   })
   @ApiConflictResponse({
     description:
@@ -103,5 +113,51 @@ export class CinemaSubmissionsController {
     @Param('id', ParseUUIDPipe) submissionId: string,
   ): Promise<CinemaSubmissionMine> {
     return this.submissions.withdraw(user.userId, submissionId);
+  }
+
+  // The answer carries a signed upload URL: never cached, and minted at
+  // most 10 times an hour per member.
+  @Post(':id/video-upload')
+  @HttpCode(HttpStatus.CREATED)
+  @Header('Cache-Control', 'no-store')
+  @UseGuards(UserPresignThrottlerGuard)
+  @Throttle({ default: { limit: 10, ttl: seconds(3600) } })
+  @ApiOperation({
+    summary:
+      'Mints a 24 hour upload for the film file of one of the caller open submissions.',
+  })
+  @ApiCreatedResponse({ description: '`CinemaMuxUpload`.' })
+  @ApiNotFoundResponse({ description: '`cinema_submission_not_found`.' })
+  @ApiConflictResponse({
+    description:
+      '`cinema_submission_video_locked` or `cinema_upload_already_processing`.',
+  })
+  @ApiUnprocessableEntityResponse({
+    description: '`cinema_video_wrong_type` or `cinema_video_too_large`.',
+  })
+  @ApiBadGatewayResponse({ description: '`cinema_mux_unavailable`.' })
+  requestVideoUpload(
+    @CurrentUser() user: CurrentUserData,
+    @Param('id', ParseUUIDPipe) submissionId: string,
+    @Body() dto: CinemaSubmissionVideoUploadDto,
+  ): Promise<CinemaSubmissionVideoUpload> {
+    return this.submissions.requestVideoUpload(user.userId, submissionId, dto);
+  }
+
+  @Patch(':id/screener')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Sets or replaces the screener link of one of the caller open submissions.',
+  })
+  @ApiOkResponse({ description: '`CinemaSubmissionMine`.' })
+  @ApiNotFoundResponse({ description: '`cinema_submission_not_found`.' })
+  @ApiConflictResponse({ description: '`cinema_submission_video_locked`.' })
+  updateScreener(
+    @CurrentUser() user: CurrentUserData,
+    @Param('id', ParseUUIDPipe) submissionId: string,
+    @Body() dto: UpdateCinemaSubmissionScreenerDto,
+  ): Promise<CinemaSubmissionMine> {
+    return this.submissions.updateScreener(user.userId, submissionId, dto);
   }
 }

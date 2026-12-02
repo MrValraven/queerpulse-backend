@@ -17,6 +17,11 @@ import {
   Community,
 } from '../communities/entities/community.entity';
 import { ownRosterRowCountsSql } from '../communities/subcommunity-rules';
+import {
+  CinemaFeedSourceService,
+  CinemaNewFilmsGroup,
+} from '../cinema/cinema-feed-source.service';
+import type { CinemaTitleCard } from '../cinema/cinema-response';
 import { ConnectionsService } from '../connections/connections.service';
 import { ConnectionStatus } from '../connections/entities/connection.entity';
 import { directoryTierClause } from '../profiles/member-directory.query';
@@ -64,10 +69,13 @@ import {
   FeedPostInteractions,
 } from './feed-interactions.service';
 import {
+  ContentSensitivity,
   excludedContentTags,
   ExcludedContentTags,
+  isSensitivityExcluded,
   NO_EXCLUDED_CONTENT_TAGS,
 } from './content-sensitivity';
+import { CINEMA_FEED_SOURCE_ID } from './entities/feed-source-mute.entity';
 import {
   MutedFeedSources,
   NO_MUTED_SOURCES,
@@ -75,6 +83,7 @@ import {
 } from './feed-mute.service';
 import { decodeRankedCursor, encodeRankedCursor } from './feed-ranked-cursor';
 import {
+  cinemaNewFilmsToFeedItem,
   communityNewMemberToFeedItem,
   communityPostToFeedItem,
   eventToFeedItem,
@@ -148,14 +157,20 @@ const NO_TIME_BOUNDS: FeedTimeBounds = {};
  * straight off `magazine_article` on the same "no new table" idiom. It is the
  * one source with no member author and no community behind it: its byline is
  * a `magazine_author` row, which may or may not be linked to an account. It
- * is unioned into the `all` tab only — see `sourcesForTab`. */
+ * is unioned into the `all` tab only (see `sourcesForTab`).
+ *
+ * `cinema_titles` is the "New on Cinema" source: one candidate per Lisbon day
+ * of first publishes, answered by `CinemaFeedSourceService` under Cinema's own
+ * visibility rules. It has no author and no community, and is unioned into the
+ * `all` tab only. */
 type SourceKind =
   | 'community_post'
   | 'forum_thread'
   | 'gathering'
   | 'new_member'
   | 'community_new_member'
-  | 'magazine_article';
+  | 'magazine_article'
+  | 'cinema_titles';
 
 /**
  * A row from any one source, reduced to just what the cross-source merge
@@ -177,7 +192,8 @@ interface Candidate {
     | Event
     | Profile
     | CommunityMember
-    | MagazineArticle;
+    | MagazineArticle
+    | CinemaNewFilmsGroup;
   /** `magazine_article` only (PRD-107). Resolved in `fetchCandidates` rather
    *  than in `toFeedItems` because the byline is also what `authorId` above is
    *  derived from, and the block filter needs that BEFORE the mapping runs. */
@@ -260,6 +276,9 @@ function communityIdOf(candidate: Candidate): string | null {
     // A magazine piece belongs to an ISSUE, never to a community, so there is
     // no room behind it to score membership on or to mute.
     case 'magazine_article':
+      return null;
+    // A day of new films belongs to Cinema, never to a community.
+    case 'cinema_titles':
       return null;
   }
 }
@@ -396,6 +415,7 @@ export class FeedService {
     private readonly connectionsService: ConnectionsService,
     private readonly feedInteractions: FeedInteractionsService,
     private readonly feedMutes: FeedMuteService,
+    private readonly cinemaFeedSource: CinemaFeedSourceService,
   ) {}
 
   /**
@@ -883,6 +903,7 @@ export class FeedService {
           'gathering',
           'new_member',
           'magazine_article',
+          'cinema_titles',
         ];
     }
   }
@@ -1572,6 +1593,39 @@ export class FeedService {
           row,
         }));
       }
+      case 'cinema_titles': {
+        // "New on Cinema": one candidate per Lisbon day of first publishes.
+        // A member who muted the card, or switched the sexuality and identity
+        // filter on, never reaches Cinema's query at all. Without a Cinema
+        // grant the source answers an empty list itself.
+        if (
+          mutedSources.isCinemaMuted === true ||
+          isSensitivityExcluded(
+            excludedTags,
+            ContentSensitivity.SexualityIdentity,
+          )
+        ) {
+          return [];
+        }
+        const groups = await this.cinemaFeedSource.newFilmGroups(viewerId, {
+          limit,
+          createdAtAtMost,
+          cursor: cursor ? decodeCursor(cursor) : null,
+        });
+        return groups.flatMap((group) => {
+          const newestTitleId = group.titleIds[0];
+          if (newestTitleId === undefined) return [];
+          return [
+            {
+              id: newestTitleId,
+              createdAt: group.groupAt,
+              type: 'cinema_titles' as const,
+              authorId: null,
+              row: group,
+            },
+          ];
+        });
+      }
       case 'magazine_article': {
         // PRD-107. Published magazine journalism, newest-published first.
         //
@@ -1989,12 +2043,14 @@ export class FeedService {
    * `dropBlocked` applies to the member card itself): the card must not
    * count, and so hint at, someone the viewer has severed contact with.
    *
-   * No member-level gate applies. Profiles carry no setting that hides a
-   * member's connection list (`privateNetwork` hides the vouch network, a
-   * separate graph), and the profile page's own mutuals chip
-   * (`ConnectionsService.mutualMembers`) shows this count to any viewer who
-   * can open the profile. The feed's new-member sources already apply the
-   * same "may the viewer see this member at all" gates the profile does.
+   * No member-level gate applies here. The feed carries a count with no names,
+   * the same shape the profile page's mutuals route
+   * (`GET /profiles/:slug/mutuals`, `ConnectionsService.mutualMembers`) gives
+   * under the owner's `privateNetwork` setting: the true count and an empty
+   * name list. That route also answers an empty result (count 0) to a viewer
+   * held to the limited profile card (`canViewFull`, SEC-138); this count runs
+   * no such check. The feed's new-member sources already apply the same "may
+   * the viewer see this member at all" gates the profile does.
    *
    * Returns null when there is no signed-in viewer, so the caller omits the
    * field entirely. Raw SQL through the repository with
@@ -2287,6 +2343,14 @@ export class FeedService {
           parentName: null,
         };
       }
+      if (candidate.type === 'cinema_titles') {
+        return {
+          kind: 'cinema',
+          id: CINEMA_FEED_SOURCE_ID,
+          name: 'New on Cinema',
+          parentName: null,
+        };
+      }
       if (!community) return null;
       const parentName = community.parentId
         ? (communityById.get(community.parentId)?.name ?? null)
@@ -2336,7 +2400,21 @@ export class FeedService {
     // page.
     const studioOrigins = studioShareOrigins();
 
-    return candidates.map((c) => {
+    // "New on Cinema": the cards of every group on the page, read once. A
+    // film taken down or hidden by a block since the grouping read is absent
+    // from the map, and `cinemaNewFilmsToFeedItem` leaves it out.
+    const cinemaTitleIds = candidates.flatMap((candidate) =>
+      candidate.type === 'cinema_titles'
+        ? (candidate.row as CinemaNewFilmsGroup).titleIds
+        : [],
+    );
+    const cinemaCardsById: Map<string, CinemaTitleCard> = cinemaTitleIds.length
+      ? await this.cinemaFeedSource.loadFilmCards(viewerId, [
+          ...new Set(cinemaTitleIds),
+        ])
+      : new Map<string, CinemaTitleCard>();
+
+    const feedItems = candidates.map((c): FeedItem | null => {
       const author: MemberRef | null = c.authorId
         ? (authors.get(c.authorId) ?? null)
         : null;
@@ -2441,7 +2519,17 @@ export class FeedService {
             ...signals,
           };
         }
+        case 'cinema_titles': {
+          const item = cinemaNewFilmsToFeedItem(
+            c.row as CinemaNewFilmsGroup,
+            cinemaCardsById,
+          );
+          // A group whose films all left between the grouping read and the
+          // card read has no card to show.
+          return item ? { ...item, ...signals } : null;
+        }
       }
     });
+    return feedItems.filter((item): item is FeedItem => item !== null);
   }
 }

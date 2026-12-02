@@ -144,6 +144,56 @@ describe('MuxService.deleteAsset', () => {
   });
 });
 
+describe('MuxService playback ids (SEC-127)', () => {
+  it('deletes a playback id and swallows a 404', async () => {
+    const service = await makeService();
+    const deletePlaybackId = jest
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce({ status: 404 });
+    (service as unknown as { client: unknown }).client = {
+      video: { assets: { deletePlaybackId } },
+    };
+    await expect(
+      service.deletePlaybackId('asset-1', 'playback-1'),
+    ).resolves.toBeUndefined();
+    await expect(
+      service.deletePlaybackId('asset-1', 'playback-1'),
+    ).resolves.toBeUndefined();
+    expect(deletePlaybackId).toHaveBeenCalledWith('asset-1', 'playback-1');
+  });
+
+  it('rethrows a non-404 playback id deletion failure', async () => {
+    const service = await makeService();
+    (service as unknown as { client: unknown }).client = {
+      video: {
+        assets: {
+          deletePlaybackId: jest.fn().mockRejectedValue({ status: 500 }),
+        },
+      },
+    };
+    await expect(
+      service.deletePlaybackId('asset-1', 'playback-1'),
+    ).rejects.toEqual({ status: 500 });
+  });
+
+  it('creates a signed playback id and answers its id', async () => {
+    const service = await makeService();
+    const createPlaybackId = jest
+      .fn()
+      .mockResolvedValue({ id: 'playback-2', policy: 'signed' });
+    (service as unknown as { client: unknown }).client = {
+      video: { assets: { createPlaybackId } },
+    };
+    await expect(service.createSignedPlaybackId('asset-1')).resolves.toBe(
+      'playback-2',
+    );
+    expect(createPlaybackId).toHaveBeenCalledWith('asset-1', {
+      policy: 'signed',
+    });
+  });
+});
+
 describe('MuxService.cancelDirectUpload', () => {
   it('cancels a waiting upload', async () => {
     const service = await makeService();
@@ -245,6 +295,7 @@ describe('MuxService.createDirectUpload', () => {
       new_asset_settings: {
         playback_policy: ['signed'],
         video_quality: 'basic',
+        max_resolution_tier: '1080p',
         passthrough: 'title-uuid',
       },
     });
@@ -252,6 +303,39 @@ describe('MuxService.createDirectUpload', () => {
       uploadId: 'up-1',
       uploadUrl: 'https://storage.mux.com/put',
     });
+  });
+
+  it('sends a timeout only when asked', async () => {
+    const service = await makeService();
+    const uploadsCreate = jest
+      .fn()
+      .mockResolvedValue({ id: 'up-1', url: 'https://storage.mux.com/put' });
+    (service as unknown as { client: unknown }).client = {
+      video: { uploads: { create: uploadsCreate } },
+    };
+
+    const createBodies = (): Record<string, unknown>[] =>
+      (uploadsCreate.mock.calls as [Record<string, unknown>][]).map(
+        ([body]) => body,
+      );
+
+    await service.createDirectUpload('title-1');
+    expect(createBodies()[0]).not.toHaveProperty('timeout');
+
+    await service.createDirectUpload('submission:1', { timeoutSeconds: 86400 });
+    expect(createBodies()[1]).toMatchObject({
+      timeout: 86400,
+      cors_origin: 'http://localhost:5173',
+      new_asset_settings: {
+        playback_policy: ['signed'],
+        video_quality: 'basic',
+        max_resolution_tier: '1080p',
+        passthrough: 'submission:1',
+      },
+    });
+
+    await service.createDirectUpload('title-1', {});
+    expect(createBodies()[2]).not.toHaveProperty('timeout');
   });
 });
 

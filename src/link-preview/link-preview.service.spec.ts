@@ -81,6 +81,27 @@ describe('LinkPreviewService Studio refusal (Studio rich cards)', () => {
   });
 });
 
+describe('LinkPreviewService Cinema refusal (Cinema links)', () => {
+  it.each([
+    'https://queerpulse.com/cinema/films/night-swim',
+    'https://queerpulse.com/cinema',
+    'https://www.queerpulse.com/cinema/filmmakers/ana',
+  ])('refuses to unfurl any own-origin /cinema URL: %s', async (url) => {
+    const service = new LinkPreviewService();
+
+    await expect(service.preview(url)).resolves.toEqual(emptyPreview(url));
+    expect(mockedSafeFetchHtml).not.toHaveBeenCalled();
+  });
+
+  it('still unfurls a /cinema path on another host', async () => {
+    const service = new LinkPreviewService();
+
+    await service.preview('https://elsewhere.example/cinema/films/night-swim');
+
+    expect(mockedSafeFetchHtml).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('LinkPreviewService image address (SEC-23)', () => {
   const API_ORIGIN = 'https://api.queerpulse.test';
   const OG_IMAGE = 'https://tracker.example/pixel.png?reader=1';

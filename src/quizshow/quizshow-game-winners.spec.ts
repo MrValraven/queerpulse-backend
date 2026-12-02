@@ -5,6 +5,7 @@ import type {
   QuizshowLiveTeam,
 } from './quizshow-engine-types';
 import {
+  countedPlayerCountOf,
   eventGameWinnersOf,
   shouldNumberEventGame,
 } from './quizshow-game-winners';
@@ -64,11 +65,14 @@ function teamState(
 }
 
 describe('shouldNumberEventGame', () => {
-  it('numbers an event game with a first place', () => {
+  const twoPlayers = soloState(['p1', 'p2']).players;
+
+  it('numbers an event game with a first place and two players', () => {
     expect(
-      shouldNumberEventGame({ kind: 'event', isPractice: false }, [
-        podiumEntry(1, 'player', 'p1'),
-      ]),
+      shouldNumberEventGame(
+        { kind: 'event', isPractice: false, players: twoPlayers },
+        [podiumEntry(1, 'player', 'p1')],
+      ),
     ).toBe(true);
   });
 
@@ -78,7 +82,65 @@ describe('shouldNumberEventGame', () => {
     [{ kind: 'event', isPractice: false }, []],
     [{ kind: 'event', isPractice: false }, [podiumEntry(2, 'player', 'p1')]],
   ])('numbers nothing for %p with podium %p', (state, podium) => {
-    expect(shouldNumberEventGame(state as never, podium)).toBe(false);
+    expect(
+      shouldNumberEventGame({ ...state, players: twoPlayers } as never, podium),
+    ).toBe(false);
+  });
+
+  it('numbers nothing for a game one player took part in', () => {
+    expect(
+      shouldNumberEventGame(
+        {
+          kind: 'event',
+          isPractice: false,
+          players: soloState(['p1']).players,
+        },
+        [podiumEntry(1, 'player', 'p1')],
+      ),
+    ).toBe(false);
+  });
+
+  it('numbers a game one player took part in when the host counts it', () => {
+    expect(
+      shouldNumberEventGame(
+        {
+          kind: 'event',
+          isPractice: false,
+          players: soloState(['p1']).players,
+        },
+        [podiumEntry(1, 'player', 'p1')],
+        true,
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps the host count from numbering a practice session', () => {
+    expect(
+      shouldNumberEventGame(
+        {
+          kind: 'event',
+          isPractice: true,
+          players: soloState(['p1']).players,
+        },
+        [podiumEntry(1, 'player', 'p1')],
+        true,
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('countedPlayerCountOf', () => {
+  it('leaves out co-host players and players who are gone', () => {
+    const state = soloState(['p1', 'p2', 'p3', 'p4'], { cohost: ['p2'] });
+    state.players.set('p3', member('p3', { removedAt: 5 }));
+    state.players.set('p4', member('p4', { leftAt: 6 }));
+    expect(countedPlayerCountOf(state)).toBe(1);
+  });
+
+  it('counts one member once', () => {
+    const state = soloState(['p1']);
+    state.players.set('p2', member('p2', { userId: 'user-p1' }));
+    expect(countedPlayerCountOf(state)).toBe(1);
   });
 });
 

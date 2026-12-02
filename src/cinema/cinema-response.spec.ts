@@ -11,6 +11,7 @@ import {
 } from './entities/cinema-title.entity';
 import {
   CINEMA_PERSONA_COLUMNS_SQL,
+  EMPTY_CINEMA_PERSONA_FILMS,
   isFinishedPosition,
   toCinemaCaptionTrackRef,
   toCinemaContentNote,
@@ -206,5 +207,15 @@ describe('cinema read mappers', () => {
       endSeconds: 20,
       position: 0,
     });
+  });
+});
+
+describe('EMPTY_CINEMA_PERSONA_FILMS', () => {
+  it('freezes the empty persona films answer', () => {
+    expect(EMPTY_CINEMA_PERSONA_FILMS).toEqual({
+      films: [],
+      filmmakerPagePath: null,
+    });
+    expect(Object.isFrozen(EMPTY_CINEMA_PERSONA_FILMS)).toBe(true);
   });
 });

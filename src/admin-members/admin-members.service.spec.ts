@@ -1135,6 +1135,25 @@ describe('AdminMembersService', () => {
       expect(result.staffRoles).toEqual(['magazine_editor']);
     });
 
+    it('refuses to grant a staff role to a member under an active restriction (SEC-146)', async () => {
+      profiles.findOne.mockResolvedValue(makeProfile());
+      transactionUsers.findOne.mockResolvedValue({
+        id: 'user-ines',
+        isSystem: false,
+        restricted: true,
+        restrictedUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      });
+      transactionStaffRoles.findOne.mockResolvedValue(null); // not already held
+
+      await expect(
+        service.grantStaffRole('user-admin', 'ines-martins', 'magazine_editor'),
+      ).rejects.toMatchObject({
+        response: { code: 'PROMOTION_TARGET_RESTRICTED' },
+      });
+      expect(transactionStaffRoles.save).not.toHaveBeenCalled();
+      expect(transactionAuditLogs.save).not.toHaveBeenCalled();
+    });
+
     describe('house Music co-host seats', () => {
       const removedSeatRows = [
         {
@@ -1755,6 +1774,25 @@ describe('AdminMembersService', () => {
         'user-ines',
       );
       expect(transactionUsers.update).not.toHaveBeenCalled();
+    });
+
+    it('refuses to promote a member under an active restriction (SEC-146)', async () => {
+      profiles.findOne.mockResolvedValue(makeProfile());
+      transactionUsers.findOne.mockResolvedValue({
+        id: 'user-ines',
+        role: UserRole.Member,
+        isSystem: false,
+        restricted: true,
+        restrictedUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      });
+
+      await expect(
+        service.updateRole('user-admin', 'ines-martins', UserRole.Moderator),
+      ).rejects.toMatchObject({
+        response: { code: 'PROMOTION_TARGET_RESTRICTED' },
+      });
+      expect(transactionUsers.update).not.toHaveBeenCalled();
+      expect(transactionAuditLogs.save).not.toHaveBeenCalled();
     });
 
     it('keeps the seat of a member promoted to admin', async () => {

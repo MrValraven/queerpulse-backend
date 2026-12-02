@@ -34,6 +34,11 @@ export class CinemaAccessRequest {
   })
   user?: User;
 
+  // True when the request came through a member invite (migration
+  // `AddCinemaFollowups_1841400000000`).
+  @Column({ type: 'boolean', default: false })
+  isFromInvite!: boolean;
+
   @Column({ type: 'timestamptz', precision: 3, default: () => 'now()' })
   createdAt!: Date;
 }

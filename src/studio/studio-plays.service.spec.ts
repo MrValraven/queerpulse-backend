@@ -15,7 +15,7 @@ const TRACK_ID = 'd4000000-0000-4000-8000-000000000001';
 describe('StudioPlaysService', () => {
   let manager: { query: jest.Mock };
   let dataSource: { query: jest.Mock; transaction: jest.Mock };
-  let gate: { admit: jest.Mock<StudioPlayGateDecision, [string]> };
+  let gate: { admit: jest.Mock<StudioPlayGateDecision, [string, string]> };
   let playMilestones: { recordPlayMilestones: jest.Mock };
   let service: StudioPlaysService;
   let warnSpy: jest.SpyInstance;
@@ -38,7 +38,7 @@ describe('StudioPlaysService', () => {
     };
     gate = {
       admit: jest
-        .fn<StudioPlayGateDecision, [string]>()
+        .fn<StudioPlayGateDecision, [string, string]>()
         .mockReturnValue('admitted'),
     };
     playMilestones = {
@@ -55,8 +55,16 @@ describe('StudioPlaysService', () => {
     jest.useRealTimers();
   });
 
+  // ENG-726 adds `no_stream` (no stream of the track issued to the caller,
+  // or its marker already used) and `daily_limit`; both resolve silently,
+  // like a throttled play, so the route still answers 204.
   it('reads nothing when the gate refuses', async () => {
-    for (const decision of ['throttled', 'too_soon'] as const) {
+    for (const decision of [
+      'throttled',
+      'too_soon',
+      'no_stream',
+      'daily_limit',
+    ] as const) {
       gate.admit.mockReturnValue(decision);
 
       await expect(
@@ -72,7 +80,7 @@ describe('StudioPlaysService', () => {
   it('passes the track and the caller to the eligibility read', async () => {
     await service.recordPlay(USER_ID, TRACK_ID);
 
-    expect(gate.admit.mock.calls).toEqual([[USER_ID]]);
+    expect(gate.admit.mock.calls).toEqual([[USER_ID, TRACK_ID]]);
     expect(dataSource.query.mock.calls).toEqual([
       [PLAY_ELIGIBILITY_SQL, [TRACK_ID, USER_ID]],
     ]);
@@ -82,6 +90,7 @@ describe('StudioPlaysService', () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-10-27T12:00:00.000Z'));
     const realGate = new StudioPlayGate();
+    realGate.recordIssuedStream(USER_ID, TRACK_ID, '2026-10-27T13:00:00.000Z');
     const admitSpy = jest.spyOn(realGate, 'admit');
     const gatedService = buildService(realGate);
     dataSource.query.mockResolvedValue([]);
@@ -94,11 +103,26 @@ describe('StudioPlaysService', () => {
       gatedService.recordPlay(USER_ID, TRACK_ID),
     ).resolves.toBeUndefined();
 
-    expect(admitSpy.mock.calls).toEqual([[USER_ID], [USER_ID]]);
+    expect(admitSpy.mock.calls).toEqual([
+      [USER_ID, TRACK_ID],
+      [USER_ID, TRACK_ID],
+    ]);
     expect(
       admitSpy.mock.results.map((result): unknown => result.value),
     ).toEqual(['admitted', 'too_soon']);
     expect(dataSource.query).toHaveBeenCalledTimes(1);
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+    expect(playMilestones.recordPlayMilestones).not.toHaveBeenCalled();
+  });
+
+  it('counts nothing for a play with no stream issued, through the real gate', async () => {
+    const gatedService = buildService(new StudioPlayGate());
+
+    await expect(
+      gatedService.recordPlay(USER_ID, TRACK_ID),
+    ).resolves.toBeUndefined();
+
+    expect(dataSource.query).not.toHaveBeenCalled();
     expect(dataSource.transaction).not.toHaveBeenCalled();
     expect(playMilestones.recordPlayMilestones).not.toHaveBeenCalled();
   });

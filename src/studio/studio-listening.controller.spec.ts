@@ -1,6 +1,7 @@
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { StudioCatalogService } from './studio-catalog.service';
 import { StudioListeningController } from './studio-listening.controller';
+import { StudioPlayGate } from './studio-play-gate';
 import { StudioPlaylistReadsService } from './studio-playlist-reads.service';
 import { encodeStudioSearchCursor } from './studio-search-cursor';
 
@@ -8,6 +9,10 @@ const VIEWER = { userId: 'viewer-1' } as CurrentUserData;
 const PERSONA_ID = 'b1000000-0000-4000-8000-000000000001';
 const TRACK_ID = 'b1000000-0000-4000-8000-000000000002';
 const playlistCard = { id: 'playlist-1' };
+const STREAM = {
+  url: 'https://audio.example/signed',
+  expiresAt: '2026-12-02T12:15:00.000Z',
+};
 
 describe('StudioListeningController', () => {
   let catalog: {
@@ -20,7 +25,9 @@ describe('StudioListeningController', () => {
     getArtist: jest.Mock;
     getTracks: jest.Mock;
     getTrackByLink: jest.Mock;
+    getStream: jest.Mock;
   };
+  let playGate: { recordIssuedStream: jest.Mock };
   let playlistReads: {
     searchPlaylists: jest.Mock;
     searchPlaylistsPage: jest.Mock;
@@ -48,7 +55,9 @@ describe('StudioListeningController', () => {
       getArtist: jest.fn().mockResolvedValue({ artist: { id: PERSONA_ID } }),
       getTracks: jest.fn().mockResolvedValue({ items: [] }),
       getTrackByLink: jest.fn().mockResolvedValue({ id: TRACK_ID }),
+      getStream: jest.fn().mockResolvedValue(STREAM),
     };
+    playGate = { recordIssuedStream: jest.fn() };
     playlistReads = {
       searchPlaylists: jest.fn().mockResolvedValue([playlistCard]),
       searchPlaylistsPage: jest
@@ -59,7 +68,27 @@ describe('StudioListeningController', () => {
     controller = new StudioListeningController(
       catalog as unknown as StudioCatalogService,
       playlistReads as unknown as StudioPlaylistReadsService,
+      playGate as unknown as StudioPlayGate,
     );
+  });
+
+  // ENG-726: a play counts only against a stream issued to that member.
+  it('records the issued-stream marker when it hands out a stream', async () => {
+    await expect(controller.getStream(VIEWER, TRACK_ID)).resolves.toBe(STREAM);
+    expect(catalog.getStream).toHaveBeenCalledWith('viewer-1', TRACK_ID);
+    expect(playGate.recordIssuedStream).toHaveBeenCalledWith(
+      'viewer-1',
+      TRACK_ID,
+      STREAM.expiresAt,
+    );
+  });
+
+  it('records no marker when the stream is refused', async () => {
+    catalog.getStream.mockRejectedValue(new Error('Track not found'));
+    await expect(controller.getStream(VIEWER, TRACK_ID)).rejects.toThrow(
+      'Track not found',
+    );
+    expect(playGate.recordIssuedStream).not.toHaveBeenCalled();
   });
 
   it('reads a batch of tracks for the viewer, in the order asked', async () => {

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -75,34 +76,47 @@ export class ListingTeamAlertsListener {
 
   @OnEvent(LISTING_TEAM_INVITED)
   async handleInvited(event: ListingTeamAlertEvent): Promise<void> {
-    await this.send(event, 'pending', 'persona', (row) => ({
-      type: NotificationType.ListingTeamInvite,
-      payload: {
-        subprofileId: row.subprofile_id,
-        personaName: row.persona_name,
-        listingName: row.listing_name,
-        listingSlug: row.listing_slug,
-        roleLabel: row.role_label ?? null,
-      },
-    }));
+    await this.send(
+      'listing-team-invited-alert',
+      event,
+      'pending',
+      'persona',
+      (row) => ({
+        type: NotificationType.ListingTeamInvite,
+        payload: {
+          subprofileId: row.subprofile_id,
+          personaName: row.persona_name,
+          listingName: row.listing_name,
+          listingSlug: row.listing_slug,
+          roleLabel: row.role_label ?? null,
+        },
+      }),
+    );
   }
 
   @OnEvent(LISTING_TEAM_REQUESTED)
   async handleRequested(event: ListingTeamAlertEvent): Promise<void> {
-    await this.send(event, 'pending', 'listing', (row) => ({
-      type: NotificationType.ListingTeamRequest,
-      payload: {
-        listingRef: row.listing_ref,
-        listingName: row.listing_name,
-        personaName: row.persona_name,
-        personaHandle: row.persona_handle,
-      },
-    }));
+    await this.send(
+      'listing-team-requested-alert',
+      event,
+      'pending',
+      'listing',
+      (row) => ({
+        type: NotificationType.ListingTeamRequest,
+        payload: {
+          listingRef: row.listing_ref,
+          listingName: row.listing_name,
+          personaName: row.persona_name,
+          personaHandle: row.persona_handle,
+        },
+      }),
+    );
   }
 
   @OnEvent(LISTING_TEAM_ACCEPTED)
   async handleAccepted(event: ListingTeamAlertEvent): Promise<void> {
     await this.send(
+      'listing-team-accepted-alert',
       event,
       'accepted',
       (row) => row.initiated_by,
@@ -123,6 +137,7 @@ export class ListingTeamAlertsListener {
   }
 
   private async send(
+    job: string,
     event: ListingTeamAlertEvent,
     requiredStatus: 'pending' | 'accepted',
     recipientSide: TeamSide | ((row: TeamAlertRow) => TeamSide),
@@ -170,9 +185,7 @@ export class ListingTeamAlertsListener {
         isActingSideUnlinkedPersona ? undefined : event.actingUserId,
       );
     } catch (error) {
-      this.logger.warn(
-        `Team alert failed for ${event.memberId}: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, job, error);
     }
   }
 }

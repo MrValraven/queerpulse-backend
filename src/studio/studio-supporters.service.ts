@@ -18,6 +18,7 @@ import {
   blockedWithAnyPersonaMemberSql,
   chosenPersonaShowableSql,
   chosenPersonaShownToOthersSql,
+  hiddenFromAnyPersonaMemberSql,
   personaIdentityBlockedBySql,
   personaMemberUserIdsSql,
 } from './studio-persona-members';
@@ -75,6 +76,12 @@ function supportableArtistSql(
  * with a Studio grant, clear of blocks either way with every persona member
  * (a listener shown as an unlinked persona skips this check, SEC-02: hiding
  * them on a block would tell the persona members who runs that persona),
+ * whose profile is not hidden from any persona member (SEC-151, the
+ * `hidden_from_members` "hide my profile from this person" row: an account
+ * row or a linked persona would show the person they hid from their name and
+ * face, so the listener is left out of the ranking and the count, the same
+ * omission an `is_hidden` preference gets; an unlinked persona names nobody
+ * and skips the check for the SEC-02 reason above),
  * outside the persona members today, still a member of the persona it chose
  * to show, that chosen persona clear of an identity block by any persona
  * member (ruling 4), neither removed nor taken down by a moderator, and
@@ -101,6 +108,13 @@ function eligibleSupporterSql(
        AND ${unlinkedPersonaByIdSql(shownAsExpression)}
      )
      OR NOT ${blockedWithAnyPersonaMemberSql(userIdExpression, '$1')}
+   )
+   AND (
+     (
+       ${shownAsExpression} IS NOT NULL
+       AND ${unlinkedPersonaByIdSql(shownAsExpression)}
+     )
+     OR NOT ${hiddenFromAnyPersonaMemberSql(userIdExpression, '$1')}
    )
    AND ${userIdExpression} NOT IN ${personaMemberUserIdsSql('$1')}
    AND (

@@ -13,6 +13,8 @@ import type {
   CinemaCaptionAvailability,
   CinemaFormat,
   CinemaSubmissionStatus,
+  CinemaSubmissionVideoStatus,
+  CinemaVideoFailureReason,
 } from '../cinema.constants';
 import { CinemaOpenCall } from './cinema-open-call.entity';
 import { CinemaTitle } from './cinema-title.entity';
@@ -25,7 +27,8 @@ import { CinemaTitle } from './cinema-title.entity';
  *
  * `screener_url` (always https) and `notes` are private to the submitter and
  * staff and never reach logs, metrics, Sentry `extra` or breadcrumbs.
- * `poster_key` is a registered media reference.
+ * `poster_key` is a registered media reference. Mux ids and the upload URL
+ * are private and never logged.
  */
 @Entity('cinema_submissions')
 @Index('IDX_cinema_submissions_submitter_created', { synchronize: false })
@@ -35,6 +38,10 @@ import { CinemaTitle } from './cinema-title.entity';
 @Index('IDX_cinema_submissions_decided_by_id', { synchronize: false })
 @Index('UQ_cinema_submissions_created_title_id', { synchronize: false })
 @Index('IDX_cinema_submissions_poster_key', { synchronize: false })
+@Index('UQ_cinema_submissions_mux_upload_id', { synchronize: false })
+@Index('UQ_cinema_submissions_mux_asset_id', { synchronize: false })
+@Index('IDX_cinema_submissions_video_sweep', { synchronize: false })
+@Index('IDX_cinema_submissions_closed_assets', { synchronize: false })
 export class CinemaSubmission {
   @PrimaryGeneratedColumn('uuid', {
     primaryKeyConstraintName: 'PK_cinema_submissions',
@@ -122,9 +129,39 @@ export class CinemaSubmission {
   @Column({ type: 'varchar', nullable: true })
   posterKey!: string | null;
 
-  // Private: never logged (see the class comment).
-  @Column({ type: 'varchar', length: 2000 })
-  screenerUrl!: string;
+  // Private: never logged (see the class comment). Null when the submission
+  // carries an uploaded film file and no link.
+  @Column({ type: 'varchar', length: 2000, nullable: true })
+  screenerUrl!: string | null;
+
+  // Film file state (migration `AddCinemaFollowups_1841400000000`). Private
+  // Mux ids: never logged.
+  @Column({ type: 'varchar', length: 16, default: 'none' })
+  videoStatus!: CinemaSubmissionVideoStatus;
+
+  @Column({ type: 'varchar', length: 48, nullable: true })
+  videoFailureReason!: CinemaVideoFailureReason | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  muxUploadId!: string | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  muxAssetId!: string | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  muxPlaybackId!: string | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  replacedMuxAssetId!: string | null;
+
+  @Column({ type: 'integer', nullable: true })
+  videoDurationSeconds!: number | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  videoAspectRatio!: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  videoLastEventAt!: Date | null;
 
   // Private: never logged (see the class comment).
   @Column({ type: 'varchar', length: 2000, nullable: true })

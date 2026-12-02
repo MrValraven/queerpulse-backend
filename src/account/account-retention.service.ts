@@ -4,6 +4,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { deleteInBatches } from '../common/batched-delete';
+import { reportBackgroundError } from '../common/report-background-error';
 import { AccountReauthToken } from './entities/account-reauth-token.entity';
 import {
   DataExportJob,
@@ -88,8 +89,10 @@ export class AccountRetentionService {
         this.logger.log(`Expired ${totalExpired} data-export archive(s)`);
       }
     } catch (error) {
-      this.logger.error(
-        `Data-export retention failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'account-retention-data-export-expiry',
+        error,
       );
     }
   }
@@ -114,8 +117,10 @@ export class AccountRetentionService {
         this.logger.log(`Purged ${removed} expired reauth token(s)`);
       }
     } catch (error) {
-      this.logger.error(
-        `Reauth-token retention failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'account-retention-reauth-token-purge',
+        error,
       );
     }
   }

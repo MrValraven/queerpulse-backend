@@ -19,7 +19,10 @@ import {
   VJ_PREVIEW_KEY_PATTERN,
   VJ_THUMBNAIL_KEY_PATTERN,
   isHomepageLandingScopedKey,
+  isMemberAvatarKey,
   isStudioLandingScopedKey,
+  isStudioSceneScopedKey,
+  storageKeyOwnerId,
 } from './storage-key';
 import { UPLOAD_KIND_SPECS, UploadKind } from './upload-kinds';
 
@@ -189,8 +192,9 @@ describe('StorageService', () => {
   // per-kind byte cap, and the `${prefix}/${userId}/${uuid}${ext}` key layout.
   // These assert the SAME behaviours the controller spec used to.
   describe('presignImageUpload', () => {
+    // SEC-136: `avatar` is presigned by `presignMemberAvatarUpload` under an
+    // owner-free key, so it is absent here (see the refusal below).
     const prefixCases: Array<[UploadKind, string]> = [
-      ['avatar', 'avatars'],
       ['work-image', 'work'],
       ['story-cover', 'story-covers'],
       ['gathering-photo', 'gathering-photos'],
@@ -227,15 +231,31 @@ describe('StorageService', () => {
       );
     });
 
+    it('refuses kind avatar, which only the owner-free presign mints', async () => {
+      const service = buildService();
+      await expect(
+        service.presignImageUpload({
+          kind: 'avatar',
+          userId: 'user-1',
+          contentType: 'image/png',
+          byteSize: 1024,
+        }),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Member avatars are presigned by presignMemberAvatarUpload',
+        ),
+      );
+    });
+
     it('returns the storage key rather than a public URL', async () => {
       const service = buildService();
       const result = await service.presignImageUpload({
-        kind: 'avatar',
+        kind: 'work-image',
         userId: 'user-1',
         contentType: 'image/jpeg',
         byteSize: 1024,
       });
-      expect(result.key).toMatch(/^avatars\/user-1\//);
+      expect(result.key).toMatch(/^work\/user-1\//);
       expect(result).not.toHaveProperty('publicUrl');
       expect(result.expiresIn).toBe(300);
     });
@@ -244,7 +264,7 @@ describe('StorageService', () => {
       const service = buildService();
       await expect(
         service.presignImageUpload({
-          kind: 'avatar',
+          kind: 'work-image',
           userId: 'user-1',
           contentType: 'application/pdf',
         }),
@@ -294,7 +314,7 @@ describe('StorageService', () => {
     it('pins the declared byteSize by signing content-length', async () => {
       const service = buildService();
       const result = await service.presignImageUpload({
-        kind: 'avatar',
+        kind: 'work-image',
         userId: 'user-1',
         contentType: 'image/png',
         byteSize: 4096,
@@ -308,7 +328,7 @@ describe('StorageService', () => {
     it('omits the content-length binding when no size is given (defensive path — every current route always sends one)', async () => {
       const service = buildService();
       const result = await service.presignImageUpload({
-        kind: 'avatar',
+        kind: 'work-image',
         userId: 'user-1',
         contentType: 'image/png',
       });
@@ -316,6 +336,143 @@ describe('StorageService', () => {
         'X-Amz-SignedHeaders',
       );
       expect(signedHeaders).not.toContain('content-length');
+    });
+  });
+
+  // SEC-136: a member avatar is minted under `member-avatars/<uuid>/<uuid>`,
+  // which names nobody, with the `avatar` kind's policy.
+  describe('presignMemberAvatarUpload', () => {
+    it('mints an owner-free key from the content type', async () => {
+      const result = await buildService().presignMemberAvatarUpload({
+        contentType: 'image/jpeg',
+        byteSize: 1024,
+      });
+      expect(isMemberAvatarKey(result.key)).toBe(true);
+      expect(result.key).toMatch(
+        /^member-avatars\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.jpg$/,
+      );
+      expect(storageKeyOwnerId(result.key)).toBeNull();
+      expect(result.expiresIn).toBe(300);
+    });
+
+    it('mints a fresh key every time', async () => {
+      const service = buildService();
+      const first = await service.presignMemberAvatarUpload({
+        contentType: 'image/png',
+        byteSize: 1024,
+      });
+      const second = await service.presignMemberAvatarUpload({
+        contentType: 'image/png',
+        byteSize: 1024,
+      });
+      expect(first.key).not.toBe(second.key);
+    });
+
+    it('pins the declared byteSize by signing content-length', async () => {
+      const result = await buildService().presignMemberAvatarUpload({
+        contentType: 'image/png',
+        byteSize: 4096,
+      });
+      const signedHeaders = new URL(result.uploadUrl).searchParams.get(
+        'X-Amz-SignedHeaders',
+      );
+      expect(signedHeaders).toContain('content-length');
+    });
+
+    it('accepts a byteSize exactly at the avatar cap', async () => {
+      const result = await buildService().presignMemberAvatarUpload({
+        contentType: 'image/webp',
+        byteSize: UPLOAD_KIND_SPECS.avatar.maxBytes,
+      });
+      expect(isMemberAvatarKey(result.key)).toBe(true);
+    });
+
+    it('rejects an over-cap byteSize with a 400', async () => {
+      await expect(
+        buildService().presignMemberAvatarUpload({
+          contentType: 'image/png',
+          byteSize: UPLOAD_KIND_SPECS.avatar.maxBytes + 1,
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it('rejects a content type that is no image with a 400', async () => {
+      await expect(
+        buildService().presignMemberAvatarUpload({
+          contentType: 'application/pdf',
+          byteSize: 1024,
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
+  });
+
+  describe('member avatar copies (SEC-136)', () => {
+    const LEGACY_AVATAR_KEY =
+      'avatars/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
+    const MEMBER_AVATAR_KEY =
+      'member-avatars/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.png';
+    let send: jest.SpiedFunction<S3Client['send']>;
+
+    beforeEach(() => {
+      send = jest
+        .spyOn(S3Client.prototype, 'send')
+        .mockResolvedValue({} as never);
+    });
+
+    afterEach(() => {
+      send.mockRestore();
+    });
+
+    it('copies a legacy avatar to a fresh owner-free key, keeping its metadata', async () => {
+      const key =
+        await buildService().copyObjectToMemberAvatarScope(LEGACY_AVATAR_KEY);
+      expect(isMemberAvatarKey(key)).toBe(true);
+      expect(key.endsWith('.jpg')).toBe(true);
+      const [command] = send.mock.calls[0] as unknown as [CopyObjectCommand];
+      expect(command).toBeInstanceOf(CopyObjectCommand);
+      // No MetadataDirective: CopyObject copies the stored Content-Type.
+      expect(command.input).toEqual({
+        Bucket: 'queerpulse-prod',
+        CopySource: `queerpulse-prod/${LEGACY_AVATAR_KEY}`,
+        Key: key,
+      });
+    });
+
+    it.each([
+      ['an owner-free member avatar key', MEMBER_AVATAR_KEY],
+      [
+        'a work image',
+        'work/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+      ],
+      ['a malformed key', 'avatars/not-a-key.jpg'],
+    ])('refuses to re-key %s', async (_label, sourceKey) => {
+      await expect(
+        buildService().copyObjectToMemberAvatarScope(sourceKey),
+      ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('refuses to copy an owner-free member avatar key to an owner', async () => {
+      await expect(
+        buildService().copyObjectToOwner(
+          MEMBER_AVATAR_KEY,
+          '11111111-2222-4333-8444-555555555555',
+        ),
+      ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('copies an owner-free member avatar key to a scene-scoped key', async () => {
+      const key =
+        await buildService().copyObjectToStudioSceneScope(MEMBER_AVATAR_KEY);
+      expect(isStudioSceneScopedKey(key)).toBe(true);
+      expect(key.endsWith('.png')).toBe(true);
+    });
+
+    it('still copies a legacy member key to a scene-scoped key', async () => {
+      const key =
+        await buildService().copyObjectToStudioSceneScope(LEGACY_AVATAR_KEY);
+      expect(isStudioSceneScopedKey(key)).toBe(true);
     });
   });
 
@@ -365,7 +522,7 @@ describe('StorageService', () => {
       const service = buildService();
       await expect(
         service.presignImageUpload({
-          kind: 'avatar',
+          kind: 'work-image',
           userId: 'user-1',
           contentType: 'application/pdf',
         }),
@@ -809,6 +966,75 @@ describe('StorageService', () => {
           ),
         ).resolves.toBe('mismatch');
         expect(send).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  // SEC-128: the verdict carries the identity of the bytes it judged, read
+  // off the same ranged GET, so the serve route can tell whether the object
+  // may still be overwritten by a replayed presigned PUT.
+  describe('validateImageMagicBytesWithMetadata', () => {
+    const PNG_KEY =
+      'avatars/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.png';
+    const PNG_BYTES = Uint8Array.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0, 0, 0, 0,
+    ]);
+    const HTML_BYTES = Uint8Array.from(
+      Array.from('<!DOCTYPE html><', (letter) => letter.charCodeAt(0)),
+    );
+    const LAST_MODIFIED = new Date('2026-12-01T10:00:00Z');
+    let send: jest.SpiedFunction<S3Client['send']>;
+
+    function answerWith(prefixBytes: Uint8Array): void {
+      send = jest.spyOn(S3Client.prototype, 'send').mockResolvedValue({
+        Body: { transformToByteArray: () => Promise.resolve(prefixBytes) },
+        LastModified: LAST_MODIFIED,
+        ETag: '"abc123"',
+      } as never);
+    }
+
+    afterEach(() => {
+      send.mockRestore();
+    });
+
+    it('returns the verdict with the LastModified and ETag of the bytes read', async () => {
+      answerWith(PNG_BYTES);
+      await expect(
+        buildService().validateImageMagicBytesWithMetadata(PNG_KEY),
+      ).resolves.toEqual({
+        verdict: 'valid',
+        lastModified: LAST_MODIFIED,
+        eTag: '"abc123"',
+      });
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the metadata on a mismatch, and the plain verdict unchanged', async () => {
+      answerWith(HTML_BYTES);
+      await expect(
+        buildService().validateImageMagicBytesWithMetadata(PNG_KEY),
+      ).resolves.toEqual({
+        verdict: 'mismatch',
+        lastModified: LAST_MODIFIED,
+        eTag: '"abc123"',
+      });
+      await expect(
+        buildService().validateImageMagicBytes(PNG_KEY),
+      ).resolves.toBe('mismatch');
+    });
+
+    it('answers indeterminate with no metadata when nothing is stored', async () => {
+      send = jest.spyOn(S3Client.prototype, 'send').mockRejectedValue(
+        Object.assign(new Error('NoSuchKey'), {
+          name: 'NoSuchKey',
+        }) as never,
+      );
+      await expect(
+        buildService().validateImageMagicBytesWithMetadata(PNG_KEY),
+      ).resolves.toEqual({
+        verdict: 'indeterminate',
+        lastModified: null,
+        eTag: null,
       });
     });
   });

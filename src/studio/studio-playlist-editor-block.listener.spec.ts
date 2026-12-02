@@ -6,20 +6,20 @@ import { StudioPlaylistEditorBlockListener } from './studio-playlist-editor-bloc
 describe('StudioPlaylistEditorBlockListener', () => {
   let query: jest.Mock;
   let listener: StudioPlaylistEditorBlockListener;
-  let warnSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
 
   beforeEach(() => {
     query = jest.fn().mockResolvedValue([]);
     listener = new StudioPlaylistEditorBlockListener({
       manager: { query },
     } as unknown as DataSource);
-    warnSpy = jest
-      .spyOn(Logger.prototype, 'warn')
+    errorSpy = jest
+      .spyOn(Logger.prototype, 'error')
       .mockImplementation(() => undefined);
   });
 
   afterEach(() => {
-    warnSpy.mockRestore();
+    errorSpy.mockRestore();
   });
 
   it('ends the seats between the pair in one statement that covers both directions', async () => {
@@ -52,6 +52,6 @@ describe('StudioPlaylistEditorBlockListener', () => {
         blockedId: 'editor-1',
       }),
     ).resolves.toBeUndefined();
-    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   ERASED_SENDER_MESSAGE_BATCH_SIZE,
   RELEASE_UNTIED_HELD_MESSAGES_SQL,
@@ -42,8 +43,10 @@ export class ErasedSenderMessageReleaseService {
         );
       }
     } catch (error) {
-      this.logger.error(
-        `Held message release sweep failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'erased-sender-message-release',
+        error,
       );
     }
   }

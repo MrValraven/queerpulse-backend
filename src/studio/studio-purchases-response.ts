@@ -42,6 +42,9 @@ export interface StudioPaymentMethods {
   hasItemsForSale: boolean;
   /** Latest row `updated_at`; null when empty. */
   updatedAt: string | null;
+  /** True for an unlinked persona. MB WAY and IBAN show who runs it to a
+   *  buyer once a purchase starts, so the editor warns (SEC-149). */
+  isPersonaUnlinked: boolean;
 }
 
 /** Contract 3.0: the item a purchase or an offer is about. */
@@ -112,8 +115,12 @@ export interface StudioOffer {
   artist: StudioArtistRef;
   price: StudioPrice | null;
   viewer: StudioOfferViewer;
-  /** Only while viewer.state is 'can_buy' or 'pending'; [] otherwise. */
+  /** While viewer.state is 'pending', and while it is 'can_buy' for a
+   *  linked artist persona; [] otherwise and on a block (SEC-149). */
   paymentMethods: StudioPaymentMethodResponse[];
+  /** True for an unlinked artist persona: its methods reach the buyer only
+   *  once the buyer starts a purchase, so 'can_buy' carries none. */
+  hasPaymentMethodsAfterStart: boolean;
   /** The wall identity picker: "Your account" first, then every persona the
    *  caller is a member of (artist persona excluded). [] unless viewer.state
    *  is 'can_buy'. */

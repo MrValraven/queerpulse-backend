@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -10,7 +11,6 @@ import {
   STUDIO_PURCHASE_EXPIRED,
   StudioPurchaseEvent,
 } from './studio-purchase.events';
-import { describePlayErrorWithoutIds } from './studio-play-log';
 
 type PurchaseAlertStatus = 'pending' | 'confirmed' | 'declined' | 'expired';
 
@@ -95,7 +95,8 @@ export class StudioPurchaseAlertsListener {
 
   @OnEvent(STUDIO_PURCHASE_CLAIMED)
   async handleClaimed(event: StudioPurchaseEvent): Promise<void> {
-    await this.sendAlert(event, 'pending', async (purchase) => {
+    const job = 'studio-purchase-alerts-claimed';
+    await this.sendAlert(job, event, 'pending', async (purchase) => {
       if (!purchase.subprofile_id) {
         return;
       }
@@ -124,6 +125,7 @@ export class StudioPurchaseAlertsListener {
   @OnEvent(STUDIO_PURCHASE_CONFIRMED)
   async handleConfirmed(event: StudioPurchaseEvent): Promise<void> {
     await this.sendToBuyer(
+      'studio-purchase-alerts-confirmed',
       event,
       'confirmed',
       NotificationType.StudioPurchaseConfirmed,
@@ -133,6 +135,7 @@ export class StudioPurchaseAlertsListener {
   @OnEvent(STUDIO_PURCHASE_DECLINED)
   async handleDeclined(event: StudioPurchaseEvent): Promise<void> {
     await this.sendToBuyer(
+      'studio-purchase-alerts-declined',
       event,
       'declined',
       NotificationType.StudioPurchaseDeclined,
@@ -142,6 +145,7 @@ export class StudioPurchaseAlertsListener {
   @OnEvent(STUDIO_PURCHASE_EXPIRED)
   async handleExpired(event: StudioPurchaseEvent): Promise<void> {
     await this.sendToBuyer(
+      'studio-purchase-alerts-expired',
       event,
       'expired',
       NotificationType.StudioPurchaseExpired,
@@ -149,11 +153,12 @@ export class StudioPurchaseAlertsListener {
   }
 
   private async sendToBuyer(
+    job: string,
     event: StudioPurchaseEvent,
     status: PurchaseAlertStatus,
     type: NotificationType,
   ): Promise<void> {
-    await this.sendAlert(event, status, async (purchase) => {
+    await this.sendAlert(job, event, status, async (purchase) => {
       if (!purchase.buyer_user_id) {
         return;
       }
@@ -175,6 +180,7 @@ export class StudioPurchaseAlertsListener {
   }
 
   private async sendAlert(
+    job: string,
     event: StudioPurchaseEvent,
     status: PurchaseAlertStatus,
     send: (purchase: PurchaseAlertRow) => Promise<void>,
@@ -190,9 +196,9 @@ export class StudioPurchaseAlertsListener {
       }
       await send(purchase);
     } catch (error) {
-      this.logger.warn(
-        `Studio purchase alert failed: ${describePlayErrorWithoutIds(error)}`,
-      );
+      reportBackgroundError(this.logger, job, error, {
+        logErrorClassOnly: true,
+      });
     }
   }
 

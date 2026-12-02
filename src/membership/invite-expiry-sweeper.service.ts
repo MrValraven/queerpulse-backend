@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { Invite, InviteStatus } from './entities/invite.entity';
 
 // Rows flipped per UPDATE statement, bounding the lock/WAL cost of any one
@@ -27,9 +28,8 @@ const SWEEP_MAX_BATCHES = 20;
  * `SWEEP_BATCH_SIZE`/`SWEEP_MAX_BATCHES`). An overlapping tick, or a future
  * scale-out, just re-selects whatever remains. Single-instance today (the app
  * runs one scheduler); the conditional `status = pending` guard keeps it correct
- * even if it ever runs concurrently. Errors are caught and logged — an escaping
- * rejection from a @nestjs/schedule handler becomes an unhandledRejection that
- * can crash the process; the next tick retries.
+ * even if it ever runs concurrently. Errors are caught and reported (log and
+ * Sentry), and the next tick retries.
  */
 @Injectable()
 export class InviteExpirySweeperService {
@@ -73,13 +73,7 @@ export class InviteExpirySweeperService {
         this.logger.log(`Swept ${totalExpired} overdue invite(s) to expired`);
       }
     } catch (error) {
-      this.logger.error(
-        `Invite expiry sweep failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
-      );
+      reportBackgroundError(this.logger, 'invite-expiry-sweep', error);
     }
   }
 }

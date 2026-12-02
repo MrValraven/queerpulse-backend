@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   Notification,
   NotificationType,
@@ -28,11 +29,13 @@ import { CommunityKind } from '../communities/entities/community.entity';
 import { GATHERINGS_BOARD_PATH, gatheringPath } from '../events/event-paths';
 import { HOST_SWITCHED_OFF_REASON } from '../go-together/go-together-notice-reasons';
 import { isStorageKey } from '../storage/storage-key';
+import { studioShareOrigins } from '../studio/studio-share-link';
 import { Profile } from '../users/entities/profile.entity';
 import { CINEMA_CREDIT_ROLES } from '../cinema/cinema.constants';
 import { GENERIC_PUSH_COPY } from './generic-push-copy';
 import { PushMessageListener } from './push.listener';
 import { PushPreviewPrivacyService } from './push-preview-privacy.service';
+import { pushSafeCutExcerpt } from './push-text-redaction';
 import type { PushPayload } from './push.service';
 
 /** The Go together meet-again page for one group. Mirrors
@@ -433,7 +436,7 @@ export class PushNotificationListener {
       }
     } catch (error) {
       // Push is best-effort and must never affect notification delivery.
-      this.logger.warn(`Push on notification failed: ${String(error)}`);
+      reportBackgroundError(this.logger, 'push-on-notification-batch', error);
     }
   }
 
@@ -1125,7 +1128,13 @@ export class PushNotificationListener {
     notification: Notification,
   ): Promise<void> {
     const persona = this.payloadString(notification, 'subprofileName');
-    const excerpt = this.payloadString(notification, 'excerpt');
+    // SEC-119 + SEC-121: a film slug or a preview token in the post, whole or
+    // cut at the excerpt's tail, never reaches the lock screen. A post that
+    // was only such a link leaves no excerpt and sends no push.
+    const rawExcerpt = this.payloadString(notification, 'excerpt');
+    const excerpt = rawExcerpt
+      ? pushSafeCutExcerpt(rawExcerpt, studioShareOrigins())
+      : '';
     const personaAddress = this.payloadString(
       notification,
       'subprofileSlugOrHandle',

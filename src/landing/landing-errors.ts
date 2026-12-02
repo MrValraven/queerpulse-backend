@@ -14,6 +14,12 @@ export type LandingErrorCode =
   | 'landing_changemaker_copy_required'
   | 'landing_kicker_too_long'
   | 'landing_subtitle_too_long'
+  // ENG-715: any other public copy field over its cap; `field` and
+  // `maxLength` ride in the body.
+  | 'LANDING_COPY_TOO_LONG'
+  // ENG-715: a changemaker slot with more tags than the card shows;
+  // `field: 'tags'` and `maxCount` ride in the body.
+  | 'LANDING_COPY_TOO_MANY_TAGS'
   | 'landing_photo_consent_required'
   | 'landing_photo_not_yours'
   | 'landing_photo_upload_missing'
@@ -44,6 +50,14 @@ export const LANDING_ERRORS: Record<
   landing_subtitle_too_long: {
     status: HttpStatus.BAD_REQUEST,
     message: 'The subtitle must be 120 characters or fewer.',
+  },
+  LANDING_COPY_TOO_LONG: {
+    status: HttpStatus.BAD_REQUEST,
+    message: 'A homepage text field is longer than its limit.',
+  },
+  LANDING_COPY_TOO_MANY_TAGS: {
+    status: HttpStatus.BAD_REQUEST,
+    message: 'A changemaker slot has more tags than its limit.',
   },
   landing_photo_consent_required: {
     status: HttpStatus.BAD_REQUEST,
@@ -86,13 +100,17 @@ export const LANDING_ERRORS: Record<
  * (404 `NotFoundException`, 403 `ForbiddenException`, 409
  * `ConflictException`, 400 `BadRequestException`), so a caller that checks
  * the class keeps working. Mirrors `studioErrorWithDetails`: the code, the
- * status and the message always win over a detail of that name.
+ * status and the message always win over a detail of that name. An optional
+ * `specificMessage` replaces the generic English line when the refusal can
+ * name more, such as the field and its limit.
  */
 export function landingError(
   code: LandingErrorCode,
   details: Record<string, unknown> = {},
+  specificMessage?: string,
 ): HttpException {
-  const { status, message } = LANDING_ERRORS[code];
+  const { status } = LANDING_ERRORS[code];
+  const message = specificMessage ?? LANDING_ERRORS[code].message;
   const body = { ...details, statusCode: status, code, message };
   if (status === HttpStatus.NOT_FOUND) {
     return new NotFoundException(body);

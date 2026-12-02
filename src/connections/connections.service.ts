@@ -605,12 +605,24 @@ export class ConnectionsService {
   }
 
   /**
-   * The two guards every `respond` action shares: the connection exists, and
-   * the actor is a party to it. Extracted so {@link respondWithReply} (PRD-340)
-   * enforces exactly these before it ever touches acceptance, never a
-   * separate, looser check written twice.
+   * The guards every per-id action shares (`respond`, `respondWithReply`,
+   * `setNote`, `remove`), kept in one place so the paths cannot drift:
+   *
+   * 1. The connection exists, and the actor is a party to it.
+   * 2. SEC-116. A row blocked ONLY by the other member is, for the actor, a
+   *    connection that no longer exists: every action on it answers the exact
+   *    404 a missing id gets, the same answer the actor would see had the
+   *    other member removed the connection. Lists and counts already show
+   *    only accepted and pending rows, so the row is gone everywhere for the
+   *    actor, and no single endpoint can tell a block from a removal. Blocking
+   *    the other member back stays possible through `/blocks`
+   *    (`SocialService.blockMember`), which is the path the client uses.
+   *
+   * A row the actor blocked themself (the row names them as `blockedBy`, or
+   * they hold their own `blocks` row against the other member) passes, so
+   * their unblock keeps working.
    */
-  private async loadRespondableConnection(
+  private async loadConnectionForActor(
     connectionId: string,
     actorId: string,
   ): Promise<Connection> {
@@ -622,6 +634,16 @@ export class ConnectionsService {
     }
     if (actorId !== conn.requesterId && actorId !== conn.addresseeId) {
       throw new ForbiddenException('Not your connection');
+    }
+    const isBlockedByOtherMember =
+      conn.status === ConnectionStatus.Blocked && conn.blockedBy !== actorId;
+    if (isBlockedByOtherMember) {
+      const hasOwnBlock = await this.blocks.exist({
+        where: { blockerId: actorId, blockedId: this.otherId(conn, actorId) },
+      });
+      if (!hasOwnBlock) {
+        throw new NotFoundException('Connection not found');
+      }
     }
     return conn;
   }
@@ -709,7 +731,7 @@ export class ConnectionsService {
     actorId: string,
     action: ConnectionAction,
   ): Promise<Connection> {
-    const conn = await this.loadRespondableConnection(connectionId, actorId);
+    const conn = await this.loadConnectionForActor(connectionId, actorId);
 
     switch (action) {
       case 'accept':
@@ -738,6 +760,15 @@ export class ConnectionsService {
         //    racing block by the other party leaves `affected === 0`, so the
         //    seizure can never land. Re-blocking one's own block is idempotent.
         //
+        //    SEC-116. A row blocked ONLY by the other member never reaches
+        //    this point: `loadConnectionForActor` answers it with the
+        //    unknown-connection 404. What can reach it is a row the other
+        //    member holds while the actor ALSO holds their own `blocks` row.
+        //    The conditional sever leaves that row (and its stash) with the
+        //    other member, the insert below is a no-op on the actor's existing
+        //    row, and the answer is the one a fresh block gives (see the echo
+        //    below the transaction).
+        //
         // 2. Unify the two block systems. Connection-level block now ALSO
         //    writes a first-class `blocks` row (same transaction), so
         //    `BlockFilterService` — which feeds/search/notifications/group-adds
@@ -751,25 +782,16 @@ export class ConnectionsService {
         await this.dataSource.transaction(async (manager) => {
           // PRD-363: the same sever `SocialService.blockMember` runs, which
           // also stashes an `accepted`/`pending` status for the unblock.
-          const affected = await severConnectionForBlock(
+          // Zero affected rows means the row is already blocked, by this actor
+          // (idempotent) or by the other member (left with them, SEC-116).
+          // Either way the caller's own `blocks` row below is what records
+          // their block.
+          await severConnectionForBlock(
             manager,
             { low, high },
             blockerId,
             respondedAt,
           );
-          if (affected === 0) {
-            // Already blocked. If the OTHER party owns the block, refuse (no
-            // seizure) and roll back so no `blocks` row is written; if this
-            // actor already owns it, fall through — re-blocking is idempotent.
-            const current = await manager.findOneByOrFail(Connection, {
-              id: conn.id,
-            });
-            if (current.blockedBy !== blockerId) {
-              throw new ForbiddenException(
-                'This connection is already blocked by the other member',
-              );
-            }
-          }
           await manager
             .createQueryBuilder()
             .insert()
@@ -787,14 +809,37 @@ export class ConnectionsService {
           blockerId,
           blockedId,
         } satisfies MemberBlockedEvent);
-        return this.connections.findOneByOrFail({ id: conn.id });
+        const blockedRow = await this.connections.findOneByOrFail({
+          id: conn.id,
+        });
+        if (blockedRow.blockedBy !== blockerId) {
+          // SEC-116. The row still carries the other member's block and the
+          // time they placed it. The echo shows this call's own time, so the
+          // body is the one a fresh block returns and never dates the other
+          // member's block. In memory only: nothing here is saved.
+          blockedRow.respondedAt = respondedAt;
+        }
+        return blockedRow;
       }
       case 'unblock': {
-        if (conn.status !== ConnectionStatus.Blocked) {
+        // SEC-116. Only a block this actor placed can be lifted: their own
+        // `blocks` row, or a legacy row whose `blockedBy` is them. A row
+        // blocked only by the other member is already the unknown-connection
+        // 404 in `loadConnectionForActor` (it used to be a 403 "Only the
+        // blocker can unblock"); the 404 below repeats that answer for safety.
+        // An ordinary unblocked row keeps its 409: nothing to unblock.
+        const blockedId = this.otherId(conn, actorId);
+        const ownBlock = await this.blocks.findOne({
+          where: { blockerId: actorId, blockedId },
+        });
+        const isRowBlockedByActor =
+          conn.status === ConnectionStatus.Blocked &&
+          conn.blockedBy === actorId;
+        if (!ownBlock && !isRowBlockedByActor) {
+          if (conn.status === ConnectionStatus.Blocked) {
+            throw new NotFoundException('Connection not found');
+          }
           throw new ConflictException('This connection is not blocked');
-        }
-        if (conn.blockedBy !== actorId) {
-          throw new ForbiddenException('Only the blocker can unblock');
         }
         // Symmetric inverse of the `block` case (P1-3, unblock side): lifting a
         // connection-level block must ALSO delete the first-class `blocks` row
@@ -810,7 +855,6 @@ export class ConnectionsService {
         // `accepted` connection or a `pending` request with its original
         // requester), or to `declined` when nothing was stashed. The DM's
         // `openedAt` is restored by `ConversationsService` on MEMBER_UNBLOCKED.
-        const blockedId = this.otherId(conn, actorId);
         const { low, high } = this.pair(conn.requesterId, conn.addresseeId);
         await this.dataSource.transaction(async (manager) => {
           await restoreConnectionAfterUnblock(manager, { low, high }, actorId);
@@ -820,7 +864,20 @@ export class ConnectionsService {
           unblockerId: actorId,
           unblockedId: blockedId,
         } satisfies MemberUnblockedEvent);
-        return this.connections.findOneByOrFail({ id: conn.id });
+        const unblockedRow = await this.connections.findOneByOrFail({
+          id: conn.id,
+        });
+        if (unblockedRow.status === ConnectionStatus.Blocked) {
+          // SEC-116. The other member's block still stands, so the row stays
+          // with them (see `restoreConnectionAfterUnblock`). The echo reads
+          // as the unblock of a pair with nothing stashed, which is what an
+          // ordinary unblock with nothing to restore returns: `declined`,
+          // dated by this actor's own block. In memory only.
+          unblockedRow.status = ConnectionStatus.Declined;
+          unblockedRow.respondedAt =
+            ownBlock?.createdAt ?? unblockedRow.respondedAt;
+        }
+        return unblockedRow;
       }
     }
   }
@@ -898,7 +955,7 @@ export class ConnectionsService {
     actorId: string,
     replyBody: string,
   ): Promise<Connection> {
-    const conn = await this.loadRespondableConnection(connectionId, actorId);
+    const conn = await this.loadConnectionForActor(connectionId, actorId);
     const updated = await this.acceptOrDecline(conn, actorId, 'accept');
     this.eventEmitter.emit(CONNECTION_ACCEPTED, {
       connectionId: updated.id,
@@ -942,21 +999,20 @@ export class ConnectionsService {
   }
 
   async remove(connectionId: string, actorId: string): Promise<{ ok: true }> {
-    const conn = await this.connections.findOne({
-      where: { id: connectionId },
-    });
-    if (!conn) {
-      throw new NotFoundException('Connection not found');
-    }
-    if (actorId !== conn.requesterId && actorId !== conn.addresseeId) {
-      throw new ForbiddenException('Not your connection');
-    }
-    // You cannot delete a block the OTHER party placed on you (only they unblock).
+    // A row blocked only by the other member is already a 404 here (SEC-116,
+    // see `loadConnectionForActor`).
+    const conn = await this.loadConnectionForActor(connectionId, actorId);
+    // The actor also blocked the other member, and the row is held by the
+    // other member's block. The answer is the same `{ ok: true }` as removing
+    // a connection the actor blocked, so the actor cannot tell whether the
+    // other member blocked them too (SEC-116). The row stays because the other
+    // member's block owns it: deleting it would erase the stash their unblock
+    // restores.
     if (
       conn.status === ConnectionStatus.Blocked &&
       conn.blockedBy !== actorId
     ) {
-      throw new ForbiddenException('You are blocked');
+      return { ok: true };
     }
     await this.connections.delete(connectionId);
     return { ok: true };
@@ -1374,15 +1430,7 @@ export class ConnectionsService {
     authorId: string,
     body: string,
   ): Promise<{ note: string | null }> {
-    const conn = await this.connections.findOne({
-      where: { id: connectionId },
-    });
-    if (!conn) {
-      throw new NotFoundException('Connection not found');
-    }
-    if (authorId !== conn.requesterId && authorId !== conn.addresseeId) {
-      throw new ForbiddenException('Not your connection');
-    }
+    await this.loadConnectionForActor(connectionId, authorId);
     const stored = toStoredPlainTextOrNull(body);
     if (!stored) {
       await this.connectionNotes.delete({ connectionId, authorId });

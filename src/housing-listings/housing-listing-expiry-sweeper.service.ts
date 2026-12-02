@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Between, IsNull, Not, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { HousingViewingsService } from '../housing-viewings/housing-viewings.service';
@@ -121,13 +122,7 @@ export class HousingListingExpirySweeperService {
         );
       }
     } catch (error) {
-      this.logger.error(
-        `Housing listing expiry sweep failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
-      );
+      reportBackgroundError(this.logger, 'housing-listing-expiry-sweep', error);
     }
   }
 
@@ -186,12 +181,10 @@ export class HousingListingExpirySweeperService {
     try {
       await this.sweepExpiringListings();
     } catch (error) {
-      this.logger.error(
-        `Housing listing expiry warning sweep failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
+      reportBackgroundError(
+        this.logger,
+        'housing-listing-expiry-warning',
+        error,
       );
     }
   }

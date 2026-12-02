@@ -10,8 +10,8 @@ import { escapeLikeTerm } from '../common/like-escape';
 import { foldedHaystack, foldedTextExpression } from '../search/search-text';
 import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
 import {
+  isMemberScopedKey,
   isStudioSceneScopedKey,
-  storageKeyOwnerId,
 } from '../storage/storage-key';
 import { StorageService } from '../storage/storage.service';
 import { listsEveryIdOnce } from './admin-studio-curation.service';
@@ -443,14 +443,15 @@ export class AdminStudioScenesService {
     }
   }
 
-  // A member-scoped upload becomes a fresh scene-scoped copy. Anything else
-  // is stored as sent: an empty value, an external URL, or the scene's own
-  // stored copy re-sent (`assertNoForeignUploadIntroduced` refuses any other
-  // scene-scoped key).
+  // A member-scoped upload (a legacy `<prefix>/<userId>/...` key or, since
+  // SEC-136, an owner-free member avatar key) becomes a fresh scene-scoped
+  // copy. Anything else is stored as sent: an empty value, an external URL,
+  // or the scene's own stored copy re-sent (`assertNoForeignUploadIntroduced`
+  // refuses any other scene-scoped key).
   private async toSceneScopedCover(
     coverKey: string | null | undefined,
   ): Promise<string | null | undefined> {
-    if (!coverKey || storageKeyOwnerId(coverKey) === null) {
+    if (!coverKey || !isMemberScopedKey(coverKey)) {
       return coverKey;
     }
     try {

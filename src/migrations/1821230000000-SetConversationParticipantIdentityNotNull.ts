@@ -1,6 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 /**
  * Tightens `conversation_participants.identity_id`, added nullable by
  * `1821220000000`, once its backfill has run: NOT NULL, the foreign key to

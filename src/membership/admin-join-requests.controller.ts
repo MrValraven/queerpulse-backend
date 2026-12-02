@@ -187,7 +187,8 @@ export class AdminJoinRequestsController {
    *
    * The recipient is the address on the request, never one from the body. The
    * error body is `{ reason, message: reason }` with one of
-   * `join_request_not_found` (404), `invite_not_usable` (409),
+   * `join_request_not_found` (404), `email_not_verified` (409, the applicant
+   * never proved they hold the address), `invite_not_usable` (409),
    * `welcome_email_not_configured` (503), `welcome_email_rejected` (502) or
    * `welcome_email_unavailable` (503).
    *
@@ -207,7 +208,7 @@ export class AdminJoinRequestsController {
   @ApiNotFoundResponse({ description: 'Reason `join_request_not_found`.' })
   @ApiConflictResponse({
     description:
-      'Reason `invite_not_usable`: no invite, or it is revoked, accepted or expired.',
+      'Reason `email_not_verified`: the applicant never proved they hold the address, so nothing is sent until they file again with an email code. Reason `invite_not_usable`: no invite, or it is revoked, accepted or expired.',
   })
   @ApiBadGatewayResponse({
     description: 'Reason `welcome_email_rejected`: Resend refused the email.',

@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -2668,7 +2669,10 @@ describe('MessagingService', () => {
       expect(messages.save).not.toHaveBeenCalled();
     });
 
-    it('re-throws a non-unique-violation error', async () => {
+    it('reports a non-unique-violation error from the listener without throwing', async () => {
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation();
       conversations.findOne.mockResolvedValueOnce(null);
       dataSource.transaction.mockRejectedValueOnce(new Error('boom'));
       await expect(
@@ -2678,7 +2682,14 @@ describe('MessagingService', () => {
           addresseeId: 'b',
           requestMessage: null,
         }),
-      ).rejects.toThrow('boom');
+      ).resolves.toBeUndefined();
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'message-requests-on-connection-accepted failed',
+        ),
+      );
+      expect(messages.save).not.toHaveBeenCalled();
+      errorSpy.mockRestore();
     });
   });
   describe('deleteMessage attachment purge', () => {

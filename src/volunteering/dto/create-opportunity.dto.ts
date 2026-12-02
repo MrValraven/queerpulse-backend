@@ -131,8 +131,8 @@ export class CreateOpportunityDto {
 
   @IsOptional() @IsString() @MaxLength(2000) teamIntro?: string;
 
-  // Member slugs -> resolved + seeded as `volunteer_opportunity_team` rows on
-  // creation (see `VolunteeringService.resolveTeamUserIds`).
+  // Member slugs. SEC-112: each one becomes a pending team invite the member
+  // accepts or declines (see `VolunteeringService.inviteTeamMembers`).
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(100)

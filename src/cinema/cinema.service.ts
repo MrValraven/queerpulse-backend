@@ -1,8 +1,12 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Not, Repository } from 'typeorm';
+import { DataSource, IsNull, Not, Repository } from 'typeorm';
 import { ModAuditService } from '../moderation/mod-audit.service';
 import { CinemaCaptionAttachService } from './cinema-caption-attach.service';
+import {
+  CinemaSubmissionVideoService,
+  describeMuxFailure,
+} from './cinema-submission-video.service';
 import { CINEMA_AUDIT_ACTIONS, cinemaError } from './cinema.constants';
 import { CinemaTitle, TitleStatus } from './entities/cinema-title.entity';
 import { MuxService } from './mux.service';
@@ -53,6 +57,7 @@ export class CinemaService {
     private readonly captions: CinemaCaptionAttachService,
     private readonly modAudit: ModAuditService,
     private readonly dataSource: DataSource,
+    private readonly submissionVideo: CinemaSubmissionVideoService,
   ) {}
 
   /**
@@ -126,6 +131,105 @@ export class CinemaService {
       if (assetId) {
         await this.deleteAssetBestEffort(assetId, title.id);
       }
+    }
+  }
+
+  /** C8.3 step 5 and C8.4 accepted withdraw (D6). Deletes mux_asset_id and pending_mux_asset_id through MuxService.deleteAsset;
+   *  when every delete succeeded, nulls mux_asset_id, mux_playback_id, pending_mux_asset_id, pending_mux_upload_id.
+   *  Answers false and changes nothing unless removed_reason_code is 'filmmaker_withdrawn'. Never throws. */
+  async releaseWithdrawnTitleAssets(titleId: string): Promise<boolean> {
+    try {
+      const title = await this.titles.findOne({ where: { id: titleId } });
+      if (!title || title.removedReasonCode !== 'filmmaker_withdrawn') {
+        return false;
+      }
+      // An in-flight replacement upload is cancelled first: once
+      // pending_mux_upload_id is nulled, its asset would match nothing.
+      if (
+        title.pendingMuxUploadId &&
+        !(await this.releasePendingUpload(title, title.pendingMuxUploadId))
+      ) {
+        return false; // ids kept, so the hourly sweep retries (D7)
+      }
+      let hasDeletedEveryAsset = true;
+      for (const assetId of [title.muxAssetId, title.pendingMuxAssetId]) {
+        if (!assetId) {
+          continue;
+        }
+        try {
+          await this.mux.deleteAsset(assetId);
+        } catch (error) {
+          hasDeletedEveryAsset = false;
+          this.logger.warn(
+            `Could not delete a Mux asset of withdrawn title ${title.id}: ${describeMuxFailure(error)}`,
+          );
+        }
+      }
+      if (!hasDeletedEveryAsset) {
+        return false; // ids kept, so the hourly sweep retries (D7)
+      }
+      // Matched on the ids just deleted, so an id written meanwhile survives
+      // for the next sweep.
+      const result = await this.titles.update(
+        {
+          id: title.id,
+          removedReasonCode: 'filmmaker_withdrawn',
+          muxAssetId: title.muxAssetId ?? IsNull(),
+          pendingMuxAssetId: title.pendingMuxAssetId ?? IsNull(),
+          pendingMuxUploadId: title.pendingMuxUploadId ?? IsNull(),
+        },
+        {
+          muxAssetId: null,
+          muxPlaybackId: null,
+          pendingMuxAssetId: null,
+          pendingMuxUploadId: null,
+        },
+      );
+      return result.affected === 1;
+    } catch (error) {
+      this.logger.warn(
+        `Could not release the Mux assets of withdrawn title ${titleId}: ${describeMuxFailure(error)}`,
+      );
+      return false;
+    }
+  }
+
+  // Cancels a withdrawn title's replacement upload (idempotent for one that
+  // already finished), then deletes an asset it produced that the title does
+  // not hold yet. Answers false, logging the cause, when Mux did not confirm.
+  private async releasePendingUpload(
+    title: Pick<CinemaTitle, 'id' | 'muxAssetId' | 'pendingMuxAssetId'>,
+    uploadId: string,
+  ): Promise<boolean> {
+    try {
+      await this.mux.cancelDirectUpload(uploadId);
+      const createdAssetId = await this.readUploadAssetId(uploadId);
+      if (
+        createdAssetId &&
+        createdAssetId !== title.pendingMuxAssetId &&
+        createdAssetId !== title.muxAssetId
+      ) {
+        await this.mux.deleteAsset(createdAssetId);
+      }
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        `Could not cancel the replacement upload of withdrawn title ${title.id}: ${describeMuxFailure(error)}`,
+      );
+      return false;
+    }
+  }
+
+  // An upload Mux no longer knows (404) produced nothing we can reach.
+  private async readUploadAssetId(uploadId: string): Promise<string | null> {
+    try {
+      const upload = await this.mux.getUpload(uploadId);
+      return upload.assetId;
+    } catch (error) {
+      if ((error as { status?: unknown } | null)?.status === 404) {
+        return null;
+      }
+      throw error;
     }
   }
 
@@ -216,6 +320,8 @@ export class CinemaService {
       where: [{ muxUploadId: uploadId }, { pendingMuxUploadId: uploadId }],
     });
     if (!title) {
+      // C8.1: an upload no title holds may belong to a submission.
+      await this.submissionVideo.onUploadAssetCreated(uploadId, assetId);
       return;
     }
     if (title.pendingMuxUploadId === uploadId) {
@@ -246,6 +352,7 @@ export class CinemaService {
       where: [{ muxAssetId: assetId }, { pendingMuxAssetId: assetId }],
     });
     if (!title) {
+      await this.submissionVideo.syncAssetState(assetId);
       return;
     }
     // A main asset that is already Ready has nothing to heal; a pending
@@ -279,6 +386,7 @@ export class CinemaService {
       where: [{ muxAssetId: assetId }, { pendingMuxAssetId: assetId }],
     });
     if (!title) {
+      await this.submissionVideo.onAssetReady(assetId, meta);
       return;
     }
     if (title.pendingMuxAssetId === assetId) {
@@ -332,6 +440,7 @@ export class CinemaService {
       where: [{ muxAssetId: assetId }, { pendingMuxAssetId: assetId }],
     });
     if (!title) {
+      await this.submissionVideo.onAssetErrored(assetId);
       return;
     }
     if (title.pendingMuxAssetId === assetId) {
@@ -363,6 +472,7 @@ export class CinemaService {
       where: [{ muxUploadId: uploadId }, { pendingMuxUploadId: uploadId }],
     });
     if (!title) {
+      await this.submissionVideo.onUploadFailed(uploadId);
       return;
     }
     if (title.pendingMuxUploadId === uploadId) {
@@ -414,9 +524,9 @@ export class CinemaService {
   ): Promise<void> {
     try {
       await this.mux.deleteAsset(assetId);
-    } catch (err) {
+    } catch (error) {
       this.logger.warn(
-        `Failed to delete Mux asset ${assetId} for title ${titleId}: ${String(err)}`,
+        `Could not delete a Mux asset of title ${titleId}: ${describeMuxFailure(error)}`,
       );
     }
   }

@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   ReportStatus,
   ReportSubjectType,
@@ -97,7 +98,7 @@ export class MessageEvidenceHoldSweepService {
         );
       }
     } catch (error) {
-      this.logger.error(`Message evidence hold sweep failed: ${String(error)}`);
+      reportBackgroundError(this.logger, 'message-evidence-hold-sweep', error);
     } finally {
       this.isSweepRunning = false;
     }

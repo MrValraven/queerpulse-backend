@@ -12,6 +12,7 @@ import { toImageUrlByReference } from '../common/image-url';
 import { communityAvatarPhotoReference } from '../storage/public-media-reference';
 import {
   DataSource,
+  EntityManager,
   FindOptionsWhere,
   In,
   IsNull,
@@ -44,6 +45,7 @@ import {
 import {
   CommunityRef,
   MyOpportunitySummary,
+  MyTeamStatus,
   MyVolunteerContributionDTO,
   OpportunityBoardFacetCounts,
   VolunteerHoursByCommunityDTO,
@@ -57,8 +59,12 @@ import {
   toOpportunityDetail,
   toVolunteerSignup,
   VolunteerSignupDTO,
+  VolunteerTeamInviteDTO,
 } from './opportunity-response';
-import { VolunteerOpportunityTeam } from './entities/volunteer-opportunity-team.entity';
+import {
+  VolunteerOpportunityTeam,
+  VolunteerTeamStatus,
+} from './entities/volunteer-opportunity-team.entity';
 import {
   SignupStatus,
   VolunteerSignup,
@@ -110,18 +116,21 @@ export interface CreateOpportunityInput {
   commitments?: OpportunityCommitment[];
   goodFor?: string[];
   teamIntro?: string;
-  team?: string[]; // member slugs -> seeded as `volunteer_opportunity_team` rows
+  // Member slugs. SEC-112: each one becomes a pending team INVITE the member
+  // accepts or declines (see `inviteTeamMembers`); nobody is listed publicly
+  // until they accept.
+  team?: string[];
   handle?: string; // desired slug; defaults from `role`+`org`
 }
 
-// `handle`/`team` only ever apply at creation time — a slug never changes
-// post-creation and team membership isn't re-seeded on PATCH (mirrors
-// `UpdateCompanyInput`/`UpdateJobInput`'s identical "ignored on patch"
-// precedent). `partnerSlug`/`communitySlug` are NOT in that list: re-linking
-// an opportunity to a different (or no) organization is a legitimate PATCH,
-// unlike a slug or a team roster.
+// `handle` only ever applies at creation time: a slug never changes
+// post-creation (mirrors `UpdateCompanyInput`/`UpdateJobInput`).
+// `partnerSlug`/`communitySlug` re-link the organisation on PATCH. `team` on
+// PATCH (SEC-112) invites any member it names who holds no team row yet, and
+// leaves every existing row as it is: it never removes anyone, and a member
+// who declined or left is never invited again.
 export type UpdateOpportunityInput = Partial<
-  Omit<CreateOpportunityInput, 'handle' | 'team'>
+  Omit<CreateOpportunityInput, 'handle'>
 >;
 
 export interface OpportunityListQuery {
@@ -169,6 +178,33 @@ export const COMMUNITY_OPPORTUNITIES_LIMIT = 50;
 /** The `code` on the 409 a sign-up to a closed opportunity gets, so the
  *  client can show its own "this opportunity has closed" copy. */
 export const OPPORTUNITY_CLOSED_CODE = 'OPPORTUNITY_CLOSED';
+
+/** ENG-703. The `code` on the 409 a sign-up or an accept gets when every spot
+ *  is already taken by an accepted volunteer. */
+export const OPPORTUNITY_FULL_CODE = 'OPPORTUNITY_FULL';
+
+/** SEC-112. How many members a team holds, invited and accepted together:
+ *  the same 100 `CreateOpportunityDto.team`'s `@ArrayMaxSize` allows. */
+export const MAX_TEAM_MEMBERS = 100;
+
+/** SEC-112. The `code` on the 400 a PATCH gets when its new invites would
+ *  take the team past `MAX_TEAM_MEMBERS`. */
+export const TEAM_FULL_CODE = 'TEAM_FULL';
+
+/**
+ * SEC-112. The `code` on the 404 an accept gets when there is no pending
+ * invite to accept: never sent, already answered, the opportunity unknown or
+ * taken down or withheld, or a block between the poster and the invitee.
+ * Every one of those answers identically, so a block is never confirmable.
+ */
+export const TEAM_INVITE_NOT_FOUND_CODE = 'TEAM_INVITE_NOT_FOUND';
+
+function teamInviteNotFound(): NotFoundException {
+  return new NotFoundException({
+    message: 'This team invite no longer exists',
+    code: TEAM_INVITE_NOT_FOUND_CODE,
+  });
+}
 
 /** Drops repeated causes while keeping the poster's order, so the first
  * occurrence of each wins. `@ArrayMaxSize` counts what the client SENT, so
@@ -285,8 +321,13 @@ export class VolunteeringService {
     posterId: string,
     dto: CreateOpportunityInput,
   ): Promise<OpportunityDetailDTO> {
-    const saved = await this.createWithUniqueSlug(posterId, dto);
-    return this.buildDetail(saved, posterId);
+    const { opportunity, invitedUserIds } = await this.createWithUniqueSlug(
+      posterId,
+      dto,
+    );
+    // After the commit, so a rolled-back create never notifies anyone.
+    await this.notifyTeamInvitees(opportunity, posterId, invitedUserIds);
+    return this.buildDetail(opportunity, posterId);
   }
 
   // The slug pre-check (`allocateUniqueSlug`) can lose a race to a concurrent
@@ -297,7 +338,7 @@ export class VolunteeringService {
   private async createWithUniqueSlug(
     posterId: string,
     dto: CreateOpportunityInput,
-  ): Promise<VolunteerOpportunity> {
+  ): Promise<{ opportunity: VolunteerOpportunity; invitedUserIds: string[] }> {
     const MAX_ATTEMPTS = 5;
     // Resolved once, outside the retry loop — these are reads against
     // Partners/Communities, not part of the slug-race being retried below.
@@ -318,13 +359,6 @@ export class VolunteeringService {
       try {
         return await this.dataSource.transaction(async (manager) => {
           const opportunitiesRepo = manager.getRepository(VolunteerOpportunity);
-          const teamRepo = manager.getRepository(VolunteerOpportunityTeam);
-
-          const teamUserIds = await this.resolveTeamUserIds(
-            manager.getRepository(Profile),
-            dto.team ?? [],
-            posterId,
-          );
 
           const opportunity = await opportunitiesRepo.save(
             opportunitiesRepo.create({
@@ -347,15 +381,15 @@ export class VolunteeringService {
             }),
           );
 
-          if (teamUserIds.size) {
-            await teamRepo.save(
-              [...teamUserIds].map((userId) =>
-                teamRepo.create({ opportunityId: opportunity.id, userId }),
-              ),
-            );
-          }
+          // SEC-112: every named member gets a pending invite, never a seat.
+          const invitedUserIds = await this.inviteTeamMembers(
+            manager,
+            opportunity.id,
+            posterId,
+            dto.team ?? [],
+          );
 
-          return opportunity;
+          return { opportunity, invitedUserIds };
         });
       } catch (err) {
         if (isUniqueViolation(err)) {
@@ -581,7 +615,29 @@ export class VolunteeringService {
       };
     }
 
-    const saved = await this.opportunities.save(opportunity);
+    // One transaction for the edit and any new team invites, so a team that
+    // would overflow `MAX_TEAM_MEMBERS` refuses the whole save.
+    const { saved, invitedUserIds } = await this.dataSource.transaction(
+      async (manager) => {
+        const savedOpportunity = await manager
+          .getRepository(VolunteerOpportunity)
+          .save(opportunity);
+        const newlyInvitedUserIds =
+          dto.team === undefined
+            ? []
+            : await this.inviteTeamMembers(
+                manager,
+                savedOpportunity.id,
+                posterId,
+                dto.team,
+              );
+        return {
+          saved: savedOpportunity,
+          invitedUserIds: newlyInvitedUserIds,
+        };
+      },
+    );
+    await this.notifyTeamInvitees(saved, posterId, invitedUserIds);
     return this.buildDetail(saved, posterId);
   }
 
@@ -632,6 +688,19 @@ export class VolunteeringService {
         );
       }
 
+      // SEC-113. A block between the applicant and the poster, in either
+      // direction, answers exactly as an unknown slug does: the same 404 and
+      // message, so the applicant cannot learn of the block, and nothing of
+      // theirs reaches the poster.
+      if (posterId !== null) {
+        const blockedIds = await this.blockFilter.blockedUserIds(userId, [
+          posterId,
+        ]);
+        if (blockedIds.has(posterId)) {
+          throw new NotFoundException('Opportunity not found');
+        }
+      }
+
       // An opportunity attributed to a private community 404s for anyone off
       // its roster, as its detail page does, so a sign-up attempt cannot
       // confirm it exists. Platform staff get no exemption here: staff read
@@ -666,7 +735,10 @@ export class VolunteeringService {
         where: { opportunityId: opportunity.id, status: SignupStatus.Accepted },
       });
       if (acceptedCount >= opportunity.spotsTotal) {
-        throw new ConflictException('This opportunity is at capacity');
+        throw new ConflictException({
+          message: 'This opportunity is at capacity',
+          code: OPPORTUNITY_FULL_CODE,
+        });
       }
 
       const existing = await signupRepo.findOne({
@@ -732,6 +804,158 @@ export class VolunteeringService {
     await this.signups.delete({ opportunityId: opportunity.id, userId });
   }
 
+  /**
+   * SEC-112. `GET /volunteering/me/team-invites`: the opportunities whose
+   * poster named the viewer on their team and that still wait on an answer.
+   * Lists only invites the viewer could accept right now: the opportunity is
+   * open, free of any takedown, visible through its attribution, and its
+   * poster is in no block with the viewer. Filtered in-query except the
+   * private attribution, which needs the roster.
+   */
+  async listMyTeamInvites(userId: string): Promise<VolunteerTeamInviteDTO[]> {
+    const invitesQuery = this.opportunities
+      .createQueryBuilder('o')
+      .innerJoin(
+        VolunteerOpportunityTeam,
+        'team_row',
+        '"team_row"."opportunity_id" = o.id',
+      )
+      .where('"team_row"."user_id" = :teamUserId', { teamUserId: userId })
+      .andWhere('"team_row"."status" = :invitedTeamStatus', {
+        invitedTeamStatus: VolunteerTeamStatus.Invited,
+      })
+      .andWhere('o.status = :openStatus', {
+        openStatus: OpportunityStatus.Open,
+      })
+      .orderBy('"team_row"."created_at"', 'DESC')
+      .limit(DEFAULT_LIST_LIMIT);
+    this.excludeModeratedOpportunities(invitesQuery);
+    this.blockFilter.excludeBlocked(invitesQuery, userId, '"o"."poster_id"');
+    const invitedOpportunities = await this.withoutWithheldAttributions(
+      await invitesQuery.getMany(),
+      userId,
+    );
+    if (!invitedOpportunities.length) return [];
+
+    const posterIds = invitedOpportunities
+      .map((opportunity) => opportunity.posterId)
+      .filter((posterId): posterId is string => !!posterId);
+    const posterRefs = await new MemberLookup(this.profiles).byUserIds([
+      ...new Set(posterIds),
+    ]);
+    return invitedOpportunities.map((opportunity) => ({
+      slug: opportunity.slug,
+      role: opportunity.role,
+      org: opportunity.org,
+      poster: opportunity.posterId
+        ? (posterRefs.get(opportunity.posterId) ?? null)
+        : null,
+    }));
+  }
+
+  /**
+   * SEC-112. The invitee says yes, and "Who's already in" names them from
+   * now on. Rechecks everything `listMyTeamInvites` filters on. An unknown
+   * slug, a takedown, a withheld private attribution, a block with the poster
+   * in either direction and an invite that is not pending all answer the
+   * same 404 (`TEAM_INVITE_NOT_FOUND_CODE`). A closed opportunity answers the
+   * 409 a closed sign-up gets, since a closed posting is public knowledge.
+   * The guarded UPDATE closes the race with a concurrent decline.
+   */
+  async acceptTeamInvite(slug: string, userId: string): Promise<void> {
+    const opportunity = await this.opportunities.findOne({ where: { slug } });
+    if (!opportunity) throw teamInviteNotFound();
+
+    const moderationState = await this.contentModeration.stateFor(
+      VOLUNTEERING_SUBJECT_TYPE,
+      opportunity.slug,
+    );
+    if (moderationState.hidden || moderationState.removed) {
+      throw teamInviteNotFound();
+    }
+    const [visibleOpportunity] = await this.withoutWithheldAttributions(
+      [opportunity],
+      userId,
+    );
+    if (!visibleOpportunity) throw teamInviteNotFound();
+    if (opportunity.posterId) {
+      const blockedIds = await this.blockFilter.blockedUserIds(userId, [
+        opportunity.posterId,
+      ]);
+      if (blockedIds.has(opportunity.posterId)) throw teamInviteNotFound();
+    }
+
+    const invite = await this.team.findOne({
+      where: {
+        opportunityId: opportunity.id,
+        userId,
+        status: VolunteerTeamStatus.Invited,
+      },
+    });
+    if (!invite) throw teamInviteNotFound();
+    if (opportunity.status === OpportunityStatus.Closed) {
+      throw new ConflictException({
+        message: 'This opportunity is closed',
+        code: OPPORTUNITY_CLOSED_CODE,
+      });
+    }
+
+    const claim = await this.team
+      .createQueryBuilder()
+      .update(VolunteerOpportunityTeam)
+      .set({ status: VolunteerTeamStatus.Accepted })
+      .where('id = :inviteId AND status = :invitedTeamStatus', {
+        inviteId: invite.id,
+        invitedTeamStatus: VolunteerTeamStatus.Invited,
+      })
+      .execute();
+    if (claim.affected === 0) throw teamInviteNotFound();
+  }
+
+  /**
+   * SEC-112. The invitee says no. Idempotent and always silent: an unknown
+   * slug or an invite already answered is a no-op, so this route confirms
+   * nothing about the opportunity or a block. The row stays as `declined`,
+   * so a later save naming them again cannot re-invite them.
+   */
+  async declineTeamInvite(slug: string, userId: string): Promise<void> {
+    await this.moveOwnTeamRow(
+      slug,
+      userId,
+      VolunteerTeamStatus.Invited,
+      VolunteerTeamStatus.Declined,
+    );
+  }
+
+  /**
+   * SEC-112. An accepted teammate takes their name off the team. Same silent,
+   * idempotent shape as `declineTeamInvite`, and the row becomes `declined`
+   * for the same no-re-invite reason. Allowed whatever the opportunity's
+   * state or any block, since removing yourself must always work.
+   */
+  async leaveTeam(slug: string, userId: string): Promise<void> {
+    await this.moveOwnTeamRow(
+      slug,
+      userId,
+      VolunteerTeamStatus.Accepted,
+      VolunteerTeamStatus.Declined,
+    );
+  }
+
+  private async moveOwnTeamRow(
+    slug: string,
+    userId: string,
+    fromStatus: VolunteerTeamStatus,
+    toStatus: VolunteerTeamStatus,
+  ): Promise<void> {
+    const opportunity = await this.opportunities.findOne({ where: { slug } });
+    if (!opportunity) return;
+    await this.team.update(
+      { opportunityId: opportunity.id, userId, status: fromStatus },
+      { status: toStatus },
+    );
+  }
+
   async listSignups(
     slug: string,
     viewerId: string,
@@ -756,10 +980,35 @@ export class VolunteeringService {
     });
     if (!rows.length) return [];
 
-    const refs = await new MemberLookup(this.profiles).byUserIds(
-      rows.map((s) => s.userId),
+    // SEC-113. An applicant in a block with the poster, either direction,
+    // drops out of the roster, so their name and note never reach the person
+    // who blocked them (or whom they blocked). A community organiser reading
+    // the roster gets their own blocks applied too. One batched lookup per
+    // reviewer, never a query per row.
+    const applicantIds = rows.map((row) => row.userId);
+    const reviewerIds = [
+      ...new Set(
+        [opportunity.posterId, viewerId].filter(
+          (reviewerId): reviewerId is string => !!reviewerId,
+        ),
+      ),
+    ];
+    const blockedSets = await Promise.all(
+      reviewerIds.map((reviewerId) =>
+        this.blockFilter.blockedUserIds(reviewerId, applicantIds),
+      ),
     );
-    return rows.map((s) => toVolunteerSignup(s, refs.get(s.userId) ?? null));
+    const visibleRows = rows.filter(
+      (row) => !blockedSets.some((blockedIds) => blockedIds.has(row.userId)),
+    );
+    if (!visibleRows.length) return [];
+
+    const refs = await new MemberLookup(this.profiles).byUserIds(
+      visibleRows.map((row) => row.userId),
+    );
+    return visibleRows.map((row) =>
+      toVolunteerSignup(row, refs.get(row.userId) ?? null),
+    );
   }
 
   // Mirrors `CommunitiesService.triageJoinRequest`'s atomic conditional-claim
@@ -794,18 +1043,47 @@ export class VolunteeringService {
     }
 
     const decidedAt = new Date();
-    const claim = await this.signups
-      .createQueryBuilder()
-      .update(VolunteerSignup)
-      .set({ status, decidedAt })
-      .where('id = :id AND status = :pending', {
-        id: signup.id,
-        pending: SignupStatus.Pending,
-      })
-      .execute();
-    if (claim.affected === 0) {
-      throw new ConflictException('This application was already decided');
-    }
+    // ENG-703. An accept counts the accepted signups against `spotsTotal`
+    // under a `pessimistic_write` lock on the opportunity row, the same lock
+    // `signup()` takes, so two concurrent accepts for the last spot serialise
+    // and the second one sees the first. A decline never fills a spot and
+    // skips the lock.
+    await this.dataSource.transaction(async (manager) => {
+      const signupRepo = manager.getRepository(VolunteerSignup);
+      if (status === SignupStatus.Accepted) {
+        const lockedOpportunity = await manager.findOne(VolunteerOpportunity, {
+          where: { id: opportunity.id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!lockedOpportunity) {
+          throw new NotFoundException('Opportunity not found');
+        }
+        const acceptedCount = await signupRepo.count({
+          where: {
+            opportunityId: opportunity.id,
+            status: SignupStatus.Accepted,
+          },
+        });
+        if (acceptedCount >= lockedOpportunity.spotsTotal) {
+          throw new ConflictException({
+            message: 'This opportunity is at capacity',
+            code: OPPORTUNITY_FULL_CODE,
+          });
+        }
+      }
+      const claim = await signupRepo
+        .createQueryBuilder()
+        .update(VolunteerSignup)
+        .set({ status, decidedAt })
+        .where('id = :id AND status = :pending', {
+          id: signup.id,
+          pending: SignupStatus.Pending,
+        })
+        .execute();
+      if (claim.affected === 0) {
+        throw new ConflictException('This application was already decided');
+      }
+    });
     signup.status = status;
     signup.decidedAt = decidedAt;
 
@@ -1336,26 +1614,176 @@ export class VolunteeringService {
     return ref;
   }
 
-  private async resolveTeamUserIds(
+  /**
+   * SEC-112. The members a poster's team slugs may invite, in the poster's
+   * order with repeats and the poster dropped. An unknown slug, a suspended,
+   * deactivated or erased member (`userIdsForSlugs` joins active users only)
+   * and a member in a block with the poster in either direction are all
+   * SKIPPED SILENTLY, with no error: the create or update answers the same way
+   * whichever of the three it was, so neither a block nor an account's state
+   * becomes confirmable. The poster only ever sees members who accepted,
+   * plus their own pending invites, so a skipped slug just never shows up.
+   */
+  private async resolveInvitableTeamUserIds(
     profilesRepo: Repository<Profile>,
     slugs: string[],
     posterId: string,
-  ): Promise<Set<string>> {
-    if (!slugs.length) return new Set();
+  ): Promise<string[]> {
+    if (!slugs.length) return [];
+    const idBySlug = await new MemberLookup(profilesRepo).userIdsForSlugs([
+      ...new Set(slugs),
+    ]);
+    const candidateIds = [
+      ...new Set(
+        slugs
+          .map((slug) => idBySlug.get(slug))
+          .filter((userId): userId is string => !!userId),
+      ),
+    ].filter((userId) => userId !== posterId);
+    if (!candidateIds.length) return [];
+    const blockedIds = await this.blockFilter.blockedUserIds(
+      posterId,
+      candidateIds,
+    );
+    return candidateIds.filter((userId) => !blockedIds.has(userId));
+  }
 
-    const lookup = new MemberLookup(profilesRepo);
-    const idBySlug = await lookup.userIdsForSlugs(slugs);
-    const seen = new Set<string>([posterId]);
-    const result = new Set<string>();
+  /**
+   * SEC-112. Writes a pending (`invited`) team row for every invitable member
+   * who holds no row on this opportunity yet, and returns the ones actually
+   * written, so only they are notified. Idempotent per member: an existing
+   * row of any status is left alone (the insert is `ON CONFLICT DO NOTHING`
+   * on `UQ_volunteer_opportunity_team`), so an invite is never repeated and a
+   * member who declined or left is never asked again. Invited and accepted
+   * rows together stay within `MAX_TEAM_MEMBERS`.
+   */
+  private async inviteTeamMembers(
+    manager: EntityManager,
+    opportunityId: string,
+    posterId: string,
+    slugs: string[],
+  ): Promise<string[]> {
+    const invitableIds = await this.resolveInvitableTeamUserIds(
+      manager.getRepository(Profile),
+      slugs,
+      posterId,
+    );
+    if (!invitableIds.length) return [];
 
-    for (const s of slugs) {
-      const uid = idBySlug.get(s);
-      if (uid && !seen.has(uid)) {
-        seen.add(uid);
-        result.add(uid);
+    const teamRepo = manager.getRepository(VolunteerOpportunityTeam);
+    const existingRows = await teamRepo.find({
+      where: { opportunityId },
+      select: { userId: true, status: true },
+    });
+    const existingUserIds = new Set(existingRows.map((row) => row.userId));
+    const newUserIds = invitableIds.filter(
+      (userId) => !existingUserIds.has(userId),
+    );
+    if (!newUserIds.length) return [];
+    const seatedCount = existingRows.filter(
+      (row) => row.status !== VolunteerTeamStatus.Declined,
+    ).length;
+    if (seatedCount + newUserIds.length > MAX_TEAM_MEMBERS) {
+      throw new BadRequestException({
+        message: `A team can hold at most ${MAX_TEAM_MEMBERS} members`,
+        code: TEAM_FULL_CODE,
+      });
+    }
+
+    const insertResult = await teamRepo
+      .createQueryBuilder()
+      .insert()
+      .into(VolunteerOpportunityTeam)
+      .values(
+        newUserIds.map((userId) => ({
+          opportunityId,
+          userId,
+          status: VolunteerTeamStatus.Invited,
+        })),
+      )
+      .orIgnore()
+      .returning('"user_id"')
+      .execute();
+    const insertedRows =
+      (insertResult.raw as { user_id: string }[] | undefined) ?? [];
+    return insertedRows.map((row) => row.user_id);
+  }
+
+  /**
+   * SEC-112. One bell row per new invitee, the way a co-host invite notifies:
+   * the poster rides as the actor, so a block or mute on either side still
+   * suppresses it inside `NotificationsService.create`. Best-effort and after
+   * the commit: a failed notification never fails the save.
+   */
+  private async notifyTeamInvitees(
+    opportunity: VolunteerOpportunity,
+    posterId: string,
+    inviteeIds: string[],
+  ): Promise<void> {
+    for (const inviteeId of inviteeIds) {
+      try {
+        await this.notifications.create(
+          inviteeId,
+          NotificationType.VolunteerTeamInvite,
+          {
+            source: 'volunteering',
+            opportunitySlug: opportunity.slug,
+            opportunityRole: opportunity.role,
+          },
+          posterId,
+        );
+      } catch {
+        // Intentionally ignored: the invite already committed.
       }
     }
-    return result;
+  }
+
+  /**
+   * Drops the opportunities `assertAttributedCommunityVisible` would 404 for
+   * this member: those attributed to a private community they are not on the
+   * roster of. One tier lookup for the whole set, and a roster check only per
+   * private community.
+   */
+  private async withoutWithheldAttributions(
+    opportunities: VolunteerOpportunity[],
+    userId: string,
+  ): Promise<VolunteerOpportunity[]> {
+    const communityIds = [
+      ...new Set(
+        opportunities
+          .filter((opportunity) => opportunity.posterId !== userId)
+          .map((opportunity) => opportunity.communityId)
+          .filter((communityId): communityId is string => !!communityId),
+      ),
+    ];
+    if (!communityIds.length) return opportunities;
+    const tierRefs = await this.communityMembership.tierRefsByIds(communityIds);
+    const privateCommunityIds = communityIds.filter(
+      (communityId) =>
+        tierRefs.get(communityId)?.accessTier === AccessTier.Private,
+    );
+    const withheldCommunityIds = new Set<string>();
+    for (const communityId of privateCommunityIds) {
+      const isOnRoster = await this.communityMembership.isMember(
+        communityId,
+        userId,
+      );
+      if (
+        isPrivateCommunityWithheld({
+          accessTier: AccessTier.Private,
+          isOrganizer: false,
+          isOnRoster,
+        })
+      ) {
+        withheldCommunityIds.add(communityId);
+      }
+    }
+    return opportunities.filter(
+      (opportunity) =>
+        opportunity.posterId === userId ||
+        !opportunity.communityId ||
+        !withheldCommunityIds.has(opportunity.communityId),
+    );
   }
 
   /**
@@ -1421,6 +1849,8 @@ export class VolunteeringService {
       // every orphaned opportunity.
       viewerId !== null && opportunity.posterId === viewerId,
       mySignup,
+      members.pendingTeam,
+      members.myTeamStatus,
     );
   }
 
@@ -1452,6 +1882,13 @@ export class VolunteeringService {
    * whenever there is a team to see. A teammate in a block with the viewer
    * still counts, since the flag names nobody. The anonymous branch answers
    * it with one EXISTS query joined to `users`.
+   *
+   * SEC-112. Only ACCEPTED team rows count toward `team` and `hasTeam`. The
+   * poster also gets `pendingTeam`, the members they invited who have not
+   * answered, under the same active and block rules. `myTeamStatus` is read
+   * from the same team rows; a pending invite reads as null while the
+   * opportunity is closed or the viewer is in a block with the poster, so the
+   * page never offers an accept the server would refuse.
    */
   private async visibleMembersFor(
     opportunity: VolunteerOpportunity,
@@ -1460,6 +1897,8 @@ export class VolunteeringService {
     poster: MemberRef | null;
     team: MemberRef[];
     hasTeam: boolean;
+    pendingTeam: MemberRef[];
+    myTeamStatus: MyTeamStatus;
   }> {
     if (viewerId === null) {
       const hasTeam = await this.team
@@ -1473,22 +1912,47 @@ export class VolunteeringService {
         .where('"team_row"."opportunity_id" = :opportunityId', {
           opportunityId: opportunity.id,
         })
+        .andWhere('"team_row"."status" = :acceptedTeamStatus', {
+          acceptedTeamStatus: VolunteerTeamStatus.Accepted,
+        })
         .getExists();
-      return { poster: null, team: [], hasTeam };
+      return {
+        poster: null,
+        team: [],
+        hasTeam,
+        pendingTeam: [],
+        myTeamStatus: null,
+      };
     }
 
     const teamRows = await this.team.find({
       where: { opportunityId: opportunity.id },
     });
-    const teamUserIds = teamRows.map((row) => row.userId);
+    const isPosterViewing = opportunity.posterId === viewerId;
+    const teamUserIds = teamRows
+      .filter((row) => row.status === VolunteerTeamStatus.Accepted)
+      .map((row) => row.userId);
+    const pendingUserIds = isPosterViewing
+      ? teamRows
+          .filter((row) => row.status === VolunteerTeamStatus.Invited)
+          .map((row) => row.userId)
+      : [];
+    const viewerTeamRow = teamRows.find((row) => row.userId === viewerId);
     const candidateIds = [
       ...new Set([
         ...(opportunity.posterId ? [opportunity.posterId] : []),
         ...teamUserIds,
+        ...pendingUserIds,
       ]),
     ];
     if (!candidateIds.length) {
-      return { poster: null, team: [], hasTeam: false };
+      return {
+        poster: null,
+        team: [],
+        hasTeam: false,
+        pendingTeam: [],
+        myTeamStatus: null,
+      };
     }
 
     const [activeProfiles, blockedIds] = await Promise.all([
@@ -1512,14 +1976,30 @@ export class VolunteeringService {
       const ref = toMemberRef(profile);
       if (ref) refByUserId.set(profile.userId, ref);
     }
+    const isPosterBlocked =
+      opportunity.posterId !== null && blockedIds.has(opportunity.posterId);
+    let myTeamStatus: MyTeamStatus = null;
+    if (viewerTeamRow?.status === VolunteerTeamStatus.Accepted) {
+      myTeamStatus = 'accepted';
+    } else if (
+      viewerTeamRow?.status === VolunteerTeamStatus.Invited &&
+      opportunity.status === OpportunityStatus.Open &&
+      !isPosterBlocked
+    ) {
+      myTeamStatus = 'invited';
+    }
+    const refsFor = (userIds: string[]): MemberRef[] =>
+      userIds
+        .map((userId) => refByUserId.get(userId))
+        .filter((ref): ref is MemberRef => !!ref);
     return {
       poster: opportunity.posterId
         ? (refByUserId.get(opportunity.posterId) ?? null)
         : null,
-      team: teamUserIds
-        .map((userId) => refByUserId.get(userId))
-        .filter((ref): ref is MemberRef => !!ref),
+      team: refsFor(teamUserIds),
       hasTeam,
+      pendingTeam: refsFor(pendingUserIds),
+      myTeamStatus,
     };
   }
 

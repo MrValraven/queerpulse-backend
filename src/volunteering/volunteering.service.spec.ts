@@ -17,7 +17,10 @@ import { PartnersService } from '../partners/partners.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { Profile } from '../users/entities/profile.entity';
 import { User, UserStatus } from '../users/entities/user.entity';
-import { VolunteerOpportunityTeam } from './entities/volunteer-opportunity-team.entity';
+import {
+  VolunteerOpportunityTeam,
+  VolunteerTeamStatus,
+} from './entities/volunteer-opportunity-team.entity';
 import {
   OpportunityCause,
   OpportunityCommitLevel,
@@ -31,6 +34,9 @@ import {
 import {
   COMMUNITY_OPPORTUNITIES_LIMIT,
   OPPORTUNITY_CLOSED_CODE,
+  OPPORTUNITY_FULL_CODE,
+  TEAM_FULL_CODE,
+  TEAM_INVITE_NOT_FOUND_CODE,
   VolunteeringService,
 } from './volunteering.service';
 
@@ -55,6 +61,12 @@ const qbStub = () => {
     'update',
     'set',
     'execute',
+    'limit',
+    'insert',
+    'into',
+    'values',
+    'orIgnore',
+    'returning',
   ]) {
     qb[m] = jest.fn().mockReturnValue(qb);
   }
@@ -83,9 +95,11 @@ describe('VolunteeringService', () => {
   };
   let team: {
     find: jest.Mock;
+    findOne: jest.Mock;
     exists: jest.Mock;
     create: jest.Mock;
     save: jest.Mock;
+    update: jest.Mock;
     createQueryBuilder: jest.Mock;
   };
   let signups: {
@@ -115,7 +129,7 @@ describe('VolunteeringService', () => {
   };
   let notificationsService: { create: jest.Mock };
   let contentModerationService: { stateFor: jest.Mock };
-  let blockFilter: { blockedUserIds: jest.Mock };
+  let blockFilter: { blockedUserIds: jest.Mock; excludeBlocked: jest.Mock };
   let managerFindOne: jest.Mock;
 
   const baseDto = {
@@ -151,9 +165,11 @@ describe('VolunteeringService', () => {
     };
     team = {
       find: jest.fn().mockResolvedValue([]),
+      findOne: jest.fn().mockResolvedValue(null),
       exists: jest.fn().mockResolvedValue(false),
       create: jest.fn((v: object) => v),
       save: jest.fn((v: unknown) => Promise.resolve(v)),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
       createQueryBuilder: jest.fn(() => qbStub()),
     };
     signups = {
@@ -214,7 +230,10 @@ describe('VolunteeringService', () => {
     };
     // Default: the viewer is in no block with anyone, so every existing test
     // names the same members it always did. The ENG-474 cases override it.
-    blockFilter = { blockedUserIds: jest.fn().mockResolvedValue(new Set()) };
+    blockFilter = {
+      blockedUserIds: jest.fn().mockResolvedValue(new Set()),
+      excludeBlocked: jest.fn((queryBuilder: unknown) => queryBuilder),
+    };
     managerFindOne = jest.fn();
 
     // `manager.getRepository(Entity)` routes to the same mocks the outer
@@ -336,25 +355,159 @@ describe('VolunteeringService', () => {
       expect(opportunities.save).not.toHaveBeenCalled();
     });
 
-    it('resolves team slugs via MemberLookup and seeds volunteer_opportunity_team rows, deduping the poster', async () => {
-      const qb = qbStub();
-      qb.getMany = jest.fn().mockResolvedValue([
-        { slug: 'jo', userId: 'teammate-1' },
-        { slug: 'poster-slug', userId: 'poster-1' }, // resolves to the poster -> deduped
-      ]);
-      profiles.createQueryBuilder.mockReturnValue(qb);
+    describe('team invites (SEC-112)', () => {
+      let teamInsert: ReturnType<typeof qbStub>;
 
-      await service.create('poster-1', {
-        ...baseDto,
-        team: ['jo', 'poster-slug'],
+      beforeEach(() => {
+        const slugQuery = qbStub();
+        slugQuery.getMany = jest.fn().mockResolvedValue([
+          { slug: 'jo', userId: 'teammate-1' },
+          { slug: 'sam', userId: 'teammate-2' },
+          { slug: 'poster-slug', userId: 'poster-1' }, // the poster, dropped
+        ]);
+        profiles.createQueryBuilder.mockReturnValue(slugQuery);
+        teamInsert = qbStub();
+        teamInsert.execute = jest.fn().mockResolvedValue({
+          raw: [{ user_id: 'teammate-1' }, { user_id: 'teammate-2' }],
+        });
+        team.createQueryBuilder.mockReturnValue(teamInsert);
       });
 
-      expect(team.save).toHaveBeenCalledWith([
-        expect.objectContaining({
-          opportunityId: 'opp-1',
-          userId: 'teammate-1',
-        }),
-      ]);
+      it('writes a pending invite for each named member, dropping the poster, and seats nobody', async () => {
+        await service.create('poster-1', {
+          ...baseDto,
+          team: ['jo', 'sam', 'poster-slug'],
+        });
+
+        expect(teamInsert.values).toHaveBeenCalledWith([
+          {
+            opportunityId: 'opp-1',
+            userId: 'teammate-1',
+            status: VolunteerTeamStatus.Invited,
+          },
+          {
+            opportunityId: 'opp-1',
+            userId: 'teammate-2',
+            status: VolunteerTeamStatus.Invited,
+          },
+        ]);
+        expect(teamInsert.orIgnore).toHaveBeenCalled();
+        expect(team.save).not.toHaveBeenCalled();
+      });
+
+      it('notifies each new invitee with the poster as the actor', async () => {
+        await service.create('poster-1', { ...baseDto, team: ['jo', 'sam'] });
+
+        expect(notificationsService.create).toHaveBeenCalledWith(
+          'teammate-1',
+          NotificationType.VolunteerTeamInvite,
+          expect.objectContaining({ opportunitySlug: expect.any(String) }),
+          'poster-1',
+        );
+        expect(notificationsService.create).toHaveBeenCalledTimes(2);
+      });
+
+      it('skips a member in a block with the poster exactly like an unknown slug: no row, no notification, no error', async () => {
+        blockFilter.blockedUserIds.mockResolvedValue(new Set(['teammate-2']));
+        teamInsert.execute = jest
+          .fn()
+          .mockResolvedValue({ raw: [{ user_id: 'teammate-1' }] });
+
+        const detail = await service.create('poster-1', {
+          ...baseDto,
+          team: ['jo', 'sam', 'nobody-by-this-slug'],
+        });
+
+        expect(blockFilter.blockedUserIds).toHaveBeenCalledWith('poster-1', [
+          'teammate-1',
+          'teammate-2',
+        ]);
+        expect(teamInsert.values).toHaveBeenCalledWith([
+          expect.objectContaining({ userId: 'teammate-1' }),
+        ]);
+        expect(notificationsService.create).toHaveBeenCalledTimes(1);
+        expect(detail.team).toEqual([]);
+      });
+
+      it('writes nothing when every slug is unknown, inactive or blocked', async () => {
+        blockFilter.blockedUserIds.mockResolvedValue(
+          new Set(['teammate-1', 'teammate-2']),
+        );
+
+        await service.create('poster-1', { ...baseDto, team: ['jo', 'sam'] });
+
+        expect(teamInsert.insert).not.toHaveBeenCalled();
+        expect(notificationsService.create).not.toHaveBeenCalled();
+      });
+
+      it('on update invites only members with no team row yet, so a decliner is never asked again', async () => {
+        opportunities.findOne.mockResolvedValue({
+          id: 'opp-1',
+          slug: 'mentor-qyc',
+          posterId: 'poster-1',
+          role: 'Mentor',
+          status: OpportunityStatus.Open,
+          detail: {},
+          createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        });
+        team.find.mockResolvedValue([
+          { userId: 'teammate-1', status: VolunteerTeamStatus.Declined },
+        ]);
+        teamInsert.execute = jest
+          .fn()
+          .mockResolvedValue({ raw: [{ user_id: 'teammate-2' }] });
+
+        await service.update('mentor-qyc', 'poster-1', { team: ['jo', 'sam'] });
+
+        expect(teamInsert.values).toHaveBeenCalledWith([
+          expect.objectContaining({ userId: 'teammate-2' }),
+        ]);
+        expect(notificationsService.create).toHaveBeenCalledTimes(1);
+        expect(notificationsService.create).toHaveBeenCalledWith(
+          'teammate-2',
+          NotificationType.VolunteerTeamInvite,
+          expect.any(Object),
+          'poster-1',
+        );
+      });
+
+      it('refuses an update whose new invites would pass 100 members, with TEAM_FULL', async () => {
+        opportunities.findOne.mockResolvedValue({
+          id: 'opp-1',
+          slug: 'mentor-qyc',
+          posterId: 'poster-1',
+          detail: {},
+          createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        });
+        team.find.mockResolvedValue(
+          Array.from({ length: 99 }, (_unused, index) => ({
+            userId: `seated-${index}`,
+            status: VolunteerTeamStatus.Invited,
+          })),
+        );
+
+        await expect(
+          service.update('mentor-qyc', 'poster-1', { team: ['jo', 'sam'] }),
+        ).rejects.toMatchObject({
+          response: expect.objectContaining({ code: TEAM_FULL_CODE }),
+        });
+        expect(teamInsert.insert).not.toHaveBeenCalled();
+      });
+
+      it('leaves the team alone on an update that sends no team', async () => {
+        opportunities.findOne.mockResolvedValue({
+          id: 'opp-1',
+          slug: 'mentor-qyc',
+          posterId: 'poster-1',
+          detail: {},
+          createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        });
+
+        await service.update('mentor-qyc', 'poster-1', { role: 'Lead' });
+
+        expect(teamInsert.insert).not.toHaveBeenCalled();
+        expect(notificationsService.create).not.toHaveBeenCalled();
+      });
     });
 
     it('resolves a communitySlug to community_id via CommunityMembershipService.assertOwnerOrModBySlug', async () => {
@@ -673,8 +826,16 @@ describe('VolunteeringService', () => {
     beforeEach(() => {
       opportunities.findOne.mockResolvedValue(opportunityRow());
       team.find.mockResolvedValue([
-        { opportunityId: 'opp-1', userId: 'teammate-1' },
-        { opportunityId: 'opp-1', userId: 'teammate-2' },
+        {
+          opportunityId: 'opp-1',
+          userId: 'teammate-1',
+          status: VolunteerTeamStatus.Accepted,
+        },
+        {
+          opportunityId: 'opp-1',
+          userId: 'teammate-2',
+          status: VolunteerTeamStatus.Accepted,
+        },
       ]);
       activeProfilesQuery = qbStub();
       activeProfilesGetMany = jest
@@ -822,6 +983,80 @@ describe('VolunteeringService', () => {
       );
       expect(detail.poster?.slug).toBe('poster');
       expect(detail.canEditOpportunity).toBe(true);
+    });
+
+    describe('team consent (SEC-112)', () => {
+      beforeEach(() => {
+        team.find.mockResolvedValue([
+          {
+            opportunityId: 'opp-1',
+            userId: 'teammate-1',
+            status: VolunteerTeamStatus.Accepted,
+          },
+          {
+            opportunityId: 'opp-1',
+            userId: 'teammate-2',
+            status: VolunteerTeamStatus.Invited,
+          },
+          {
+            opportunityId: 'opp-1',
+            userId: 'viewer-1',
+            status: VolunteerTeamStatus.Declined,
+          },
+        ]);
+      });
+
+      it('names only accepted teammates publicly and keeps pending invitees out', async () => {
+        const detail = await service.getBySlug('mentor-qyc', 'viewer-1');
+
+        expect(detail.team.map((member) => member.slug)).toEqual(['jo']);
+        expect(detail.pendingTeam).toEqual([]);
+        expect(detail.myTeamStatus).toBeNull();
+      });
+
+      it('shows the poster their pending invitees in pendingTeam', async () => {
+        const detail = await service.getBySlug('mentor-qyc', 'poster-1');
+
+        expect(detail.team.map((member) => member.slug)).toEqual(['jo']);
+        expect(detail.pendingTeam.map((member) => member.slug)).toEqual([
+          'sam',
+        ]);
+      });
+
+      it('counts only accepted rows toward the anonymous hasTeam', async () => {
+        const activeTeamQuery = qbStub();
+        team.createQueryBuilder.mockReturnValue(activeTeamQuery);
+
+        await service.getBySlug('mentor-qyc', null);
+
+        expect(activeTeamQuery.andWhere).toHaveBeenCalledWith(
+          expect.stringContaining('"team_row"."status"'),
+          { acceptedTeamStatus: VolunteerTeamStatus.Accepted },
+        );
+      });
+
+      it('tells an invitee their invite is pending, and an accepted member they are on the team', async () => {
+        const invitedDetail = await service.getBySlug(
+          'mentor-qyc',
+          'teammate-2',
+        );
+        expect(invitedDetail.myTeamStatus).toBe('invited');
+        expect(invitedDetail.team.map((member) => member.slug)).toEqual(['jo']);
+
+        const acceptedDetail = await service.getBySlug(
+          'mentor-qyc',
+          'teammate-1',
+        );
+        expect(acceptedDetail.myTeamStatus).toBe('accepted');
+      });
+
+      it('hides a pending invite from an invitee in a block with the poster', async () => {
+        blockFilter.blockedUserIds.mockResolvedValue(new Set(['poster-1']));
+
+        const detail = await service.getBySlug('mentor-qyc', 'teammate-2');
+
+        expect(detail.myTeamStatus).toBeNull();
+      });
     });
   });
 
@@ -1188,10 +1423,38 @@ describe('VolunteeringService', () => {
       });
       signups.count.mockResolvedValue(2); // 2 ACCEPTED signups already at capacity
 
-      await expect(service.signup('x', 'user-1', {})).rejects.toBeInstanceOf(
-        ConflictException,
-      );
+      await expect(service.signup('x', 'user-1', {})).rejects.toMatchObject({
+        response: expect.objectContaining({ code: OPPORTUNITY_FULL_CODE }),
+      });
       expect(signups.save).not.toHaveBeenCalled();
+    });
+
+    it('answers an applicant in a block with the poster exactly like an unknown slug (SEC-113)', async () => {
+      managerFindOne.mockResolvedValue({
+        id: 'opp-1',
+        slug: 'x',
+        posterId: 'poster-1',
+        spotsTotal: 5,
+      });
+      blockFilter.blockedUserIds.mockResolvedValue(new Set(['poster-1']));
+
+      const blockedError = await service
+        .signup('x', 'user-1', {})
+        .catch((error: unknown) => error);
+      managerFindOne.mockResolvedValue(null);
+      const unknownError = await service
+        .signup('nope', 'user-1', {})
+        .catch((error: unknown) => error);
+
+      expect(blockedError).toBeInstanceOf(NotFoundException);
+      expect((blockedError as NotFoundException).getResponse()).toEqual(
+        (unknownError as NotFoundException).getResponse(),
+      );
+      expect(blockFilter.blockedUserIds).toHaveBeenCalledWith('user-1', [
+        'poster-1',
+      ]);
+      expect(signups.save).not.toHaveBeenCalled();
+      expect(notificationsService.create).not.toHaveBeenCalled();
     });
 
     it('does not count pending applications toward capacity', async () => {
@@ -1423,6 +1686,40 @@ describe('VolunteeringService', () => {
       expect(res).toHaveLength(1);
       expect(res[0]!.member?.slug).toBe('jo');
     });
+
+    it('drops an applicant in a block with the poster, with one batched lookup (SEC-113)', async () => {
+      opportunities.findOne.mockResolvedValue({
+        id: 'opp-1',
+        slug: 'x',
+        posterId: 'poster-1',
+      });
+      signups.find.mockResolvedValue([
+        {
+          id: 'signup-1',
+          opportunityId: 'opp-1',
+          userId: 'user-1',
+          note: 'Hi',
+          createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        },
+        {
+          id: 'signup-2',
+          opportunityId: 'opp-1',
+          userId: 'blocked-user',
+          note: 'Let me in',
+          createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        },
+      ]);
+      blockFilter.blockedUserIds.mockResolvedValue(new Set(['blocked-user']));
+
+      const res = await service.listSignups('x', 'poster-1');
+
+      expect(blockFilter.blockedUserIds).toHaveBeenCalledTimes(1);
+      expect(blockFilter.blockedUserIds).toHaveBeenCalledWith('poster-1', [
+        'user-1',
+        'blocked-user',
+      ]);
+      expect(res.map((row) => row.id)).toEqual(['signup-1']);
+    });
   });
 
   describe('decideSignup', () => {
@@ -1490,6 +1787,7 @@ describe('VolunteeringService', () => {
         slug: 'x',
         posterId: 'poster-1',
       });
+      managerFindOne.mockResolvedValue({ id: 'opp-1', spotsTotal: 3 });
       signups.findOne.mockResolvedValue({ ...pendingSignup });
       const qb = qbStub();
       qb.update = jest.fn().mockReturnValue(qb);
@@ -1513,6 +1811,7 @@ describe('VolunteeringService', () => {
         slug: 'x',
         posterId: 'poster-1',
       });
+      managerFindOne.mockResolvedValue({ id: 'opp-1', spotsTotal: 3 });
       signups.findOne.mockResolvedValue({ ...pendingSignup });
       const qb = qbStub();
       qb.update = jest.fn().mockReturnValue(qb);
@@ -1538,6 +1837,60 @@ describe('VolunteeringService', () => {
 
       expect(res.status).toBe('accepted');
       expect(res.decidedAt).not.toBeNull();
+      // ENG-703: the capacity count runs under a row lock on the opportunity.
+      expect(managerFindOne).toHaveBeenCalledWith(VolunteerOpportunity, {
+        where: { id: 'opp-1' },
+        lock: { mode: 'pessimistic_write' },
+      });
+    });
+
+    it('refuses an accept that would pass spotsTotal with a 409 carrying OPPORTUNITY_FULL, writing nothing (ENG-703)', async () => {
+      opportunities.findOne.mockResolvedValue({
+        id: 'opp-1',
+        slug: 'x',
+        posterId: 'poster-1',
+      });
+      managerFindOne.mockResolvedValue({ id: 'opp-1', spotsTotal: 2 });
+      signups.count.mockResolvedValue(2);
+      signups.findOne.mockResolvedValue({ ...pendingSignup });
+      const qb = qbStub();
+      signups.createQueryBuilder.mockReturnValue(qb);
+
+      await expect(
+        service.decideSignup(
+          'x',
+          'signup-1',
+          'poster-1',
+          SignupStatus.Accepted,
+        ),
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({ code: OPPORTUNITY_FULL_CODE }),
+      });
+      expect(qb.execute).not.toHaveBeenCalled();
+      expect(notificationsService.create).not.toHaveBeenCalled();
+    });
+
+    it('declines without the capacity lock, since a decline fills no spot', async () => {
+      opportunities.findOne.mockResolvedValue({
+        id: 'opp-1',
+        slug: 'x',
+        posterId: 'poster-1',
+      });
+      signups.count.mockResolvedValue(99);
+      signups.findOne.mockResolvedValue({ ...pendingSignup });
+      const qb = qbStub();
+      qb.execute = jest.fn().mockResolvedValue({ affected: 1 });
+      signups.createQueryBuilder.mockReturnValue(qb);
+
+      const res = await service.decideSignup(
+        'x',
+        'signup-1',
+        'poster-1',
+        SignupStatus.Declined,
+      );
+
+      expect(res.status).toBe('declined');
+      expect(managerFindOne).not.toHaveBeenCalled();
     });
 
     it('notifies the applicant (best-effort) of the decision', async () => {
@@ -2049,6 +2402,190 @@ describe('VolunteeringService', () => {
         ).rejects.toThrow('Signup not found');
         expect(communityMembership.tierRefsByIds).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('team invites, the invitee side (SEC-112)', () => {
+    const invitedOpportunity = () => ({
+      id: 'opp-1',
+      slug: 'mentor-qyc',
+      org: 'Queer Youth Collective',
+      role: 'Mentor',
+      posterId: 'poster-1',
+      communityId: null,
+      status: OpportunityStatus.Open,
+    });
+
+    describe('acceptTeamInvite', () => {
+      let claimQuery: ReturnType<typeof qbStub>;
+
+      beforeEach(() => {
+        opportunities.findOne.mockResolvedValue(invitedOpportunity());
+        team.findOne.mockResolvedValue({
+          id: 'team-row-1',
+          opportunityId: 'opp-1',
+          userId: 'invitee-1',
+          status: VolunteerTeamStatus.Invited,
+        });
+        claimQuery = qbStub();
+        claimQuery.execute = jest.fn().mockResolvedValue({ affected: 1 });
+        team.createQueryBuilder.mockReturnValue(claimQuery);
+      });
+
+      it('moves a pending invite to accepted through a guarded UPDATE', async () => {
+        await service.acceptTeamInvite('mentor-qyc', 'invitee-1');
+
+        expect(team.findOne).toHaveBeenCalledWith({
+          where: {
+            opportunityId: 'opp-1',
+            userId: 'invitee-1',
+            status: VolunteerTeamStatus.Invited,
+          },
+        });
+        expect(claimQuery.set).toHaveBeenCalledWith({
+          status: VolunteerTeamStatus.Accepted,
+        });
+        expect(claimQuery.where).toHaveBeenCalledWith(
+          expect.stringContaining('status = :invitedTeamStatus'),
+          {
+            inviteId: 'team-row-1',
+            invitedTeamStatus: VolunteerTeamStatus.Invited,
+          },
+        );
+      });
+
+      it('answers a block with the poster exactly like a missing invite, writing nothing', async () => {
+        blockFilter.blockedUserIds.mockResolvedValue(new Set(['poster-1']));
+        const blockedError = await service
+          .acceptTeamInvite('mentor-qyc', 'invitee-1')
+          .catch((error: unknown) => error);
+
+        blockFilter.blockedUserIds.mockResolvedValue(new Set());
+        team.findOne.mockResolvedValue(null);
+        const missingError = await service
+          .acceptTeamInvite('mentor-qyc', 'invitee-1')
+          .catch((error: unknown) => error);
+
+        opportunities.findOne.mockResolvedValue(null);
+        const unknownError = await service
+          .acceptTeamInvite('nope', 'invitee-1')
+          .catch((error: unknown) => error);
+
+        for (const error of [blockedError, missingError, unknownError]) {
+          expect(error).toBeInstanceOf(NotFoundException);
+          expect((error as NotFoundException).getResponse()).toEqual(
+            expect.objectContaining({ code: TEAM_INVITE_NOT_FOUND_CODE }),
+          );
+        }
+        expect((blockedError as NotFoundException).getResponse()).toEqual(
+          (missingError as NotFoundException).getResponse(),
+        );
+        expect(claimQuery.execute).not.toHaveBeenCalled();
+      });
+
+      it('answers a taken-down opportunity like a missing invite', async () => {
+        contentModerationService.stateFor.mockResolvedValue({
+          hidden: false,
+          removed: true,
+        });
+
+        await expect(
+          service.acceptTeamInvite('mentor-qyc', 'invitee-1'),
+        ).rejects.toMatchObject({
+          response: expect.objectContaining({
+            code: TEAM_INVITE_NOT_FOUND_CODE,
+          }),
+        });
+      });
+
+      it('refuses a closed opportunity with the closed code', async () => {
+        opportunities.findOne.mockResolvedValue({
+          ...invitedOpportunity(),
+          status: OpportunityStatus.Closed,
+        });
+
+        await expect(
+          service.acceptTeamInvite('mentor-qyc', 'invitee-1'),
+        ).rejects.toMatchObject({
+          response: expect.objectContaining({ code: OPPORTUNITY_CLOSED_CODE }),
+        });
+        expect(claimQuery.execute).not.toHaveBeenCalled();
+      });
+
+      it('answers a lost race with a concurrent decline like a missing invite', async () => {
+        claimQuery.execute = jest.fn().mockResolvedValue({ affected: 0 });
+
+        await expect(
+          service.acceptTeamInvite('mentor-qyc', 'invitee-1'),
+        ).rejects.toBeInstanceOf(NotFoundException);
+      });
+    });
+
+    it('declines a pending invite by marking the row declined, so it is never re-sent', async () => {
+      opportunities.findOne.mockResolvedValue(invitedOpportunity());
+
+      await service.declineTeamInvite('mentor-qyc', 'invitee-1');
+
+      expect(team.update).toHaveBeenCalledWith(
+        {
+          opportunityId: 'opp-1',
+          userId: 'invitee-1',
+          status: VolunteerTeamStatus.Invited,
+        },
+        { status: VolunteerTeamStatus.Declined },
+      );
+    });
+
+    it('lets an accepted member leave the team', async () => {
+      opportunities.findOne.mockResolvedValue(invitedOpportunity());
+
+      await service.leaveTeam('mentor-qyc', 'invitee-1');
+
+      expect(team.update).toHaveBeenCalledWith(
+        {
+          opportunityId: 'opp-1',
+          userId: 'invitee-1',
+          status: VolunteerTeamStatus.Accepted,
+        },
+        { status: VolunteerTeamStatus.Declined },
+      );
+    });
+
+    it('answers decline and leave on an unknown slug silently, writing nothing', async () => {
+      opportunities.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.declineTeamInvite('nope', 'invitee-1'),
+      ).resolves.toBeUndefined();
+      await expect(service.leaveTeam('nope', 'invitee-1')).resolves.toBe(
+        undefined,
+      );
+      expect(team.update).not.toHaveBeenCalled();
+    });
+
+    it('lists my pending invites with blocks and takedowns filtered in-query', async () => {
+      const invitesQuery = qbStub();
+      invitesQuery.getMany = jest
+        .fn()
+        .mockResolvedValue([invitedOpportunity()]);
+      opportunities.createQueryBuilder.mockReturnValue(invitesQuery);
+
+      const invites = await service.listMyTeamInvites('invitee-1');
+
+      expect(blockFilter.excludeBlocked).toHaveBeenCalledWith(
+        invitesQuery,
+        'invitee-1',
+        '"o"."poster_id"',
+      );
+      expect(invitesQuery.andWhere).toHaveBeenCalledWith(
+        expect.stringContaining('"content_moderation"'),
+        expect.any(Object),
+      );
+      expect(invitesQuery.andWhere).toHaveBeenCalledWith(
+        '"team_row"."status" = :invitedTeamStatus',
+        { invitedTeamStatus: VolunteerTeamStatus.Invited },
+      );
+      expect(invites.map((invite) => invite.slug)).toEqual(['mentor-qyc']);
     });
   });
 

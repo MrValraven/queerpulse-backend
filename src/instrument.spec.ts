@@ -176,16 +176,15 @@ describe('scrubSensitiveQueryParameters giving body', () => {
     expect(event.request?.url).toBe(givingUrl);
   });
 
-  it('keeps the body of other routes', () => {
+  it('drops the body of other routes too and keeps their url', () => {
+    const resourcesUrl =
+      'https://api.queerpulse.test/v1/communities/lisbon-queer/resources';
     const event = scrubSensitiveQueryParameters({
       type: undefined,
-      request: {
-        url: 'https://api.queerpulse.test/v1/communities/lisbon-queer/resources',
-        method: 'PUT',
-        data: GIVING_BODY,
-      },
+      request: { url: resourcesUrl, method: 'PUT', data: GIVING_BODY },
     });
-    expect(event.request?.data).toBe(GIVING_BODY);
+    expect(event.request?.data).toBeUndefined();
+    expect(event.request?.url).toBe(resourcesUrl);
   });
 
   it('matches with a trailing slash and a query string', () => {
@@ -371,7 +370,7 @@ describe('scrubSensitiveQueryParameters Pulse Live body', () => {
     expect(event.request?.url).toBe(joinUrl);
   });
 
-  it('keeps the body of other routes', () => {
+  it('drops the body of other routes too', () => {
     const event = scrubSensitiveQueryParameters({
       type: undefined,
       request: {
@@ -380,7 +379,7 @@ describe('scrubSensitiveQueryParameters Pulse Live body', () => {
         data: JOIN_BODY,
       },
     });
-    expect(event.request?.data).toBe(JOIN_BODY);
+    expect(event.request?.data).toBeUndefined();
   });
 
   it('redacts a join code in the transaction name and keeps the method', () => {
@@ -435,7 +434,7 @@ describe('scrubSensitiveQueryParameters email code bodies', () => {
     expect(event.request?.url).toBe(verifyUrl);
   });
 
-  it('keeps the body of other routes', () => {
+  it('drops the body of other routes too', () => {
     const event = scrubSensitiveQueryParameters({
       type: undefined,
       request: {
@@ -444,6 +443,183 @@ describe('scrubSensitiveQueryParameters email code bodies', () => {
         data: CODE_BODY,
       },
     });
-    expect(event.request?.data).toEqual(CODE_BODY);
+    expect(event.request?.data).toBeUndefined();
+  });
+});
+
+describe('scrubSensitiveQueryParameters Cinema routes', () => {
+  it('drops the URL and body of a video-upload request from Sentry', () => {
+    const event = scrubSensitiveQueryParameters({
+      request: {
+        url: 'https://api.queerpulse.com/cinema/submissions/6f0c2a52-0000-4000-8000-000000000001/video-upload',
+        data: '{"byteSize":10}',
+      },
+    } as Sentry.ErrorEvent);
+    expect(event.request).toEqual({});
+  });
+
+  it('drops a film search URL and its breadcrumb', () => {
+    const event = scrubSensitiveQueryParameters({
+      type: undefined,
+      request: { url: '/search?q=night&type=film' },
+      breadcrumbs: [
+        { data: { url: '/search?type=film&q=x' } },
+        { data: { url: 'https://api.queerpulse.com/events' } },
+      ],
+    });
+    expect(event.request?.url).toBeUndefined();
+    expect(event.breadcrumbs).toHaveLength(1);
+    expect(event.breadcrumbs?.[0]?.data?.url).toBe(
+      'https://api.queerpulse.com/events',
+    );
+  });
+
+  it('drops the Referer header of a film search', () => {
+    const event = scrubSensitiveQueryParameters({
+      type: undefined,
+      request: {
+        url: 'https://api.queerpulse.com/search?q=moonlight&type=film',
+        headers: { Referer: 'https://queerpulse.com/search?q=moonlight' },
+      },
+    });
+    expect(event.request?.headers).toEqual({});
+  });
+
+  it('drops breadcrumbs for api.mux.com and keeps the rest', () => {
+    const event = scrubSensitiveQueryParameters({
+      type: undefined,
+      breadcrumbs: [
+        { data: { url: 'https://api.mux.com/video/v1/assets/abc' } },
+        { data: { url: 'https://api.queerpulse.com/events' } },
+      ],
+    });
+    expect(event.breadcrumbs).toHaveLength(1);
+    expect(event.breadcrumbs?.[0]?.data?.url).toBe(
+      'https://api.queerpulse.com/events',
+    );
+  });
+
+  it('drops the body of a Mux webhook request and keeps its URL', () => {
+    const event = scrubSensitiveQueryParameters({
+      type: undefined,
+      request: {
+        url: 'https://api.queerpulse.com/cinema/webhooks/mux',
+        data: '{"data":{"id":"asset-body"}}',
+      },
+    });
+    expect(event.request?.data).toBeUndefined();
+    expect(event.request?.url).toBe(
+      'https://api.queerpulse.com/cinema/webhooks/mux',
+    );
+  });
+});
+
+describe('scrubSensitiveQueryParameters credential request data', () => {
+  it('removes cookies, the body and credential headers from an ordinary request', () => {
+    const messageUrl =
+      'https://api.queerpulse.test/v1/conversations/abc/messages';
+    const event = scrubSensitiveQueryParameters({
+      type: undefined,
+      request: {
+        url: messageUrl,
+        method: 'POST',
+        data: '{"body":"private message text"}',
+        cookies: { access_token: 'jwt-value', csrf_token: 'csrf-value' },
+        headers: {
+          Cookie: 'access_token=jwt-value',
+          authorization: 'Bearer member-token',
+          'X-CSRF-Token': 'csrf-value',
+          'X-Refresh-Token': 'refresh-value',
+          referer: 'https://queerpulse.test/feed',
+          'User-Agent': 'Mozilla/5.0',
+        },
+      },
+    });
+    expect(event.request?.cookies).toBeUndefined();
+    expect(event.request?.data).toBeUndefined();
+    expect(event.request?.headers).toEqual({
+      referer: 'https://queerpulse.test/feed',
+      'User-Agent': 'Mozilla/5.0',
+    });
+    expect(event.request?.url).toBe(messageUrl);
+    expect(event.request?.method).toBe('POST');
+  });
+
+  it('removes the Bearer metrics token of a /health request', () => {
+    const event = scrubSensitiveQueryParameters({
+      type: undefined,
+      request: {
+        url: 'https://api.queerpulse.test/health',
+        method: 'GET',
+        headers: { Authorization: 'Bearer metrics-token' },
+      },
+    });
+    expect(event.request?.headers).toEqual({});
+  });
+
+  it('removes every named credential header and any header naming a token, secret, session or api key', () => {
+    const event = scrubSensitiveQueryParameters({
+      type: undefined,
+      request: {
+        url: 'https://api.queerpulse.test/v1/events',
+        headers: {
+          'Set-Cookie': 'access_token=jwt-value',
+          'Proxy-Authorization': 'Basic abc',
+          'x-api-key': 'key-value',
+          'X-Auth-Token': 'auth-value',
+          'X-XSRF-TOKEN': 'xsrf-value',
+          'X-Metrics-TOKEN': 'metrics-value',
+          'X-Webhook-Secret': 'secret-value',
+          'X-Session-Id': 'session-value',
+          'X-Partner-Api-Key': 'partner-value',
+          accept: 'application/json',
+        },
+      },
+    });
+    expect(event.request?.headers).toEqual({ accept: 'application/json' });
+  });
+
+  it('leaves an event with no request as it is', () => {
+    const event = scrubSensitiveQueryParameters({
+      type: undefined,
+      transaction: 'GET /v1/events',
+    });
+    expect(event.request).toBeUndefined();
+    expect(event.transaction).toBe('GET /v1/events');
+  });
+});
+
+describe('initSentry SDK options', () => {
+  it('leaves cookies and request bodies out of what the SDK collects', () => {
+    const initCalls: Record<string, unknown>[] = [];
+    const fakeSentry = {
+      init: (options: Record<string, unknown>) => {
+        initCalls.push(options);
+      },
+      httpIntegration: (options: unknown) => ({ name: 'Http', options }),
+      requestDataIntegration: (options: unknown) => ({
+        name: 'RequestData',
+        options,
+      }),
+    };
+    process.env.SENTRY_DSN = 'https://public@sentry.queerpulse.test/1';
+    try {
+      jest.isolateModules(() => {
+        jest.doMock('@sentry/node', () => fakeSentry);
+        jest.requireActual<typeof InstrumentModule>('./instrument');
+      });
+    } finally {
+      jest.dontMock('@sentry/node');
+      delete process.env.SENTRY_DSN;
+    }
+    expect(initCalls).toHaveLength(1);
+    expect(initCalls[0]?.integrations).toEqual([
+      { name: 'Http', options: { maxIncomingRequestBodySize: 'none' } },
+      {
+        name: 'RequestData',
+        options: { include: { cookies: false, data: false } },
+      },
+    ]);
+    expect(initCalls[0]?.beforeSend).toEqual(expect.any(Function));
   });
 });

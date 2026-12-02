@@ -11,8 +11,13 @@ import { HousingDirectoryService } from '../housing-listings/housing-directory.s
 import { ResourcesService } from '../resources/resources.service';
 import { SubprofilesService } from '../subprofiles/subprofiles.service';
 import { TopicsService } from '../content/topics.service';
+import { CinemaSearchService } from '../cinema/cinema-search.service';
 import { SearchResultType } from './dto/search.query';
-import { isResultTypeLaunched, launchedResultTypes } from './search-features';
+import {
+  isResultTypeLaunched,
+  launchedResultTypes,
+  SEARCH_RESULT_TYPE_ORDER,
+} from './search-features';
 import {
   SearchResponseDTO,
   SearchResultDTO,
@@ -29,6 +34,7 @@ import {
   resourceToResult,
   subprofileToResult,
   topicToResult,
+  filmToResult,
 } from './search-response';
 
 const PER_TYPE_LIMIT = 6;
@@ -37,30 +43,18 @@ const DEFAULT_TOTAL_LIMIT = 30;
 // service takes no offset of its own pay for `offset + limit` rows and discard
 // the head, so this bounds that waste.
 const MAX_OFFSET = 200;
-// One global-search request fans out into up to 12 independent per-type
-// queries (reply bodies became the twelfth in SOC-08). Firing all of them via
-// a single `Promise.all` queues the pool against itself: `DATABASE_POOL_MAX`
-// defaults to 10 connections, so a 12-query search request alone can exhaust
+// One global-search request fans out into up to 13 independent per-type
+// queries (reply bodies became the twelfth in SOC-08, films the thirteenth).
+// Firing all of them via a single `Promise.all` queues the pool against itself: `DATABASE_POOL_MAX`
+// defaults to 10 connections, so a 13-query search request alone can exhaust
 // the pool, starving every other concurrent request on the same connection.
 // Waves of at most this many concurrent queries keep one search request from
 // claiming more than half the pool, while still running well ahead of doing
-// all 12 sequentially.
+// all 13 sequentially.
 const MAX_CONCURRENT_QUERIES = 5;
-// Fixed display order; the frontend groups by type anyway.
-const TYPE_ORDER: SearchResultType[] = [
-  SearchResultType.Member,
-  SearchResultType.Community,
-  SearchResultType.Event,
-  SearchResultType.Forum,
-  SearchResultType.ForumPost,
-  SearchResultType.Business,
-  SearchResultType.Magazine,
-  SearchResultType.Job,
-  SearchResultType.Housing,
-  SearchResultType.Resource,
-  SearchResultType.Subprofile,
-  SearchResultType.Topic,
-];
+// Fixed display order, shared with `launchedResultTypes`; the frontend groups
+// by type anyway.
+const TYPE_ORDER = SEARCH_RESULT_TYPE_ORDER;
 
 @Injectable()
 export class SearchService {
@@ -77,6 +71,7 @@ export class SearchService {
     private readonly resources: ResourcesService,
     private readonly subprofiles: SubprofilesService,
     private readonly topics: TopicsService,
+    private readonly cinemaSearch: CinemaSearchService,
   ) {}
 
   /**
@@ -114,7 +109,7 @@ export class SearchService {
     const wants = (candidate: SearchResultType) =>
       isResultTypeLaunched(candidate) && (!type || type === candidate);
     // `PER_TYPE_LIMIT` (6) keeps a broad, all-types query balanced across up
-    // to 12 result groups. But it was applied even when the caller filtered
+    // to 13 result groups. But it was applied even when the caller filtered
     // to a single `type` — so `?type=member&limit=50` still came back with
     // only 6 members, and the frontend's "see all in this category" affordance
     // had nothing more to fetch. When one type is requested, only one query
@@ -129,7 +124,7 @@ export class SearchService {
 
     // Each entry is a THUNK (not a started promise) so `runInWaves` controls
     // exactly when a query starts — building the array eagerly with started
-    // promises would fire all 12 queries immediately regardless of batching.
+    // promises would fire all 13 queries immediately regardless of batching.
     // The `= []` defaults satisfy `noUncheckedIndexedAccess` (destructuring a
     // plain array's element is `SearchResultDTO[] | undefined` otherwise);
     // they're unreachable in practice since `runInWaves` always returns
@@ -147,6 +142,7 @@ export class SearchService {
       resources = [],
       subprofiles = [],
       topics = [],
+      films = [],
     ] = await this.runInWaves<SearchResultDTO[]>(
       [
         () =>
@@ -244,6 +240,12 @@ export class SearchService {
                   .then((rows) => rows.map(topicToResult)),
               )
             : Promise.resolve<SearchResultDTO[]>([]),
+        () =>
+          wants(SearchResultType.Film)
+            ? this.cinemaSearch
+                .searchByText(viewerUserId, query, probeLimit, offset)
+                .then((rows) => rows.map(filmToResult))
+            : Promise.resolve<SearchResultDTO[]>([]),
       ],
       MAX_CONCURRENT_QUERIES,
     );
@@ -261,6 +263,7 @@ export class SearchService {
       [SearchResultType.Resource]: resources,
       [SearchResultType.Subprofile]: subprofiles,
       [SearchResultType.Topic]: topics,
+      [SearchResultType.Film]: films,
     };
     // Single-type: the probe row decides `hasMore` and is then dropped, so the
     // caller can render a "load more" without a second request or a count.

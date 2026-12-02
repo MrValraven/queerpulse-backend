@@ -4,6 +4,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { deleteInBatches } from '../common/batched-delete';
+import { reportBackgroundError } from '../common/report-background-error';
 import { PushSubscription } from './entities/push-subscription.entity';
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -80,9 +81,7 @@ export class PushSubscriptionRetentionService {
         this.logger.log(`Purged ${removed} stale push subscription(s)`);
       }
     } catch (error) {
-      this.logger.error(
-        `Push-subscription retention failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'push-subscription-retention', error);
     }
   }
 }

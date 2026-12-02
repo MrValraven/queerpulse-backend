@@ -555,72 +555,83 @@ export class GroupsService {
     // One transaction for the leave + the `member_left` pill + owner succession:
     // an owner's `left_at` can no longer commit on its own and leave the group
     // ownerless (and unpromotable) if a later write throws.
-    const { systemMessage, ownerChangedPill, promotedSuccessor } =
-      await this.dataSource.transaction(async (manager) => {
-        await manager.update(
-          ConversationParticipant,
-          { id: participant.id },
-          { leftAt: new Date() },
-        );
-        // Owner succession: an owner who leaves hands ownership to the
-        // longest-standing remaining member. Participant rows carry no join
-        // timestamp, so "longest-standing" is approximated deterministically —
-        // an existing admin before a plain member, ties broken by participant id
-        // (a stable rule, documented in group-chat.md).
-        //
-        // Run BEFORE the `member_left` pill below (not after, as this used
-        // to): a promoted successor's `owner_changed` pill is posted first,
-        // so the timeline reads "X is now the owner" ahead of "X left".
-        // PRD-355's auto-succession narrates itself exactly like a manual
-        // `transferOwnership` pill would, rather than posting no pill at all.
-        let promotedSuccessorUserId: string | null = null;
-        let ownerChangedPill: Message | undefined;
-        if (participant.role === ConversationRole.Owner) {
-          promotedSuccessorUserId = await this.promoteSuccessorInTransaction(
-            manager,
-            conversationId,
-            userId,
-          );
-          if (promotedSuccessorUserId) {
-            ownerChangedPill = await this.insertSystemMessage(
-              manager,
-              conversationId,
-              {
-                type: 'owner_changed',
-                actorId: userId,
-                targetId: promotedSuccessorUserId,
-              },
-            );
-          } else {
-            // PRD-357: nobody remains to inherit, so the group ends here, no
-            // pill needed (the `member_left` one already narrates it). The
-            // dead invite link is cleared, and every still-pending invite is
-            // revoked, so nobody can accept/join a group nobody can join,
-            // mirroring `dissolveGroup`'s own cleanup exactly.
-            const dissolvedAt = new Date();
-            await manager.update(
-              Conversation,
-              { id: conversationId },
-              { dissolvedAt, inviteToken: null, inviteTokenExpiresAt: null },
-            );
-            await manager.update(
-              GroupInvite,
-              { conversationId, status: GroupInviteStatus.Pending },
-              { status: GroupInviteStatus.Revoked, respondedAt: dissolvedAt },
-            );
-          }
-        }
-        const systemMessage = await this.insertSystemMessage(
+    const leaveOutcome = await this.dataSource.transaction(async (manager) => {
+      // ENG-707: the conditional write is the authority; the unlocked
+      // `participant.leftAt` read above is only a fast path. A leave racing a removal (or a
+      // second tap of Leave) matches no row here, so it never overwrites
+      // the earlier departure, posts a second pill or runs succession twice.
+      const seatUpdate = await manager.update(
+        ConversationParticipant,
+        { id: participant.id, leftAt: IsNull() },
+        { leftAt: new Date() },
+      );
+      if (!seatUpdate.affected) {
+        return null;
+      }
+      // Owner succession: an owner who leaves hands ownership to the
+      // longest-standing remaining member. Participant rows carry no join
+      // timestamp, so "longest-standing" is approximated deterministically:
+      // an existing admin before a plain member, ties broken by participant id
+      // (a stable rule, documented in group-chat.md).
+      //
+      // Run BEFORE the `member_left` pill below: a promoted successor's
+      // `owner_changed` pill is posted first, so the timeline reads "X is
+      // now the owner" ahead of "X left". PRD-355's auto-succession posts
+      // the same pill a manual `transferOwnership` posts.
+      let promotedSuccessorUserId: string | null = null;
+      let ownerChangedPill: Message | undefined;
+      if (participant.role === ConversationRole.Owner) {
+        promotedSuccessorUserId = await this.promoteSuccessorInTransaction(
           manager,
           conversationId,
-          { type: 'member_left', actorId: userId },
+          userId,
         );
-        return {
-          systemMessage,
-          ownerChangedPill,
-          promotedSuccessor: promotedSuccessorUserId != null,
-        };
-      });
+        if (promotedSuccessorUserId) {
+          ownerChangedPill = await this.insertSystemMessage(
+            manager,
+            conversationId,
+            {
+              type: 'owner_changed',
+              actorId: userId,
+              targetId: promotedSuccessorUserId,
+            },
+          );
+        } else {
+          // PRD-357: nobody remains to inherit, so the group ends here, no
+          // pill needed (the `member_left` one already narrates it). The
+          // dead invite link is cleared, and every still-pending invite is
+          // revoked, so nobody can accept/join a group nobody can join,
+          // mirroring `dissolveGroup`'s own cleanup exactly.
+          const dissolvedAt = new Date();
+          await manager.update(
+            Conversation,
+            { id: conversationId },
+            { dissolvedAt, inviteToken: null, inviteTokenExpiresAt: null },
+          );
+          await manager.update(
+            GroupInvite,
+            { conversationId, status: GroupInviteStatus.Pending },
+            { status: GroupInviteStatus.Revoked, respondedAt: dissolvedAt },
+          );
+        }
+      }
+      const systemMessage = await this.insertSystemMessage(
+        manager,
+        conversationId,
+        { type: 'member_left', actorId: userId },
+      );
+      return {
+        systemMessage,
+        ownerChangedPill,
+        promotedSuccessor: promotedSuccessorUserId != null,
+      };
+    });
+    if (!leaveOutcome) {
+      // Already out by the time the write ran (a concurrent leave or removal
+      // won): same success a repeat leave gets, with nothing else to announce.
+      return { ok: true };
+    }
+    const { systemMessage, ownerChangedPill, promotedSuccessor } = leaveOutcome;
 
     // Best-effort live fan-out AFTER commit, in the same order the pills were
     // written: the `owner_changed` pill (if any) before `member_left`.
@@ -909,20 +920,35 @@ export class GroupsService {
     }
     const systemMessage = await this.dataSource.transaction(async (manager) => {
       const removedAt = new Date();
+      // ENG-707: a conditional write (`left_at IS NULL`) is the authority;
+      // the unlocked `target.leftAt` read above is only a fast path. Two concurrent removes, or a
+      // removal racing the member's own leave, match no row for the loser,
+      // which writes no marker, posts no pill and emits nothing. A voluntary
+      // leave that got there first therefore stays a leave (and can still
+      // rejoin by link).
+      //
       // `removedAt` is the durable record `computeGroupLeftReason` and
       // `joinByToken`'s REMOVED_FROM_GROUP gate actually read: `removedBy`
       // alone can't anchor either once its `ON DELETE SET NULL` FK fires.
-      await manager.update(
+      const seatUpdate = await manager.update(
         ConversationParticipant,
-        { id: target.id },
+        { id: target.id, leftAt: IsNull() },
         { leftAt: removedAt, removedBy: actorUserId, removedAt },
       );
+      if (!seatUpdate.affected) {
+        return null;
+      }
       return this.insertSystemMessage(manager, conversationId, {
         type: 'member_removed',
         actorId: actorUserId,
         targetId: targetUserId,
       });
     });
+    if (!systemMessage) {
+      // The seat was already empty when the write ran: answer as the caller
+      // expects for a member who is gone, announcing nothing a second time.
+      return this.toGroupConversationResponse(convo, actorUserId);
+    }
     // Best-effort live fan-out AFTER commit — matches leaveGroup/addMembers/
     // createGroup's convention.
     await this.broadcastSystemMessage(systemMessage);

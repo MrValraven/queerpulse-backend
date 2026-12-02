@@ -10,6 +10,7 @@ import { HousingListingsModule } from '../housing-listings/housing-listings.modu
 import { ResourcesModule } from '../resources/resources.module';
 import { SubprofilesModule } from '../subprofiles/subprofiles.module';
 import { ContentModule } from '../content/content.module';
+import { CinemaModule } from '../cinema/cinema.module';
 import { SearchController } from './search.controller';
 import { SearchService } from './search.service';
 
@@ -26,6 +27,7 @@ import { SearchService } from './search.service';
     ResourcesModule,
     SubprofilesModule,
     ContentModule,
+    CinemaModule,
   ],
   controllers: [SearchController],
   providers: [SearchService],

@@ -1,9 +1,10 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, Not } from 'typeorm';
 import { ModAuditService } from '../moderation/mod-audit.service';
 import { CinemaCaptionAttachService } from './cinema-caption-attach.service';
+import { CinemaSubmissionVideoService } from './cinema-submission-video.service';
 import { CinemaService, MuxWebhookEvent } from './cinema.service';
 import {
   CinemaTitle,
@@ -47,6 +48,7 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     createdBy: null,
     createdAt: new Date('2026-06-30T00:00:00Z'),
     updatedAt: new Date('2026-06-30T00:00:00Z'),
+    firstPublishedAt: null,
     ...overrides,
   };
 }
@@ -62,6 +64,8 @@ describe('CinemaService', () => {
     deleteAsset: jest.Mock;
     createDirectUpload: jest.Mock;
     getAsset: jest.Mock;
+    cancelDirectUpload: jest.Mock;
+    getUpload: jest.Mock;
   };
   let captions: {
     onTrackReady: jest.Mock;
@@ -72,6 +76,13 @@ describe('CinemaService', () => {
   let modAudit: { writeAuditLog: jest.Mock };
   let manager: { save: jest.Mock };
   let dataSource: { transaction: jest.Mock };
+  let submissionVideo: {
+    onUploadAssetCreated: jest.Mock;
+    syncAssetState: jest.Mock;
+    onAssetReady: jest.Mock;
+    onAssetErrored: jest.Mock;
+    onUploadFailed: jest.Mock;
+  };
 
   // Webhook transitions save through the repository; an upload request saves
   // through the transaction manager so its audit row commits with it.
@@ -105,6 +116,10 @@ describe('CinemaService', () => {
         uploadUrl: 'https://storage.mux.com/put',
       }),
       getAsset: jest.fn(),
+      cancelDirectUpload: jest.fn().mockResolvedValue(undefined),
+      getUpload: jest
+        .fn()
+        .mockResolvedValue({ status: 'cancelled', assetId: null }),
     };
     captions = {
       onTrackReady: jest.fn().mockResolvedValue(undefined),
@@ -127,6 +142,13 @@ describe('CinemaService', () => {
           work(manager),
         ),
     };
+    submissionVideo = {
+      onUploadAssetCreated: jest.fn().mockResolvedValue(undefined),
+      syncAssetState: jest.fn().mockResolvedValue(undefined),
+      onAssetReady: jest.fn().mockResolvedValue(undefined),
+      onAssetErrored: jest.fn().mockResolvedValue(undefined),
+      onUploadFailed: jest.fn().mockResolvedValue(undefined),
+    };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         CinemaService,
@@ -135,6 +157,7 @@ describe('CinemaService', () => {
         { provide: CinemaCaptionAttachService, useValue: captions },
         { provide: ModAuditService, useValue: modAudit },
         { provide: DataSource, useValue: dataSource },
+        { provide: CinemaSubmissionVideoService, useValue: submissionVideo },
       ],
     }).compile();
     service = module.get(CinemaService);
@@ -300,6 +323,29 @@ describe('CinemaService', () => {
         }),
       ).resolves.toBeUndefined();
       expect(mux.deleteAsset).toHaveBeenCalledTimes(1);
+    });
+
+    it('logs only the failure name and the title id', async () => {
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      mux.deleteAsset.mockRejectedValue(
+        Object.assign(new Error('https://api.mux.example/as-1?token=secret'), {
+          status: 503,
+        }),
+      );
+      await service.deleteMuxAssetsBestEffort({
+        id: 'title-1',
+        muxAssetId: 'as-1',
+        pendingMuxAssetId: null,
+      });
+      expect(warn).toHaveBeenCalledWith(
+        'Could not delete a Mux asset of title title-1: Error status 503',
+      );
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(
+        /as-1|https:\/\/|secret/,
+      );
+      warn.mockRestore();
     });
   });
 
@@ -876,6 +922,282 @@ describe('CinemaService', () => {
       titles.findOne.mockResolvedValue(null);
       await service.syncAssetState('as-x');
       expect(mux.getAsset).not.toHaveBeenCalled();
+    });
+  });
+
+  // C8.1: every title event keeps its v1 path; only an id no title holds
+  // reaches the submission film file service.
+  describe('submission routing (C8.1)', () => {
+    it('routes a title upload event to the title and never to submissions', async () => {
+      titles.findOne.mockResolvedValue(
+        makeTitle({
+          muxUploadId: 'upload-1',
+          muxAssetId: null,
+          status: TitleStatus.AwaitingUpload,
+        }),
+      );
+      mux.getAsset.mockResolvedValue({
+        status: 'preparing',
+        playbackId: null,
+        durationSeconds: null,
+        aspectRatio: null,
+        errorMessage: null,
+      });
+      await service.handleWebhookEvent({
+        type: 'video.upload.asset_created',
+        data: { id: 'upload-1', asset_id: 'asset-1' },
+      });
+      expect(savedTitle().muxAssetId).toBe('asset-1');
+      expect(submissionVideo.onUploadAssetCreated).not.toHaveBeenCalled();
+      expect(submissionVideo.syncAssetState).not.toHaveBeenCalled();
+    });
+
+    type DelegatedMethod =
+      | 'onUploadAssetCreated'
+      | 'onAssetReady'
+      | 'onAssetErrored'
+      | 'onUploadFailed';
+    it.each<[string, MuxWebhookEvent['data'], DelegatedMethod]>([
+      [
+        'video.upload.asset_created',
+        { id: 'upload-9', asset_id: 'asset-9' },
+        'onUploadAssetCreated',
+      ],
+      [
+        'video.asset.ready',
+        {
+          id: 'asset-9',
+          playback_ids: [{ id: 'playback-9' }],
+          duration: 600.4,
+          aspect_ratio: '16:9',
+        },
+        'onAssetReady',
+      ],
+      ['video.asset.errored', { id: 'asset-9' }, 'onAssetErrored'],
+      ['video.upload.errored', { id: 'upload-9' }, 'onUploadFailed'],
+      ['video.upload.cancelled', { id: 'upload-9' }, 'onUploadFailed'],
+    ])(
+      'delegates only when no title matches: %s',
+      async (type, data, method) => {
+        titles.findOne.mockResolvedValue(null);
+        await service.handleWebhookEvent({ type, data });
+        expect(submissionVideo[method]).toHaveBeenCalled();
+      },
+    );
+
+    it('hands the submission service the mapped payload without the message', async () => {
+      titles.findOne.mockResolvedValue(null);
+      await service.handleWebhookEvent({
+        type: 'video.upload.asset_created',
+        data: { id: 'upload-9', asset_id: 'asset-9' },
+      });
+      expect(submissionVideo.onUploadAssetCreated).toHaveBeenCalledWith(
+        'upload-9',
+        'asset-9',
+      );
+      // The out-of-order heal reaches submissions through the title poll.
+      expect(submissionVideo.syncAssetState).toHaveBeenCalledWith('asset-9');
+      await service.handleWebhookEvent({
+        type: 'video.asset.ready',
+        data: {
+          id: 'asset-9',
+          playback_ids: [{ id: 'playback-9' }],
+          duration: 600.4,
+          aspect_ratio: '16:9',
+        },
+      });
+      expect(submissionVideo.onAssetReady).toHaveBeenCalledWith('asset-9', {
+        playbackId: 'playback-9',
+        durationSeconds: 600,
+        aspectRatio: '16:9',
+      });
+      await service.handleWebhookEvent({
+        type: 'video.asset.errored',
+        data: { id: 'asset-9', errors: { messages: ['bad codec'] } },
+      });
+      expect(submissionVideo.onAssetErrored).toHaveBeenCalledWith('asset-9');
+      await service.handleWebhookEvent({
+        type: 'video.upload.cancelled',
+        data: { id: 'upload-9' },
+      });
+      expect(submissionVideo.onUploadFailed).toHaveBeenCalledWith('upload-9');
+    });
+
+    it.each<[string, MuxWebhookEvent['data']]>([
+      ['video.asset.ready', { id: 'asset-1', playback_ids: [{ id: 'pb-2' }] }],
+      ['video.asset.errored', { id: 'asset-1' }],
+      ['video.upload.cancelled', { id: 'up-1' }],
+    ])('keeps a matched title event on the title: %s', async (type, data) => {
+      titles.findOne.mockResolvedValue(
+        makeTitle({ status: TitleStatus.Processing, muxAssetId: 'asset-1' }),
+      );
+      await service.handleWebhookEvent({ type, data });
+      expect(submissionVideo.onAssetReady).not.toHaveBeenCalled();
+      expect(submissionVideo.onAssetErrored).not.toHaveBeenCalled();
+      expect(submissionVideo.onUploadFailed).not.toHaveBeenCalled();
+    });
+
+    it('keeps caption track events off the submission service', async () => {
+      titles.findOne.mockResolvedValue(null);
+      await service.handleWebhookEvent({
+        type: 'video.asset.track.ready',
+        data: { id: 'track-1', type: 'text' },
+      });
+      await service.handleWebhookEvent({
+        type: 'video.asset.track.errored',
+        data: { id: 'track-2', type: 'text' },
+      });
+      expect(captions.onTrackReady).toHaveBeenCalledWith('track-1');
+      expect(captions.onTrackErrored).toHaveBeenCalledTimes(1);
+      for (const method of Object.values(submissionVideo)) {
+        expect(method).not.toHaveBeenCalled();
+      }
+    });
+  });
+
+  describe('releaseWithdrawnTitleAssets (D6)', () => {
+    const withdrawnTitle = (overrides: Partial<CinemaTitle> = {}) =>
+      makeTitle({
+        removedAt: new Date('2026-12-01T00:00:00Z'),
+        removedReasonCode: 'filmmaker_withdrawn',
+        muxAssetId: 'asset-live',
+        pendingMuxUploadId: 'upload-pending',
+        pendingMuxAssetId: 'asset-pending',
+        ...overrides,
+      });
+
+    it("releases a withdrawn title's assets and nulls its ids when Mux confirms", async () => {
+      titles.findOne.mockResolvedValue(withdrawnTitle());
+      await expect(
+        service.releaseWithdrawnTitleAssets('title-1'),
+      ).resolves.toBe(true);
+      expect(mux.deleteAsset).toHaveBeenCalledWith('asset-live');
+      expect(mux.deleteAsset).toHaveBeenCalledWith('asset-pending');
+      expect(mux.deleteAsset).toHaveBeenCalledTimes(2);
+      expect(updateCriteria()).toEqual({
+        id: 'title-1',
+        removedReasonCode: 'filmmaker_withdrawn',
+        muxAssetId: 'asset-live',
+        pendingMuxAssetId: 'asset-pending',
+        pendingMuxUploadId: 'upload-pending',
+      });
+      expect(updatedTitle()).toEqual({
+        muxAssetId: null,
+        muxPlaybackId: null,
+        pendingMuxAssetId: null,
+        pendingMuxUploadId: null,
+      });
+    });
+
+    it('cancels the replacement upload before nulling its id', async () => {
+      titles.findOne.mockResolvedValue(
+        withdrawnTitle({ pendingMuxAssetId: null }),
+      );
+      await expect(
+        service.releaseWithdrawnTitleAssets('title-1'),
+      ).resolves.toBe(true);
+      expect(mux.cancelDirectUpload).toHaveBeenCalledWith('upload-pending');
+      expect(mux.cancelDirectUpload.mock.invocationCallOrder[0]).toBeLessThan(
+        titles.update.mock.invocationCallOrder[0]!,
+      );
+      expect(updatedTitle()).toMatchObject({ pendingMuxUploadId: null });
+    });
+
+    it('keeps every id when the upload cannot be cancelled and answers false', async () => {
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      titles.findOne.mockResolvedValue(withdrawnTitle());
+      mux.cancelDirectUpload.mockRejectedValue(
+        Object.assign(new Error('https://storage.mux.example/upload?sig=1'), {
+          status: 500,
+        }),
+      );
+      await expect(
+        service.releaseWithdrawnTitleAssets('title-1'),
+      ).resolves.toBe(false);
+      expect(titles.update).not.toHaveBeenCalled();
+      expect(mux.deleteAsset).not.toHaveBeenCalled();
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('https://');
+      expect(JSON.stringify(warn.mock.calls)).toContain('title-1');
+      warn.mockRestore();
+    });
+
+    it('deletes an asset the replacement upload already produced', async () => {
+      titles.findOne.mockResolvedValue(
+        withdrawnTitle({ pendingMuxAssetId: null }),
+      );
+      mux.getUpload.mockResolvedValue({
+        status: 'asset_created',
+        assetId: 'asset-unlinked',
+      });
+      await expect(
+        service.releaseWithdrawnTitleAssets('title-1'),
+      ).resolves.toBe(true);
+      expect(mux.deleteAsset).toHaveBeenCalledWith('asset-unlinked');
+      expect(mux.deleteAsset).toHaveBeenCalledWith('asset-live');
+    });
+
+    it('keeps every id when the produced asset cannot be deleted', async () => {
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      titles.findOne.mockResolvedValue(
+        withdrawnTitle({ pendingMuxAssetId: null }),
+      );
+      mux.getUpload.mockResolvedValue({
+        status: 'asset_created',
+        assetId: 'asset-unlinked',
+      });
+      mux.deleteAsset.mockRejectedValueOnce(
+        Object.assign(new Error('mux down'), { status: 503 }),
+      );
+      await expect(
+        service.releaseWithdrawnTitleAssets('title-1'),
+      ).resolves.toBe(false);
+      expect(titles.update).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it("keeps a withdrawn title's ids when a delete fails and answers false", async () => {
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      titles.findOne.mockResolvedValue(withdrawnTitle());
+      mux.deleteAsset.mockResolvedValueOnce(undefined).mockRejectedValueOnce(
+        Object.assign(new Error('https://api.mux.example/assets?x=1'), {
+          status: 503,
+        }),
+      );
+      await expect(
+        service.releaseWithdrawnTitleAssets('title-1'),
+      ).resolves.toBe(false);
+      expect(titles.update).not.toHaveBeenCalled();
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('https://');
+      expect(JSON.stringify(warn.mock.calls)).toContain('status 503');
+      warn.mockRestore();
+    });
+
+    it('releases nothing on a title taken down for another reason', async () => {
+      titles.findOne.mockResolvedValue(
+        withdrawnTitle({ removedReasonCode: 'rights_claim' }),
+      );
+      await expect(
+        service.releaseWithdrawnTitleAssets('title-1'),
+      ).resolves.toBe(false);
+      expect(mux.deleteAsset).not.toHaveBeenCalled();
+      expect(titles.update).not.toHaveBeenCalled();
+    });
+
+    it('never throws when the title read fails', async () => {
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      titles.findOne.mockRejectedValue(new Error('db down'));
+      await expect(
+        service.releaseWithdrawnTitleAssets('title-1'),
+      ).resolves.toBe(false);
+      warn.mockRestore();
     });
   });
 });

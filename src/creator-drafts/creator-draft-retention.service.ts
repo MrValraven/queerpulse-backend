@@ -4,6 +4,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { deleteInBatches } from '../common/batched-delete';
+import { reportBackgroundError } from '../common/report-background-error';
 import { creatorDraftExpiryCutoff } from './creator-draft-store';
 import { DEFAULT_CREATOR_DRAFT_RETENTION_DAYS } from './creator-drafts.constants';
 import { CreatorDraft } from './entities/creator-draft.entity';
@@ -58,9 +59,7 @@ export class CreatorDraftRetentionService {
         );
       }
     } catch (error) {
-      this.logger.error(
-        `Creator draft retention failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'creator-draft-retention', error);
     }
   }
 }

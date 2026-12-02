@@ -4,7 +4,9 @@ import { DataSource } from 'typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ACCOUNT_REINSTATED } from '../ban-evasion/ban-evasion.events';
 import { RemovalKind } from '../ban-evasion/entities/removed-account-signal.entity';
+import { ForbiddenException } from '@nestjs/common';
 import { AccountEnforcementService } from './account-enforcement.service';
+import { RESTRICTION_LIFT_SELF_CODE } from './enforcement-refusals';
 import { LiftRestrictionDto } from './dto/lift-restriction.dto';
 import { LiftSuspensionDto } from './dto/lift-suspension.dto';
 import { ModAuditService } from './mod-audit.service';
@@ -430,6 +432,30 @@ describe('AccountEnforcementService', () => {
         manager,
         TARGET_MEMBER_ID,
       );
+    });
+
+    it('liftRestriction refuses a staff member lifting their own restriction with RESTRICTION_LIFT_SELF (SEC-146)', async () => {
+      users.findOne.mockResolvedValue({
+        id: PROPOSING_MODERATOR_ID,
+        restricted: true,
+        restrictedUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      });
+
+      await expect(
+        service.liftRestriction(
+          PROPOSING_MODERATOR_ID,
+          PROPOSING_MODERATOR_ID,
+          {
+            reasonCode: 'other',
+            note: 'Lifting my own restriction.',
+          },
+        ),
+      ).rejects.toMatchObject({
+        constructor: ForbiddenException,
+        response: { code: RESTRICTION_LIFT_SELF_CODE },
+      });
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(writeAuditLog).not.toHaveBeenCalled();
     });
   });
 

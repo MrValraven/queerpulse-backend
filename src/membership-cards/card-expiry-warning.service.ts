@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Between, In, IsNull, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { Community } from '../communities/entities/community.entity';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -84,12 +85,10 @@ export class CardExpiryWarningService {
     try {
       await this.sweep();
     } catch (error) {
-      this.logger.error(
-        `Card expiry warning sweep failed: ${
-          error instanceof Error
-            ? (error.stack ?? error.message)
-            : String(error)
-        }`,
+      reportBackgroundError(
+        this.logger,
+        'membership-card-expiry-warning',
+        error,
       );
     }
   }
@@ -171,7 +170,12 @@ export class CardExpiryWarningService {
         // would reopen the daily-repeat this column exists to close, and a
         // member who loses one warning still sees the expiry on their card.
         this.logger.warn(
-          `Card expiry warning for card ${card.id} was claimed but not delivered: ${String(error)}`,
+          `Card expiry warning for card ${card.id} was claimed but not delivered`,
+        );
+        reportBackgroundError(
+          this.logger,
+          'membership-card-expiry-warning-deliver',
+          error,
         );
       }
     }

@@ -1,4 +1,3 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { COMMUNITY_BADGE_STARTER_SEEDS_1840700000000 } from './data/community-badge-starters-1840700000000.seed';
 

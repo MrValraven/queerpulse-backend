@@ -91,12 +91,12 @@ describe('StudioListeningPruneService', () => {
   });
 
   it('logs a failed prune, frees the lock and throws nothing back at the scheduler', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     query.mockRejectedValueOnce(new Error('connection lost'));
 
     await expect(service.pruneListeningHistory()).resolves.toBeUndefined();
 
-    expect(warn).toHaveBeenCalledWith(
+    expect(errorLog).toHaveBeenCalledWith(
       expect.stringContaining('connection lost'),
     );
     expect(lockRunner.query).toHaveBeenCalledWith(
@@ -107,12 +107,12 @@ describe('StudioListeningPruneService', () => {
   });
 
   it('logs a failure to connect and still releases the connection', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     lockRunner.connect.mockRejectedValueOnce(new Error('pool exhausted'));
 
     await expect(service.pruneListeningHistory()).resolves.toBeUndefined();
 
-    expect(warn).toHaveBeenCalledWith(
+    expect(errorLog).toHaveBeenCalledWith(
       expect.stringContaining('pool exhausted'),
     );
     expect(query).not.toHaveBeenCalled();

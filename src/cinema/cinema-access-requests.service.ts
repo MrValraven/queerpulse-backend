@@ -42,7 +42,7 @@ export const CINEMA_REQUEST_ACCESS_INSERT_SQL = `INSERT INTO "cinema_access_requ
   RETURNING "created_at"`;
 
 /** `$1` cursor createdAt, `$2` cursor id, `$3` limit (page size + 1). */
-export const CINEMA_WAITING_PAGE_SQL = `SELECT "request"."id", "request"."user_id", "request"."created_at"
+export const CINEMA_WAITING_PAGE_SQL = `SELECT "request"."id", "request"."user_id", "request"."created_at", "request"."is_from_invite"
   FROM "cinema_access_requests" "request"
   INNER JOIN "users" "member" ON "member"."id" = "request"."user_id"
  WHERE ${WAITING_REQUEST_FILTER_SQL}

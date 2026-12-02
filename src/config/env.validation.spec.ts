@@ -376,4 +376,110 @@ describe('env validate()', () => {
       expect(message).not.toContain('dev:setup');
     });
   });
+
+  describe('placeholder secrets', () => {
+    const errorFor = (env: Record<string, string>): string => {
+      try {
+        validate(env);
+        return '';
+      } catch (err) {
+        return (err as Error).message;
+      }
+    };
+    // Random-looking values for every secret the production check reads.
+    const strongProduction: Record<string, string> = {
+      ...base,
+      NODE_ENV: 'production',
+      FRONTEND_URL: 'https://queerpulse.com',
+      API_URL: 'https://api.queerpulse.com',
+      JWT_ACCESS_SECRET: 'q7Vb2NcR9xLk4TzP8mWf1HsJ6dYg3AeU0oKi5rBn',
+      JWT_REFRESH_SECRET: 'Zt5Lw0QpE8aHn3VcX6rKj1MbF9gUy4DsT7iOe2Pm',
+      GOOGLE_CLIENT_SECRET: 'GOCSPX-p4Rk9WzQ2mTn7Lb',
+      MATCHED_MEMBER_KEY_SECRET: 'Hc8Rv3Nq6Xw1Zk9Tb4Lm7Fp2Jd5Sg0Ya',
+      EMAIL_CODE_SECRET: 'Wb6Ke1Tz9Qr4Lx7Nm2Vc5Hp8Jf3Sd0Ug',
+      METRICS_TOKEN: 'Mt4Qz8Rw2Lk6Nb9Vx',
+      AWS_ENDPOINT_URL: 'https://bucket.example',
+      AWS_DEFAULT_REGION: 'auto',
+      AWS_S3_BUCKET_NAME: 'bucket',
+      AWS_ACCESS_KEY_ID: 'tid_k3Lm8Qz1',
+      AWS_SECRET_ACCESS_KEY: 'tsec_Rz7Kw2Nq9Lx4Vb1Hc6',
+      MUX_TOKEN_SECRET: 'Nq3Vz8Kw1Rx6Lb9Tm4Hc',
+      MUX_WEBHOOK_SECRET: 'Lb5Hc0Rz7Kw2Nq9Vx4Tm',
+      MUX_SIGNING_PRIVATE_KEY: 'LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ',
+      CARD_SIGNING_PRIVATE_KEY: 'MC4CAQAwBQYDK2VwBCIEIKz8Rw3Nq',
+      CARD_SIGNING_PUBLIC_KEY: 'MCowBQYDK2VwAyEAv9Tm4Hc1Lb',
+      BAN_EVASION_PEPPER: '9f2c7a1e4b8d3f6a0c5e2b7d1a4f8c3e',
+      REPORT_ANONYMOUS_FLOOD_PEPPER: '3e8c1f4a7d2b9e6c0a5f1d8b4e7a2c9f',
+    };
+
+    it('accepts strong random secrets in production', () => {
+      expect(errorFor(strongProduction)).toBe('');
+    });
+
+    it('refuses the .env.example JWT secret in production, naming the variable', () => {
+      const message = errorFor({
+        ...strongProduction,
+        JWT_ACCESS_SECRET: 'dev-access-secret-change-me-0000000000000000',
+      });
+      expect(message).toContain(
+        'JWT_ACCESS_SECRET is still the .env.example placeholder; set a real secret before starting in production',
+      );
+      expect(message).not.toMatch(/JWT_REFRESH_SECRET/);
+    });
+
+    it('refuses the .env.example Google and bucket secrets in production', () => {
+      const message = errorFor({
+        ...strongProduction,
+        GOOGLE_CLIENT_SECRET: 'your-google-client-secret',
+        AWS_SECRET_ACCESS_KEY: 'queerpulse-dev-secret',
+      });
+      expect(message).toMatch(
+        /GOOGLE_CLIENT_SECRET is still the \.env\.example placeholder/,
+      );
+      expect(message).toMatch(
+        /AWS_SECRET_ACCESS_KEY is still the \.env\.example placeholder/,
+      );
+    });
+
+    it('refuses the docker-compose prod-image JWT secrets in production by their prefix', () => {
+      const message = errorFor({
+        ...strongProduction,
+        JWT_ACCESS_SECRET: 'change-me-access-secret-0000000000',
+        JWT_REFRESH_SECRET: 'change-me-refresh-secret-000000000',
+      });
+      expect(message).toContain(
+        'JWT_ACCESS_SECRET starts with the development placeholder prefix "change-me"',
+      );
+      expect(message).toContain(
+        'JWT_REFRESH_SECRET starts with the development placeholder prefix "change-me"',
+      );
+    });
+
+    it.each([
+      ['MUX_WEBHOOK_SECRET', 'Test-webhook-signing-secret', 'test-'],
+      ['RESEND_API_KEY', 'PLACEHOLDER_resend_key', 'placeholder'],
+      ['VAPID_PRIVATE_KEY', 'example-vapid-private-key', 'example'],
+      ['BAN_EVASION_PEPPER', 'changeme0123456789', 'changeme'],
+      ['REPORT_ANONYMOUS_FLOOD_PEPPER', 'secret-pepper-for-reports', 'secret-'],
+      ['METRICS_TOKEN', 'your-metrics-token-here', 'your-'],
+    ])(
+      'refuses %s with a dev prefix in production, case-insensitively',
+      (name, value, prefix) => {
+        expect(errorFor({ ...strongProduction, [name]: value })).toContain(
+          `${name} starts with the development placeholder prefix "${prefix}"`,
+        );
+      },
+    );
+
+    it('accepts the .env.example placeholders in development and test', () => {
+      const placeholders = {
+        JWT_ACCESS_SECRET: 'dev-access-secret-change-me-0000000000000000',
+        JWT_REFRESH_SECRET: 'dev-refresh-secret-change-me-1111111111111111',
+        GOOGLE_CLIENT_SECRET: 'your-google-client-secret',
+        AWS_SECRET_ACCESS_KEY: 'your-bucket-secret-access-key',
+      };
+      expect(errorFor({ ...base, ...placeholders })).toBe('');
+      expect(errorFor({ ...base, ...placeholders, NODE_ENV: 'test' })).toBe('');
+    });
+  });
 });

@@ -16,6 +16,10 @@ import {
   ReportSubjectType,
 } from '../reports/entities/report.entity';
 import {
+  findCinemaShareLinkMatch,
+  postTextWithoutCinemaShareLink,
+} from '../cinema/cinema-share-link';
+import {
   findStudioShareLinkMatch,
   postTextWithoutStudioShareLink,
   studioShareOrigins,
@@ -535,9 +539,10 @@ export class CommunityDigestService {
   }
 
   /**
-   * Studio rich cards: the first Studio link leaves the excerpt before it is
-   * cut, as it leaves the feed summary (`communityPostToFeedItem`), so a
-   * "Share to a community" post reads as its note. The markdown-lite marks
+   * Studio rich cards: the first Studio link, then the first Cinema film
+   * link, leaves the excerpt before it is cut, as they leave the feed summary
+   * (`communityPostToFeedItem`), so a "Share to a community" post reads as
+   * its note. The markdown-lite marks
    * leave first (`markdownLitePlainText`), so the digest reads as the words
    * the post shows.
    */
@@ -547,9 +552,16 @@ export class CommunityDigestService {
   ): string {
     const plainBody = markdownLitePlainText(body);
     const studioMatch = findStudioShareLinkMatch(plainBody, studioOrigins);
-    const visibleBody = studioMatch
+    const withoutStudioLink = studioMatch
       ? postTextWithoutStudioShareLink(plainBody, studioMatch)
       : plainBody;
+    const cinemaMatch = findCinemaShareLinkMatch(
+      withoutStudioLink,
+      studioOrigins,
+    );
+    const visibleBody = cinemaMatch
+      ? postTextWithoutCinemaShareLink(withoutStudioLink, cinemaMatch)
+      : withoutStudioLink;
     return truncateCharacters(visibleBody, DIGEST_EXCERPT_LENGTH);
   }
 

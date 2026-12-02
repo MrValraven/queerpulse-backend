@@ -21,6 +21,8 @@ import { BlockFilterService } from '../social/block-filter.service';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { Profile } from '../users/entities/profile.entity';
 import { UserStatus } from '../users/entities/user.entity';
+import { ConnectionStatus } from '../connections/entities/connection.entity';
+import { directoryTierClause } from '../profiles/member-directory.query';
 import { foldedHaystack, foldedSearchTerm } from '../search/search-text';
 import { DIRECTORY_MAX_LIMIT } from './dto/list-directory.query';
 import { SubprofileCreditGraphService } from './subprofile-credit-graph.service';
@@ -672,6 +674,43 @@ describe('SubprofilePublicReadService', () => {
         '"sp"."user_id"',
         { unless: `"sp"."link_visibility" = 'unlinked'` },
       );
+    });
+
+    // SEC-135: a linked persona leaves with its creator's hides and takedown;
+    // an unlinked one stays for everyone.
+    it('drops linked personas whose creator hid from the viewer, self-hid or is taken down', async () => {
+      const qb = makeSubprofilesQueryBuilderStub([]);
+      subprofiles.createQueryBuilder.mockReturnValue(qb);
+
+      await service.directory({}, 'viewer-42');
+
+      const gateCall = qb.andWhere.mock.calls.find(([clause]) =>
+        clause.includes('"member_gate_hidden_from"'),
+      );
+      expect(gateCall?.[0]).toContain(`"sp"."link_visibility" = 'unlinked' OR`);
+      expect(gateCall?.[0]).toContain(':ownerGateViewerId');
+      expect(gateCall?.[0]).toContain('"member_gate_self_hide"');
+      expect(gateCall?.[0]).toContain('"member_gate_takedown"');
+      expect(gateCall?.[1]).toEqual({ ownerGateViewerId: 'viewer-42' });
+    });
+
+    // SEC-137: the owner-name branch carries the `/members` tier clause.
+    it('tier-gates the owner-name search branch like /members', async () => {
+      const qb = makeSubprofilesQueryBuilderStub([]);
+      subprofiles.createQueryBuilder.mockReturnValue(qb);
+
+      await service.directory({ query: 'Joao' }, 'viewer-42');
+
+      const searchCall = qb.andWhere.mock.calls.find((call) =>
+        call[0].includes(PERSONA_SEARCH_PREDICATE),
+      );
+      expect(searchCall?.[0]).toContain(
+        `sp.linkVisibility = :linkedForSearch AND ${directoryTierClause('owner')}`,
+      );
+      expect(searchCall?.[1]).toMatchObject({
+        directoryViewerId: 'viewer-42',
+        directoryAcceptedStatus: ConnectionStatus.Accepted,
+      });
     });
 
     // SEC-33: a persona whose creator is not active leaves the directory.
@@ -1471,6 +1510,59 @@ describe('SubprofilePublicReadService', () => {
       ).rejects.toThrow(new NotFoundException('Subprofile not found'));
     });
 
+    // SEC-135: a creator who hid from the viewer, is in a 24h hide or is
+    // taken down is never named through their linked persona.
+    function withholdCreator() {
+      subprofiles.manager.query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          sql.includes('"member_gate_user"') ? [{ id: 'creator-1' }] : [],
+        ),
+      );
+    }
+
+    it('404s a linked persona whose creator is withheld from the viewer', async () => {
+      personaRows.push(linkedPersona());
+      withholdCreator();
+
+      await expect(
+        service.getByHandle('ana-dj-set', activeViewer),
+      ).rejects.toThrow(new NotFoundException('Subprofile not found'));
+    });
+
+    it('answers the nested route with the unknown-owner 404 when the creator is withheld', async () => {
+      personaRows.push(linkedPersona());
+      withholdCreator();
+
+      await expect(
+        service.getBySlugForProfile('ana', 'dj-set', activeViewer),
+      ).rejects.toThrow(new NotFoundException('Profile not found'));
+    });
+
+    it('answers the nested route with the unknown-owner 404 across a block with the creator', async () => {
+      personaRows.push(linkedPersona());
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+
+      await expect(
+        service.getBySlugForProfile('ana', 'dj-set', activeViewer),
+      ).rejects.toThrow(new NotFoundException('Profile not found'));
+    });
+
+    it('serves an unlinked persona without asking its creator gates', async () => {
+      personaRows.push(
+        makeSubprofile({
+          id: 'sp-unlinked',
+          userId: 'creator-1',
+          handle: 'nightform',
+          linkVisibility: SubprofileLinkVisibility.Unlinked,
+        }),
+      );
+      withholdCreator();
+
+      const view = await service.getByHandle('nightform', activeViewer);
+
+      expect(view.id).toBe('sp-unlinked');
+    });
+
     // SEC-33: a persona whose creator is not active is gone for everyone but
     // its owners, with the plain 404 even where a restricted state applies.
     it.each([
@@ -2129,6 +2221,90 @@ describe('SubprofilePublicReadService', () => {
         'sp-private',
       ]);
     });
+
+    // SEC-135: the list names this member, so it answers like their profile.
+    function withholdMembers(withheldIds: string[]) {
+      subprofiles.manager.query.mockImplementation(
+        (sql: string, params: unknown[]) =>
+          Promise.resolve(
+            sql.includes('"member_gate_user"')
+              ? (params[0] as string[])
+                  .filter((memberId) => withheldIds.includes(memberId))
+                  .map((memberId) => ({ id: memberId }))
+              : [],
+          ),
+      );
+    }
+
+    it('answers the unknown-slug 404 across a block with the member', async () => {
+      rosterFor(false);
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+
+      await expect(service.listForProfile('ana', 'viewer-1')).rejects.toThrow(
+        new NotFoundException('Profile not found'),
+      );
+    });
+
+    it('answers the unknown-slug 404 when the member is withheld from the viewer', async () => {
+      rosterFor(false);
+      withholdMembers(['creator-1']);
+
+      await expect(service.listForProfile('ana', 'viewer-1')).rejects.toThrow(
+        new NotFoundException('Profile not found'),
+      );
+      const gateCall = (
+        subprofiles.manager.query.mock.calls as [string, unknown[]][]
+      ).find(([sql]) => sql.includes('"member_gate_user"'));
+      expect(gateCall?.[0]).toContain('"member_gate_hidden_from"');
+      expect(gateCall?.[0]).toContain('"member_gate_self_hide"');
+      expect(gateCall?.[0]).toContain('"member_gate_takedown"');
+      expect(gateCall?.[1]).toEqual([['creator-1'], 'viewer-1']);
+    });
+
+    it('waives the account and takedown gates for staff and keeps the hides', async () => {
+      rosterFor(false);
+
+      await service.listForProfile('ana', 'viewer-1', 'moderator');
+
+      const gateCall = (
+        subprofiles.manager.query.mock.calls as [string, unknown[]][]
+      ).find(([sql]) => sql.includes('"member_gate_user"'));
+      expect(gateCall?.[0]).toContain('"member_gate_hidden_from"');
+      expect(gateCall?.[0]).toContain('"member_gate_self_hide"');
+      expect(gateCall?.[0]).not.toContain('"member_gate_takedown"');
+    });
+
+    it('keeps the member own list without asking the gates', async () => {
+      rosterFor(false);
+      withholdMembers(['creator-1']);
+
+      const views = await service.listForProfile('ana', 'creator-1');
+
+      expect(views.map((view) => view.id)).toContain('sp-open');
+    });
+
+    it('drops a co-owned persona whose creator is withheld from the viewer', async () => {
+      rosterFor(false);
+      subprofiles.find.mockResolvedValue([
+        makeSubprofile({
+          id: 'sp-open',
+          userId: 'creator-1',
+          slug: 'sp-open',
+          linkVisibility: SubprofileLinkVisibility.Linked,
+        }),
+        makeSubprofile({
+          id: 'sp-network',
+          userId: 'other-creator',
+          slug: 'sp-network',
+          linkVisibility: SubprofileLinkVisibility.Linked,
+        }),
+      ]);
+      withholdMembers(['other-creator']);
+
+      const views = await service.listForProfile('ana', 'viewer-1');
+
+      expect(views.map((view) => view.id)).toEqual(['sp-open']);
+    });
   });
 
   // --- sitemap handles keyed on the persona uuid ------------------------------
@@ -2540,20 +2716,6 @@ describe('SubprofilePublicReadService', () => {
         },
       },
       {
-        // The forward would confirm the previous creator made this persona,
-        // and before the handoff this viewer got the plain 404 here.
-        reason: 'the viewer and the previous creator are blocked either way',
-        viewer: activeViewer,
-        arrange: () => {
-          blockFilter.isBlockedEitherWay.mockImplementation(
-            (viewerId: string, otherUserId: string) =>
-              Promise.resolve(
-                viewerId === 'viewer-1' && otherUserId === 'creator-old',
-              ),
-          );
-        },
-      },
-      {
         reason: 'the persona went unlinked',
         viewer: activeViewer,
         arrange: () => {
@@ -2592,6 +2754,47 @@ describe('SubprofilePublicReadService', () => {
         expect(body.ownerSlug).toBeUndefined();
       },
     );
+
+    // The forward would confirm the previous creator made this persona. Their
+    // live slug sits in the address, so the viewer gets the unknown-slug 404
+    // their profile read gives (SEC-135).
+    it('answers the unknown-owner 404 when the viewer and the previous creator are blocked either way', async () => {
+      blockFilter.isBlockedEitherWay.mockImplementation(
+        (viewerId: string, otherUserId: string) =>
+          Promise.resolve(
+            viewerId === 'viewer-1' && otherUserId === 'creator-old',
+          ),
+      );
+
+      const error = await rejectionOf(
+        service.getBySlugForProfile('ana', 'nightform', activeViewer),
+      );
+
+      const body = responseBodyOf(error);
+      expect(body.message).toBe('Profile not found');
+      expect(body.code).toBeUndefined();
+      expect(body.ownerSlug).toBeUndefined();
+    });
+
+    it('answers the unknown-owner 404 when the previous creator hid from the viewer', async () => {
+      subprofiles.manager.query.mockImplementation(
+        (sql: string, params: unknown[]) =>
+          Promise.resolve(
+            sql.includes('"member_gate_user"') &&
+              (params[0] as string[]).includes('creator-old')
+              ? [{ id: 'creator-old' }]
+              : [],
+          ),
+      );
+
+      const error = await rejectionOf(
+        service.getBySlugForProfile('ana', 'nightform', activeViewer),
+      );
+
+      const body = responseBodyOf(error);
+      expect(body.message).toBe('Profile not found');
+      expect(body.code).toBeUndefined();
+    });
 
     it('resolves a persona handed on twice straight to where it lives now', async () => {
       // Ana to Bea, then Bea to Cleo. Both old addresses point at the persona

@@ -28,6 +28,7 @@ import { ListStudioTracksQuery } from './dto/list-studio-tracks.query';
 import { SearchStudioQuery } from './dto/search-studio.query';
 import { StudioAccessGuard } from './studio-access.guard';
 import { StudioCatalogService } from './studio-catalog.service';
+import { StudioPlayGate } from './studio-play-gate';
 import { StudioLinkParam } from './studio-link-param';
 import { ParseStudioLinkParamPipe } from './parse-studio-link-param.pipe';
 import {
@@ -60,6 +61,7 @@ export class StudioListeningController {
   constructor(
     private readonly catalog: StudioCatalogService,
     private readonly playlistReads: StudioPlaylistReadsService,
+    private readonly playGate: StudioPlayGate,
   ) {}
 
   @Get('releases')
@@ -230,7 +232,9 @@ export class StudioListeningController {
     return this.catalog.getTrackByLink(user.userId, linkParam);
   }
 
-  // The body is a short-lived signed URL, so it is never cached.
+  // The body is a short-lived signed URL, so it is never cached. Issuing it
+  // records the marker `POST studio/plays` needs before it counts a play of
+  // this track for this member (ENG-726).
   @Get('tracks/:id/stream')
   @Header('Cache-Control', 'no-store')
   @ApiOperation({
@@ -241,10 +245,12 @@ export class StudioListeningController {
   @ApiNotFoundResponse({
     description: 'Missing, hidden from you, taken down, or still uploading.',
   })
-  getStream(
+  async getStream(
     @CurrentUser() user: CurrentUserData,
     @Param('id', ParseUUIDPipe) trackId: string,
   ): Promise<StudioStream> {
-    return this.catalog.getStream(user.userId, trackId);
+    const stream = await this.catalog.getStream(user.userId, trackId);
+    this.playGate.recordIssuedStream(user.userId, trackId, stream.expiresAt);
+    return stream;
   }
 }

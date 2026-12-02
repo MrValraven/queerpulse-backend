@@ -1,9 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
-import * as Sentry from '@sentry/node';
 import { Repository } from 'typeorm';
 import { presentActorIds } from '../common/nullable-actor';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -136,8 +136,9 @@ export class HousingSavedSearchAlertsListener {
               listing.ownerId ?? undefined,
             );
           } catch (error) {
-            this.report(
-              `Housing saved-search alert page failed: listing=${listing.slug} recipients=${recipientIds.length}`,
+            reportBackgroundError(
+              this.logger,
+              'housing-saved-search-alert-page',
               error,
             );
           }
@@ -148,31 +149,15 @@ export class HousingSavedSearchAlertsListener {
     } catch (error) {
       // Alerting is best-effort, so a failure here is absorbed: it must never
       // affect the moderator's approve action that produced the event. It is
-      // absorbed LOUDLY. `report` puts an error-level line with the stack and
-      // a Sentry event on the record, so a failure that recurs on every new
-      // listing is visible to someone who can go fix it.
-      this.report(
-        `Housing saved-search alert scan failed: listing=${event.listing.slug}`,
+      // absorbed LOUDLY. `reportBackgroundError` puts an error-level line and
+      // a Sentry event tagged with the job on the record, so a failure that
+      // recurs on every new listing is visible to someone who can go fix it
+      // (ENG-729).
+      reportBackgroundError(
+        this.logger,
+        'housing-saved-search-alert-scan',
         error,
       );
-    }
-  }
-
-  /**
-   * How a swallowed alert failure becomes visible: an error-level log with a
-   * stable, greppable prefix plus a Sentry capture, the same pair the app's
-   * exception filters use for anything that would otherwise fail silently
-   * (`AllExceptionsFilter`, `WsAllExceptionsFilter`). No new channel, and no
-   * per-member detail on the wire beyond what the log line already carries.
-   */
-  private report(message: string, error: unknown): void {
-    this.logger.error(
-      `${message}: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-    );
-    if (process.env.SENTRY_DSN) {
-      Sentry.captureException(error, {
-        tags: { area: 'housing-saved-search-alerts' },
-      });
     }
   }
 

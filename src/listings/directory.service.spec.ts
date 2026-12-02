@@ -50,7 +50,8 @@ describe('DirectoryService', () => {
   let contentModeration: { statesFor: jest.Mock; statesForAnyType: jest.Mock };
   let notifications: { create: jest.Mock };
   let storage: { deleteObjectByReference: jest.Mock };
-  let dataSource: { transaction: jest.Mock };
+  let dataSource: { transaction: jest.Mock; getRepository: jest.Mock };
+  let coManagerSeats: { exists: jest.Mock };
   let transactionManager: {
     createQueryBuilder: jest.Mock;
     findOne: jest.Mock;
@@ -127,11 +128,14 @@ describe('DirectoryService', () => {
       update: jest.fn().mockResolvedValue({}),
       delete: jest.fn().mockResolvedValue({}),
     };
+    coManagerSeats = { exists: jest.fn().mockResolvedValue(false) };
     dataSource = {
       transaction: jest.fn(
         (work: (manager: EntityManager) => Promise<number>) =>
           work(transactionManager as unknown as EntityManager),
       ),
+      // `addReview` reads `ListingCoManager` seats through it (SEC-147).
+      getRepository: jest.fn(() => coManagerSeats),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -177,6 +181,41 @@ describe('DirectoryService', () => {
 
   afterEach(() => {
     resetImageUrlBaseForTesting();
+  });
+
+  describe('addReview', () => {
+    it('refuses the listing owner with REVIEW_OWN_LISTING', async () => {
+      await expect(
+        service.addReview('lux-cafe', 'owner-1', {
+          stars: 5,
+          text: 'Best place in town.',
+        }),
+      ).rejects.toMatchObject({
+        response: { code: 'REVIEW_OWN_LISTING' },
+      });
+      expect(reviews.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses an active co-manager with the same code (SEC-147)', async () => {
+      coManagerSeats.exists.mockResolvedValue(true);
+
+      await expect(
+        service.addReview('lux-cafe', 'co-manager-1', {
+          stars: 5,
+          text: 'Best place in town.',
+        }),
+      ).rejects.toMatchObject({
+        response: { code: 'REVIEW_OWN_LISTING' },
+      });
+      expect(coManagerSeats.exists).toHaveBeenCalledWith({
+        where: {
+          listingId: LIVE_LISTING.id,
+          userId: 'co-manager-1',
+          status: 'active',
+        },
+      });
+      expect(reviews.save).not.toHaveBeenCalled();
+    });
   });
 
   describe('updateReview', () => {

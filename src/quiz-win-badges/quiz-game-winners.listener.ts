@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   QUIZ_EVENT_GAME_FINISHED,
   type QuizEventGameFinishedEvent,
@@ -91,13 +92,15 @@ export class QuizGameWinnersListener {
    * Records and awards with up to three retries, waiting 500 ms, 2 s and 10 s
    * before them. Each failed attempt is logged at warn with its short Postgres
    * code only, leaving out the parameters and the error text. A failure
-   * after the last attempt is logged by session id and code and swallowed,
-   * so the finish that emitted the event never sees it.
+   * after the last attempt goes to `reportBackgroundError` with the error
+   * class only in the log line and is swallowed, so the finish that emitted
+   * the event never sees it. The attempt lines above already carry the
+   * session id and the code of each failure.
    */
   @OnEvent(QUIZ_EVENT_GAME_FINISHED, { async: true })
   async onEventGameFinished(event: QuizEventGameFinishedEvent): Promise<void> {
     let newWins: QuizBadgeNewWin[] | null = null;
-    let failureCode = 'unknown';
+    let lastFailure: unknown = null;
     const attemptCount = QUIZ_WIN_RECORD_RETRY_DELAYS_MS.length + 1;
     for (let attempt = 1; attempt <= attemptCount; attempt += 1) {
       try {
@@ -105,7 +108,8 @@ export class QuizGameWinnersListener {
         break;
       } catch (error: unknown) {
         newWins = null;
-        failureCode = quizshowWriteFailureCode(error);
+        lastFailure = error;
+        const failureCode = quizshowWriteFailureCode(error);
         this.logger.warn(
           `Quiz win record attempt ${attempt} of ${attemptCount} failed for session ${event.sessionId} (${failureCode})`,
         );
@@ -114,12 +118,21 @@ export class QuizGameWinnersListener {
       }
     }
     if (newWins === null) {
-      this.logger.error(
-        `Quiz win record failed for session ${event.sessionId} (${failureCode})`,
+      reportBackgroundError(
+        this.logger,
+        'quiz-game-winners-record',
+        lastFailure,
+        { logErrorClassOnly: true },
       );
       return;
     }
-    await this.awarding.notifyNewWins(newWins);
+    try {
+      await this.awarding.notifyNewWins(newWins);
+    } catch (error) {
+      reportBackgroundError(this.logger, 'quiz-game-winners-notify', error, {
+        logErrorClassOnly: true,
+      });
+    }
   }
 
   /**

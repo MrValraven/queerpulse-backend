@@ -2,8 +2,8 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { QUIZSHOW_LIMITS } from './quizshow.contract';
-import { quizshowWriteFailureCode } from './quizshow-persistence.service';
 import { QuizshowRuntimeService } from './quizshow-runtime.service';
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -40,9 +40,18 @@ export class QuizshowRetentionService {
   // 06:00, the first free hour after the 01:00 to 05:00 retention jobs.
   @Cron(CronExpression.EVERY_DAY_AT_6AM)
   async runDailySweep(): Promise<void> {
-    await this.abandonIdleSessions();
-    await this.purgeExpiredPlays();
-    await this.sweepLobbyOpens();
+    try {
+      await this.abandonIdleSessions();
+      await this.purgeExpiredPlays();
+      await this.sweepLobbyOpens();
+    } catch (error: unknown) {
+      reportBackgroundError(
+        this.logger,
+        'quizshow-retention-daily-sweep',
+        error,
+        { logErrorClassOnly: true },
+      );
+    }
   }
 
   /** Lobby opens older than a day, in batches; logs the count only. */
@@ -75,8 +84,11 @@ export class QuizshowRetentionService {
         );
       }
     } catch (error: unknown) {
-      this.logger.error(
-        `Pulse Live lobby opens sweep failed: ${quizshowWriteFailureCode(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'quizshow-retention-lobby-opens',
+        error,
+        { logErrorClassOnly: true },
       );
     }
   }
@@ -90,8 +102,11 @@ export class QuizshowRetentionService {
         );
       }
     } catch (error: unknown) {
-      this.logger.error(
-        `Pulse Live idle sweep failed: ${quizshowWriteFailureCode(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'quizshow-retention-idle-sessions',
+        error,
+        { logErrorClassOnly: true },
       );
     }
   }
@@ -162,8 +177,11 @@ export class QuizshowRetentionService {
         );
       }
     } catch (error: unknown) {
-      this.logger.error(
-        `Pulse Live retention failed: ${quizshowWriteFailureCode(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'quizshow-retention-expired-plays',
+        error,
+        { logErrorClassOnly: true },
       );
     }
   }

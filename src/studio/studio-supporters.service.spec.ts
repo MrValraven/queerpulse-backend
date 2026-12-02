@@ -8,6 +8,7 @@ import { StudioOwnershipService } from './studio-ownership.service';
 import {
   blockedWithAnyPersonaMemberSql,
   chosenPersonaShownToOthersSql,
+  hiddenFromAnyPersonaMemberSql,
   personaIdentityBlockedBySql,
   personaMemberUserIdsSql,
 } from './studio-persona-members';
@@ -737,6 +738,31 @@ describe('StudioSupportersService', () => {
         expect(sql).toContain(unlinkedArm);
         expect(sql).toContain(`OR NOT ${memberBlock}`);
         expect(sql).not.toContain(`AND NOT ${memberBlock}`);
+      }
+    });
+
+    // SEC-151: a listener who hid their profile from any of the artist's
+    // members leaves the ranking and the count, as an `is_hidden` row does,
+    // unless they show as an unlinked persona, which names nobody.
+    it('leaves out a listener who hid their profile from a persona member', () => {
+      const unlinkedArm = unlinkedPersonaByIdSql(
+        '"supporter"."shown_as_subprofile_id"',
+      );
+      const memberHide = hiddenFromAnyPersonaMemberSql(
+        '"listener"."user_id"',
+        '$1',
+      );
+      expect(memberHide).toContain('FROM "hidden_from_members"');
+      expect(memberHide).toContain(
+        '"persona_member_hidden_from"."owner_id" = "listener"."user_id"',
+      );
+      expect(memberHide).toContain(
+        `"persona_member_hidden_from"."hidden_from_user_id" IN ${personaMemberUserIdsSql('$1')}`,
+      );
+      for (const sql of [TOP_SUPPORTERS_SQL, OPTED_IN_COUNT_SQL]) {
+        expect(sql).toContain(unlinkedArm);
+        expect(sql).toContain(`OR NOT ${memberHide}`);
+        expect(sql).not.toContain(`AND NOT ${memberHide}`);
       }
     });
 

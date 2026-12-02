@@ -10,6 +10,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle, seconds } from '@nestjs/throttler';
 import {
   CurrentUser,
   CurrentUserData,
@@ -21,6 +22,12 @@ import { BrowseLandlordsQuery } from './dto/browse-landlords.query';
 import { CreateIntroRequestDto } from './dto/create-intro-request.dto';
 import { CreateLandlordDto } from './dto/create-landlord.dto';
 import { CreateRecommendationDto } from './dto/create-recommendation.dto';
+import {
+  LANDLORD_INTRO_THROTTLE_LIMIT,
+  LANDLORD_INTRO_THROTTLE_TTL_SECONDS,
+  LANDLORD_SUGGESTION_THROTTLE_LIMIT,
+  LANDLORD_SUGGESTION_THROTTLE_TTL_SECONDS,
+} from './landlords.constants';
 import { LandlordsService } from './landlords.service';
 import {
   ApiConflictResponse,
@@ -70,10 +77,18 @@ export class LandlordsController {
 
   @Post()
   @UseGuards(NotRestrictedGuard)
+  // ENG-720: see `LANDLORD_SUGGESTION_THROTTLE_LIMIT` for the number.
+  @Throttle({
+    default: {
+      limit: LANDLORD_SUGGESTION_THROTTLE_LIMIT,
+      ttl: seconds(LANDLORD_SUGGESTION_THROTTLE_TTL_SECONDS),
+    },
+  })
   @ApiOperation({ summary: 'Suggest a landlord directory entry for review' })
   @ApiCreatedResponse({ description: 'The suggested landlord entry.' })
   @ApiConflictResponse({
-    description: 'Could not allocate a unique landlord slug.',
+    description:
+      'LANDLORD_SUGGESTION_ALREADY_PENDING when the member already suggested a landlord of that name and it is still in review, or a unique landlord slug could not be allocated.',
   })
   @ApiUnauthorizedResponse({
     description: 'Not an authenticated active member.',
@@ -125,9 +140,20 @@ export class LandlordsController {
 
   @Post(':slug/intro-requests')
   @UseGuards(NotRestrictedGuard)
+  // ENG-720: see `LANDLORD_INTRO_THROTTLE_LIMIT` for the number.
+  @Throttle({
+    default: {
+      limit: LANDLORD_INTRO_THROTTLE_LIMIT,
+      ttl: seconds(LANDLORD_INTRO_THROTTLE_TTL_SECONDS),
+    },
+  })
   @ApiOperation({ summary: 'Request an introduction to a landlord' })
   @ApiCreatedResponse({
     description: 'The created intro request id and status.',
+  })
+  @ApiConflictResponse({
+    description:
+      'LANDLORD_INTRO_ALREADY_PENDING when the member already has a pending intro request to this landlord.',
   })
   @ApiNotFoundResponse({ description: 'No live landlord with that slug.' })
   @ApiUnauthorizedResponse({

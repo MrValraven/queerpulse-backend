@@ -1,10 +1,13 @@
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   CINEMA_ACCESS_GRANTED_ALERT_SQL,
   CinemaAccessAlertsListener,
 } from './cinema-access-alerts.listener';
+
+jest.mock('../common/report-background-error');
 
 const MEMBER = 'fa000000-0000-4000-8000-000000000001';
 
@@ -42,21 +45,16 @@ describe('CinemaAccessAlertsListener', () => {
     expect(notifications.createForRecipients).not.toHaveBeenCalled();
   });
 
-  it('swallows a failure with a warning naming the cause', async () => {
-    notifications.createForRecipients.mockRejectedValue(
-      new Error('connection reset'),
-    );
-    const warn = jest
-      .spyOn(
-        (listener as unknown as { logger: { warn: () => void } }).logger,
-        'warn',
-      )
-      .mockImplementation();
+  it('swallows a failure and reports it as a background error', async () => {
+    const failure = new Error('connection reset');
+    notifications.createForRecipients.mockRejectedValue(failure);
     await expect(
       listener.onAccessGranted({ userId: MEMBER }),
     ).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('connection reset'),
+    expect(reportBackgroundError).toHaveBeenCalledWith(
+      expect.anything(),
+      'cinema-access-granted-alert',
+      failure,
     );
   });
 });

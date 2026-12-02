@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CREDIT_PERSONAS_RELEASE_FROM_SQL } from './studio-credits-inbox.service';
@@ -137,8 +138,10 @@ export class StudioCreditAlertsListener {
         ),
       );
     } catch (error) {
-      this.logger.warn(
-        `Credit request alert failed for ${event.creditId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'studio-credit-requested-alert',
+        error,
       );
     }
   }
@@ -178,9 +181,7 @@ export class StudioCreditAlertsListener {
         ),
       );
     } catch (error) {
-      this.logger.warn(
-        `Credit accepted alert failed for ${event.creditId}: ${String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'studio-credit-accepted-alert', error);
     }
   }
 

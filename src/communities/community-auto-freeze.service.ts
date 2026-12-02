@@ -5,6 +5,7 @@ import { Brackets, In, Repository, SelectQueryBuilder } from 'typeorm';
 import { SUPPORT_OPEN_REPORT_THRESHOLD } from '../admin-communities/admin-communities-response';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   Report,
   ReportSeverity,
@@ -86,10 +87,9 @@ export class CommunityAutoFreezeService {
       await this.maybeFreeze(event);
     } catch (error) {
       // Best-effort: a freeze failure must never surface to the reporter or
-      // fail the filing that produced this event.
-      this.logger.warn(
-        `auto-freeze check failed for report ${event.reportId}: ${String(error)}`,
-      );
+      // fail the filing that produced this event. It is reported to Sentry so
+      // a check that keeps failing gets noticed.
+      reportBackgroundError(this.logger, 'community-auto-freeze-check', error);
     }
   }
 

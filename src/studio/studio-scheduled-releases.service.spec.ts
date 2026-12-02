@@ -111,12 +111,12 @@ describe('StudioScheduledReleasesService', () => {
   });
 
   it('logs a failed sweep, frees the lock and throws nothing back at the scheduler', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     query.mockRejectedValueOnce(new Error('connection lost'));
 
     await expect(service.publishDueReleases()).resolves.toBeUndefined();
 
-    expect(warn).toHaveBeenCalledWith(
+    expect(errorLog).toHaveBeenCalledWith(
       expect.stringContaining('connection lost'),
     );
     expect(lockRunner.query).toHaveBeenCalledWith(
@@ -124,20 +124,20 @@ describe('StudioScheduledReleasesService', () => {
       [SCHEDULED_RELEASES_LOCK_KEY],
     );
     expect(lockRunner.release).toHaveBeenCalled();
-    warn.mockRestore();
+    errorLog.mockRestore();
   });
 
   it('logs a failure to connect or take the lock and still releases the connection', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     lockRunner.connect.mockRejectedValueOnce(new Error('pool exhausted'));
     await expect(service.publishDueReleases()).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith(
+    expect(errorLog).toHaveBeenCalledWith(
       expect.stringContaining('pool exhausted'),
     );
 
     lockRunner.query.mockRejectedValueOnce(new Error('lock query failed'));
     await expect(service.publishDueReleases()).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith(
+    expect(errorLog).toHaveBeenCalledWith(
       expect.stringContaining('lock query failed'),
     );
 
@@ -147,7 +147,7 @@ describe('StudioScheduledReleasesService', () => {
       expect.anything(),
     );
     expect(lockRunner.release).toHaveBeenCalledTimes(2);
-    warn.mockRestore();
+    errorLog.mockRestore();
   });
 
   // Studio artist kinds.

@@ -2,10 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { LandingVisitDaily } from './entities/landing-visit-daily.entity';
-import {
-  LandingVisitPage,
-  normalizeLandingSource,
-} from './landing-visit-source';
+import { LandingVisitPage, landingSourceBucket } from './landing-visit-source';
 
 /** The admin panel ranges, in whole UTC days. */
 export const LANDING_VISIT_RANGE_DAYS = [30, 90] as const;
@@ -59,7 +56,9 @@ export function isJsonContentType(contentType: string | undefined): boolean {
  *
  * `record` bumps one (day, page, source) counter. The user agent is read only to
  * skip bots: it is never stored, logged or passed anywhere else. A request
- * without a JSON content type writes nothing (see `isJsonContentType`).
+ * without a JSON content type writes nothing (see `isJsonContentType`). The
+ * source is folded onto `LANDING_SOURCE_ALLOWLIST` first, so an unknown label
+ * bumps the shared `other` row and never opens a row of its own.
  */
 @Injectable()
 export class LandingVisitsService {
@@ -78,7 +77,7 @@ export class LandingVisitsService {
       return;
     }
     const day = toUtcDay(new Date());
-    const source = normalizeLandingSource(rawSource);
+    const source = landingSourceBucket(rawSource);
     await this.landingVisits.query(
       `INSERT INTO "landing_visit_daily" ("day", "page", "source", "visits")
        VALUES ($1, $2, $3, 1)

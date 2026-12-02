@@ -10,7 +10,10 @@ import {
 } from '../subprofiles/subprofile-item-images';
 import { toBareKey } from './bare-key';
 import { PersonaStorageKey } from './entities/persona-storage-key.entity';
+import { findMemberKeyOwners } from './member-storage-keys.service';
 import {
+  isMemberAvatarKey,
+  isMemberScopedKey,
   isPersonaScopedExtension,
   isPersonaScopedKey,
   parseStorageKey,
@@ -37,8 +40,9 @@ export type RehomedKeys = ReadonlyMap<string, string | null>;
 export type PersonaScopedKeyMode = 'keep-own' | 'copy-all';
 
 export interface RehomeOptions {
-  /** Copy member-scoped keys (the ones carrying a user id). On for an
-   *  unlinked persona, off for a linked one. Defaults to true. */
+  /** Copy member-scoped keys (the ones carrying a user id, and SEC-136
+   *  owner-free member avatar keys). On for an unlinked persona, off for a
+   *  linked one. Defaults to true. */
   shouldCopyMemberScoped?: boolean;
   /** Defaults to `keep-own`. */
   personaScopedMode?: PersonaScopedKeyMode;
@@ -565,16 +569,19 @@ export class PersonaImageKeysService {
     }
   }
 
-  // Whether a bare value is a storage key this service can act on.
+  // Whether a bare value is a storage key this service can act on. SEC-136:
+  // an owner-free member avatar key is a member's upload too.
   private static isOurKey(bareValue: string): boolean {
-    return (
-      storageKeyOwnerId(bareValue) !== null || isPersonaScopedKey(bareValue)
-    );
+    return isMemberScopedKey(bareValue) || isPersonaScopedKey(bareValue);
   }
 
   // The values `options` select for copying, deduplicated, each with what
   // its registry row will carry. Persona-scoped values are resolved against
-  // the registry in one read.
+  // the registry in one read. SEC-136: so are owner-free member avatar keys,
+  // whose uploader is their `member_storage_keys` owner (one read, and only
+  // when member-scoped keys are being copied). Such a key is member-scoped:
+  // on an unlinked persona it is copied, so the persona never shows the URL
+  // the member's own profile shows.
   private async copyCandidates(
     manager: EntityManager,
     subprofileId: string,
@@ -601,9 +608,31 @@ export class PersonaImageKeysService {
       }
     }
 
+    const memberAvatarSources = shouldCopyMemberScoped
+      ? distinctValues
+          .map((value) => toBareKey(value))
+          .filter((bareValue) => isMemberAvatarKey(bareValue))
+      : [];
+    const memberAvatarOwnerByKey =
+      memberAvatarSources.length > 0
+        ? await findMemberKeyOwners(manager, memberAvatarSources)
+        : new Map<string, string | null>();
+
     const candidates: CopyCandidate[] = [];
     for (const storedValue of distinctValues) {
       const sourceKey = toBareKey(storedValue);
+      if (isMemberAvatarKey(sourceKey)) {
+        if (shouldCopyMemberScoped) {
+          candidates.push({
+            storedValue,
+            sourceKey,
+            isPersonaScopedSource: false,
+            uploadedById: memberAvatarOwnerByKey.get(sourceKey) ?? null,
+            uploadKind: 'avatar',
+          });
+        }
+        continue;
+      }
       const uploaderUserId = storageKeyOwnerId(sourceKey);
       if (uploaderUserId !== null) {
         if (shouldCopyMemberScoped) {

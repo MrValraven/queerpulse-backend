@@ -117,6 +117,21 @@ export const READ_EVENT_WINNER_SQL = `SELECT "id", "user_id", "revoked_at" FROM 
  *  matched nothing: `$1` winner id. No row means the winner row is gone. */
 export const READ_WINNER_REVOKED_AT_SQL = `SELECT "revoked_at" FROM "quiz_game_winners" WHERE "id" = $1 AND "revoked_at" IS NOT NULL`;
 
+/**
+ * Frees the event game number of the game a revoke just emptied: `$1` the
+ * revoked winner id, `$2` event id. Runs in the revoke's transaction under the
+ * event lock, after the winner row and the member's badge wins went. The
+ * number goes back only when nothing is built on it:
+ * - no winner row of the game is live, so every win of it was revoked;
+ * - no badge win of the game is left, so no member keeps a badge it gave;
+ * - no game of the event took a higher number, so freeing renumbers nothing
+ *   and the next finished game takes this number (`MAX + 1`).
+ * The slots staff attached to this number stay, so the next real game gets
+ * the badges designed for it. Returns the freed number, or no row when the
+ * number stays.
+ */
+export const FREE_REVOKED_GAME_NUMBER_SQL = `WITH "target" AS (SELECT "session"."id" AS "id", "session"."event_game_number" AS "event_game_number" FROM "quiz_game_winners" "winner" JOIN "quizshow_sessions" "session" ON "session"."id" = "winner"."session_id" WHERE "winner"."id" = $1 AND "session"."event_id" = $2 AND "session"."event_game_number" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "quizshow_sessions" "later" WHERE "later"."event_id" = "session"."event_id" AND "later"."event_game_number" > "session"."event_game_number") AND NOT EXISTS (SELECT 1 FROM "quiz_game_winners" "live" WHERE "live"."session_id" = "session"."id" AND "live"."revoked_at" IS NULL) AND NOT EXISTS (SELECT 1 FROM "quiz_badge_wins" "win" WHERE "win"."session_id" = "session"."id") FOR UPDATE OF "session"), "freed" AS (UPDATE "quizshow_sessions" SET "event_game_number" = NULL FROM "target" WHERE "quizshow_sessions"."id" = "target"."id" RETURNING "target"."event_game_number" AS "freed_game_number") SELECT "freed_game_number" FROM "freed"`;
+
 type QuizEventStatus = QuizEventSearchRowDTO['status'];
 
 interface SearchEventRow {
@@ -230,6 +245,10 @@ interface EventWinnerRow {
 
 interface WinnerRevokedAtRow {
   revoked_at: Date | string;
+}
+
+interface FreedGameNumberRow {
+  freed_game_number: number | string;
 }
 
 /** One game of a setup body after the checks: its badges in body order. */
@@ -581,6 +600,10 @@ export class QuizEventBadgesService {
   /**
    * Route 10: revokes one member's win of one whole game, with every badge
    * that game gave them. Final, audited with the reason, and notifies nobody.
+   * When the revoke leaves the game with no live winner and it is the
+   * event's latest numbered game, its game number is freed for the next game
+   * (`FREE_REVOKED_GAME_NUMBER_SQL` says when that is safe), and the response
+   * names it.
    */
   async revokeWinner(
     actorId: string,
@@ -633,10 +656,18 @@ export class QuizEventBadgesService {
         manager,
         outcome.userId,
       );
+      const freedRow = returnedRowsOf<FreedGameNumberRow>(
+        await manager.query(FREE_REVOKED_GAME_NUMBER_SQL, [
+          winner.id,
+          event.id,
+        ]),
+      )[0];
       return {
         winnerId: winner.id,
         revokedBadgeKeys: outcome.revokedBadgeKeys,
         removedAwardKeys: outcome.removedAwardKeys,
+        freedGameNumber:
+          freedRow === undefined ? null : Number(freedRow.freed_game_number),
       };
     });
   }

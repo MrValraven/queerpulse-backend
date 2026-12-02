@@ -69,6 +69,7 @@ import {
 } from '../chat/ws-error';
 import { DEFAULT_LOCKDOWN_MESSAGE } from '../common/lockdown.constants';
 import { toVisibleAvatarUrl } from '../common/member-ref';
+import { reportBackgroundError } from '../common/report-background-error';
 import { VALIDATION_PIPE_OPTIONS } from '../common/validation-pipe.options';
 import {
   resolveAllowedOrigins,
@@ -94,6 +95,7 @@ import {
   QuizshowCreateTeamPayload,
   QuizshowCreateTeamsPayload,
   QuizshowExtraTimePayload,
+  QuizshowFinishPayload,
   QuizshowHideAnswerPayload,
   QuizshowJokerPayload,
   QuizshowLeavePayload,
@@ -632,8 +634,16 @@ export class QuizshowGateway
   /** Lockdown drops every Pulse Live socket; the handshake decides who comes back. */
   @OnEvent(PLATFORM_LOCKDOWN_ENABLED)
   handleLockdownEnabled(): void {
-    this.logger.warn('Lockdown enabled: disconnecting Pulse Live sockets');
-    this.namespace?.disconnectSockets(true);
+    try {
+      this.logger.warn('Lockdown enabled: disconnecting Pulse Live sockets');
+      this.namespace?.disconnectSockets(true);
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'quizshow-gateway-on-lockdown-enabled',
+        error,
+      );
+    }
   }
 
   /**
@@ -643,21 +653,29 @@ export class QuizshowGateway
    */
   @OnEvent(USER_SESSION_REVOKED)
   handleSessionRevoked(payload: UserSessionRevokedEvent): void {
-    const frame = buildChatWsErrorFrame(
-      'SESSION_REVOKED',
-      'This device was signed out',
-    );
-    for (const socket of [...(this.namespace?.sockets.values() ?? [])]) {
-      const memberSocket = socket as QuizshowSocket;
-      if (memberSocket.data.userId !== payload.userId) continue;
-      if (!payload.sessionId) {
-        memberSocket.disconnect(true);
-      } else if (memberSocket.data.familyId === payload.sessionId) {
-        memberSocket.emit('exception', frame);
-        memberSocket.disconnect(true);
-      } else if (memberSocket.data.familyId === undefined) {
-        memberSocket.disconnect(true);
+    try {
+      const frame = buildChatWsErrorFrame(
+        'SESSION_REVOKED',
+        'This device was signed out',
+      );
+      for (const socket of [...(this.namespace?.sockets.values() ?? [])]) {
+        const memberSocket = socket as QuizshowSocket;
+        if (memberSocket.data.userId !== payload.userId) continue;
+        if (!payload.sessionId) {
+          memberSocket.disconnect(true);
+        } else if (memberSocket.data.familyId === payload.sessionId) {
+          memberSocket.emit('exception', frame);
+          memberSocket.disconnect(true);
+        } else if (memberSocket.data.familyId === undefined) {
+          memberSocket.disconnect(true);
+        }
       }
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'quizshow-gateway-on-session-revoked',
+        error,
+      );
     }
   }
 
@@ -1115,10 +1133,16 @@ export class QuizshowGateway
   @SubscribeMessage('host:next')
   handleHostNext(
     @ConnectedSocket() client: QuizshowSocket,
-    @MessageBody() payload: QuizshowPhaseCommandPayload,
+    @MessageBody() payload: QuizshowFinishPayload,
   ): Promise<QuizshowAck<{ isNoop: boolean }>> {
     return this.runHostCommand(client, 'host:next', (state, now) =>
-      hostNext(state, payload.phaseId, now, this.runtime.random),
+      hostNext(
+        state,
+        payload.phaseId,
+        now,
+        this.runtime.random,
+        payload.shouldCountGame === true,
+      ),
     );
   }
 
@@ -1283,10 +1307,10 @@ export class QuizshowGateway
   @SubscribeMessage('host:end')
   handleHostEnd(
     @ConnectedSocket() client: QuizshowSocket,
-    @MessageBody() payload: QuizshowPhaseCommandPayload,
+    @MessageBody() payload: QuizshowFinishPayload,
   ): Promise<QuizshowAck<{ isNoop: boolean }>> {
     return this.runHostCommand(client, 'host:end', (state, now) =>
-      hostEnd(state, payload.phaseId, now),
+      hostEnd(state, payload.phaseId, now, payload.shouldCountGame === true),
     );
   }
 

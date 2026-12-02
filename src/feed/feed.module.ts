@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { CinemaModule } from '../cinema/cinema.module';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { CommunityPostReaction } from '../communities/entities/community-post-reaction.entity';
 import { CommunityPostReply } from '../communities/entities/community-post-reply.entity';
@@ -92,6 +93,8 @@ import { FeedService } from './feed.service';
     UsersModule,
     SocialModule,
     ConnectionsModule,
+    // The "New on Cinema" source reads films through Cinema's own rules.
+    CinemaModule,
   ],
   controllers: [FeedController, FeedMuteController],
   providers: [FeedService, FeedInteractionsService, FeedMuteService],

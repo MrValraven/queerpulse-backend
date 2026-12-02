@@ -1064,6 +1064,360 @@ describe('Studio share copy (Studio rich cards)', () => {
   });
 });
 
+describe('Cinema share copy (Cinema links)', () => {
+  const CINEMA_ORIGIN = 'https://queerpulse.test';
+  const FILM_URL = `${CINEMA_ORIGIN}/cinema/films/night-swim`;
+  const STUDIO_ID = '0f8a3c2e-5b1d-4e6f-9a7b-1c2d3e4f5a6b';
+  const originalFrontendUrl = process.env.FRONTEND_URL;
+
+  beforeEach(() => {
+    process.env.FRONTEND_URL = CINEMA_ORIGIN;
+  });
+
+  afterEach(() => {
+    if (originalFrontendUrl === undefined) {
+      delete process.env.FRONTEND_URL;
+    } else {
+      process.env.FRONTEND_URL = originalFrontendUrl;
+    }
+  });
+
+  it('pushes a shared film without its title or slug', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(makeEvent({ body: FILM_URL }));
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Shared a film from Cinema');
+    expect(payload.l10n).toEqual({ bodyKey: 'push:messages.cinema.film' });
+    expect(JSON.stringify(payload)).not.toContain('night-swim');
+  });
+
+  it('keeps the note around a film link', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(
+      makeEvent({ body: `look ${FILM_URL}` }),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Shared a film from Cinema: look');
+    expect(payload.l10n).toEqual({
+      bodyKey: 'push:messages.cinema.filmWithNote',
+      params: { note: 'look' },
+    });
+  });
+
+  it('names the sender in a group', async () => {
+    const { listener, push } = build({
+      participants: GROUP_PARTICIPANTS,
+      online: [],
+      conversationKind: ConversationKind.Group,
+      groupTitle: 'Terrace crew',
+    });
+    await listener.handleMessageCreated(makeEvent({ body: FILM_URL }));
+    const payload = sentPayload(push, 0);
+    expect(payload.title).toBe('Terrace crew');
+    expect(payload.body).toBe('Alex Doe shared a film from Cinema');
+    expect(payload.l10n).toEqual({
+      bodyKey: 'push:messages.group.cinema.film',
+      params: { name: 'Alex Doe' },
+    });
+  });
+
+  it('words a mention with a film link', async () => {
+    const { listener, push } = build({
+      participants: GROUP_PARTICIPANTS,
+      online: [],
+      conversationKind: ConversationKind.Group,
+      groupTitle: 'Terrace crew',
+      mentionSlugUserIds: { ana: 'recipient-1' },
+    });
+    await listener.handleMessageCreated(
+      makeEvent({ body: `@ana ${FILM_URL}` }),
+    );
+    const calls = push.sendToUsers.mock.calls as [string[], PushPayload][];
+    const mentionCall = calls.find(([userIds]) =>
+      userIds.includes('recipient-1'),
+    );
+    if (!mentionCall) {
+      throw new Error('expected a call for the mentioned member');
+    }
+    const [, mentionPayload] = mentionCall;
+    expect(mentionPayload.body).toBe(
+      'Alex Doe mentioned you and shared a film from Cinema: @ana',
+    );
+    expect(mentionPayload.l10n).toEqual({
+      bodyKey: 'push:messages.group.mention.cinema.filmWithNote',
+      params: { name: 'Alex Doe', note: '@ana' },
+    });
+  });
+
+  it('lets a Studio link win and strips the film link from its note', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(
+      makeEvent({
+        body: `${CINEMA_ORIGIN}/studio/track?id=${STUDIO_ID} and ${FILM_URL}`,
+      }),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.l10n?.bodyKey).toBe('push:messages.studio.trackWithNote');
+    expect(payload.body).not.toMatch(/cinema|studio\/track/);
+  });
+
+  it('removes every film link from the note', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(
+      makeEvent({
+        body: `${CINEMA_ORIGIN}/cinema/films/night-swim ${CINEMA_ORIGIN}/cinema/films/second-film`,
+      }),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Shared a film from Cinema');
+    expect(payload.l10n).toEqual({ bodyKey: 'push:messages.cinema.film' });
+    expect(JSON.stringify(payload)).not.toContain('night-swim');
+    expect(JSON.stringify(payload)).not.toContain('second-film');
+  });
+
+  it('removes every film link from a Studio share note', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(
+      makeEvent({
+        body: `${CINEMA_ORIGIN}/studio/track?id=${STUDIO_ID} ${CINEMA_ORIGIN}/cinema/films/night-swim ${CINEMA_ORIGIN}/cinema/films/second-film`,
+      }),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Shared a track from Studio');
+    expect(payload.l10n).toEqual({ bodyKey: 'push:messages.studio.track' });
+    expect(JSON.stringify(payload)).not.toContain('night-swim');
+    expect(JSON.stringify(payload)).not.toContain('second-film');
+  });
+
+  it('leaves a filmmaker page link as a plain message preview', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    const body = `${CINEMA_ORIGIN}/cinema/filmmakers/ana`;
+    await listener.handleMessageCreated(makeEvent({ body }));
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe(body);
+    expect(payload).not.toHaveProperty('l10n');
+  });
+});
+
+describe('link redaction for every message kind (SEC-119, SEC-121)', () => {
+  const ORIGIN = 'https://queerpulse.test';
+  const FILM_URL = `${ORIGIN}/cinema/films/night-swim`;
+  const PREVIEW_URL = `${ORIGIN}/studio/preview/pr3viewT0ken`;
+  const STUDIO_ID = '0f8a3c2e-5b1d-4e6f-9a7b-1c2d3e4f5a6b';
+  const originalFrontendUrl = process.env.FRONTEND_URL;
+
+  beforeEach(() => {
+    process.env.FRONTEND_URL = ORIGIN;
+  });
+
+  afterEach(() => {
+    if (originalFrontendUrl === undefined) {
+      delete process.env.FRONTEND_URL;
+    } else {
+      process.env.FRONTEND_URL = originalFrontendUrl;
+    }
+  });
+
+  function imageWithCaption(caption: string): Partial<MessageView> {
+    return {
+      kind: MessageKind.Image,
+      body: 'Foto',
+      attachment: {
+        url: 'message-images/sender-1/photo.jpg',
+        previewUrl: 'message-images/sender-1/photo.jpg',
+        width: 800,
+        height: 600,
+        provider: 'upload',
+        caption,
+      },
+    };
+  }
+
+  function documentWithCaption(caption: string): Partial<MessageView> {
+    return {
+      kind: MessageKind.Document,
+      body: 'Ficheiro',
+      attachment: {
+        url: 'message-documents/sender-1/notes.pdf',
+        fileName: 'notes.pdf',
+        byteSize: 1_000,
+        contentType: 'application/pdf',
+        provider: 'upload',
+        caption,
+      },
+    };
+  }
+
+  it('pushes the film share line for a photo caption holding a film link', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(
+      makeEvent(imageWithCaption(`look ${FILM_URL}`)),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Shared a film from Cinema: look');
+    expect(payload.l10n).toEqual({
+      bodyKey: 'push:messages.cinema.filmWithNote',
+      params: { note: 'look' },
+    });
+    expect(JSON.stringify(payload)).not.toContain('night-swim');
+  });
+
+  it('keeps every film slug out of a group document caption', async () => {
+    const { listener, push } = build({
+      participants: GROUP_PARTICIPANTS,
+      online: [],
+      conversationKind: ConversationKind.Group,
+      groupTitle: 'Terrace crew',
+    });
+    await listener.handleMessageCreated(
+      makeEvent(
+        documentWithCaption(
+          `notes for ${FILM_URL} and /cinema/films/second-film`,
+        ),
+      ),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.title).toBe('Terrace crew');
+    expect(payload.body).toBe(
+      'Alex Doe shared a film from Cinema: notes for and',
+    );
+    expect(JSON.stringify(payload)).not.toMatch(/night-swim|second-film/);
+  });
+
+  it('keeps a film slug out of a mention in a GIF caption', async () => {
+    const { listener, push } = build({
+      participants: GROUP_PARTICIPANTS,
+      online: [],
+      conversationKind: ConversationKind.Group,
+      groupTitle: 'Terrace crew',
+      mentionSlugUserIds: { ana: 'recipient-1' },
+    });
+    await listener.handleMessageCreated(
+      makeEvent({
+        kind: MessageKind.Gif,
+        body: 'GIF',
+        attachment: {
+          url: 'https://static.klipy.com/wave.gif',
+          previewUrl: 'https://static.klipy.com/wave-small.gif',
+          width: 320,
+          height: 240,
+          provider: 'klipy',
+          caption: `@ana ${FILM_URL}`,
+        },
+      }),
+    );
+    const calls = push.sendToUsers.mock.calls as [string[], PushPayload][];
+    const mentionCall = calls.find(([userIds]) =>
+      userIds.includes('recipient-1'),
+    );
+    if (!mentionCall) {
+      throw new Error('expected a call for the mentioned member');
+    }
+    const [, mentionPayload] = mentionCall;
+    expect(mentionPayload.body).toBe(
+      'Alex Doe mentioned you and shared a film from Cinema: @ana',
+    );
+    expect(JSON.stringify(calls)).not.toContain('night-swim');
+  });
+
+  it('pushes the preview share line and never the preview token', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(
+      makeEvent({ body: `first listen ${PREVIEW_URL}` }),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Shared a preview from Studio: first listen');
+    expect(payload.l10n).toEqual({
+      bodyKey: 'push:messages.studio.previewWithNote',
+      params: { note: 'first listen' },
+    });
+    expect(JSON.stringify(payload)).not.toContain('pr3viewT0ken');
+  });
+
+  it('redacts a root-relative preview link in a group', async () => {
+    const { listener, push } = build({
+      participants: GROUP_PARTICIPANTS,
+      online: [],
+      conversationKind: ConversationKind.Group,
+      groupTitle: 'Terrace crew',
+    });
+    await listener.handleMessageCreated(
+      makeEvent({ body: '/studio/preview/pr3viewT0ken' }),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Alex Doe shared a preview from Studio');
+    expect(payload.l10n).toEqual({
+      bodyKey: 'push:messages.group.studio.preview',
+      params: { name: 'Alex Doe' },
+    });
+    expect(JSON.stringify(payload)).not.toContain('pr3viewT0ken');
+  });
+
+  it('redacts a preview link in a photo caption', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(
+      makeEvent(imageWithCaption(PREVIEW_URL)),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Shared a preview from Studio');
+    expect(JSON.stringify(payload)).not.toContain('pr3viewT0ken');
+  });
+
+  it('drops a preview link from a Studio share note', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    await listener.handleMessageCreated(
+      makeEvent({
+        body: `${ORIGIN}/studio/track?id=${STUDIO_ID} and ${PREVIEW_URL}`,
+      }),
+    );
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe('Shared a track from Studio: and');
+    expect(JSON.stringify(payload)).not.toContain('pr3viewT0ken');
+  });
+
+  it('previews a preview link on another host as plain text', async () => {
+    const { listener, push } = build({
+      participants: DIRECT_PARTICIPANTS,
+      online: [],
+    });
+    const body = 'https://elsewhere.test/studio/preview/abc';
+    await listener.handleMessageCreated(makeEvent({ body }));
+    const payload = sentPayload(push, 0);
+    expect(payload.body).toBe(body);
+    expect(payload).not.toHaveProperty('l10n');
+  });
+});
+
 describe('per-recipient push pacing (ENG-230)', () => {
   const START_MS = 1_800_000_000_000;
 

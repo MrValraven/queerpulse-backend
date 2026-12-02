@@ -47,8 +47,11 @@ import {
   dropCinemaMemberUrl,
   dropCinemaPrivateRequestBody,
   dropCinemaReferer,
+  dropCinemaSearchUrl,
   dropCinemaStaffQuery,
   isCinemaBreadcrumbUrl,
+  isCinemaSearchRequest,
+  isMuxApiBreadcrumbUrl,
 } from './cinema/cinema-request-log';
 // Also import-free, for the same reason.
 import {
@@ -65,17 +68,30 @@ import { dropEmailCodeRequestBody } from './auth/email-code/email-code-request-l
  * This file must be the first import in `main.ts`. Sentry's auto-instrumentation
  * patches `http`, `express` and `pg` at require-time, so it has to run before
  * those modules are loaded. When `Sentry.init` sat inline in `main.ts` it was
- * hoisted below `import { AppModule }` — errors were still captured, but with no
+ * hoisted below `import { AppModule }`. Errors were still captured, but with no
  * request context (URL, method, user, breadcrumbs), which is most of the value.
  *
  * No-op unless SENTRY_DSN is set.
  *
- * This is the ONE place SENTRY_DSN is read straight from process.env rather
- * than through ConfigService: this module runs before NestFactory.create, so
- * the validated ConfigModule does not exist yet. The same value IS validated
- * (env.validation.ts) and re-exposed as `app.sentryDsn` once the app has booted
- * — code that runs after bootstrap (e.g. main.ts's shutdown flush) reads it
- * from there.
+ * This is the ONE place SENTRY_DSN is read straight from process.env: this
+ * module runs before NestFactory.create, so the validated ConfigModule does not
+ * exist yet. The same value IS validated (env.validation.ts) and re-exposed as
+ * `app.sentryDsn` once the app has booted, and code that runs after bootstrap
+ * (e.g. main.ts's shutdown flush) reads it from there.
+ *
+ * What a captured request may carry: the SDK's default RequestData integration
+ * attaches cookies, every header and the request body, and `sendDefaultPii`
+ * only governs the IP address. Each 5xx would then ship the member's
+ * `access_token` cookie, message and profile text, and the `/health` Bearer
+ * metrics token. So the SDK is told to collect less at the source:
+ * - `requestDataIntegration` keeps headers, URL and query string (the referer
+ *   and URL redaction below work on them) and leaves out cookies and the body.
+ *   It replaces the default instance because the SDK keeps a user integration
+ *   over a default one with the same name.
+ * - `httpIntegration` with `maxIncomingRequestBodySize: 'none'` never buffers
+ *   the incoming body at all, so it is absent from the event from the start.
+ * `beforeSend` then removes cookies, the body and credential headers again as a
+ * backstop (see `dropCredentialRequestData`).
  */
 export function initSentry(): void {
   if (!process.env.SENTRY_DSN) {
@@ -85,8 +101,82 @@ export function initSentry(): void {
     dsn: process.env.SENTRY_DSN,
     environment: process.env.NODE_ENV,
     tracesSampleRate: 0,
+    integrations: [
+      Sentry.httpIntegration({ maxIncomingRequestBodySize: 'none' }),
+      Sentry.requestDataIntegration({
+        include: { cookies: false, data: false },
+      }),
+    ],
     beforeSend: scrubSensitiveQueryParameters,
   });
+}
+
+/**
+ * Request header names that carry a credential, compared in lower case. The
+ * `access_token` cookie, a Bearer token (including the `/health` metrics token)
+ * and the CSRF double-submit token all ride on one of these.
+ */
+const CREDENTIAL_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'cookie',
+  'set-cookie',
+  'authorization',
+  'proxy-authorization',
+  'x-api-key',
+  'x-auth-token',
+  'x-csrf-token',
+  'x-xsrf-token',
+]);
+
+/** Any header whose lower-cased name contains one of these is a credential too. */
+const CREDENTIAL_HEADER_NAME_FRAGMENTS: readonly string[] = [
+  'token',
+  'secret',
+  'session',
+  'api-key',
+];
+
+/** True when a request header (any key casing) carries a credential. */
+export function isCredentialHeaderName(headerName: string): boolean {
+  const lowerCaseName = headerName.toLowerCase();
+  return (
+    CREDENTIAL_HEADER_NAMES.has(lowerCaseName) ||
+    CREDENTIAL_HEADER_NAME_FRAGMENTS.some((fragment) =>
+      lowerCaseName.includes(fragment),
+    )
+  );
+}
+
+/**
+ * Removes cookies, the request body and every credential header from a Sentry
+ * request, whatever the route. The SDK is already configured to leave cookies
+ * and bodies out (see `initSentry`); this is the backstop for a future SDK
+ * upgrade or an integration that attaches them anyway. Headers such as
+ * `referer` and `user-agent` stay, since the redaction below and the report
+ * itself rely on them.
+ */
+export function dropCredentialRequestData(
+  request:
+    | {
+        cookies?: unknown;
+        data?: unknown;
+        headers?: Record<string, unknown>;
+      }
+    | undefined,
+): void {
+  if (!request) {
+    return;
+  }
+  delete request.cookies;
+  delete request.data;
+  const headers = request.headers;
+  if (!headers) {
+    return;
+  }
+  for (const headerName of Object.keys(headers)) {
+    if (isCredentialHeaderName(headerName)) {
+      delete headers[headerName];
+    }
+  }
 }
 
 /**
@@ -109,6 +199,9 @@ export function initSentry(): void {
  * Breadcrumbs carry the URL of each OUTGOING request, which is where a
  * presigned storage URL and its live `X-Amz-Signature` would otherwise show up.
  *
+ * Before any of that, `dropCredentialRequestData` removes cookies, the body
+ * and credential headers from every request.
+ *
  * Returning the event (never null) keeps every error reportable; this only
  * changes what the report is allowed to say.
  */
@@ -116,8 +209,11 @@ export function scrubSensitiveQueryParameters(
   event: Sentry.ErrorEvent,
 ): Sentry.ErrorEvent {
   const request = event.request;
-  // Sentry attaches the incoming body by default, and a giving save carries
-  // IBANs and MB WAY numbers. Checked first, while `request.url` is intact.
+  // Cookies, the body and credential headers leave every event first.
+  dropCredentialRequestData(request);
+  // The per-feature body drops below stay as defence in depth, in case a body
+  // ever reaches the event again. A giving save carries IBANs and MB WAY
+  // numbers. Checked first, while `request.url` is intact.
   dropCommunityGivingRequestBody(request);
   // Payment-method, purchase, wall and decline bodies hold IBANs, MB WAY numbers and payer names.
   dropStudioMoneyRequestBody(request);
@@ -152,6 +248,8 @@ export function scrubSensitiveQueryParameters(
     !dropStudioListeningUrl(request) &&
     // Cinema records nothing about what a member watches, searches or declares.
     !dropCinemaMemberUrl(request) &&
+    // A film search rides the shared search route.
+    !dropCinemaSearchUrl(request) &&
     !dropCreatorDraftUrl(request) &&
     // Lead names, emails and notes ride in leads bodies and query strings.
     !dropLeadsUrl(request) &&
@@ -195,7 +293,10 @@ export function scrubSensitiveQueryParameters(
       !isLeadsBreadcrumb(breadcrumb) &&
       !isCulturalProductionBreadcrumb(breadcrumb) &&
       !isVjBreadcrumb(breadcrumb) &&
-      !isCinemaBreadcrumbUrl(breadcrumb.data?.url),
+      !isCinemaBreadcrumbUrl(breadcrumb.data?.url) &&
+      // A Mux API call names an asset or an upload in its path.
+      !isMuxApiBreadcrumbUrl(breadcrumb.data?.url) &&
+      !isCinemaSearchRequest(breadcrumb.data?.url),
   );
   for (const breadcrumb of event.breadcrumbs ?? []) {
     const url: unknown = breadcrumb.data?.url;

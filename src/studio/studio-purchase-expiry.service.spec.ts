@@ -41,12 +41,14 @@ describe('StudioPurchaseExpiryService', () => {
   let service: StudioPurchaseExpiryService;
   let logSpy: jest.SpyInstance;
   let warnSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
 
   beforeEach(() => {
     callOrder = [];
     batchResults = [[]];
     logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
     warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    errorSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     jest.spyOn(Logger.prototype, 'debug').mockImplementation();
     transaction = jest.fn(
       async (callback: (manager: EntityManager) => Promise<string[]>) => {
@@ -205,7 +207,7 @@ describe('StudioPurchaseExpiryService', () => {
     );
   });
 
-  it('logs every failure as the error class and code only', async () => {
+  it('logs every failure without its error text', async () => {
     const failure = Object.assign(new Error('secret detail 4711'), {
       code: '40P01',
     });
@@ -214,13 +216,15 @@ describe('StudioPurchaseExpiryService', () => {
 
     await expect(service.runDaily()).resolves.toBeUndefined();
 
-    const warnings = warnSpy.mock.calls.flat().join(' | ');
-    expect(warnings).toContain('Purchase expiry failed: Error (code 40P01)');
-    expect(warnings).toContain(
+    const logLines = [...warnSpy.mock.calls, ...errorSpy.mock.calls]
+      .flat()
+      .join(' | ');
+    expect(logLines).toContain('studio-purchase-expiry-expire failed: Error');
+    expect(logLines).toContain(
       'Purchase expiry connection release failed: TypeError',
     );
-    expect(warnings).not.toContain('secret detail');
-    expect(warnings).not.toContain('socket gone');
+    expect(logLines).not.toContain('secret detail');
+    expect(logLines).not.toContain('socket gone');
   });
 
   it('reads the batch through WITH and uses the 30-day window', () => {
@@ -237,8 +241,9 @@ describe('StudioPurchaseExpiryService', () => {
     await expect(service.runDaily()).resolves.toBeUndefined();
 
     expect(sweepOrphans).toHaveBeenCalledTimes(1);
-    expect(warnSpy.mock.calls.flat()).toEqual([
-      'Purchase kept copy retry failed: Error',
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(errorSpy.mock.calls.flat()).toEqual([
+      'studio-purchase-expiry-kept-copy-retry failed: Error',
     ]);
     expect(lockRunner.query).toHaveBeenCalledWith(
       'SELECT pg_advisory_unlock($1)',
@@ -263,8 +268,9 @@ describe('StudioPurchaseExpiryService', () => {
     expect(logSpy.mock.calls.flat()).toEqual([
       'Expired 500 pending Studio purchases',
     ]);
-    expect(warnSpy.mock.calls.flat()).toEqual([
-      'Purchase expiry failed: Error (code 40P01)',
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(errorSpy.mock.calls.flat()).toEqual([
+      'studio-purchase-expiry-expire failed: Error',
     ]);
     expect(lockRunner.release).toHaveBeenCalledTimes(1);
   });
@@ -279,8 +285,9 @@ describe('StudioPurchaseExpiryService', () => {
 
     expect(emit).toHaveBeenCalledTimes(1);
     expect(retryPendingCopies).toHaveBeenCalledTimes(1);
-    expect(warnSpy.mock.calls.flat()).toEqual([
-      'Purchase kept sweep failed: Error (code NoSuchBucket)',
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(errorSpy.mock.calls.flat()).toEqual([
+      'studio-purchase-expiry-kept-sweep failed: Error',
     ]);
     expect(lockRunner.query).toHaveBeenCalledWith(
       'SELECT pg_advisory_unlock($1)',

@@ -41,6 +41,7 @@ describe('toAdminCinemaAccessRequest', () => {
     id: 'request-1',
     user_id: 'member-1',
     created_at: new Date('2026-11-30T10:00:00.123Z'),
+    is_from_invite: false,
   };
 
   it('names the member from the profile ref', () => {
@@ -61,7 +62,22 @@ describe('toAdminCinemaAccessRequest', () => {
         avatarUrl: 'https://example.test/rita.png',
       },
       requestedAt: '2026-11-30T10:00:00.123Z',
+      isFromInvite: false,
     });
+  });
+
+  it('carries isFromInvite to staff', () => {
+    expect(
+      toAdminCinemaAccessRequest(
+        {
+          id: 'request-1',
+          user_id: 'user-1',
+          created_at: new Date(),
+          is_from_invite: true,
+        },
+        null,
+      ).isFromInvite,
+    ).toBe(true);
   });
 
   it('reads a member with no profile as an empty slug and name', () => {

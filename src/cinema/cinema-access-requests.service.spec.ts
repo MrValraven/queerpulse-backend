@@ -9,6 +9,7 @@ import {
 } from './cinema-access-response';
 import {
   CINEMA_REQUEST_ACCESS_INSERT_SQL,
+  CINEMA_WAITING_PAGE_SQL,
   CinemaAccessRequestsService,
 } from './cinema-access-requests.service';
 import { CinemaAccessService } from './cinema-access.service';
@@ -29,6 +30,7 @@ function requestRow(index: number): CinemaAccessRequestRow {
     id: `fa200000-0000-4000-8000-${suffix}`,
     user_id: `fa300000-0000-4000-8000-${suffix}`,
     created_at: new Date(REQUESTED_AT.getTime() + index * 1000),
+    is_from_invite: false,
   };
 }
 
@@ -188,6 +190,29 @@ describe('CinemaAccessRequestsService', () => {
       31,
     ]);
     expect(nextPage.nextCursor).toBeNull();
+  });
+
+  it('selects is_from_invite on the Waiting page and maps it', async () => {
+    expect(CINEMA_WAITING_PAGE_SQL).toContain('"request"."is_from_invite"');
+    const invitedRow: CinemaAccessRequestRow = {
+      ...requestRow(1),
+      is_from_invite: true,
+    };
+    query.mockImplementation((sql: string) =>
+      Promise.resolve(
+        sql.includes('COUNT(*)')
+          ? [{ total_count: 2 }]
+          : [invitedRow, requestRow(2)],
+      ),
+    );
+
+    const page = await service.listWaiting(undefined);
+
+    expect(page.items.map((item) => item.isFromInvite)).toEqual([true, false]);
+  });
+
+  it('files a member request with is_from_invite false by default', () => {
+    expect(CINEMA_REQUEST_ACCESS_INSERT_SQL).not.toContain('is_from_invite');
   });
 
   it('reads a malformed cursor as the first page', async () => {

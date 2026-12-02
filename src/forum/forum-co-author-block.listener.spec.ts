@@ -1,4 +1,8 @@
+// Failures are asserted on what reaches Sentry, so the SDK is a spy.
+jest.mock('@sentry/node', () => ({ captureException: jest.fn() }));
+
 import { Logger } from '@nestjs/common';
+import * as Sentry from '@sentry/node';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { ForumThread } from './entities/forum-thread.entity';
@@ -13,12 +17,13 @@ import { ForumCoAuthorBlockListener } from './forum-co-author-block.listener';
 describe('ForumCoAuthorBlockListener', () => {
   let listener: ForumCoAuthorBlockListener;
   let threads: { update: jest.Mock };
-  let warnSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
 
   beforeEach(async () => {
+    (Sentry.captureException as jest.Mock).mockReset();
     threads = { update: jest.fn().mockResolvedValue({ affected: 1 }) };
-    warnSpy = jest
-      .spyOn(Logger.prototype, 'warn')
+    errorSpy = jest
+      .spyOn(Logger.prototype, 'error')
       .mockImplementation(() => undefined);
 
     const moduleRef: TestingModule = await Test.createTestingModule({
@@ -32,7 +37,7 @@ describe('ForumCoAuthorBlockListener', () => {
   });
 
   afterEach(() => {
-    warnSpy.mockRestore();
+    errorSpy.mockRestore();
   });
 
   it('clears the credit in each direction with one single-object update apiece', async () => {
@@ -97,8 +102,9 @@ describe('ForumCoAuthorBlockListener', () => {
     }
   });
 
-  it('logs a failed direction and still runs the other one', async () => {
-    threads.update.mockRejectedValueOnce(new Error('connection reset'));
+  it('reports a failed direction and still runs the other one', async () => {
+    const failure = new Error('connection reset');
+    threads.update.mockRejectedValueOnce(failure);
 
     await expect(
       listener.handleMemberBlocked({
@@ -109,10 +115,15 @@ describe('ForumCoAuthorBlockListener', () => {
 
     // The failed direction stops at its first update; the other runs both.
     expect(threads.update).toHaveBeenCalledTimes(3);
-    expect(warnSpy).toHaveBeenCalledTimes(1);
-    expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('connection reset'),
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /^forum-co-author-on-member-blocked failed: .*connection reset/,
+      ),
     );
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+      tags: { background_job: 'forum-co-author-on-member-blocked' },
+    });
   });
 
   it('ignores a self-block', async () => {

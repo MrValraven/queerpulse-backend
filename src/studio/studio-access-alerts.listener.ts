@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UserStatus } from '../users/entities/user.entity';
@@ -46,7 +47,7 @@ export class StudioAccessAlertsListener {
         {},
       );
     } catch (error) {
-      this.logger.warn(`Studio access alert failed: ${String(error)}`);
+      reportBackgroundError(this.logger, 'studio-access-granted-alert', error);
     }
   }
 }

@@ -50,13 +50,26 @@ function build() {
     assertViewable: jest.fn().mockResolvedValue(undefined),
     filterViewable: jest.fn((events: unknown[]) => Promise.resolve(events)),
   };
+  // SEC-111: the host block filter; a stub that hands the builder back.
+  const blockFilter = {
+    excludeBlocked: jest.fn((queryBuilder: unknown) => queryBuilder),
+  };
   const service = new EventBookmarksService(
     bookmarks as never,
     events as never,
     cohosts as never,
     audienceGate as never,
+    blockFilter as never,
   );
-  return { service, bookmarks, events, cohosts, audienceGate, insertQb };
+  return {
+    service,
+    bookmarks,
+    events,
+    cohosts,
+    audienceGate,
+    blockFilter,
+    insertQb,
+  };
 }
 
 describe('EventBookmarksService', () => {
@@ -182,6 +195,20 @@ describe('EventBookmarksService', () => {
       expect(qb.offset).toHaveBeenCalledWith(0);
       expect(qb.limit).toHaveBeenCalledWith(20);
       expect(result).toEqual([{ id: 'event-1' }]);
+    });
+
+    it('drops saved events whose host and the viewer blocked each other, in the query', async () => {
+      const { service, events, blockFilter } = build();
+      const qb = selectQbStub([]);
+      events.createQueryBuilder.mockReturnValue(qb);
+
+      await service.listSaved('me', 0, 20);
+
+      expect(blockFilter.excludeBlocked).toHaveBeenCalledWith(
+        qb,
+        'me',
+        '"e"."host_id"',
+      );
     });
 
     // Fix round 3 (Task A, read direction — corrects fix round 2): a

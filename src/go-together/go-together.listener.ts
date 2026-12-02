@@ -3,6 +3,7 @@ import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, MoreThan, Repository } from 'typeorm';
 import { Event } from '../events/entities/event.entity';
+import { reportBackgroundError } from '../common/report-background-error';
 import { EVENT_DELETING, EventDeletingEvent } from '../events/event.events';
 import {
   MATCHED_GROUP_MEMBER_LEFT,
@@ -59,9 +60,7 @@ export class GoTogetherListener {
     try {
       await this.handleBlock(event.blockerId, event.blockedId, new Date());
     } catch (error) {
-      this.logger.error(
-        `Go together block handling failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'go-together-block-handling', error);
     }
   }
 
@@ -93,9 +92,7 @@ export class GoTogetherListener {
       if (!seatedEntry) return;
       await this.formation.leaveGroup(seatedEntry, now);
     } catch (error) {
-      this.logger.error(
-        `Go together chat leave handling failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'go-together-chat-leave', error);
     }
   }
 

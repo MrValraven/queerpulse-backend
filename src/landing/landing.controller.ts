@@ -68,7 +68,10 @@ export class LandingController {
   // writes nothing. Always 204, bots and skipped requests included, so the
   // response never reveals either filter. The user agent is read for the bot
   // filter only. The throttle allows 30 a minute per IP: carrier-grade NAT
-  // puts many visitors behind one address.
+  // puts many visitors behind one address, and one page load sends one
+  // beacon. A script that skips the preflight is still held to that rate,
+  // and the source label is folded onto an allowlist (`landingSourceBucket`),
+  // so it can neither open new rows nor add more than 30 counts a minute.
   @Public()
   @SkipCsrf()
   @Throttle({ default: { limit: 30, ttl: seconds(60) } })

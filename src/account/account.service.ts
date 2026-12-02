@@ -17,6 +17,7 @@ import {
   Repository,
 } from 'typeorm';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
+import { codedErrorBody } from '../common/coded-error';
 import { isUniqueViolation } from '../common/db-errors';
 import {
   USER_SESSION_REVOKED,
@@ -39,6 +40,7 @@ import {
   toSessionResponse,
 } from './account-response';
 import {
+  ACCOUNT_ERROR_CODE,
   DAY_MS,
   DELETION_GRACE_DAYS,
   DSAR_DUE_DAYS,
@@ -172,25 +174,94 @@ export class AccountService {
   // or export action, never several within the 5-minute TTL. The conditional
   // delete doubles as the concurrency guard, so two requests racing the same
   // token can never both pass (exactly one wins the `affected` claim).
+  //
+  // ENG-735: every caller runs its cheap, already-certain refusals (sole
+  // admin, an open deletion, an unknown export category) BEFORE this, so a
+  // refusal never spends the token the member just confirmed with. Those
+  // callers keep their in-transaction checks too: the pre-check only avoids
+  // burning the token, the transaction is still the concurrency guarantee.
   private async assertReauth(
     userId: string,
     token: string | undefined,
   ): Promise<void> {
     if (!token) {
-      throw new UnauthorizedException('Recent re-authentication required');
+      throw this.reauthRequired();
     }
     const tokenHash = createHash('sha256').update(token).digest('hex');
     const row = await this.reauthTokens.findOne({
       where: { userId, token: tokenHash },
     });
     if (!row || row.expiresAt.getTime() < Date.now()) {
-      throw new UnauthorizedException('Recent re-authentication required');
+      throw this.reauthRequired();
     }
     const consumed = await this.reauthTokens.delete({ id: row.id });
     if (!consumed.affected) {
-      // Lost the race — another concurrent action already consumed this token.
-      throw new UnauthorizedException('Recent re-authentication required');
+      // Lost the race: another concurrent action already consumed this token.
+      throw this.reauthRequired();
     }
+  }
+
+  private reauthRequired(): UnauthorizedException {
+    return new UnauthorizedException(
+      codedErrorBody(
+        ACCOUNT_ERROR_CODE.REAUTH_REQUIRED,
+        'Recent re-authentication required',
+      ),
+    );
+  }
+
+  private deletionAlreadyScheduled(): ConflictException {
+    return new ConflictException(
+      codedErrorBody(
+        ACCOUNT_ERROR_CODE.DELETION_ALREADY_SCHEDULED,
+        'A deletion request is already scheduled',
+      ),
+    );
+  }
+
+  private deletionAlreadyProcessing(): ConflictException {
+    return new ConflictException(
+      codedErrorBody(
+        ACCOUNT_ERROR_CODE.DELETION_ALREADY_PROCESSING,
+        'Your account deletion is already being processed and can no longer be cancelled',
+      ),
+    );
+  }
+
+  /** The open (grace or processing) deletion request, read through `manager`. */
+  private findOpenDeletion(
+    manager: EntityManager,
+    userId: string,
+  ): Promise<DeletionRequest | null> {
+    return manager.findOne(DeletionRequest, {
+      where: [
+        { userId, status: DeletionRequestStatus.Grace },
+        { userId, status: DeletionRequestStatus.Processing },
+      ],
+    });
+  }
+
+  /**
+   * ENG-735: the refusals `deactivate` and `requestDeletion` would reach after
+   * spending the step-up token, checked first in a short transaction of their
+   * own so a certain refusal leaves the token for the member's next attempt.
+   * The write's own transaction repeats both checks (SEC-35 locking and the
+   * `UQ_deletion_request_open_user` index), so a change between the two reads
+   * is still caught there.
+   */
+  private async precheckLifecycleRefusals(
+    userId: string,
+    options: { shouldRefuseOpenDeletion: boolean },
+  ): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      await this.assertNotSoleAdmin(manager, userId);
+      if (
+        options.shouldRefuseOpenDeletion &&
+        (await this.findOpenDeletion(manager, userId))
+      ) {
+        throw this.deletionAlreadyScheduled();
+      }
+    });
   }
 
   // --- Deactivation (reversible, non-erasure) ------------------------------
@@ -221,7 +292,9 @@ export class AccountService {
       select: { id: true, status: true },
     });
     if (!user) {
-      throw new NotFoundException('User not found');
+      throw new NotFoundException(
+        codedErrorBody(ACCOUNT_ERROR_CODE.ACCOUNT_NOT_FOUND, 'User not found'),
+      );
     }
     if (user.status !== UserStatus.Deactivated) {
       return user.status;
@@ -270,7 +343,10 @@ export class AccountService {
     );
     if (otherActiveAdmins === 0) {
       throw new ConflictException(
-        'You’re the only remaining admin. Promote another member to admin before deactivating or deleting your account.',
+        codedErrorBody(
+          ACCOUNT_ERROR_CODE.SOLE_ADMIN,
+          'You’re the only remaining admin. Promote another member to admin before deactivating or deleting your account.',
+        ),
       );
     }
   }
@@ -279,6 +355,10 @@ export class AccountService {
     userId: string,
     dto: DeactivateDto,
   ): Promise<{ status: 'deactivated' }> {
+    // A sole admin is refused before the token is spent (ENG-735).
+    await this.precheckLifecycleRefusals(userId, {
+      shouldRefuseOpenDeletion: false,
+    });
     await this.assertReauth(userId, dto.reauthToken);
     // The ledger row and `users.status` are one atomic fact: a row without the
     // status change hides nobody (the bug this replaces), and a status change
@@ -316,6 +396,11 @@ export class AccountService {
     userId: string,
     dto: RequestDeletionDto,
   ): Promise<DeletionRequestResponse> {
+    // A sole admin and an already-open request are refused before the token
+    // is spent (ENG-735).
+    await this.precheckLifecycleRefusals(userId, {
+      shouldRefuseOpenDeletion: true,
+    });
     await this.assertReauth(userId, dto.reauthToken);
     const scheduledFor = new Date(Date.now() + DELETION_GRACE_DAYS * DAY_MS);
     // The delete-account UI says "everything is hidden now and will be
@@ -333,14 +418,9 @@ export class AccountService {
       // rows, after which cancelling cleared only one and the erasure sweep
       // deleted the account of a member who had cancelled. `processing` counts
       // as open too — an erasure already in flight is not a fresh request.
-      const open = await manager.findOne(DeletionRequest, {
-        where: [
-          { userId, status: DeletionRequestStatus.Grace },
-          { userId, status: DeletionRequestStatus.Processing },
-        ],
-      });
+      const open = await this.findOpenDeletion(manager, userId);
       if (open) {
-        throw new ConflictException('A deletion request is already scheduled');
+        throw this.deletionAlreadyScheduled();
       }
       const previousStatus = await this.resolveRestoreStatus(manager, userId);
       let row: DeletionRequest;
@@ -356,9 +436,7 @@ export class AccountService {
         // Lost the race to a concurrent request: the index rejected the second
         // insert. Same 409 the pre-check above raises.
         if (isUniqueViolation(err, 'UQ_deletion_request_open_user')) {
-          throw new ConflictException(
-            'A deletion request is already scheduled',
-          );
+          throw this.deletionAlreadyScheduled();
         }
         throw err;
       }
@@ -407,12 +485,15 @@ export class AccountService {
         where: { userId, status: DeletionRequestStatus.Processing },
       });
       if (processing) {
-        throw new ConflictException(
-          'Your account deletion is already being processed and can no longer be cancelled',
-        );
+        throw this.deletionAlreadyProcessing();
       }
       if (open.length === 0) {
-        throw new NotFoundException('No pending deletion request');
+        throw new NotFoundException(
+          codedErrorBody(
+            ACCOUNT_ERROR_CODE.NO_PENDING_DELETION,
+            'No pending deletion request',
+          ),
+        );
       }
       const cancelled = await manager.update(
         DeletionRequest,
@@ -421,9 +502,7 @@ export class AccountService {
       );
       if (cancelled.affected === 0) {
         // The sweep claimed the row between the read and the write.
-        throw new ConflictException(
-          'Your account deletion is already being processed and can no longer be cancelled',
-        );
+        throw this.deletionAlreadyProcessing();
       }
       // The earliest open row holds the status recorded BEFORE any of this
       // hiding happened — later rows only ever read it back through
@@ -475,18 +554,24 @@ export class AccountService {
     // person, so a stolen session cookie alone must not be enough to exfiltrate
     // it. The frontend mints the token inside `useExportFlow.start()` (live
     // branch only), so no page has to know this route needs one.
-    await this.assertReauth(userId, dto.reauthToken);
+    //
     // Range-check the requested categories against what the builder actually
     // knows, and de-duplicate them. Unknown strings used to be persisted
-    // verbatim on the job row and then quietly produce nothing.
+    // verbatim on the job row and then quietly produce nothing. Checked BEFORE
+    // the step-up token is spent, so a refused request leaves it usable
+    // (ENG-735).
     const known = new Set(this.exportService.knownCategories());
     const categories = [...new Set(dto.categories)];
     const unknown = categories.filter((category) => !known.has(category));
     if (unknown.length > 0) {
       throw new BadRequestException(
-        `Unknown export categories: ${unknown.join(', ')}`,
+        codedErrorBody(
+          ACCOUNT_ERROR_CODE.EXPORT_CATEGORY_UNKNOWN,
+          `Unknown export categories: ${unknown.join(', ')}`,
+        ),
       );
     }
+    await this.assertReauth(userId, dto.reauthToken);
     const now = new Date();
     // Reuse an identical archive built moments ago instead of building and
     // storing a second full copy. `requestExport` runs the whole build inline
@@ -542,10 +627,20 @@ export class AccountService {
   ): Promise<ExportDownload> {
     const job = await this.exportJobs.findOne({ where: { id: jobId, userId } });
     if (!job) {
-      throw new NotFoundException('Export job not found');
+      throw new NotFoundException(
+        codedErrorBody(
+          ACCOUNT_ERROR_CODE.EXPORT_JOB_NOT_FOUND,
+          'Export job not found',
+        ),
+      );
     }
     if (job.status !== DataExportStatus.Ready || !job.data) {
-      throw new NotFoundException('Export archive is not ready');
+      throw new NotFoundException(
+        codedErrorBody(
+          ACCOUNT_ERROR_CODE.EXPORT_NOT_READY,
+          'Export archive is not ready',
+        ),
+      );
     }
     // ENFORCE the expiry this API has been advertising all along. `expiresAt`
     // on `toExportJobResponse` told the member the link stops working after
@@ -586,7 +681,10 @@ export class AccountService {
       (await this.isArchiveOvertakenByMailboxExclusion(job))
     ) {
       throw new NotFoundException(
-        'This export download link has expired. Request a new export to download your data again.',
+        codedErrorBody(
+          ACCOUNT_ERROR_CODE.EXPORT_LINK_EXPIRED,
+          'This export download link has expired. Request a new export to download your data again.',
+        ),
       );
     }
     return describeExportDownload(job);
@@ -623,7 +721,12 @@ export class AccountService {
       where: { id: jobId, userId },
     });
     if (!job) {
-      throw new NotFoundException('Export job not found');
+      throw new NotFoundException(
+        codedErrorBody(
+          ACCOUNT_ERROR_CODE.EXPORT_JOB_NOT_FOUND,
+          'Export job not found',
+        ),
+      );
     }
     const response = toExportJobResponse(job);
     // CW-21: `downloadExport` above already refuses a Ready job's bytes once
@@ -786,7 +889,12 @@ export class AccountService {
     // was signed out from another tab a moment ago. Both are a 404 here, and
     // neither confirms whether the id exists for somebody else.
     if (!result.affected) {
-      throw new NotFoundException('Session not found');
+      throw new NotFoundException(
+        codedErrorBody(
+          ACCOUNT_ERROR_CODE.SESSION_NOT_FOUND,
+          'Session not found',
+        ),
+      );
     }
     this.eventEmitter.emit(USER_SESSION_REVOKED, {
       userId,
@@ -833,7 +941,10 @@ export class AccountService {
   ): Promise<void> {
     if (!currentSessionId) {
       throw new UnauthorizedException(
-        'Cannot identify the current session; sign in again and retry',
+        codedErrorBody(
+          ACCOUNT_ERROR_CODE.SESSION_UNIDENTIFIED,
+          'Cannot identify the current session; sign in again and retry',
+        ),
       );
     }
     // One conditional UPDATE: every live row of every OTHER family, stamped in

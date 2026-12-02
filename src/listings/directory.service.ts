@@ -23,6 +23,7 @@ import { ContentModerationService } from '../content-moderation/content-moderati
 import { toImageUrl } from '../common/image-url';
 import { StorageService } from '../storage/storage.service';
 import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
+import { codedErrorBody } from '../common/coded-error';
 import { isUniqueViolation } from '../common/db-errors';
 import { escapeLikeTerm } from '../common/like-escape';
 import {
@@ -83,6 +84,11 @@ import {
 import { UpdateReviewDto } from './dto/update-review.dto';
 import type { ListedListingSearchRow } from './directory-partners-response';
 import { DirectoryPartnerPick } from './entities/directory-partner-pick.entity';
+import {
+  ListingCoManager,
+  ListingCoManagerStatus,
+} from './entities/listing-co-manager.entity';
+import { LISTING_ERROR_CODE } from './listings.constants';
 import { ListingReviewHelpfulVote } from './entities/listing-review-helpful-vote.entity';
 import { ListingReview } from './entities/listing-review.entity';
 import {
@@ -1523,8 +1529,29 @@ export class DirectoryService {
     // below skips it) but was allowed through; the sibling surfaces have always
     // blocked the equivalent (`ListingEditSuggestionsService.submit` blocks the
     // owner, and a member cannot request a viewing on their own home).
-    if (listing.ownerId === userId) {
-      throw new BadRequestException('You cannot review your own listing');
+    //
+    // SEC-147: an active co-manager runs the listing as much as its owner
+    // does, so they are refused with the same code. The Safe Spaces visit
+    // tally already leaves co-managers out
+    // (`SafeSpaceVisitsService`), and the star rating now matches it.
+    const isReviewerCoManager =
+      listing.ownerId !== userId &&
+      (await this.dataSource.getRepository(ListingCoManager).exists({
+        where: {
+          listingId: listing.id,
+          userId,
+          status: ListingCoManagerStatus.Active,
+        },
+      }));
+    if (listing.ownerId === userId || isReviewerCoManager) {
+      throw new BadRequestException(
+        codedErrorBody(
+          LISTING_ERROR_CODE.REVIEW_OWN_LISTING,
+          // The frontend's marketing error copy still matches this exact
+          // sentence, so the wording stays as it was.
+          'You cannot review your own listing',
+        ),
+      );
     }
     // The review photo is served by public photo reference, which 404s any
     // key outside `isPublicPhotoKey`. Nothing is stored yet, so such a key is

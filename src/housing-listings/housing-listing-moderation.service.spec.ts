@@ -1,4 +1,8 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
@@ -370,6 +374,25 @@ describe('HousingListingModerationService', () => {
       // A no-op re-approval must not re-notify the lister or re-fire alerts.
       expect(eventEmitter.emit).not.toHaveBeenCalled();
       expect(notifications.create).not.toHaveBeenCalled();
+    });
+
+    it('refuses a moderator deciding on a listing they posted (SEC-144)', async () => {
+      listings.findOne.mockResolvedValue(
+        makeListing({ status: HousingListingStatus.Review, ownerId: 'mod-1' }),
+      );
+
+      const decision = service.decide('QPH-2026-0001', 'mod-1', {
+        decision: HousingListingDecision.Approve,
+      });
+
+      await expect(decision).rejects.toThrow(ForbiddenException);
+      await expect(decision).rejects.toMatchObject({
+        response: { code: 'HOUSING_LISTING_SELF_REVIEW' },
+      });
+      // Refused before any write: no status change, no bell, no go-live.
+      expect(listings.save).not.toHaveBeenCalled();
+      expect(notifications.create).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
     });
 
     it('tells the lister, with the reason, and names no moderator', async () => {

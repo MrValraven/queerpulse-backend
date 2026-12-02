@@ -1,5 +1,3 @@
-// DO NOT RUN. This migration has not been applied to any environment yet.
-// Remove this banner in the same change that applies it.
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**

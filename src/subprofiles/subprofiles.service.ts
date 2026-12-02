@@ -2774,8 +2774,9 @@ export class SubprofilesService {
   listForProfile(
     ownerSlug: string,
     viewerId: string,
+    viewerRole?: string,
   ): Promise<SubprofilePublicView[]> {
-    return this.publicRead.listForProfile(ownerSlug, viewerId);
+    return this.publicRead.listForProfile(ownerSlug, viewerId, viewerRole);
   }
 
   // Unlinked persona reachable by its global handle. Delegates to the extracted

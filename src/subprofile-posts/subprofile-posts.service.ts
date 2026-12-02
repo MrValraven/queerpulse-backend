@@ -10,11 +10,11 @@ import {
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import {
   isPersonaScopedExtension,
   isPersonaScopedKey,
   isStorageKey,
-  storageKeyOwnerId,
 } from '../storage/storage-key';
 import { isPrivateMessageKey } from '../storage/upload-kinds';
 import { SubprofileMember } from '../subprofiles/entities/subprofile-member.entity';
@@ -99,6 +99,9 @@ export class SubprofilePostsService {
     private readonly publicRead: SubprofilePublicReadService,
     private readonly personaImageKeys: PersonaImageKeysService,
     private readonly alerts: PersonaPostAlertsService,
+    // SEC-136: an owner-free member avatar key names no owner; its
+    // `member_storage_keys` row does.
+    private readonly memberStorageKeys: MemberStorageKeysService,
   ) {}
 
   async listPosts(
@@ -351,7 +354,9 @@ export class SubprofilePostsService {
       if (registration?.subprofileId !== subprofileId) {
         throw personaPostError('persona_post_image_not_allowed');
       }
-    } else if (storageKeyOwnerId(imageKey) !== userId) {
+    } else if (
+      (await this.memberStorageKeys.resolveOwnerId(imageKey)) !== userId
+    ) {
       throw personaPostError('persona_post_image_not_allowed');
     }
     const rehomed = await this.personaImageKeys.rehomeKeys(

@@ -145,7 +145,7 @@ describe('CinemaPeopleService', () => {
       expect(filmmaker.persona.city).toBeNull();
     });
 
-    it('answers a persona whose creator is blocked with the viewer as unknown', async () => {
+    it('answers a linked persona whose creator is blocked with the viewer as unknown', async () => {
       expect(FILMMAKER_PERSONA_SQL).toContain(
         personaCreatorClearOfBlocksSql('"persona"."id"', '$3'),
       );
@@ -162,6 +162,18 @@ describe('CinemaPeopleService', () => {
       ).rejects.toMatchObject({
         response: { code: 'cinema_filmmaker_not_found', statusCode: 404 },
       });
+    });
+
+    it('keeps the page of an unlinked persona whose creator is blocked with the viewer (SEC-133)', async () => {
+      const linkedOnlyClause = `"cinema_block_creator"."link_visibility" = 'linked'`;
+      // The persona gate and both title gates consult a creator block only
+      // for a linked persona, so an unlinked filmmaker answers every viewer
+      // the same and the page never turns into an ownership test.
+      expect(FILMMAKER_PERSONA_SQL).toContain(linkedOnlyClause);
+      expect(FILMOGRAPHY_SQL).toContain(linkedOnlyClause);
+      rowsBySql.set(FILMMAKER_PERSONA_SQL, [PERSONA_ROW]);
+      const filmmaker = await service.getFilmmaker('viewer-1', 'ana');
+      expect(filmmaker.persona.handle).toBe('ana');
     });
   });
 
@@ -180,9 +192,12 @@ describe('CinemaPeopleService', () => {
       ]);
     });
 
-    it('answers a curator whose creator is blocked with the viewer as unknown', () => {
+    it('answers a linked curator whose creator is blocked with the viewer as unknown', () => {
       expect(CURATOR_PERSONA_SQL).toContain(
         personaCreatorClearOfBlocksSql('"persona"."id"', '$3'),
+      );
+      expect(CURATOR_PERSONA_SQL).toContain(
+        `"cinema_block_creator"."link_visibility" = 'linked'`,
       );
       expect(CURATOR_PICKS_SQL).toContain(
         titleVisibleThroughBlocksSql('title', '$4'),

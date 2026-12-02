@@ -1,6 +1,8 @@
 import { toBareKey } from '../storage/bare-key';
 import {
+  MEMBER_AVATAR_PREFIX,
   PERSONA_SCOPED_PREFIX,
+  isMemberAvatarKey,
   isPersonaScopedKey,
 } from '../storage/storage-key';
 import { UPLOAD_KIND_SPECS, UploadKind } from '../storage/upload-kinds';
@@ -120,13 +122,15 @@ export interface ExportMediaManifest extends ExportMediaContribution {
   note: string;
 }
 
-/** Prefix -> kind, inverted once from the authoritative per-kind spec table. */
-const UPLOAD_KIND_BY_PREFIX = new Map<string, UploadKind>(
-  (Object.keys(UPLOAD_KIND_SPECS) as UploadKind[]).map((kind) => [
-    UPLOAD_KIND_SPECS[kind].prefix,
-    kind,
-  ]),
-);
+/** Prefix -> kind, inverted once from the authoritative per-kind spec table.
+ *  SEC-136: an owner-free member avatar key (`member-avatars/<uuid>/...`) is
+ *  an `avatar` too; the spec table keeps the legacy `avatars` prefix. */
+const UPLOAD_KIND_BY_PREFIX = new Map<string, UploadKind>([
+  ...(Object.keys(UPLOAD_KIND_SPECS) as UploadKind[]).map(
+    (kind): [string, UploadKind] => [UPLOAD_KIND_SPECS[kind].prefix, kind],
+  ),
+  [MEMBER_AVATAR_PREFIX, 'avatar'],
+]);
 
 /**
  * What an object IS, read off the key's prefix (`avatars/<userId>/<uuid>.jpg`
@@ -160,6 +164,12 @@ export function mediaEntryNameForKey(key: string): string {
   // folder, named for what it holds.
   if (isPersonaScopedKey(key)) {
     return `${PERSONA_EXPORT_FOLDER}/${segments[segments.length - 1] ?? 'file'}`;
+  }
+  // SEC-136: an owner-free member avatar (`member-avatars/<uuid>/<uuid><ext>`)
+  // sits in the same `avatars/` folder as a legacy one, so the member finds
+  // every avatar in one place whichever key shape it was stored under.
+  if (isMemberAvatarKey(key)) {
+    return `${UPLOAD_KIND_SPECS.avatar.prefix}/${segments[segments.length - 1] ?? 'file'}`;
   }
   if (segments.length <= 1) {
     return segments[0] ?? 'file';

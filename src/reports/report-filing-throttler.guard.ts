@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import type { ThrottlerRequest } from '@nestjs/throttler';
+import { requestClientIpThrottleKey } from '../common/client-ip-key';
 import { HttpThrottlerGuard } from '../security/http-throttler.guard';
 import { REPORT_ANONYMOUS_BURST_LIMIT } from './report-flood-limits';
 
@@ -32,14 +33,16 @@ import { REPORT_ANONYMOUS_BURST_LIMIT } from './report-flood-limits';
  * still allows 10 a minute per IP, and this guard allows 10 a minute per IP in
  * a bucket of its own, so the binding number is the same 10 it always was.
  *
- * Both branches key on the client IP, resolved through `trust proxy` in
- * `main.ts`, and keep their counters in process memory. Neither says anything
- * about sustained behaviour; the durable caps in `ReportsService` do that.
+ * Both branches key on the client network, resolved through `trust proxy` in
+ * `main.ts`: an IPv4 address whole and an IPv6 address by its /64 (SEC-106,
+ * `clientIpThrottleKey`). They keep their counters in process memory. Neither
+ * says anything about sustained behaviour; the durable caps in
+ * `ReportsService` do that.
  */
 @Injectable()
 export class ReportFilingThrottlerGuard extends HttpThrottlerGuard {
   protected getTracker(req: Record<string, unknown>): Promise<string> {
-    const clientAddress = typeof req.ip === 'string' ? req.ip : 'unknown';
+    const clientAddress = requestClientIpThrottleKey(req);
     // `req.user` is populated by `OptionalJwtAuthGuard`, which is listed
     // BEFORE this guard in the route's `@UseGuards` so it has already run.
     const user = req.user as { userId?: string } | undefined;

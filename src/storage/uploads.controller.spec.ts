@@ -7,6 +7,7 @@ import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { PresignRequestDto } from './dto/presign-request.dto';
 import { PresignUploadDto } from './dto/presign-upload.dto';
+import { MemberStorageKeysService } from './member-storage-keys.service';
 import { PersonaImageKeysService } from './persona-image-keys.service';
 import {
   DAILY_PRESIGN_BYTE_LIMIT,
@@ -34,6 +35,16 @@ const PRESIGNED: PresignedUpload = {
   expiresIn: 300,
 };
 
+// SEC-136: a member avatar is minted under an owner-free key.
+const MEMBER_AVATAR_KEY =
+  'member-avatars/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.jpg';
+const MEMBER_AVATAR_PRESIGNED: PresignedUpload = {
+  uploadUrl:
+    'https://queerpulse-prod.storage.railway.app/member-avatars/key?X-Amz-Signature=abc',
+  key: MEMBER_AVATAR_KEY,
+  expiresIn: 300,
+};
+
 const STUDIO_PRESIGNED: PresignedUpload = {
   uploadUrl:
     'https://queerpulse-prod.storage.railway.app/studio-audio/key?X-Amz-Signature=abc',
@@ -58,6 +69,7 @@ describe('UploadsController', () => {
   };
   let mediaCropService: { upsert: jest.Mock };
   let personaImageKeys: { isMemberOfKeyPersona: jest.Mock };
+  let memberStorageKeys: { presignAvatar: jest.Mock; ownerOf: jest.Mock };
   // The staff grants each user id holds, read by the VJ kinds.
   let grantsByUserId: Map<string, string[]>;
   let staffRoles: { exists: jest.Mock; manager: { query: jest.Mock } };
@@ -79,6 +91,12 @@ describe('UploadsController', () => {
     };
     personaImageKeys = {
       isMemberOfKeyPersona: jest.fn().mockResolvedValue(false),
+    };
+    // SEC-136: default: an avatar presign succeeds, and no owner-free key is
+    // registered to anyone.
+    memberStorageKeys = {
+      presignAvatar: jest.fn().mockResolvedValue(MEMBER_AVATAR_PRESIGNED),
+      ownerOf: jest.fn().mockResolvedValue(null),
     };
     // Default: nobody holds a staff grant.
     grantsByUserId = new Map();
@@ -104,6 +122,7 @@ describe('UploadsController', () => {
       studioAudioUploads as unknown as StudioAudioUploadsService,
       staffRoles as unknown as Repository<UserStaffRole>,
       presignQuota,
+      memberStorageKeys as unknown as MemberStorageKeysService,
     );
   });
 
@@ -162,6 +181,46 @@ describe('UploadsController', () => {
           'work/99999999-8888-4777-8666-555555555555/66666666-7777-4888-8999-000000000000.jpg',
         ),
       ).resolves.toBe('UPLOAD_NOT_YOURS');
+    });
+
+    // SEC-136: an owner-free member avatar key names nobody, so its registry
+    // row decides who may confirm it.
+    describe('an owner-free member avatar key', () => {
+      it('passes the member the registry row names', async () => {
+        memberStorageKeys.ownerOf.mockResolvedValue(confirmer.userId);
+        await expect(codeOf(MEMBER_AVATAR_KEY)).resolves.toBeUndefined();
+        expect(memberStorageKeys.ownerOf).toHaveBeenCalledWith(
+          MEMBER_AVATAR_KEY,
+        );
+        expect(inspectStoredObject).toHaveBeenCalledWith(MEMBER_AVATAR_KEY);
+      });
+
+      it('refuses another member with the ownership code before reading storage', async () => {
+        memberStorageKeys.ownerOf.mockResolvedValue(
+          '99999999-8888-4777-8666-555555555555',
+        );
+        await expect(codeOf(MEMBER_AVATAR_KEY)).resolves.toBe(
+          'UPLOAD_NOT_YOURS',
+        );
+        expect(inspectStoredObject).not.toHaveBeenCalled();
+      });
+
+      it('answers an unregistered key like a foreign one', async () => {
+        memberStorageKeys.ownerOf.mockResolvedValue(null);
+        await expect(codeOf(MEMBER_AVATAR_KEY)).resolves.toBe(
+          'UPLOAD_NOT_YOURS',
+        );
+        expect(inspectStoredObject).not.toHaveBeenCalled();
+      });
+
+      it('keeps the segment rule for a legacy avatars/<userId> key', async () => {
+        await expect(
+          codeOf(
+            `avatars/${confirmer.userId}/66666666-7777-4888-8999-000000000000.jpg`,
+          ),
+        ).resolves.toBeUndefined();
+        expect(memberStorageKeys.ownerOf).not.toHaveBeenCalled();
+      });
     });
 
     // Open item A: Studio audio keys name nobody, so the registry row and the
@@ -275,7 +334,7 @@ describe('UploadsController', () => {
       }
       expect(refusal).toBeInstanceOf(HttpException);
       expect((refusal as HttpException).getStatus()).toBe(429);
-      expect(storage.presignImageUpload).not.toHaveBeenCalled();
+      expect(memberStorageKeys.presignAvatar).not.toHaveBeenCalled();
     });
 
     it('refunds an over-cap request the presign refuses as too large', async () => {
@@ -285,7 +344,7 @@ describe('UploadsController', () => {
       );
       // 100 MB is past the avatar cap: the request is charged, the presign
       // refuses it by size, and the refund leaves the allowance whole.
-      storage.presignImageUpload.mockRejectedValueOnce(
+      memberStorageKeys.presignAvatar.mockRejectedValueOnce(
         new BadRequestException('too large'),
       );
       await expect(
@@ -299,13 +358,13 @@ describe('UploadsController', () => {
           contentType: 'image/png',
           byteSize: 100 * 1024 * 1024,
         }),
-      ).resolves.toBe(PRESIGNED);
+      ).resolves.toBe(MEMBER_AVATAR_PRESIGNED);
     });
 
     it('hands a presign past the whole allowance to the size refusal, uncharged', async () => {
       // No kind accepts more bytes than a day's allowance, so the request
       // gets the presign's "too large" refusal and never the quota 429.
-      storage.presignImageUpload.mockRejectedValueOnce(
+      memberStorageKeys.presignAvatar.mockRejectedValueOnce(
         new BadRequestException('too large'),
       );
       let refusal: unknown;
@@ -318,14 +377,14 @@ describe('UploadsController', () => {
         refusal = error;
       }
       expect(refusal).toBeInstanceOf(BadRequestException);
-      expect(storage.presignImageUpload).toHaveBeenCalledTimes(1);
+      expect(memberStorageKeys.presignAvatar).toHaveBeenCalledTimes(1);
       // Nothing was charged: a full allowance is still there to spend.
       await expect(
         controller.avatar(user, {
           contentType: 'image/png',
           byteSize: DAILY_PRESIGN_BYTE_LIMIT,
         }),
-      ).resolves.toBe(PRESIGNED);
+      ).resolves.toBe(MEMBER_AVATAR_PRESIGNED);
     });
 
     it('charges a studio_audio presign above the kind table cap', async () => {
@@ -352,38 +411,94 @@ describe('UploadsController', () => {
     });
 
     it('refunds the charge of a presign that fails', async () => {
-      storage.presignImageUpload.mockRejectedValueOnce(new Error('bucket'));
+      memberStorageKeys.presignAvatar.mockRejectedValueOnce(
+        new Error('bucket'),
+      );
       presignQuota.charge(user.userId, DAILY_PRESIGN_BYTE_LIMIT - 2048);
       await expect(
         controller.avatar(user, { contentType: 'image/png', byteSize: 2048 }),
       ).rejects.toThrow('bucket');
       await expect(
         controller.avatar(user, { contentType: 'image/png', byteSize: 2048 }),
-      ).resolves.toBe(PRESIGNED);
+      ).resolves.toBe(MEMBER_AVATAR_PRESIGNED);
+    });
+
+    it('refunds the charge when the avatar registry insert fails', async () => {
+      memberStorageKeys.presignAvatar.mockRejectedValueOnce(
+        new Error('registry insert failed'),
+      );
+      presignQuota.charge(user.userId, DAILY_PRESIGN_BYTE_LIMIT - 2048);
+      await expect(
+        controller.presign(user, {
+          kind: 'avatar',
+          contentType: 'image/png',
+          byteSize: 2048,
+        }),
+      ).rejects.toThrow('registry insert failed');
+      await expect(
+        controller.presign(user, {
+          kind: 'avatar',
+          contentType: 'image/png',
+          byteSize: 2048,
+        }),
+      ).resolves.toBe(MEMBER_AVATAR_PRESIGNED);
+    });
+  });
+
+  // SEC-136: an avatar is presigned under an owner-free key registered to
+  // the caller, on both routes, and never through the member-scoped presign.
+  describe('owner-free member avatar presign', () => {
+    it('avatar route registers the key to the caller', async () => {
+      const result = await controller.avatar(user, {
+        contentType: 'image/png',
+        byteSize: 2048,
+      });
+      expect(memberStorageKeys.presignAvatar).toHaveBeenCalledWith('user-1', {
+        contentType: 'image/png',
+        byteSize: 2048,
+      });
+      expect(storage.presignImageUpload).not.toHaveBeenCalled();
+      expect(result).toBe(MEMBER_AVATAR_PRESIGNED);
+    });
+
+    it('unified presign route sends kind avatar to the registry too', async () => {
+      const result = await controller.presign(user, {
+        kind: 'avatar',
+        contentType: 'image/webp',
+        byteSize: 4096,
+      });
+      expect(memberStorageKeys.presignAvatar).toHaveBeenCalledWith('user-1', {
+        contentType: 'image/webp',
+        byteSize: 4096,
+      });
+      expect(storage.presignImageUpload).not.toHaveBeenCalled();
+      expect(result).toBe(MEMBER_AVATAR_PRESIGNED);
+    });
+
+    it('charges the avatar presign to the daily allowance', async () => {
+      presignQuota.charge(user.userId, DAILY_PRESIGN_BYTE_LIMIT - 1024);
+      let refusal: unknown;
+      try {
+        await controller.presign(user, {
+          kind: 'avatar',
+          contentType: 'image/png',
+          byteSize: 2048,
+        });
+      } catch (error) {
+        refusal = error;
+      }
+      expect((refusal as HttpException).getStatus()).toBe(429);
+      expect(memberStorageKeys.presignAvatar).not.toHaveBeenCalled();
     });
   });
 
   // The controller is a thin pass-through: it forwards the authenticated
   // caller's `userId` plus the validated DTO fields to
   // `StorageService.presignImageUpload` and returns its result verbatim. The
-  // upload policy it used to own — content-type whitelist, per-kind byte cap,
-  // and the `${prefix}/${userId}/${uuid}${ext}` key layout — now lives in the
+  // upload policy it used to own (content-type whitelist, per-kind byte cap,
+  // and the `${prefix}/${userId}/${uuid}${ext}` key layout) now lives in the
   // service and is exercised in storage.service.spec.ts.
   describe('pass-through to StorageService.presignImageUpload', () => {
-    it('avatar route forwards kind "avatar" with the caller, content type, and byteSize', async () => {
-      const result = await controller.avatar(user, {
-        contentType: 'image/png',
-        byteSize: 2048,
-      });
-      expect(storage.presignImageUpload).toHaveBeenCalledWith({
-        kind: 'avatar',
-        userId: 'user-1',
-        contentType: 'image/png',
-        byteSize: 2048,
-      });
-      expect(result).toBe(PRESIGNED);
-    });
-
     it('work-image route forwards kind "work-image" and byteSize', async () => {
       const result = await controller.workImage(user, {
         contentType: 'image/jpeg',
@@ -816,6 +931,7 @@ describe('UploadsController', () => {
         studioAudioUploads as unknown as StudioAudioUploadsService,
         staffRoles as unknown as Repository<UserStaffRole>,
         presignQuota,
+        memberStorageKeys as unknown as MemberStorageKeysService,
       );
       inspectStoredObject = jest.fn().mockResolvedValue('valid');
       (
@@ -986,5 +1102,46 @@ describe('UploadsController', () => {
       ).rejects.toThrow('Forbidden');
       expect(personaImageKeys.isMemberOfKeyPersona).not.toHaveBeenCalled();
     });
+  });
+
+  // SEC-136: an owner-free member avatar key names no uploader, so the crop
+  // route reads its owner from the registry.
+  describe('saveCrop on an owner-free member avatar key', () => {
+    const crop = { x: 0.1, y: 0.1, width: 0.5, height: 0.5, aspect: '1:1' };
+
+    it('saves the crop for the registered owner, owned by the caller', async () => {
+      memberStorageKeys.ownerOf.mockResolvedValue('user-1');
+
+      await controller.saveCrop(user, { key: MEMBER_AVATAR_KEY, crop });
+
+      expect(memberStorageKeys.ownerOf).toHaveBeenCalledWith(MEMBER_AVATAR_KEY);
+      expect(mediaCropService.upsert).toHaveBeenCalledWith(
+        MEMBER_AVATAR_KEY,
+        'user-1',
+        crop,
+      );
+    });
+
+    it.each([
+      ['another member', 'someone-else'],
+      ['nobody (unregistered or erased)', null],
+    ])(
+      'refuses a key registered to %s with the ownership code',
+      async (_label, ownerId) => {
+        memberStorageKeys.ownerOf.mockResolvedValue(ownerId);
+        let caught: unknown;
+        try {
+          await controller.saveCrop(user, { key: MEMBER_AVATAR_KEY, crop });
+        } catch (error) {
+          caught = error;
+        }
+        expect((caught as HttpException).getStatus()).toBe(403);
+        expect((caught as HttpException).getResponse()).toEqual(
+          expect.objectContaining({ code: 'UPLOAD_NOT_YOURS' }),
+        );
+        expect(mediaCropService.upsert).not.toHaveBeenCalled();
+        expect(personaImageKeys.isMemberOfKeyPersona).not.toHaveBeenCalled();
+      },
+    );
   });
 });

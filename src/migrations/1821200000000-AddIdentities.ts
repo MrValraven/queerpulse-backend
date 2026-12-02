@@ -1,6 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 /**
  * Creates the single sender namespace used by mailboxes. Exactly one owner
  * column is set and it must match `kind`, which the CHECK enforces so a row

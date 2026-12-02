@@ -38,6 +38,11 @@ import {
   decodeFollowingCursor,
   encodeFollowingCursor,
 } from './subprofile-following-cursor';
+import {
+  linkedPersonaCreatorShownSql,
+  memberNotHiddenFromViewerSql,
+  memberNotTakenDownSql,
+} from './subprofile-owner-member-gates';
 import { FollowerView } from './subprofile-response';
 import {
   SUBPROFILE_FOLLOWED,
@@ -213,7 +218,17 @@ export class SubprofileFollowersService {
     const qb = this.followers
       .createQueryBuilder('sf')
       .where('sf.subprofileId = :id', { id })
-      .andWhere(memberShownOnPeopleListSql('"sf"."follower_id"'));
+      .andWhere(memberShownOnPeopleListSql('"sf"."follower_id"'))
+      // SEC-139: so does a follower who hid their profile from this viewer
+      // or is under a member takedown, as on their profile read.
+      .andWhere(
+        memberNotHiddenFromViewerSql(
+          '"sf"."follower_id"',
+          ':followersListViewerId',
+        ),
+        { followersListViewerId: viewerId },
+      )
+      .andWhere(memberNotTakenDownSql('"sf"."follower_id"'));
     this.blockFilter.excludeBlocked(qb, viewerId, '"sf"."follower_id"');
     qb.orderBy('sf.createdAt', 'DESC');
 
@@ -329,6 +344,11 @@ export class SubprofileFollowersService {
     // one answers every viewer alike (SEC-02).
     this.blockFilter.excludeBlocked(pageQuery, viewerId, '"sp"."user_id"', {
       unless: unlinkedPersonaSql(),
+    });
+    // SEC-135: so do a linked persona's creator who hid from this viewer, is
+    // in a live 24h hide or is taken down, since the card names them.
+    pageQuery.andWhere(linkedPersonaCreatorShownSql(':followingViewerId'), {
+      followingViewerId: viewerId,
     });
 
     const total = await pageQuery.getCount();

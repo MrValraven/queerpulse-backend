@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { LISTING_TEAM_LISTING_RECIPIENTS_SQL } from './listing-team-alerts.listener';
@@ -7,6 +8,8 @@ import {
   LISTING_TEAM_MEMBER_HIDDEN_FROM_SQL,
   ListingTeamMemberAlertsListener,
 } from './listing-team-member-alerts.listener';
+
+jest.mock('../common/report-background-error');
 
 const MEMBER_ID = 'a9000000-0000-4000-8000-000000000002';
 const MANAGER_USER = 'manager-1';
@@ -225,23 +228,16 @@ describe('ListingTeamMemberAlertsListener', () => {
     expect(notifications.createForRecipients).not.toHaveBeenCalled();
   });
 
-  it('swallows a failure and logs the member row id alone', async () => {
-    notifications.createForRecipients.mockRejectedValue(new Error('down'));
-    const warn = jest
-      .spyOn(
-        (listener as unknown as { logger: { warn: (message: string) => void } })
-          .logger,
-        'warn',
-      )
-      .mockImplementation(() => undefined);
+  it('swallows a failure and reports it as a background error', async () => {
+    const failure = new Error('down');
+    notifications.createForRecipients.mockRejectedValue(failure);
 
     await expect(listener.handleInvited(invitedEvent)).resolves.toBeUndefined();
 
-    expect(warn).toHaveBeenCalledTimes(1);
-    const line = String(warn.mock.calls[0]?.[0]);
-    expect(line).toContain(MEMBER_ID);
-    for (const userId of KNOWN_USER_IDS) {
-      expect(line).not.toContain(userId);
-    }
+    expect(reportBackgroundError).toHaveBeenCalledWith(
+      expect.anything(),
+      'listing-team-member-invited-alert',
+      failure,
+    );
   });
 });

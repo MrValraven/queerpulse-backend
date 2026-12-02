@@ -4,6 +4,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
+import { reportBackgroundError } from '../common/report-background-error';
 import { Resource } from './entities/resource.entity';
 
 /** Today as `yyyy-mm-dd`, the shape a Postgres `date` column round-trips as.
@@ -122,10 +123,7 @@ export class ResourceReviewSweeperService {
           'announced to the guide-review queue',
       );
     } catch (error) {
-      this.logger.error(
-        'Guide review sweep failed',
-        error instanceof Error ? error.stack : undefined,
-      );
+      reportBackgroundError(this.logger, 'resource-guide-review-sweep', error);
     }
   }
 

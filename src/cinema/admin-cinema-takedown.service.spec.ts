@@ -11,6 +11,7 @@ import type { AdminCinemaTitleReader } from './admin-cinema-title-reader.service
 import { AdminCinemaTitlesController } from './admin-cinema-titles.controller';
 import { writeCinemaAudit, type CinemaAuditInput } from './cinema-audit';
 import { claimCreditNoticesWithin } from './cinema-credit-notices';
+import { revokeRemovedTitlePlayback } from './cinema-playback-revocation';
 import { stampTitleRemovedWithin } from './cinema-title-removal';
 import type { CinemaService } from './cinema.service';
 import type { MuxService } from './mux.service';
@@ -29,6 +30,9 @@ jest.mock('./cinema-credit-notices', () => ({
 }));
 jest.mock('./cinema-title-removal', () => ({
   stampTitleRemovedWithin: jest.fn().mockResolvedValue('stamped'),
+}));
+jest.mock('./cinema-playback-revocation', () => ({
+  revokeRemovedTitlePlayback: jest.fn().mockResolvedValue('revoked'),
 }));
 
 const NOW = new Date('2026-11-30T10:00:00.000Z');
@@ -54,6 +58,7 @@ function makeTitle(overrides: Partial<CinemaTitle> = {}): CinemaTitle {
     removedReasonCode: null,
     removedNote: null,
     removedById: null,
+    firstPublishedAt: null,
     ...overrides,
   } as CinemaTitle;
 }
@@ -62,6 +67,7 @@ describe('AdminCinemaTakedownService', () => {
   const notices = claimCreditNoticesWithin as jest.Mock;
   const auditWriter = writeCinemaAudit as jest.Mock;
   const stampRemoved = stampTitleRemovedWithin as jest.Mock;
+  const revokePlayback = revokeRemovedTitlePlayback as jest.Mock;
   let transactionManager: {
     save: jest.Mock;
     find: jest.Mock;
@@ -76,7 +82,7 @@ describe('AdminCinemaTakedownService', () => {
   let cinema: { deleteMuxAssetsBestEffort: jest.Mock };
   let storage: { deleteObjectByReference: jest.Mock };
   let eventEmitter: { emit: jest.Mock };
-  let mux: { cancelDirectUpload: jest.Mock };
+  let mux: { cancelDirectUpload: jest.Mock; createSignedPlaybackId: jest.Mock };
   let lockedTitle: CinemaTitle;
   let service: AdminCinemaTakedownService;
 
@@ -94,6 +100,7 @@ describe('AdminCinemaTakedownService', () => {
   beforeEach(() => {
     auditWriter.mockClear();
     stampRemoved.mockClear();
+    revokePlayback.mockReset().mockResolvedValue('revoked');
     notices.mockReset().mockResolvedValue([]);
     lockedTitle = makeTitle();
     transactionManager = {
@@ -122,7 +129,10 @@ describe('AdminCinemaTakedownService', () => {
     };
     storage = { deleteObjectByReference: jest.fn().mockResolvedValue(true) };
     eventEmitter = { emit: jest.fn() };
-    mux = { cancelDirectUpload: jest.fn().mockResolvedValue(undefined) };
+    mux = {
+      cancelDirectUpload: jest.fn().mockResolvedValue(undefined),
+      createSignedPlaybackId: jest.fn().mockResolvedValue('playback-2'),
+    };
     service = new AdminCinemaTakedownService(
       dataSource as unknown as DataSource,
       reader as unknown as AdminCinemaTitleReader,
@@ -171,6 +181,93 @@ describe('AdminCinemaTakedownService', () => {
     expect(transactionManager.delete).not.toHaveBeenCalled();
     expect(lockedTitle.muxAssetId).toBe('asset-1');
     expect(lockedTitle.publishedAt).toEqual(EARLIER);
+  });
+
+  it('deletes the Mux playback id after the take down commits (SEC-127)', async () => {
+    await service.takeDown('staff-1', 'title-1', {
+      reasonCode: 'rights_claim',
+    });
+    expect(revokePlayback).toHaveBeenCalledWith(dataSource, mux, 'title-1');
+    const commitOrder = auditWriter.mock.invocationCallOrder[0]!;
+    const revokeOrder = revokePlayback.mock.invocationCallOrder[0]!;
+    expect(commitOrder).toBeLessThan(revokeOrder);
+  });
+
+  it('keeps the take down when Mux does not confirm the playback id deletion', async () => {
+    revokePlayback.mockRejectedValue(
+      Object.assign(new Error('mux down'), { status: 503 }),
+    );
+    await expect(
+      service.takeDown('staff-1', 'title-1', { reasonCode: 'rights_claim' }),
+    ).resolves.toEqual({ id: 'title-1' });
+    expect(stampRemoved).toHaveBeenCalledTimes(1);
+  });
+
+  it('never revokes when the take down is refused', async () => {
+    lockedTitle = makeTitle({
+      removedAt: NOW,
+      removedReasonCode: 'staff_decision',
+    });
+    await expect(
+      service.takeDown('staff-1', 'title-1', { reasonCode: 'rights_claim' }),
+    ).rejects.toMatchObject({
+      response: { code: 'cinema_title_already_removed' },
+    });
+    expect(revokePlayback).not.toHaveBeenCalled();
+  });
+
+  it('mints a fresh signed playback id when restoring a revoked title', async () => {
+    lockedTitle = makeTitle({
+      removedAt: NOW,
+      removedReasonCode: 'rights_claim',
+      muxPlaybackId: null,
+    });
+    await service.restore('staff-1', 'title-1');
+    expect(mux.createSignedPlaybackId).toHaveBeenCalledWith('asset-1');
+    expect(lockedTitle).toMatchObject({
+      removedAt: null,
+      muxPlaybackId: 'playback-2',
+    });
+    expect(transactionManager.save).toHaveBeenCalledWith(lockedTitle);
+  });
+
+  it('keeps a playback id the take down could not revoke', async () => {
+    lockedTitle = makeTitle({
+      removedAt: NOW,
+      removedReasonCode: 'rights_claim',
+    });
+    await service.restore('staff-1', 'title-1');
+    expect(mux.createSignedPlaybackId).not.toHaveBeenCalled();
+    expect(lockedTitle.muxPlaybackId).toBe('playback-1');
+  });
+
+  it('mints nothing for a restored title whose asset is not ready', async () => {
+    lockedTitle = makeTitle({
+      removedAt: NOW,
+      removedReasonCode: 'rights_claim',
+      status: TitleStatus.Processing,
+      muxPlaybackId: null,
+    });
+    await service.restore('staff-1', 'title-1');
+    expect(mux.createSignedPlaybackId).not.toHaveBeenCalled();
+    expect(lockedTitle.removedAt).toBeNull();
+  });
+
+  it('answers 502 cinema_mux_unavailable and stays taken down when Mux refuses the mint', async () => {
+    lockedTitle = makeTitle({
+      removedAt: NOW,
+      removedReasonCode: 'rights_claim',
+      muxPlaybackId: null,
+    });
+    mux.createSignedPlaybackId.mockRejectedValue(
+      Object.assign(new Error('mux down'), { status: 503 }),
+    );
+    await expect(service.restore('staff-1', 'title-1')).rejects.toMatchObject({
+      response: { code: 'cinema_mux_unavailable', statusCode: 502 },
+    });
+    expect(lockedTitle.removedAt).toEqual(NOW);
+    expect(transactionManager.save).not.toHaveBeenCalled();
+    expect(auditWriter).not.toHaveBeenCalled();
   });
 
   it('refuses a second takedown with 409 cinema_title_already_removed', async () => {

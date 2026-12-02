@@ -1,9 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import {
   SESSION_REFRESHED,
   SessionRefreshedEvent,
 } from '../auth/session-activity.events';
+import { reportBackgroundError } from '../common/report-background-error';
 import { LastActiveService } from './last-active.service';
 
 /**
@@ -22,10 +23,20 @@ import { LastActiveService } from './last-active.service';
  */
 @Injectable()
 export class LastActiveListener {
+  private readonly logger = new Logger(LastActiveListener.name);
+
   constructor(private readonly lastActive: LastActiveService) {}
 
   @OnEvent(SESSION_REFRESHED)
   async onSessionRefreshed(event: SessionRefreshedEvent): Promise<void> {
-    await this.lastActive.recordActivity(event.userId, event.at);
+    try {
+      await this.lastActive.recordActivity(event.userId, event.at);
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'last-active-session-refreshed',
+        error,
+      );
+    }
   }
 }

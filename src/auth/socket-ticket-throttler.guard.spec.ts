@@ -50,6 +50,18 @@ describe('SocketTicketThrottlerGuard', () => {
     expect(tracker).toBe('203.0.113.9');
   });
 
+  it('gives two IPv6 addresses in the same /64 the same fallback tracker', async () => {
+    const guard = makeGuard();
+    const firstTracker = await guard.publicGetTracker({
+      ip: '2001:db8:1:2:aaaa:bbbb:cccc:1',
+    });
+    const secondTracker = await guard.publicGetTracker({
+      ip: '2001:db8:1:2::9',
+    });
+    expect(firstTracker).toBe('2001:db8:1:2::/64');
+    expect(secondTracker).toBe(firstTracker);
+  });
+
   it('overrides limit/ttl/blockDuration on every request rather than trusting route metadata', async () => {
     const guard = makeGuard();
     const superHandleRequest = jest

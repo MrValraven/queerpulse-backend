@@ -49,6 +49,13 @@ export interface UploadKindSpec {
 const MB = 1024 * 1024;
 
 export const UPLOAD_KIND_SPECS: Readonly<Record<UploadKind, UploadKindSpec>> = {
+  // SEC-136: a new member avatar is minted under the owner-free
+  // `member-avatars/<uuid>/<uuid><ext>` (`MEMBER_AVATAR_PREFIX` in
+  // `storage-key.ts`, presigned by `MemberStorageKeysService.presignAvatar`).
+  // `avatars` stays the prefix of the legacy `avatars/<userId>/...` keys,
+  // which still parse and serve, and which the per-member sweeps
+  // (`listUserObjects`, `deleteUserObjects`) still list until the re-key CLI
+  // has moved them.
   avatar: { prefix: 'avatars', maxBytes: 7 * MB, requiresSession: false },
   'work-image': { prefix: 'work', maxBytes: 10 * MB, requiresSession: false },
   'story-cover': {

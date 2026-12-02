@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UserStatus } from '../users/entities/user.entity';
@@ -71,9 +72,7 @@ export class CinemaCreditAlertsListener {
       try {
         await this.notifyCredit(creditId);
       } catch (error) {
-        this.logger.warn(
-          `Cinema credit alert failed for credit ${creditId}: ${String(error)}`,
-        );
+        reportBackgroundError(this.logger, 'cinema-credit-alert', error);
       }
     }
   }

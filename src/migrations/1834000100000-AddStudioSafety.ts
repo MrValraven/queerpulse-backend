@@ -1,4 +1,3 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 const CONTENT_WARNING_IDS_SQL = `ARRAY['medical', 'violence', 'substances', 'family-rejection', 'sexual-content', 'self-harm', 'housing-loss', 'police']::text[]`;

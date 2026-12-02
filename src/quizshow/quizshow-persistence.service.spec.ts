@@ -386,13 +386,18 @@ function liveTeam(teamId: string): QuizshowLiveTeam {
   };
 }
 
-/** An event session at its ended phase with one player, `p1` (member `user-1`, screen name Ana). */
+/** An event session at its ended phase with two players, `p1` (member `user-1`, screen name Ana) and `p2` (member `user-2`, screen name Bea). */
 function endedEventState(): QuizshowLiveState {
   const state = lobbyState();
   state.players.set('p1', {
     ...livePlayer('p1'),
     userId: 'user-1',
     screenName: 'Ana',
+  });
+  state.players.set('p2', {
+    ...livePlayer('p2'),
+    userId: 'user-2',
+    screenName: 'Bea',
   });
   state.status = 'finished';
   state.cursor = {
@@ -410,7 +415,8 @@ const WINNING_FINISH = {
   podium: [
     { place: 1 as const, kind: 'player' as const, entrantId: 'p1', score: 900 },
   ],
-  placings: { p1: 1 },
+  placings: { p1: 1, p2: 2 },
+  shouldCountGame: false,
 };
 
 function sessionRow(overrides: Record<string, unknown>) {
@@ -1220,6 +1226,7 @@ describe('QuizshowPersistenceService', () => {
       type: 'finish',
       podium,
       placings: { 'player-ana': 1, 'player-bea': 2 },
+      shouldCountGame: false,
     });
     await service.flush(SESSION_ID);
 
@@ -1526,6 +1533,7 @@ describe('QuizshowPersistenceService', () => {
       type: 'finish',
       podium: [],
       placings: {},
+      shouldCountGame: false,
     });
     await service.flush(SESSION_ID);
 
@@ -1588,6 +1596,49 @@ describe('QuizshowPersistenceService', () => {
     );
     expect(finishUpdate?.sql).toContain('ELSE NULL END');
     expect(finishUpdate?.sql).not.toContain('quizshow_results');
+  });
+
+  it('numbers nothing for a game one member played unless the host counts it', async () => {
+    const { service, eventEmitter, recordedQueries } = buildService((sql) =>
+      sql.includes('WITH "finished"')
+        ? [{ id: SESSION_ID, event_game_number: null }]
+        : [],
+    );
+    const soloRunState = endedEventState();
+    soloRunState.players.delete('p2');
+
+    service.enqueue(soloRunState, { ...WINNING_FINISH, placings: { p1: 1 } });
+    await service.flush(SESSION_ID);
+
+    expect(recordedQueries[0]?.params[4]).toBe(false);
+    expect(eventEmitter.emit).not.toHaveBeenCalled();
+
+    const counted = buildService((sql) =>
+      sql.includes('WITH "finished"')
+        ? [{ id: SESSION_ID, event_game_number: 1 }]
+        : [],
+    );
+    counted.service.enqueue(soloRunState, {
+      ...WINNING_FINISH,
+      placings: { p1: 1 },
+      shouldCountGame: true,
+    });
+    await counted.service.flush(SESSION_ID);
+
+    expect(counted.recordedQueries[0]?.params[4]).toBe(true);
+    expect(counted.eventEmitter.emit).toHaveBeenCalledTimes(1);
+  });
+
+  it('numbers nothing when the second player is a co-host player', async () => {
+    const { service, recordedQueries } = buildService();
+    const cohostState = endedEventState();
+    const secondPlayer = cohostState.players.get('p2');
+    if (secondPlayer) secondPlayer.isCohostPlayer = true;
+
+    service.enqueue(cohostState, WINNING_FINISH);
+    await service.flush(SESSION_ID);
+
+    expect(recordedQueries[0]?.params[4]).toBe(false);
   });
 
   it('emits nothing when the finish matched no open session', async () => {
@@ -2985,7 +3036,12 @@ describe('QuizshowPersistenceService', () => {
       }),
     );
 
-    service.enqueue(state, { type: 'finish', podium: [], placings: {} });
+    service.enqueue(state, {
+      type: 'finish',
+      podium: [],
+      placings: {},
+      shouldCountGame: false,
+    });
     await service.flush(SESSION_ID);
 
     const resultsInsert = recordedQueries.find((query) =>
@@ -3375,7 +3431,12 @@ describe('QuizshowPersistenceService live v2', () => {
     };
     state.questionLog.push(logEntry({ questionId: 'question-choice' }));
 
-    service.enqueue(state, { type: 'finish', podium: [], placings: {} });
+    service.enqueue(state, {
+      type: 'finish',
+      podium: [],
+      placings: {},
+      shouldCountGame: false,
+    });
     await service.flush(SESSION_ID);
 
     expect(recordedQueries).toHaveLength(1);
@@ -3486,6 +3547,7 @@ describe('QuizshowPersistenceService live v2', () => {
       type: 'finish',
       podium: [],
       placings: { 'player-ana': 1, 'player-bea': 1, 'player-caz': 3 },
+      shouldCountGame: false,
     });
     await service.flush(SESSION_ID);
 

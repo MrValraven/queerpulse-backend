@@ -1180,7 +1180,7 @@ describe('GoTogetherMatchingService', () => {
       expect(harness.formation.moveAfterBlock).not.toHaveBeenCalled();
     });
 
-    it('clears a pending invite whose invited friend became ineligible, and checks that friend too', async () => {
+    it('keeps a dormant invite to a friend who cannot take part, so the inviter learns nothing (SEC-118)', async () => {
       const harness = build({
         configs: [matchedConfig()],
         events: [event('event-a')],
@@ -1199,13 +1199,13 @@ describe('GoTogetherMatchingService', () => {
 
       expect(harness.eligibility.memberBlockers).toHaveBeenCalledWith(
         'event-a',
-        ['user-inviter', 'user-friend'],
+        ['user-inviter'],
         NOW,
       );
       expect(entryOf(harness, 'entry-inviter')).toMatchObject({
         status: 'waiting',
-        pairStatus: 'none',
-        pairPartnerId: null,
+        pairStatus: 'pending',
+        pairPartnerId: 'user-friend',
       });
       expect(harness.formation.removeMember).not.toHaveBeenCalled();
     });

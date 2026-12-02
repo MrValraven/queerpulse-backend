@@ -260,3 +260,50 @@ export function appealAlreadyDecided(): ConflictException {
     message: APPEAL_ALREADY_DECIDED_MESSAGE,
   });
 }
+
+/**
+ * A 403 on `POST /admin/members/:id/verify` (SEC-142): the acting moderator or
+ * admin is the member being verified. The public verified badge exists so
+ * that someone else vouches for the account, so it can never be self-awarded.
+ */
+export const MEMBER_VERIFY_SELF_CODE = 'MEMBER_VERIFY_SELF';
+
+export const MEMBER_VERIFY_SELF_MESSAGE =
+  'You cannot verify your own profile. Ask another moderator or admin to do it.';
+
+/**
+ * A 403 on `PATCH /admin/members/:id/restriction` (SEC-146): the acting staff
+ * member is the restricted member. The way out of one's own restriction is
+ * an appeal, decided by someone else, or waiting for it to lapse.
+ */
+export const RESTRICTION_LIFT_SELF_CODE = 'RESTRICTION_LIFT_SELF';
+
+export const RESTRICTION_LIFT_SELF_MESSAGE =
+  'You cannot lift your own restriction. Appeal it, and another moderator or admin will decide.';
+
+/**
+ * A 409 on a staff promotion (SEC-146): the member still has a restriction in
+ * force. Promotion never erases a sanction on the side, so the admin lifts
+ * the restriction first through the normal lift action, which keeps its own
+ * audit row and appeal trail, and then promotes. "In force" is
+ * `isRestrictionInForce` (`restriction-in-force.ts`), the same definition the
+ * lift action reads.
+ */
+export const PROMOTION_TARGET_RESTRICTED_CODE = 'PROMOTION_TARGET_RESTRICTED';
+
+const PROMOTION_TARGET_RESTRICTED_MESSAGE =
+  'This member has an active restriction. Lift it from their drawer first, then grant the role.';
+
+/**
+ * The 409 a staff promotion answers when the member is still restricted.
+ * Exported for the promotion paths in `AdminMembersService` (`updateRole`,
+ * `grantStaffRole`), which sit outside this module.
+ */
+export function promotionTargetRestricted(): ConflictException {
+  return new ConflictException({
+    statusCode: 409,
+    error: 'Conflict',
+    code: PROMOTION_TARGET_RESTRICTED_CODE,
+    message: PROMOTION_TARGET_RESTRICTED_MESSAGE,
+  });
+}

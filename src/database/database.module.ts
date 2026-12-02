@@ -45,9 +45,14 @@ const migrationsGlob = join(
           synchronize: false,
           migrations: [migrationsGlob],
           migrationsRun: false,
-          // Reject an undefined value in a `where` clause instead of silently
-          // dropping the predicate (which would match/mutate an unintended row).
-          invalidWhereValuesBehavior: { undefined: 'throw' as const },
+          // Reject an undefined or null value in a `where` clause. The default
+          // drops the predicate, so the query would match or mutate an
+          // unintended row (an update or delete whose criteria keys are all
+          // null loses its whole WHERE). Use `IsNull()` to match NULL on purpose.
+          invalidWhereValuesBehavior: {
+            undefined: 'throw' as const,
+            null: 'throw' as const,
+          },
           namingStrategy: new SnakeNamingStrategy(),
           ssl: resolvePostgresSsl(
             isPostgresSslEnabled(config.get<string>('app.nodeEnv')),

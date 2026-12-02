@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { MEMBER_BLOCKED, MemberBlockedEvent } from '../social/social.events';
 import { ForumThread } from './entities/forum-thread.entity';
 
@@ -65,8 +66,10 @@ export class ForumCoAuthorBlockListener {
         { coAuthorId: null },
       );
     } catch (error) {
-      this.logger.warn(
-        `Dropping forum co-author credits after a block failed: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'forum-co-author-on-member-blocked',
+        error,
       );
     }
   }

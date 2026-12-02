@@ -117,8 +117,11 @@ export class AdminLandingController {
       'orderedIds is not exactly the current set of feature ids for the section.',
   })
   @Patch('features/reorder')
-  reorderFeatures(@Body() dto: ReorderLandingFeaturesDto) {
-    return this.landing.reorderFeatures(dto);
+  reorderFeatures(
+    @CurrentUser() currentUser: CurrentUserData,
+    @Body() dto: ReorderLandingFeaturesDto,
+  ) {
+    return this.landing.reorderFeatures(dto, currentUser.userId);
   }
 
   @ApiOperation({
@@ -150,7 +153,10 @@ export class AdminLandingController {
   @ApiOkResponse({ description: 'The feature was deleted.' })
   @ApiNotFoundResponse({ description: 'Landing feature not found.' })
   @Delete('features/:id')
-  deleteFeature(@Param('id', ParseUUIDPipe) id: string) {
-    return this.landing.deleteFeature(id);
+  deleteFeature(
+    @CurrentUser() currentUser: CurrentUserData,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.landing.deleteFeature(id, currentUser.userId);
   }
 }

@@ -1,11 +1,15 @@
 import {
+  CinemaRequestFields,
   dropCinemaMemberUrl,
   dropCinemaPrivateRequestBody,
   dropCinemaReferer,
+  dropCinemaSearchUrl,
   dropCinemaStaffQuery,
   isCinemaBreadcrumbUrl,
   isCinemaMemberRequest,
   isCinemaPrivateBodyRequest,
+  isCinemaSearchRequest,
+  isMuxApiBreadcrumbUrl,
   redactCinemaStaffQuery,
 } from './cinema-request-log';
 
@@ -61,6 +65,33 @@ describe('cinema request log privacy', () => {
     ]) {
       expect(isCinemaPrivateBodyRequest(url)).toBe(false);
     }
+  });
+
+  it('drops the body of a Mux webhook request', () => {
+    for (const url of [
+      '/cinema/webhooks/mux',
+      'https://api.queerpulse.com/v1/cinema/webhooks/mux',
+    ]) {
+      expect(isCinemaPrivateBodyRequest(url)).toBe(true);
+      const request = { url, data: { data: { id: 'asset-body' } } };
+      dropCinemaPrivateRequestBody(request);
+      expect(request).toEqual({ url });
+    }
+  });
+
+  it('knows a breadcrumb for the Mux API by its host', () => {
+    expect(isMuxApiBreadcrumbUrl('https://api.mux.com/video/v1/assets/x')).toBe(
+      true,
+    );
+    expect(isMuxApiBreadcrumbUrl('https://API.MUX.COM/video/v1/uploads')).toBe(
+      true,
+    );
+    expect(isMuxApiBreadcrumbUrl('https://stream.mux.com/x.m3u8')).toBe(false);
+    expect(isMuxApiBreadcrumbUrl('https://example.com/api.mux.com')).toBe(
+      false,
+    );
+    expect(isMuxApiBreadcrumbUrl('not a url')).toBe(false);
+    expect(isMuxApiBreadcrumbUrl(undefined)).toBe(false);
   });
 
   it('drops bodies that carry screener URLs, notes or identity tags', () => {
@@ -186,5 +217,117 @@ describe('cinema request log privacy', () => {
     expect(isCinemaBreadcrumbUrl('https://api.example.com/events')).toBe(false);
     expect(isCinemaBreadcrumbUrl(undefined)).toBe(false);
     expect(isCinemaBreadcrumbUrl(42)).toBe(false);
+  });
+
+  it.each([
+    '/search?q=night&type=film',
+    '/v1/search?type=FILM&q=x',
+    '/search?q=a&type=film&offset=20',
+    'https://api.queerpulse.com/search?type=film&q=n',
+    // An untyped search (the Cmd-K palette, the All tab) runs the film query.
+    '/search?q=night',
+    '/v2/search?q=night&limit=6',
+    'https://api.queerpulse.com/search?q=night',
+    '/search?q=night&type=member&type=film',
+    '/search?q=night&type=',
+  ])('treats %s as a Cinema search', (url) => {
+    expect(isCinemaSearchRequest(url)).toBe(true);
+  });
+
+  it.each([
+    '/search?q=night&type=member',
+    '/v1/search?type=MEMBER&q=night',
+    '/search?q=night&type=member&type=event',
+    '/search/types',
+    '/searches?type=film',
+    '/forum/search?type=film',
+    undefined,
+  ])('leaves %s alone', (url) => {
+    expect(isCinemaSearchRequest(url)).toBe(false);
+  });
+
+  it('drops a film search from a Sentry event whose query sits in query_string', () => {
+    const request: CinemaRequestFields = {
+      url: 'https://api.queerpulse.com/search',
+      query_string: [
+        ['q', 'night swim'],
+        ['type', 'film'],
+      ],
+    };
+    expect(dropCinemaSearchUrl(request)).toBe(true);
+    expect(request).toEqual({});
+  });
+
+  it('drops the Referer header of a film search, whatever its key casing', () => {
+    const request: CinemaRequestFields = {
+      url: 'https://api.queerpulse.com/search?q=moonlight&type=film',
+      headers: {
+        Referer: 'https://queerpulse.com/search?q=moonlight',
+        'user-agent': 'jest',
+      },
+    };
+    expect(dropCinemaSearchUrl(request)).toBe(true);
+    expect(request.headers).toEqual({ 'user-agent': 'jest' });
+
+    const lowerCaseRequest: CinemaRequestFields = {
+      url: 'https://api.queerpulse.com/search?q=moonlight&type=film',
+      headers: { referer: 'https://queerpulse.com/search?q=moonlight' },
+    };
+    expect(dropCinemaSearchUrl(lowerCaseRequest)).toBe(true);
+    expect(lowerCaseRequest.headers).toEqual({});
+  });
+
+  it('drops an untyped search from a Sentry event', () => {
+    const request: CinemaRequestFields = {
+      url: 'https://api.queerpulse.com/search',
+      query_string: [['q', 'night swim']],
+      headers: { referer: 'https://queerpulse.com/search?q=night%20swim' },
+    };
+    expect(dropCinemaSearchUrl(request)).toBe(true);
+    expect(request).toEqual({ headers: {} });
+
+    const inlineRequest: CinemaRequestFields = {
+      url: 'https://api.queerpulse.com/search?q=night%20swim',
+    };
+    expect(dropCinemaSearchUrl(inlineRequest)).toBe(true);
+    expect(inlineRequest).toEqual({});
+  });
+
+  it('keeps a member search typed in the URL in a Sentry event', () => {
+    const request: CinemaRequestFields = {
+      url: 'https://api.queerpulse.com/search?q=night&type=member',
+    };
+    expect(dropCinemaSearchUrl(request)).toBe(false);
+    expect(request.url).toBe(
+      'https://api.queerpulse.com/search?q=night&type=member',
+    );
+  });
+
+  it('keeps a member search in a Sentry event', () => {
+    const request: CinemaRequestFields = {
+      url: 'https://api.queerpulse.com/search',
+      query_string: [['type', 'member']],
+    };
+    expect(dropCinemaSearchUrl(request)).toBe(false);
+    expect(request.url).toBe('https://api.queerpulse.com/search');
+    expect(dropCinemaSearchUrl(undefined)).toBe(false);
+  });
+
+  it('already treats the new member Cinema routes as member routes', () => {
+    expect(
+      isCinemaMemberRequest(
+        '/cinema/personas/6f0c2a52-0000-4000-8000-000000000001/films',
+      ),
+    ).toBe(true);
+    expect(
+      isCinemaMemberRequest(
+        '/cinema/submissions/6f0c2a52-0000-4000-8000-000000000001/video-upload',
+      ),
+    ).toBe(true);
+    expect(
+      isCinemaMemberRequest(
+        '/cinema/submissions/6f0c2a52-0000-4000-8000-000000000001/screener',
+      ),
+    ).toBe(true);
   });
 });

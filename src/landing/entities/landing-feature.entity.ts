@@ -94,8 +94,9 @@ export class LandingFeature {
   @Column({ type: 'boolean', default: true })
   active!: boolean;
 
-  @Column({ type: 'uuid' })
-  createdBy!: string;
+  // Null once the staff member who created the slot has been erased (ENG-716).
+  @Column({ type: 'uuid', nullable: true })
+  createdBy!: string | null;
 
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt!: Date;

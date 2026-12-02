@@ -21,6 +21,7 @@ import {
 } from '../storage/public-media-reference';
 import { mediaReferenceVersion } from '../storage/media-reference-version';
 import { StorageService } from '../storage/storage.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
 import {
@@ -300,6 +301,13 @@ describe('ProfilesService.getBySlug visibility', () => {
           // them all unaffected by its addition.
           provide: NowInsightsService,
           useValue: { getRespondsWithin: jest.fn().mockResolvedValue(null) },
+        },
+        {
+          // SEC-136: delete-on-replace forgets an owner-free avatar key.
+          provide: MemberStorageKeysService,
+          useValue: {
+            forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
+          },
         },
       ],
     }).compile();
@@ -1614,6 +1622,8 @@ describe('ProfilesService.getBySlug visibility', () => {
 
 describe('ProfilesService replace-list endpoints', () => {
   let service: ProfilesService;
+  // SEC-136: the owner-free avatar registry, rebuilt with every `build`.
+  let memberStorageKeys: { forgetDeletedKeys: jest.Mock };
   const findEmpty = () => ({ find: jest.fn().mockResolvedValue([]) });
   type TxManager = {
     delete: jest.Mock;
@@ -1661,6 +1671,9 @@ describe('ProfilesService replace-list endpoints', () => {
     communityMembers?: RepoMock;
     txManager?: TxManager;
   }) => {
+    memberStorageKeys = {
+      forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
+    };
     const module = await Test.createTestingModule({
       providers: [
         ProfilesService,
@@ -1800,6 +1813,11 @@ describe('ProfilesService replace-list endpoints', () => {
           // replace-list endpoints touch `respondsWithin`.
           provide: NowInsightsService,
           useValue: { getRespondsWithin: jest.fn().mockResolvedValue(null) },
+        },
+        {
+          // SEC-136: delete-on-replace forgets an owner-free avatar key.
+          provide: MemberStorageKeysService,
+          useValue: memberStorageKeys,
         },
       ],
     }).compile();
@@ -1946,6 +1964,11 @@ describe('ProfilesService replace-list endpoints', () => {
 
     const res = await service.updateMe('u1', { avatarUrl: null });
 
+    // SEC-136: the replaced object's owner-free registry row goes with it
+    // (a no-op for this legacy key, which the registry never held).
+    expect(memberStorageKeys.forgetDeletedKeys).toHaveBeenCalledWith([
+      'avatars/11111111-2222-3333-4444-555555555555/old.jpg',
+    ]);
     expect(p.avatarUrl).toBeNull();
     expect(txManager.save).toHaveBeenCalledWith(p);
     expect(profilesRepo.save).not.toHaveBeenCalled();

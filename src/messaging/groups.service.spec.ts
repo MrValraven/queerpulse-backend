@@ -1,6 +1,6 @@
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, IsNull, Repository } from 'typeorm';
 import { ConnectionsService } from '../connections/connections.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import {
@@ -10,7 +10,10 @@ import {
   GroupsService,
 } from './groups.service';
 import { MessagingCoreService } from './messaging-core.service';
-import { CONVERSATION_CREATED } from './messaging.events';
+import {
+  CONVERSATION_CREATED,
+  CONVERSATION_MEMBERSHIP_REVOKED,
+} from './messaging.events';
 import {
   ConversationParticipant,
   ConversationRole,
@@ -837,6 +840,91 @@ describe('GroupsService, section 8 (Groups)', () => {
           identityId: profileIdentityOf(MEMBER_ID),
         }),
       ]);
+    });
+  });
+
+  // ENG-707: the seat write is conditional on `left_at IS NULL`, so the loser
+  // of a remove/remove or remove/leave race announces nothing and a voluntary
+  // leave never turns into a removal.
+  describe('ENG-707: removeMember and leaveGroup are idempotent under races', () => {
+    const memberPillTypes = (): unknown[] =>
+      (manager.save.mock.calls as [{ systemEvent?: { type?: string } }][])
+        .map(([entity]) => entity.systemEvent?.type)
+        .filter(Boolean);
+
+    beforeEach(() => {
+      participants.findOne.mockResolvedValue(
+        participantRow({ userId: MEMBER_ID, role: ConversationRole.Member }),
+      );
+    });
+
+    it('removes with a conditional update, then posts the pill and emits both events', async () => {
+      await service.removeMember(CONVERSATION_ID, OWNER_ID, MEMBER_ID);
+
+      expect(manager.update).toHaveBeenCalledWith(
+        ConversationParticipant,
+        { id: `p-${MEMBER_ID}`, leftAt: IsNull() },
+        expect.objectContaining({
+          leftAt: expect.any(Date),
+          removedBy: OWNER_ID,
+          removedAt: expect.any(Date),
+        }),
+      );
+      expect(memberPillTypes()).toEqual(['member_removed']);
+      expect(eventEmitter.emit).toHaveBeenCalledWith(CONVERSATION_CREATED, {
+        conversationId: CONVERSATION_ID,
+        memberUserIds: [MEMBER_ID],
+      });
+      expect(eventEmitter.emit).toHaveBeenCalledWith(
+        CONVERSATION_MEMBERSHIP_REVOKED,
+        { conversationId: CONVERSATION_ID, userIds: [MEMBER_ID] },
+      );
+    });
+
+    it('answers success and announces nothing when the seat was already left by the time the write ran', async () => {
+      manager.update.mockResolvedValue({ affected: 0 });
+
+      const result = await service.removeMember(
+        CONVERSATION_ID,
+        OWNER_ID,
+        MEMBER_ID,
+      );
+
+      expect(result).toBeDefined();
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+      expect(core.buildPostResult).not.toHaveBeenCalled();
+    });
+
+    it('leaves with a conditional update and posts one member_left pill', async () => {
+      core.requireParticipant.mockResolvedValue(
+        participantRow({ userId: MEMBER_ID, role: ConversationRole.Member }),
+      );
+
+      await expect(
+        service.leaveGroup(CONVERSATION_ID, MEMBER_ID),
+      ).resolves.toEqual({ ok: true });
+
+      expect(manager.update).toHaveBeenCalledWith(
+        ConversationParticipant,
+        { id: `p-${MEMBER_ID}`, leftAt: IsNull() },
+        { leftAt: expect.any(Date) },
+      );
+      expect(memberPillTypes()).toEqual(['member_left']);
+    });
+
+    it('answers success and announces nothing when a removal won the race against a leave', async () => {
+      core.requireParticipant.mockResolvedValue(
+        participantRow({ userId: MEMBER_ID, role: ConversationRole.Member }),
+      );
+      manager.update.mockResolvedValue({ affected: 0 });
+
+      await expect(
+        service.leaveGroup(CONVERSATION_ID, MEMBER_ID),
+      ).resolves.toEqual({ ok: true });
+
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
     });
   });
 

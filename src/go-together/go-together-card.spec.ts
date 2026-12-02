@@ -1,4 +1,8 @@
-import { computeCardState, CardInput } from './go-together-card';
+import {
+  computeCardState,
+  CardInput,
+  isOpenToPairInvites,
+} from './go-together-card';
 
 const base: CardInput = {
   eventBlocker: null,
@@ -130,5 +134,44 @@ describe('computeCardState', () => {
     expect(computeCardState({ ...base, eventBlocker: 'closed' }).state).toBe(
       'closed',
     );
+  });
+});
+
+describe('isOpenToPairInvites (SEC-118)', () => {
+  it('opens invites to an eligible member with no entry or a waiting solo entry', () => {
+    expect(isOpenToPairInvites(null, null)).toBe(true);
+    expect(
+      isOpenToPairInvites(null, {
+        status: 'waiting',
+        pairStatus: 'none',
+        pairPartnerId: null,
+      }),
+    ).toBe(true);
+  });
+
+  it('keeps invites dormant for a member who is not going or not verified', () => {
+    expect(isOpenToPairInvites('notGoing', null)).toBe(false);
+    expect(isOpenToPairInvites('notVerified', null)).toBe(false);
+  });
+
+  it('keeps invites dormant for a grouped member', () => {
+    expect(
+      isOpenToPairInvites(null, {
+        status: 'grouped',
+        pairStatus: 'none',
+        pairPartnerId: null,
+      }),
+    ).toBe(false);
+  });
+
+  it('keeps invites dormant for a member in an accepted pair, except from that partner', () => {
+    const pairedEntry = {
+      status: 'waiting' as const,
+      pairStatus: 'accepted' as const,
+      pairPartnerId: 'partner',
+    };
+    expect(isOpenToPairInvites(null, pairedEntry)).toBe(false);
+    expect(isOpenToPairInvites(null, pairedEntry, 'someone-else')).toBe(false);
+    expect(isOpenToPairInvites(null, pairedEntry, 'partner')).toBe(true);
   });
 });

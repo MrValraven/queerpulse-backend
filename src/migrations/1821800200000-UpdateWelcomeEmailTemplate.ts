@@ -1,4 +1,3 @@
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import type { EmailTemplateLocales } from '../email-templates/email-template-content';
 import { emailTemplatesSeed } from '../email-templates/email-templates.seed';

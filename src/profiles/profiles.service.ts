@@ -37,6 +37,7 @@ import {
   communityCoverPhotoReference,
 } from '../storage/public-media-reference';
 import { StorageService } from '../storage/storage.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import { UserRole, UserStatus } from '../users/entities/user.entity';
 import { VouchService } from '../vouch/vouch.service';
@@ -243,6 +244,9 @@ export class ProfilesService {
     // Owner-only: whether the caller has an active Ambassador grant, read on
     // the owner path only. See buildFullProfile.
     private readonly ambassadorStatus: AmbassadorStatusService,
+    // SEC-136: a new avatar lives under an owner-free key recorded in
+    // `member_storage_keys`; delete-on-replace drops that row with the object.
+    private readonly memberStorageKeys: MemberStorageKeysService,
   ) {}
 
   /**
@@ -1394,6 +1398,10 @@ export class ProfilesService {
     if (previousAvatarUrl && previousAvatarUrl !== profile.avatarUrl) {
       try {
         await this.storage.deleteObjectByReference(previousAvatarUrl);
+        // An owner-free avatar key's registry row (and any crop on it) goes
+        // with the object, so `GET /files/*` answers it with a 404 at once.
+        // A no-op for a legacy key or an external URL.
+        await this.memberStorageKeys.forgetDeletedKeys([previousAvatarUrl]);
       } catch (error) {
         this.logger.warn(
           `Failed to delete replaced avatar object for member ${userId}: ${

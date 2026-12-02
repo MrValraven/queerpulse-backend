@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { apiUrlFor } from '../common/image-url';
 import { runWithConcurrency } from '../common/run-with-concurrency';
+import { isOwnOriginCinemaUrl } from '../cinema/cinema-share-link';
 import {
   isOwnOriginStudioUrl,
   studioShareOrigins,
@@ -42,8 +43,14 @@ export class LinkPreviewService {
     // Studio rich cards: a Studio page on this deployment renders as a card
     // from the reader's own Studio reads, so it is never fetched, cached or
     // unfurled here. A preview link (`/studio/preview/<token>`) is a bearer
-    // secret and gets the same empty card.
-    if (isOwnOriginStudioUrl(url, studioShareOrigins())) {
+    // secret and gets the same empty card. Any own-origin /cinema URL gets the
+    // same empty card: a film slug carries its title, and each reader's own
+    // Cinema access decides what the card shows.
+    const origins = studioShareOrigins();
+    if (
+      isOwnOriginStudioUrl(url, origins) ||
+      isOwnOriginCinemaUrl(url, origins)
+    ) {
       return emptyPreview(url);
     }
     const cached = this.readCache(url);

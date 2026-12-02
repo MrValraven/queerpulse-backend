@@ -1,6 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 /**
  * Task 18 fix round 1: a partial index on `conversations.initiator_user_id`,
  * for the cold-enquiry quota read (`COLD_IDENTITY_ENQUIRY_MESSAGES_SQL` in

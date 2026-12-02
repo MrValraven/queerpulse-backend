@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
+import { reportBackgroundError } from '../common/report-background-error';
 import {
   COMMUNITY_MEMBER_JOINED,
   COMMUNITY_MEMBER_LEFT,
@@ -36,8 +37,10 @@ export class MembershipCardListener {
       if (!program || !program.isEnabled) return;
       await this.cards.issue(program.id, event.userId);
     } catch (error) {
-      this.logger.warn(
-        `Could not issue a card for user ${event.userId} in community ${event.communityId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'membership-card-issue-on-member-joined',
+        error,
       );
     }
   }
@@ -47,8 +50,10 @@ export class MembershipCardListener {
     try {
       await this.cards.revokeForUser(event.communityId, event.userId);
     } catch (error) {
-      this.logger.error(
-        `Could not revoke the card for user ${event.userId} leaving community ${event.communityId}: ${String(error)}`,
+      reportBackgroundError(
+        this.logger,
+        'membership-card-revoke-on-member-left',
+        error,
       );
     }
   }

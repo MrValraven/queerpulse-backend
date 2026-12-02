@@ -32,6 +32,7 @@ import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { PRESIGN_EXPIRY_SECONDS, StorageService } from './storage.service';
 import {
   HOMEPAGE_LANDING_SCOPED_KIND_SPEC,
+  MEMBER_AVATAR_SCOPED_KIND_SPEC,
   PERSONA_SCOPED_KIND_SPEC,
   STUDIO_LANDING_SCOPED_KIND_SPEC,
   STUDIO_SCENE_SCOPED_KIND_SPEC,
@@ -39,7 +40,8 @@ import {
   storageKeyOwnerId,
 } from './storage-key';
 import { PersonaImageKeysService } from './persona-image-keys.service';
-import { UPLOAD_KIND_SPECS } from './upload-kinds';
+import { MemberStorageKeysService } from './member-storage-keys.service';
+import { UPLOAD_KIND_SPECS, UploadKindSpec } from './upload-kinds';
 import { isPublicPhotoKey } from './public-photo-key';
 import { parseMessageAttachmentReference } from './message-attachment-reference';
 import {
@@ -48,8 +50,10 @@ import {
   parsePublicMediaReference,
 } from './public-media-reference';
 import {
+  findCommunityPostPhotoKeyState,
   findForumPhotoByReference,
   findForumPhotoKeyState,
+  findRowPhotoKeyState,
   findRowPhotoState,
 } from './public-media-reference-route';
 import { mediaReferenceVersion } from './media-reference-version';
@@ -105,6 +109,50 @@ const FORUM_REFERENCE_MAX_AGE_SECONDS = 60;
 // short public window, since the slot may hold a newer photo.
 const VERSIONED_REFERENCE_MAX_AGE_SECONDS = 24 * 60 * 60;
 
+// SEC-128: a presigned PUT stays replayable on its key until the signature
+// expires (`PRESIGN_EXPIRY_SECONDS` after it was minted), and the bucket's
+// `LastModified` for the first PUT is already later than that minting. Once
+// `LastModified` is older than the PUT lifetime plus this margin, no
+// signature that could still write the key exists, so a pass may be
+// memoised. The margin covers clock skew between the bucket and this
+// service, and a replay that started just before expiry and is still
+// transferring. Every key is minted with a fresh uuid per presign
+// (`StorageService.presignUpload` and its siblings), and the server's own
+// writes and copies land on fresh keys too, so no later signature for an
+// existing key is ever issued.
+const UPLOAD_SEAL_MARGIN_SECONDS = 5 * 60;
+const UPLOAD_SEALED_AFTER_MS =
+  (PRESIGN_EXPIRY_SECONDS + UPLOAD_SEAL_MARGIN_SECONDS) * 1000;
+
+// SEC-128: how long a memoised pass is reused before the bytes are read
+// again. Bounds what a replay still in flight past the seal margin could
+// ever be served unchecked, at one ranged read per key per window.
+const VALIDATED_KEY_CACHE_TTL_MS = 10 * 60 * 1000;
+
+// SEC-124: the upload kinds a community post photo arrives as. The
+// community composer uploads `work-image` (`usePostImageAttach`); the
+// forum's own kind is checked too, since both composers share the photo
+// pickers.
+const COMMUNITY_POST_PHOTO_KIND_SPECS: ReadonlySet<UploadKindSpec> = new Set([
+  UPLOAD_KIND_SPECS['work-image'],
+  UPLOAD_KIND_SPECS['forum-photo'],
+]);
+
+// SEC-125: the kinds a listing slot, a review photo, an event cover or a
+// community cover or avatar is uploaded as. The listing kinds also read the
+// listing tables; the others read events and communities alone.
+const LISTING_PHOTO_KEY_KIND_SPECS: ReadonlySet<UploadKindSpec> = new Set([
+  UPLOAD_KIND_SPECS['listing-photo'],
+  UPLOAD_KIND_SPECS['listing-cover'],
+  UPLOAD_KIND_SPECS['listing-menu'],
+]);
+const ROW_PHOTO_KEY_KIND_SPECS: ReadonlySet<UploadKindSpec> = new Set([
+  ...LISTING_PHOTO_KEY_KIND_SPECS,
+  UPLOAD_KIND_SPECS['event-cover'],
+  UPLOAD_KIND_SPECS['community-cover'],
+  UPLOAD_KIND_SPECS['community-avatar'],
+]);
+
 // Railway Buckets are private and expose no public URL, so every uploaded image
 // is reached through here. This route does NOT proxy bytes: it authorizes, then
 // 302s to a short-lived presigned GET, and the browser fetches from the bucket
@@ -154,18 +202,29 @@ export class FilesController {
     // grant that VJ keys are served to. Registered in `StorageModule`.
     @InjectRepository(UserStaffRole)
     private readonly staffRoles: Repository<UserStaffRole>,
+    // SEC-136: an owner-free member avatar key names nobody; its registry
+    // row says whose it is.
+    private readonly memberStorageKeys: MemberStorageKeysService,
   ) {}
 
   // Per-process memo of keys that have already passed the magic-byte check
-  // (security review M2). Validation reads the object's first bytes once; every
-  // later serve of the same key skips the read. Only PASSES are cached: a
-  // `mismatch` re-checks (cheap, and it will keep failing) and a transient
-  // `indeterminate` never poisons the cache. Bounded so a long-lived process
-  // that serves many distinct keys can't grow it without limit — at the cap the
-  // whole set is cleared (a simple, allocation-free eviction; the worst case is
-  // that recently-validated keys pay one more read).
+  // (security review M2), mapped to the time (epoch ms) until which the pass
+  // may be reused. Only PASSES are cached: a `mismatch` re-checks (cheap, and
+  // it will keep failing) and a transient `indeterminate` never poisons the
+  // cache. Bounded so a long-lived process that serves many distinct keys
+  // can't grow it without limit: at the cap the whole map is cleared (a
+  // simple, allocation-free eviction; the worst case is that
+  // recently-validated keys pay one more read).
+  //
+  // SEC-128: a pass is cached only once the object is sealed, that is its
+  // `LastModified` is older than the presigned PUT lifetime plus
+  // `UPLOAD_SEAL_MARGIN_SECONDS`. Before that the uploader could still replay
+  // the PUT with other bytes of the same size (a non-image, or a JPEG with a
+  // GPS block, SEC-43), so every serve reads the bytes again. An object whose
+  // bucket sends no `LastModified` is never cached. A cached pass expires
+  // after `VALIDATED_KEY_CACHE_TTL_MS`.
   private static readonly VALIDATED_KEY_CACHE_LIMIT = 5000;
-  private static readonly validatedKeys = new Set<string>();
+  private static readonly validatedKeys = new Map<string, number>();
 
   // True when a message referencing this `message-image` OR `message-document`
   // key lives in a conversation the requester participates in. Shared by both
@@ -272,23 +331,52 @@ export class FilesController {
   // sandboxed attachment download, see `streamMessageDocument`), the served
   // content type is forced from the key's extension, and blanking every object
   // on a blip of the bucket is a worse failure than deferring one validation.
+  //
+  // SEC-128: the GPS check (SEC-43) is part of the same verdict
+  // (`validateImageMagicBytes` answers `mismatch` for a JPEG carrying a GPS
+  // block), so it goes through the same memo and the same seal rule.
   private async assertServableBytes(storageKey: string): Promise<void> {
-    if (FilesController.validatedKeys.has(storageKey)) {
-      return;
+    const nowMs = Date.now();
+    const cachedUntilMs = FilesController.validatedKeys.get(storageKey);
+    if (cachedUntilMs !== undefined) {
+      if (cachedUntilMs > nowMs) {
+        return;
+      }
+      FilesController.validatedKeys.delete(storageKey);
     }
-    const verdict = await this.storage.validateImageMagicBytes(storageKey);
+    const { verdict, lastModified } =
+      await this.storage.validateImageMagicBytesWithMetadata(storageKey);
     if (verdict === 'mismatch') {
       throw new NotFoundException();
     }
-    if (verdict === 'valid') {
+    if (
+      verdict === 'valid' &&
+      FilesController.isSealedUpload(lastModified, nowMs)
+    ) {
       if (
         FilesController.validatedKeys.size >=
         FilesController.VALIDATED_KEY_CACHE_LIMIT
       ) {
         FilesController.validatedKeys.clear();
       }
-      FilesController.validatedKeys.add(storageKey);
+      FilesController.validatedKeys.set(
+        storageKey,
+        nowMs + VALIDATED_KEY_CACHE_TTL_MS,
+      );
     }
+  }
+
+  // SEC-128: true once no presigned PUT that could still overwrite the object
+  // can exist (see `UPLOAD_SEAL_MARGIN_SECONDS`). An unknown `LastModified`
+  // is never sealed.
+  private static isSealedUpload(
+    lastModified: Date | null,
+    nowMs: number,
+  ): boolean {
+    return (
+      lastModified !== null &&
+      nowMs - lastModified.getTime() > UPLOAD_SEALED_AFTER_MS
+    );
   }
 
   // The owner status whose media is withheld from ordinary viewers — the
@@ -329,6 +417,37 @@ export class FilesController {
       return;
     }
     if (registration.uploaderStatus === UserStatus.Suspended) {
+      throw new NotFoundException();
+    }
+  }
+
+  // SEC-136: an owner-free member avatar key
+  // (`member-avatars/<uuid>/<uuid><ext>`) is served only while
+  // `member_storage_keys` names it: an unregistered or deleted key 404s like
+  // an unknown key. The suspension rule a legacy avatar gets from its middle
+  // segment is applied to the owner the row records, with the same
+  // exemptions (the owner and platform staff) and the same 404. A row whose
+  // owner was erased keeps serving, as a persona image whose uploader was
+  // erased does.
+  private async assertServableMemberAvatarKey(
+    storageKey: string,
+    user: CurrentUserData | null,
+  ): Promise<void> {
+    // One read: the registry row joined to its owner's status.
+    const registration =
+      await this.memberStorageKeys.findServingRegistration(storageKey);
+    if (!registration) {
+      throw new NotFoundException();
+    }
+    const ownerUserId = registration.userId;
+    if (
+      !ownerUserId ||
+      ownerUserId === user?.userId ||
+      FilesController.isStaffViewer(user)
+    ) {
+      return;
+    }
+    if (registration.ownerStatus === UserStatus.Suspended) {
       throw new NotFoundException();
     }
   }
@@ -886,6 +1005,79 @@ export class FilesController {
     }
   }
 
+  // SEC-124 on the key route: a raw key a community post may hold, requested
+  // by someone who is not its uploader. Community posts render their photo
+  // as this raw URL, so the check applies the community board's own read
+  // rules (`isCommunityPostPhotoReadable`): a tombstoned, hidden or removed
+  // post shows its photo to nobody, and a post in a taken-down, archived or
+  // gated community, or a space whose parent is closed, only to the members
+  // the board admits. The board is a signed-in surface, so a signed-out
+  // caller or an account that is not active is refused too. A key no
+  // community post holds keeps serving as before. Every refusal is the same
+  // 404 an unresolvable key gets.
+  //
+  // Platform staff are always served (a moderator reviews a taken-down
+  // post), and the answer is `true` when the holding surface is withdrawn,
+  // so the caller keeps that response out of every cache.
+  private async assertServableCommunityPostPhotoKey(
+    storageKey: string,
+    user: CurrentUserData | null,
+  ): Promise<boolean> {
+    const state = await findCommunityPostPhotoKeyState(
+      this.users,
+      storageKey,
+      user
+        ? {
+            userId: user.userId,
+            isActiveMember: (user.status as UserStatus) === UserStatus.Active,
+          }
+        : null,
+    );
+    if (!state) {
+      return false;
+    }
+    if (FilesController.isStaffViewer(user)) {
+      return state.isWithdrawn;
+    }
+    if (!state.isReadableByViewer) {
+      throw new NotFoundException();
+    }
+    return false;
+  }
+
+  // SEC-125 on the key route: a raw key of a listing, review, event cover or
+  // community cover or avatar kind, requested by someone who is not its
+  // uploader. It gets the verdict the opaque reference route gives the same
+  // slot (`findRowPhotoState`): refused while a holding surface is withdrawn
+  // (a listing out of `live` or under a takedown, a review takedown, an
+  // event or community takedown). When several rows hold the key, one
+  // withdrawn holder refuses it. A listing's owner and active co-managers
+  // keep their own listing's photos, since their editor renders the raw
+  // keys (`findRowPhotoKeyState`). A key no row holds keeps serving.
+  //
+  // Platform staff are always served, and the answer is `true` when the
+  // holding surface is withdrawn, so the caller keeps that response out of
+  // every cache, as the reference route does.
+  private async assertServableRowPhotoKey(
+    storageKey: string,
+    kindSpec: UploadKindSpec,
+    user: CurrentUserData | null,
+  ): Promise<boolean> {
+    const state = await findRowPhotoKeyState(
+      this.users,
+      storageKey,
+      user?.userId ?? null,
+      { includesListings: LISTING_PHOTO_KEY_KIND_SPECS.has(kindSpec) },
+    );
+    if (!state?.isWithdrawn) {
+      return false;
+    }
+    if (FilesController.isStaffViewer(user)) {
+      return true;
+    }
+    throw new NotFoundException();
+  }
+
   // `@Public()` bypasses the global JwtAuthGuard; OptionalJwtAuthGuard then
   // populates the user when a valid cookie is present without rejecting when it
   // is not. CsrfGuard exempts GET, so no token is needed.
@@ -1042,6 +1234,11 @@ export class FilesController {
     if (kindSpec === PERSONA_SCOPED_KIND_SPEC) {
       await this.assertServablePersonaKey(storageKey, user);
     }
+    // SEC-136: an owner-free member avatar key carries no owner segment
+    // either, so its registry row drives the same checks.
+    if (kindSpec === MEMBER_AVATAR_SCOPED_KIND_SPEC) {
+      await this.assertServableMemberAvatarKey(storageKey, user);
+    }
     // Studio discovery: a scene-scoped key names nobody, and is served only
     // while a scene stores it as its cover.
     if (kindSpec === STUDIO_SCENE_SCOPED_KIND_SPEC) {
@@ -1096,6 +1293,24 @@ export class FilesController {
         kindSpec === UPLOAD_KIND_SPECS['forum-photo'],
       );
     }
+    // SEC-124 / SEC-125: the surface holding a community post photo, a
+    // listing, review, event or community photo. The uploader is never
+    // checked. `isWithdrawnSurface` is set when staff are served a withdrawn
+    // surface, whose answer must stay out of every cache.
+    let isWithdrawnSurface = false;
+    if (ownerUserId !== null && ownerUserId !== user?.userId) {
+      if (COMMUNITY_POST_PHOTO_KIND_SPECS.has(kindSpec)) {
+        isWithdrawnSurface = await this.assertServableCommunityPostPhotoKey(
+          storageKey,
+          user,
+        );
+      }
+      if (ROW_PHOTO_KEY_KIND_SPECS.has(kindSpec)) {
+        isWithdrawnSurface =
+          (await this.assertServableRowPhotoKey(storageKey, kindSpec, user)) ||
+          isWithdrawnSurface;
+      }
+    }
     // Content-type backstop (M2): verify the object's real bytes match the
     // image type its key declares before handing back a download URL. Runs after
     // authorization so an unauthorized caller never triggers a bucket read, and
@@ -1118,9 +1333,11 @@ export class FilesController {
     // caching stops a page of avatars from burning a quarter of the per-IP
     // rate-limit budget on every view. Session-gated kinds (gathering photos)
     // keep `no-store` since the response is specific to who is asking.
+    // A withdrawn surface served to staff (SEC-124 / SEC-125) is kept out of
+    // the browser cache as well, as the reference route keeps it.
     response.setHeader(
       'Cache-Control',
-      kindSpec.requiresSession
+      kindSpec.requiresSession || isWithdrawnSurface
         ? 'private, no-store'
         : `private, max-age=${PUBLIC_IMAGE_MAX_AGE_SECONDS}`,
     );

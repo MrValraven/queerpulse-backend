@@ -2022,7 +2022,12 @@ export class QuizshowPersistenceService {
           },
         ]);
       case 'finish':
-        return this.prepareFinish(state, operation.podium, operation.placings);
+        return this.prepareFinish(
+          state,
+          operation.podium,
+          operation.placings,
+          operation.shouldCountGame,
+        );
       case 'abandon':
         return this.statementsWrite(false, [
           {
@@ -2058,21 +2063,25 @@ export class QuizshowPersistenceService {
    * the game is over. Nothing reads the overrides after the finish.
    *
    * A real event game with a first place takes the next `event_game_number`
-   * of its event in the same UPDATE (contract 5.1). Once that commits, the
-   * after-commit step emits `QUIZ_EVENT_GAME_FINISHED` with the winners read
-   * from the podium at enqueue time (contract 5.2).
+   * of its event in the same UPDATE (contract 5.1), when at least two members
+   * played it or the host chose "Count this game" (`shouldCountGame`), so a
+   * host's trial run on their own leaves the event's game 1 and its badges
+   * for the real game. Once that commits, the after-commit step emits
+   * `QUIZ_EVENT_GAME_FINISHED` with the winners read from the podium at
+   * enqueue time (contract 5.2).
    */
   private prepareFinish(
     state: QuizshowLiveState,
     podium: QuizshowStoredPodiumEntry[],
     placings: Record<string, number>,
+    shouldCountGame: boolean,
   ): PreparedWrite {
     const sessionId = state.sessionId;
     const endedAt = endedAtOf(state);
     const storedCursorJson = JSON.stringify(toStoredCursor(state));
     const questionLog = structuredClone(state.questionLog);
     const isPractice = state.isPractice;
-    const shouldNumber = shouldNumberEventGame(state, podium);
+    const shouldNumber = shouldNumberEventGame(state, podium, shouldCountGame);
     const winners = eventGameWinnersOf(state, podium);
     const eventId = state.eventId;
     const eventTitle = state.eventTitle ?? '';

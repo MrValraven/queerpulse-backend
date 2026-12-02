@@ -302,5 +302,16 @@ describe('SubprofileEndorsementsService.listEndorsers', () => {
     expect(clauses.join('\n')).toContain(
       `"people_list_profile"."hidden_until" > now()`,
     );
+    // SEC-139: an endorser who hid from the viewer or is taken down is left
+    // out too.
+    expect(queryStub.andWhere).toHaveBeenCalledWith(
+      expect.stringContaining(
+        '"member_gate_hidden_from"."owner_id" = "se"."endorser_id"',
+      ),
+      { endorsersListViewerId: CREATOR_ID },
+    );
+    expect(clauses.join('\n')).toContain(
+      `"member_gate_takedown"."subject_type" = 'member'`,
+    );
   });
 });

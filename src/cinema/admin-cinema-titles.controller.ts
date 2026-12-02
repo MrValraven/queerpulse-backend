@@ -156,7 +156,10 @@ export class AdminCinemaTitlesController {
   })
   @ApiOkResponse({ description: '`CinemaPlaybackSession`, `isPreview: true`.' })
   @ApiNotFoundResponse({ description: '`cinema_title_not_found`.' })
-  @ApiConflictResponse({ description: '`cinema_title_no_playable_asset`.' })
+  @ApiConflictResponse({
+    description:
+      '`cinema_title_removed` (taken down until restored) or `cinema_title_no_playable_asset`.',
+  })
   @ApiBadGatewayResponse({ description: '`cinema_mux_unavailable`.' })
   preview(
     @Param('id', ParseUUIDPipe) titleId: string,
@@ -220,6 +223,10 @@ export class AdminCinemaTitlesController {
   @ApiConflictResponse({
     description:
       '`cinema_title_not_removed` or `cinema_restore_filmmaker_withdrawn`.',
+  })
+  @ApiBadGatewayResponse({
+    description:
+      '`cinema_mux_unavailable`: minting a fresh playback id at Mux failed.',
   })
   restore(
     @CurrentUser() user: CurrentUserData,

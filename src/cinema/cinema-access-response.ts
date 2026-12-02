@@ -30,6 +30,7 @@ export interface AdminCinemaAccessRequest {
     avatarUrl: string | null;
   };
   requestedAt: string;
+  isFromInvite: boolean;
 }
 
 export interface AdminCinemaAccessRequestPage {
@@ -43,6 +44,7 @@ export interface CinemaAccessRequestRow {
   id: string;
   user_id: string;
   created_at: Date;
+  is_from_invite: boolean;
 }
 
 /** The Waiting keyset position: `(created_at ASC, id ASC)`. */
@@ -99,5 +101,6 @@ export function toAdminCinemaAccessRequest(
       avatarUrl: memberRef?.avatarUrl ?? null,
     },
     requestedAt: row.created_at.toISOString(),
+    isFromInvite: row.is_from_invite,
   };
 }

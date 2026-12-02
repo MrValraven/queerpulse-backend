@@ -8,6 +8,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'node:crypto';
 import { In, Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { MessagingCoreService } from '../messaging/messaging-core.service';
 import { Profile } from '../users/entities/profile.entity';
 import { OfficialBroadcast } from './entities/official-broadcast.entity';
@@ -193,8 +194,12 @@ export class OfficialBroadcastsService implements OnApplicationShutdown {
       }
     } catch (error) {
       // An escaping rejection from a @nestjs/schedule handler becomes an
-      // unhandledRejection; log and let the next tick retry.
-      this.logger.error(`Broadcast resume sweep failed: ${String(error)}`);
+      // unhandledRejection; report it and let the next tick retry.
+      reportBackgroundError(
+        this.logger,
+        'official-broadcast-resume-sweep',
+        error,
+      );
     }
   }
 
@@ -209,9 +214,8 @@ export class OfficialBroadcastsService implements OnApplicationShutdown {
       heldLeaseOwner = claimed.leaseOwner;
       await this.deliverClaimed(claimed);
     } catch (error) {
-      this.logger.error(
-        `Broadcast ${broadcastId} delivery stopped: ${String(error)}`,
-      );
+      this.logger.warn(`Broadcast ${broadcastId} delivery stopped`);
+      reportBackgroundError(this.logger, 'official-broadcast-delivery', error);
       // Release the lease so the next sweep resumes from the saved cursor.
       // This run DID fail, so the attempt stands.
       if (heldLeaseOwner) {
@@ -422,8 +426,10 @@ export class OfficialBroadcastsService implements OnApplicationShutdown {
           );
           deliveredCount += 1;
         } catch (error) {
-          this.logger.warn(
-            `Broadcast ${broadcast.id} skipped member ${memberId}: ${String(error)}`,
+          reportBackgroundError(
+            this.logger,
+            'official-broadcast-post-member',
+            error,
           );
         }
       }

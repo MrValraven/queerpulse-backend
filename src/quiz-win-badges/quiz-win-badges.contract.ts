@@ -215,6 +215,12 @@ export interface QuizGameWinRevokeResponse {
   revokedBadgeKeys: string[];
   /** The subset whose recognition_awards row went too. */
   removedAwardKeys: string[];
+  /**
+   * The event game number this revoke freed for the next game: set when the
+   * game has no live winner left and no later game took a higher number;
+   * null otherwise.
+   */
+  freedGameNumber: number | null;
 }
 
 /** "Win to earn": the next game's badges. */

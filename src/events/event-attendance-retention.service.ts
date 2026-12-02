@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { reportBackgroundError } from '../common/report-background-error';
 import { EventRsvp } from './entities/event-rsvp.entity';
 import { gatheringEndedAtSql } from './event-attendance-window';
 
@@ -189,9 +190,7 @@ export class EventAttendanceRetentionService {
         );
       }
     } catch (error) {
-      this.logger.error(
-        `Event-attendance retention failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'event-attendance-retention', error);
     }
   }
 }

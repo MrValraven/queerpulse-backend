@@ -23,6 +23,9 @@ const OWN_PERSONA_KEY = `persona/${FILE_A}/${FILE_B}.jpg`;
 /** A persona-scoped key registered to OTHER_PERSONA_ID. */
 const OTHER_PERSONA_KEY = `persona/${FILE_C}/${FILE_D}.png`;
 
+/** SEC-136: an owner-free member avatar key, registered to OWNER_ID. */
+const MEMBER_AVATAR_KEY = `member-avatars/${FILE_B}/${FILE_C}.jpg`;
+
 /** The key `copyObjectToPersonaScope` mints on its `index`-th call. */
 function mintedKey(index: number): string {
   return `persona/${FILE_D}/00000000-0000-4000-8000-${String(index).padStart(12, '0')}.jpg`;
@@ -193,6 +196,85 @@ describe('PersonaImageKeysService (T17)', () => {
       );
 
       expect([...rehomed.keys()]).toEqual([OTHER_PERSONA_KEY]);
+    });
+
+    describe('owner-free member avatar keys (SEC-136)', () => {
+      it('copies one to a persona-scoped key, registered to its registry owner as an avatar', async () => {
+        manager.query.mockImplementation((sql: string) =>
+          Promise.resolve(
+            sql.includes('"member_storage_keys"')
+              ? [{ storage_key: MEMBER_AVATAR_KEY, user_id: OWNER_ID }]
+              : [],
+          ),
+        );
+
+        const rehomed = await service.rehomeKeys(asManager(), PERSONA_ID, [
+          MEMBER_AVATAR_KEY,
+          `/files/${MEMBER_AVATAR_KEY}`,
+        ]);
+
+        expect(storage.copyObjectToPersonaScope).toHaveBeenCalledWith(
+          MEMBER_AVATAR_KEY,
+          { allowsPersonaScopedSource: false },
+        );
+        expect(rehomed.get(MEMBER_AVATAR_KEY)).toMatch(/^persona\//);
+        expect(rehomed.get(`/files/${MEMBER_AVATAR_KEY}`)).toMatch(
+          /^persona\//,
+        );
+        expect(manager.insert).toHaveBeenCalledWith(PersonaStorageKey, {
+          storageKey: mintedKey(1),
+          subprofileId: PERSONA_ID,
+          uploadedById: OWNER_ID,
+          uploadKind: 'avatar',
+        });
+        // The owners come from ONE registry read through the transaction.
+        const registryReads = (
+          manager.query.mock.calls as [string, unknown[]][]
+        ).filter(([sql]) => sql.includes('"member_storage_keys"'));
+        expect(registryReads).toHaveLength(1);
+        expect(registryReads[0]?.[1]).toEqual([[MEMBER_AVATAR_KEY]]);
+      });
+
+      it('registers a copy of an unregistered one with no uploader', async () => {
+        await service.rehomeKeys(asManager(), PERSONA_ID, [MEMBER_AVATAR_KEY]);
+
+        expect(manager.insert).toHaveBeenCalledWith(PersonaStorageKey, {
+          storageKey: mintedKey(1),
+          subprofileId: PERSONA_ID,
+          uploadedById: null,
+          uploadKind: 'avatar',
+        });
+      });
+
+      it('leaves one alone on a linked persona and reads no owner', async () => {
+        const rehomed = await service.rehomeKeys(
+          asManager(),
+          PERSONA_ID,
+          [MEMBER_AVATAR_KEY],
+          { shouldCopyMemberScoped: false },
+        );
+
+        expect(rehomed.size).toBe(0);
+        expect(manager.query).not.toHaveBeenCalled();
+      });
+
+      it('counts as a storage key for a persona write, so an unlinked persona copies it', async () => {
+        manager.query.mockImplementation((sql: string) =>
+          Promise.resolve(
+            sql.includes('"link_visibility"')
+              ? [{ link_visibility: SubprofileLinkVisibility.Unlinked }]
+              : [{ storage_key: MEMBER_AVATAR_KEY, user_id: OWNER_ID }],
+          ),
+        );
+
+        const rehomed = await service.rehomeForPersonaWrite(
+          asManager(),
+          PERSONA_ID,
+          [MEMBER_AVATAR_KEY],
+        );
+
+        expect(rehomed.get(MEMBER_AVATAR_KEY)).toBe(mintedKey(1));
+      });
     });
 
     it('clears a reference whose object is gone, so the user id goes with it', async () => {

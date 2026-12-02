@@ -1,11 +1,21 @@
 import { ForbiddenException } from '@nestjs/common';
+import { codedErrorBody, PLATFORM_ERROR_CODE } from '../common/coded-error';
+import { getMemberKeyOwner } from './member-storage-key-owners';
 import {
   isHomepageLandingScopedKey,
+  isMemberAvatarKey,
   isPersonaScopedKey,
   isStudioLandingScopedKey,
   isStudioSceneScopedKey,
   storageKeyOwnerId,
 } from './storage-key';
+
+// SEC-136: the refusal for an owner-free member avatar key, the code and
+// sentence `StorageKeyOwnershipInterceptor` sends for the same case.
+const MEMBER_AVATAR_NOT_YOURS_BODY = codedErrorBody(
+  PLATFORM_ERROR_CODE.UPLOAD_NOT_YOURS,
+  'Referenced upload does not belong to you',
+);
 
 /**
  * Shared service-side backstop for the multi-editor image surfaces listed in
@@ -25,6 +35,14 @@ import {
  * field's currently stored value(s) as `alreadyStored`. The interceptor has
  * already collapsed any `/files/<key>` URL to its bare key by the time this
  * runs, so both sides of the comparison are canonical keys.
+ *
+ * SEC-136: an owner-free member avatar key (`member-avatars/<uuid>/...`)
+ * names nobody, so its owner is read from the in-process owner memo
+ * (`member-storage-key-owners.ts`), which the interceptor filled from the
+ * registry for this very request. It is allowed when already stored or when
+ * the memo names the requester; a foreign, ownerless or unknown key is
+ * refused with the `UPLOAD_NOT_YOURS` code. This stays synchronous: an
+ * unknown key is refused, never looked up, so the check fails closed.
  */
 export function assertNoForeignUploadIntroduced(
   requesterUserId: string,
@@ -48,6 +66,15 @@ export function assertNoForeignUploadIntroduced(
       return;
     }
     throw new ForbiddenException('Referenced upload does not belong to you');
+  }
+  if (isMemberAvatarKey(incoming)) {
+    if (alreadyStored.includes(incoming)) {
+      return;
+    }
+    if (getMemberKeyOwner(incoming) === requesterUserId) {
+      return;
+    }
+    throw new ForbiddenException(MEMBER_AVATAR_NOT_YOURS_BODY);
   }
   const ownerUserId = storageKeyOwnerId(incoming);
   if (ownerUserId === null || ownerUserId === requesterUserId) {

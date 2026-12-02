@@ -25,6 +25,7 @@ import {
   QuizshowAttachPayload,
   QuizshowChangeCorrectAnswerPayload,
   QuizshowCreateTeamsPayload,
+  QuizshowFinishPayload,
   QuizshowJokerPayload,
   QuizshowLeavePayload,
   QuizshowLobbyJoinPayload,
@@ -342,6 +343,24 @@ describe('quizshow request bodies', () => {
       payload: { type: 'true_false', isTrue: true },
     });
     expect(submit.errorCount).toBeGreaterThan(0);
+  });
+
+  it("accepts the host's count choice on a finishing command as an optional boolean", async () => {
+    for (const body of [
+      { phaseId: '42' },
+      { phaseId: '42', shouldCountGame: true },
+      { phaseId: '42', shouldCountGame: false },
+    ]) {
+      const { errorCount } = await validateBody(QuizshowFinishPayload, body);
+      expect(errorCount).toBe(0);
+    }
+    for (const body of [
+      { phaseId: '42', shouldCountGame: 'yes' },
+      { phaseId: 'abc', shouldCountGame: true },
+    ]) {
+      const { errorCount } = await validateBody(QuizshowFinishPayload, body);
+      expect(errorCount).toBeGreaterThan(0);
+    }
   });
 
   it('accepts a screen mute payload with a boolean and refuses anything else', async () => {

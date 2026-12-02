@@ -57,7 +57,7 @@ import {
   nextCheckAfterFailure,
   nextCheckAfterSuccess,
 } from './feed-schedule';
-import { normalizeFeedUrl } from './feed-url';
+import { FEED_URL_PORT_NOT_ALLOWED, checkFeedUrl } from './feed-url';
 import { SubprofileFeedFetcher } from './subprofile-feed-fetcher';
 
 /** Episodes shown in a preview. */
@@ -162,9 +162,10 @@ export class SubprofileFeedsService {
     const url = this.normalizeOrThrow(rawUrl);
     const read = await this.readFeedOrThrow(url);
     if (read.notModified) {
-      // Unreachable: no validators were sent.
+      // Unreachable: no validators were sent. Reads as `unreachable` like
+      // every other non-feed answer (SEC-126).
       throw new UnprocessableEntityException({
-        code: 'http_error' satisfies FeedErrorCode,
+        code: 'unreachable' satisfies FeedErrorCode,
         message: 'The feed answered an unconditional request with 304.',
       });
     }
@@ -219,8 +220,9 @@ export class SubprofileFeedsService {
 
     const read = await this.readFeedOrThrow(url);
     if (read.notModified) {
+      // Reads as `unreachable` like every other non-feed answer (SEC-126).
       throw new UnprocessableEntityException({
-        code: 'http_error' satisfies FeedErrorCode,
+        code: 'unreachable' satisfies FeedErrorCode,
         message: 'The feed answered an unconditional request with 304.',
       });
     }
@@ -923,12 +925,21 @@ export class SubprofileFeedsService {
     }
   }
 
+  /** The pasted address as the URL we fetch, or a 400 whose `code` names why
+   *  it was refused (`FEED_URL_INVALID`, or `FEED_URL_PORT_NOT_ALLOWED` for a
+   *  port other than 80 or 443, SEC-126). */
   private normalizeOrThrow(rawUrl: string): string {
-    const url = normalizeFeedUrl(rawUrl);
-    if (!url) {
-      throw new BadRequestException('url must be an http(s) feed URL');
+    const check = checkFeedUrl(rawUrl);
+    if (!check.isAccepted) {
+      throw new BadRequestException({
+        code: check.reason,
+        message:
+          check.reason === FEED_URL_PORT_NOT_ALLOWED
+            ? 'url must use the default web port (80 or 443)'
+            : 'url must be an http(s) feed URL',
+      });
     }
-    return url;
+    return check.url;
   }
 
   /** The section episodes may publish into: one the persona's kind has, and

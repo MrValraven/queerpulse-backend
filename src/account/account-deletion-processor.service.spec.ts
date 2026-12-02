@@ -1,9 +1,14 @@
+import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import * as Sentry from '@sentry/node';
 import { DataSource, Repository } from 'typeorm';
 import {
   AccountDeletionProcessorService,
+  CINEMA_SUBMISSION_ASSETS_OF_USER_SQL,
+  CLEAR_ERASED_MEMBER_AVATAR_LEGACY_KEYS_SQL,
   CLEAR_ERASED_PERSONA_IDENTITY_TAGS_SQL,
   CLEAR_ERASED_STAFF_LANDING_CONSENT_SQL,
+  CLEAR_ERASED_STAFF_LANDING_CREATOR_SQL,
   DELETE_ERASED_MEMBER_LANDING_SLOTS_SQL,
 } from './account-deletion-processor.service';
 import { ContentOwnerErasureService } from './content-owner-erasure.service';
@@ -18,6 +23,8 @@ import { MediaReferenceResolver } from '../media-references/media-reference.reso
 import { NotificationsService } from '../notifications/notifications.service';
 import { StorageService } from '../storage/storage.service';
 import { StudioAudioUploadsService } from '../storage/studio-audio-uploads.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import { MuxService } from '../cinema/mux.service';
 import { RESTORE_TRACKS_OF_ERASED_CLAIMANT_SQL } from '../studio/studio-claim-store';
 import { BUYER_PURCHASES_ERASURE_SQL } from '../studio/studio-purchases-erasure';
 import { KEPT_SOURCE_KEYS_HELD_SQL } from '../studio/studio-kept-tracks';
@@ -32,6 +39,9 @@ import {
   hashSuppressedEmail,
   hmacSuppressedEmail,
 } from './entities/email-suppression.entity';
+
+// ENG-729: sweep failures go to Sentry through `reportBackgroundError`.
+jest.mock('@sentry/node', () => ({ captureException: jest.fn() }));
 
 // Step 2d releases erased personas' handles through the registry's own
 // release. Partial mock: every other export stays real.
@@ -100,6 +110,16 @@ describe('AccountDeletionProcessorService storage erasure', () => {
   let notifications: { create: jest.Mock; createForRecipients: jest.Mock };
   let subprofileMembership: { handOverCreatedPersonasFor: jest.Mock };
   let studioAudioUploads: { deleteObjectsAndForget: jest.Mock };
+  /** SEC-136: the owner-free member avatar registry. No keys by default. */
+  let memberStorageKeys: {
+    listKeysOf: jest.Mock;
+    forgetDeletedKeys: jest.Mock;
+  };
+  let muxService: {
+    deleteAsset: jest.Mock;
+    cancelDirectUpload: jest.Mock;
+    getUpload: jest.Mock;
+  };
   // Backs `suppressionPepper`. No pepper by default (the legacy key path).
   let config: { get: jest.Mock };
   // The suppression insert's `values(...)`, so SEC-14 can read the key.
@@ -246,6 +266,17 @@ describe('AccountDeletionProcessorService storage erasure', () => {
     studioAudioUploads = {
       deleteObjectsAndForget: jest.fn().mockResolvedValue(undefined),
     };
+    memberStorageKeys = {
+      listKeysOf: jest.fn().mockResolvedValue([]),
+      forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
+    };
+    muxService = {
+      deleteAsset: jest.fn().mockResolvedValue(undefined),
+      cancelDirectUpload: jest.fn().mockResolvedValue(undefined),
+      getUpload: jest
+        .fn()
+        .mockResolvedValue({ status: 'waiting', assetId: null }),
+    };
     config = { get: jest.fn().mockReturnValue(undefined) };
 
     service = new AccountDeletionProcessorService(
@@ -259,7 +290,11 @@ describe('AccountDeletionProcessorService storage erasure', () => {
       subprofileMembership as unknown as SubprofileMembershipService,
       studioAudioUploads as unknown as StudioAudioUploadsService,
       config as unknown as ConfigService,
+      muxService as unknown as MuxService,
+      memberStorageKeys as unknown as MemberStorageKeysService,
     );
+    // No real waiting between Mux release attempts in specs.
+    service.muxReleaseBackoffMs = [0, 0];
   });
 
   describe('email suppression key (SEC-14)', () => {
@@ -391,6 +426,103 @@ describe('AccountDeletionProcessorService storage erasure', () => {
     });
   });
 
+  // SEC-136: a new avatar lives under `member-avatars/<uuid>/<uuid><ext>`,
+  // which names nobody, so the per-prefix listing cannot find it; the
+  // `member_storage_keys` registry names its owner until the user row goes.
+  // Avatars still under the legacy `avatars/<userId>/...` prefix are found by
+  // the listing, as before.
+  describe('owner-free member avatars the member uploaded', () => {
+    const UNUSED_MEMBER_AVATAR_KEY =
+      'member-avatars/7c6d5e4f-3a2b-4c1d-8e0f-9a8b7c6d5e4f/8d7e6f5a-4b3c-4d2e-9f1a-0b9c8d7e6f5a.jpg';
+    const SHOWN_MEMBER_AVATAR_KEY =
+      'member-avatars/9e8f7a6b-5c4d-4e3f-a0b1-c2d3e4f5a6b7/0f9a8b7c-6d5e-4f4a-b1c2-d3e4f5a6b7c8.webp';
+
+    beforeEach(() => {
+      memberStorageKeys.listKeysOf.mockResolvedValue([
+        UNUSED_MEMBER_AVATAR_KEY,
+        SHOWN_MEMBER_AVATAR_KEY,
+      ]);
+    });
+
+    it('reads them before the transaction, while the registry still names the member', async () => {
+      await service.processDueDeletions();
+
+      expect(memberStorageKeys.listKeysOf).toHaveBeenCalledWith(USER_ID);
+      expect(firstCallOrder(memberStorageKeys.listKeysOf)).toBeLessThan(
+        firstCallOrder(dataSource.transaction),
+      );
+    });
+
+    it('clears the legacy key on their rows inside the transaction, before the user row goes', async () => {
+      await service.processDueDeletions();
+
+      const clearCall = (
+        manager.query.mock.calls as Array<[string, unknown[]]>
+      ).findIndex(
+        ([sql]) => sql === CLEAR_ERASED_MEMBER_AVATAR_LEGACY_KEYS_SQL,
+      );
+      expect(clearCall).toBeGreaterThanOrEqual(0);
+      expect(
+        (manager.query.mock.calls as Array<[string, unknown[]]>)[
+          clearCall
+        ]?.[1],
+      ).toEqual([USER_ID]);
+      expect(CLEAR_ERASED_MEMBER_AVATAR_LEGACY_KEYS_SQL).toContain(
+        '"legacy_key" = NULL',
+      );
+      expect(CLEAR_ERASED_MEMBER_AVATAR_LEGACY_KEYS_SQL).toContain(
+        '"user_id" = $1',
+      );
+      const clearOrder =
+        manager.query.mock.invocationCallOrder[clearCall] ?? -1;
+      expect(clearOrder).toBeLessThan(firstCallOrder(manager.delete));
+    });
+
+    it('erases the ones nothing shows and forgets their registry rows, and keeps one a surviving row still shows with its row', async () => {
+      personaRows = [
+        {
+          id: 'persona-1',
+          avatarUrl: SHOWN_MEMBER_AVATAR_KEY,
+          displayName: 'Nightform',
+          handle: 'nightform',
+        },
+      ];
+
+      await service.processDueDeletions();
+
+      expect(deletedKeys()).toContain(UNUSED_MEMBER_AVATAR_KEY);
+      expect(deletedKeys()).not.toContain(SHOWN_MEMBER_AVATAR_KEY);
+      expect(memberStorageKeys.forgetDeletedKeys).toHaveBeenCalledWith([
+        UNUSED_MEMBER_AVATAR_KEY,
+      ]);
+      const forgottenKeys = (
+        memberStorageKeys.forgetDeletedKeys.mock.calls as Array<[string[]]>
+      ).flatMap(([keys]) => keys);
+      expect(forgottenKeys).not.toContain(SHOWN_MEMBER_AVATAR_KEY);
+    });
+
+    it('still finds the legacy avatar through the per-prefix listing', async () => {
+      await service.processDueDeletions();
+
+      expect(storage.listUserObjects).toHaveBeenCalledWith(USER_ID);
+      expect(deletedKeys()).toContain(AVATAR_KEY);
+      expect(deletedKeys()).toContain(UNUSED_MEMBER_AVATAR_KEY);
+      const forgottenKeys = (
+        memberStorageKeys.forgetDeletedKeys.mock.calls as Array<[string[]]>
+      ).flatMap(([keys]) => keys);
+      expect(forgottenKeys).not.toContain(AVATAR_KEY);
+    });
+
+    it('deletes and forgets none of them when the reference check degraded', async () => {
+      failingEntities.add(Profile);
+
+      await service.processDueDeletions();
+
+      expect(deletedKeys()).not.toContain(UNUSED_MEMBER_AVATAR_KEY);
+      expect(memberStorageKeys.forgetDeletedKeys).not.toHaveBeenCalled();
+    });
+  });
+
   // Studio audio keys (`studio-audio/<uuid>/<uuid>.<ext>`) name nobody, and
   // step 3 cascades away the rows that tie them to the member, so step 2f
   // reads them inside the transaction and step 4b deletes them after commit.
@@ -506,6 +638,381 @@ describe('AccountDeletionProcessorService storage erasure', () => {
 
       expect(studioAudioQueryIndex()).toBeGreaterThanOrEqual(0);
       expect(studioAudioUploads.deleteObjectsAndForget).not.toHaveBeenCalled();
+    });
+  });
+
+  // Step 2l and 4d: a member's submission film files live on Mux, outside the
+  // database, so the cascade of `cinema_submissions` alone would strand them.
+  describe('Cinema submission film files', () => {
+    const ASSET_ID = 'mux-asset-live';
+    const REPLACED_ASSET_ID = 'mux-asset-replaced';
+    const OTHER_ASSET_ID = 'mux-asset-other-film';
+    const UPLOAD_ID = 'mux-upload-waiting';
+
+    const submissionRows = [
+      {
+        mux_asset_id: ASSET_ID,
+        replaced_mux_asset_id: REPLACED_ASSET_ID,
+        mux_upload_id: null,
+      },
+      {
+        mux_asset_id: OTHER_ASSET_ID,
+        replaced_mux_asset_id: null,
+        mux_upload_id: null,
+      },
+      {
+        mux_asset_id: null,
+        replaced_mux_asset_id: null,
+        mux_upload_id: UPLOAD_ID,
+      },
+    ];
+
+    const stubSubmissionRows = (
+      rows: Array<Record<string, string | null>>,
+    ): void => {
+      manager.query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          sql === CINEMA_SUBMISSION_ASSETS_OF_USER_SQL ? rows : [],
+        ),
+      );
+    };
+
+    const deletedAssetIds = (): string[] =>
+      (muxService.deleteAsset.mock.calls as Array<[string]>).map(
+        ([assetId]) => assetId,
+      );
+
+    it("reads the erased member's submission asset and upload ids inside the transaction, before the cascade", async () => {
+      stubSubmissionRows(submissionRows);
+
+      await service.processDueDeletions();
+
+      const queryCalls = manager.query.mock.calls as Array<[string, unknown[]]>;
+      const readIndex = queryCalls.findIndex(
+        ([sql]) => sql === CINEMA_SUBMISSION_ASSETS_OF_USER_SQL,
+      );
+      expect(readIndex).toBeGreaterThanOrEqual(0);
+      expect(queryCalls[readIndex]![1]).toEqual([USER_ID]);
+      expect(CINEMA_SUBMISSION_ASSETS_OF_USER_SQL).toContain(
+        'FROM "cinema_submissions"',
+      );
+      expect(CINEMA_SUBMISSION_ASSETS_OF_USER_SQL).toContain(
+        '"submitter_user_id" = $1',
+      );
+      expect(CINEMA_SUBMISSION_ASSETS_OF_USER_SQL).toContain(
+        '"mux_asset_id" IS NOT NULL',
+      );
+      expect(CINEMA_SUBMISSION_ASSETS_OF_USER_SQL).toContain(
+        '"replaced_mux_asset_id" IS NOT NULL',
+      );
+      expect(CINEMA_SUBMISSION_ASSETS_OF_USER_SQL).toContain(
+        '"mux_upload_id" IS NOT NULL',
+      );
+      // The user row (and with it the submissions) is deleted afterwards.
+      expect(manager.query.mock.invocationCallOrder[readIndex]).toBeLessThan(
+        firstCallOrder(manager.delete),
+      );
+    });
+
+    it('deletes each submission asset on Mux after commit and cancels the pending upload', async () => {
+      stubSubmissionRows(submissionRows);
+      const commit = jest.fn();
+      dataSource.transaction.mockImplementation(
+        async (run: (entityManager: unknown) => Promise<unknown>) => {
+          const result = await run(manager);
+          commit();
+          return result;
+        },
+      );
+
+      await service.processDueDeletions();
+
+      expect(deletedAssetIds().sort()).toEqual(
+        [ASSET_ID, REPLACED_ASSET_ID, OTHER_ASSET_ID].sort(),
+      );
+      expect(muxService.deleteAsset).toHaveBeenCalledTimes(3);
+      expect(muxService.cancelDirectUpload).toHaveBeenCalledTimes(1);
+      expect(muxService.cancelDirectUpload).toHaveBeenCalledWith(UPLOAD_ID);
+      for (const deleteCallOrder of muxService.deleteAsset.mock
+        .invocationCallOrder) {
+        expect(firstCallOrder(commit)).toBeLessThan(deleteCallOrder);
+      }
+      expect(firstCallOrder(commit)).toBeLessThan(
+        firstCallOrder(muxService.cancelDirectUpload),
+      );
+    });
+
+    it('finishes the erasure when a Mux deletion fails, logging the cause code and never the Mux id or error text', async () => {
+      stubSubmissionRows(submissionRows);
+      const failure = Object.assign(
+        new Error('https://storage.mux.example/upload?token=secret'),
+        { status: 503 },
+      );
+      muxService.deleteAsset.mockImplementation((assetId: string) =>
+        assetId === ASSET_ID ? Promise.reject(failure) : Promise.resolve(),
+      );
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      try {
+        await service.processDueDeletions();
+
+        // The other assets and the pending upload are still released.
+        expect(deletedAssetIds()).toEqual(
+          expect.arrayContaining([REPLACED_ASSET_ID, OTHER_ASSET_ID]),
+        );
+        expect(muxService.cancelDirectUpload).toHaveBeenCalledWith(UPLOAD_ID);
+        expect(deletionRequests.update).toHaveBeenCalledWith(
+          { id: REQUEST_ID },
+          expect.objectContaining({ status: DeletionRequestStatus.Erased }),
+        );
+        const warnings = (errorSpy.mock.calls as Array<[string]>).map(
+          ([message]) => message,
+        );
+        const muxWarnings = warnings.filter((message) =>
+          message.includes('cinema_mux_unavailable'),
+        );
+        expect(muxWarnings).toHaveLength(1);
+        expect(muxWarnings[0]).toContain('Error status 503');
+        for (const message of warnings) {
+          expect(message).not.toContain(ASSET_ID);
+          expect(message).not.toContain('storage.mux.example');
+          expect(message).not.toContain('secret');
+        }
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('deletes an asset Mux created from a pending upload after the cancel', async () => {
+      stubSubmissionRows(submissionRows);
+      muxService.getUpload.mockResolvedValue({
+        status: 'asset_created',
+        assetId: 'late',
+      });
+
+      await service.processDueDeletions();
+
+      expect(muxService.cancelDirectUpload).toHaveBeenCalledWith(UPLOAD_ID);
+      expect(muxService.getUpload).toHaveBeenCalledWith(UPLOAD_ID);
+      expect(muxService.deleteAsset).toHaveBeenCalledWith('late');
+      expect(firstCallOrder(muxService.cancelDirectUpload)).toBeLessThan(
+        firstCallOrder(muxService.getUpload),
+      );
+    });
+
+    it('does not delete an upload asset twice when step 2l already collected it', async () => {
+      stubSubmissionRows(submissionRows);
+      muxService.getUpload.mockResolvedValue({
+        status: 'asset_created',
+        assetId: ASSET_ID,
+      });
+
+      await service.processDueDeletions();
+
+      expect(
+        deletedAssetIds().filter((assetId) => assetId === ASSET_ID),
+      ).toHaveLength(1);
+    });
+
+    it('finishes the erasure when reading the upload back fails', async () => {
+      stubSubmissionRows(submissionRows);
+      muxService.getUpload.mockRejectedValue(
+        Object.assign(new Error('mux unreachable'), { status: 503 }),
+      );
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      try {
+        await service.processDueDeletions();
+
+        expect(deletionRequests.update).toHaveBeenCalledWith(
+          { id: REQUEST_ID },
+          expect.objectContaining({ status: DeletionRequestStatus.Erased }),
+        );
+        const messages = (errorSpy.mock.calls as Array<[string]>).map(
+          ([message]) => message,
+        );
+        expect(
+          messages.some((message) =>
+            message.includes('cinema_mux_unavailable'),
+          ),
+        ).toBe(true);
+        for (const message of messages) {
+          expect(message).not.toContain(UPLOAD_ID);
+          expect(message).not.toContain('mux unreachable');
+        }
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('treats an upload Mux no longer knows as having created nothing', async () => {
+      stubSubmissionRows(submissionRows);
+      muxService.getUpload.mockRejectedValue(
+        Object.assign(new Error('gone'), { status: 404 }),
+      );
+
+      await service.processDueDeletions();
+
+      expect(muxService.deleteAsset).toHaveBeenCalledTimes(3);
+      expect(deletionRequests.update).toHaveBeenCalledWith(
+        { id: REQUEST_ID },
+        expect.objectContaining({ status: DeletionRequestStatus.Erased }),
+      );
+    });
+
+    it('retries a transient Mux deletion failure and deletes the asset once it succeeds', async () => {
+      stubSubmissionRows([
+        {
+          mux_asset_id: ASSET_ID,
+          replaced_mux_asset_id: null,
+          mux_upload_id: null,
+        },
+      ]);
+      muxService.deleteAsset
+        .mockRejectedValueOnce(
+          Object.assign(new Error('mux busy'), { status: 503 }),
+        )
+        .mockResolvedValue(undefined);
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      try {
+        await service.processDueDeletions();
+
+        // One failed attempt, one that landed: the asset is released.
+        expect(muxService.deleteAsset).toHaveBeenCalledTimes(2);
+        const messages = (errorSpy.mock.calls as Array<[string]>).map(
+          ([message]) => message,
+        );
+        expect(
+          messages.some((message) =>
+            message.includes('cinema_mux_unavailable'),
+          ),
+        ).toBe(false);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('tries a persistently failing Mux deletion three times, then logs one error with no Mux id or error text', async () => {
+      stubSubmissionRows([
+        {
+          mux_asset_id: ASSET_ID,
+          replaced_mux_asset_id: null,
+          mux_upload_id: null,
+        },
+      ]);
+      muxService.deleteAsset.mockRejectedValue(
+        Object.assign(new Error('https://storage.mux.example/?token=secret'), {
+          status: 503,
+        }),
+      );
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      try {
+        await service.processDueDeletions();
+
+        expect(muxService.deleteAsset).toHaveBeenCalledTimes(3);
+        const muxErrors = (errorSpy.mock.calls as Array<[string]>)
+          .map(([message]) => message)
+          .filter((message) => message.includes('cinema_mux_unavailable'));
+        expect(muxErrors).toHaveLength(1);
+        expect(muxErrors[0]).toContain('Error status 503');
+        expect(muxErrors[0]).not.toContain(ASSET_ID);
+        expect(muxErrors[0]).not.toContain('storage.mux.example');
+        expect(muxErrors[0]).not.toContain('secret');
+        expect(deletionRequests.update).toHaveBeenCalledWith(
+          { id: REQUEST_ID },
+          expect.objectContaining({ status: DeletionRequestStatus.Erased }),
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('counts a Mux 404 as done without retrying or logging an error', async () => {
+      stubSubmissionRows([
+        {
+          mux_asset_id: ASSET_ID,
+          replaced_mux_asset_id: null,
+          mux_upload_id: UPLOAD_ID,
+        },
+      ]);
+      muxService.deleteAsset.mockRejectedValue(
+        Object.assign(new Error('gone'), { status: 404 }),
+      );
+      muxService.cancelDirectUpload.mockRejectedValue(
+        Object.assign(new Error('gone'), { status: 404 }),
+      );
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      try {
+        await service.processDueDeletions();
+
+        expect(muxService.deleteAsset).toHaveBeenCalledTimes(1);
+        expect(muxService.cancelDirectUpload).toHaveBeenCalledTimes(1);
+        const messages = (errorSpy.mock.calls as Array<[string]>).map(
+          ([message]) => message,
+        );
+        expect(
+          messages.some((message) =>
+            message.includes('cinema_mux_unavailable'),
+          ),
+        ).toBe(false);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('does not retry a Mux 4xx other than 404 or 429', async () => {
+      stubSubmissionRows([
+        {
+          mux_asset_id: ASSET_ID,
+          replaced_mux_asset_id: null,
+          mux_upload_id: null,
+        },
+      ]);
+      muxService.deleteAsset.mockRejectedValue(
+        Object.assign(new Error('forbidden'), { status: 403 }),
+      );
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      try {
+        await service.processDueDeletions();
+
+        expect(muxService.deleteAsset).toHaveBeenCalledTimes(1);
+        const muxErrors = (errorSpy.mock.calls as Array<[string]>)
+          .map(([message]) => message)
+          .filter((message) => message.includes('cinema_mux_unavailable'));
+        expect(muxErrors).toHaveLength(1);
+        expect(muxErrors[0]).toContain('Error status 403');
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('skips Mux entirely when the member has no submission assets', async () => {
+      stubSubmissionRows([]);
+
+      await service.processDueDeletions();
+
+      expect(muxService.deleteAsset).not.toHaveBeenCalled();
+      expect(muxService.cancelDirectUpload).not.toHaveBeenCalled();
+      expect(deletionRequests.update).toHaveBeenCalledWith(
+        { id: REQUEST_ID },
+        expect.objectContaining({ status: DeletionRequestStatus.Erased }),
+      );
     });
   });
 
@@ -636,6 +1143,90 @@ describe('AccountDeletionProcessorService storage erasure', () => {
       );
       expect(manager.query.mock.invocationCallOrder[consentIndex]).toBeLessThan(
         firstCallOrder(manager.delete),
+      );
+    });
+
+    it('clears the erased member as the staff creator of homepage slots, before the user row goes (ENG-716)', async () => {
+      await service.processDueDeletions();
+
+      const queryCalls = manager.query.mock.calls as Array<[string, unknown[]]>;
+      const creatorIndex = queryCalls.findIndex(
+        ([sql]) => sql === CLEAR_ERASED_STAFF_LANDING_CREATOR_SQL,
+      );
+      expect(creatorIndex).toBeGreaterThanOrEqual(0);
+      expect(queryCalls[creatorIndex]![1]).toEqual([USER_ID]);
+      expect(CLEAR_ERASED_STAFF_LANDING_CREATOR_SQL).toContain(
+        `SET "created_by" = NULL`,
+      );
+      expect(CLEAR_ERASED_STAFF_LANDING_CREATOR_SQL).toContain(
+        `WHERE "created_by" = $1`,
+      );
+      expect(manager.query.mock.invocationCallOrder[creatorIndex]).toBeLessThan(
+        firstCallOrder(manager.delete),
+      );
+    });
+  });
+
+  describe('sweep failures reach Sentry (ENG-729)', () => {
+    let errorSpy: jest.SpyInstance;
+
+    beforeEach(() => {
+      (Sentry.captureException as jest.Mock).mockClear();
+      errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+    });
+
+    afterEach(() => {
+      errorSpy.mockRestore();
+    });
+
+    it('reports a failed erasure sweep with its job tag and still logs it', async () => {
+      const failure = new Error('database unavailable');
+      deletionRequests.find.mockReset();
+      deletionRequests.find
+        .mockRejectedValueOnce(failure)
+        .mockResolvedValue([]);
+
+      await service.processDueDeletions();
+
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+        tags: { background_job: 'account-erasure-sweep' },
+      });
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining('account-erasure-sweep failed'),
+      );
+    });
+
+    it('reports a failed warning sweep with its own job tag', async () => {
+      const failure = new Error('database unavailable');
+      deletionRequests.find.mockReset();
+      deletionRequests.find
+        .mockResolvedValueOnce([])
+        .mockRejectedValueOnce(failure);
+
+      await service.processDueDeletions();
+
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+        tags: { background_job: 'account-deletion-warning-sweep' },
+      });
+    });
+
+    it('reports one account whose erasure failed and logs its request id', async () => {
+      const failure = new Error('sweep failed');
+      manager.query.mockImplementation((sql: string) =>
+        sql.includes('DELETE FROM "forum_thread"')
+          ? Promise.reject(failure)
+          : Promise.resolve([]),
+      );
+
+      await service.processDueDeletions();
+
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+        tags: { background_job: 'account-erasure' },
+      });
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(`deletion request ${REQUEST_ID}`),
       );
     });
   });

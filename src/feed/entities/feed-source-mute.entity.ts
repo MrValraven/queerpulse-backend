@@ -22,7 +22,14 @@ import {
 export enum FeedSourceKind {
   Community = 'community',
   ForumThread = 'forum_thread',
+  Cinema = 'cinema',
 }
+
+/**
+ * `source_id` of a `cinema` mute. Cinema has one feed source (the new films
+ * card), so every `cinema` mute row uses this nil uuid.
+ */
+export const CINEMA_FEED_SOURCE_ID = '00000000-0000-0000-0000-000000000000';
 
 /**
  * One row per (member, source) the member has asked their feed to show less

@@ -66,6 +66,7 @@ import {
 } from '../preferences/entities/member-preferences.entity';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { fileStudioAccessRequestForInvite } from '../studio/studio-access-request-filing';
+import { fileCinemaAccessRequestForInvite } from '../cinema/cinema-access-request-filing';
 import {
   Notification,
   NotificationType,
@@ -729,6 +730,8 @@ export class AuthService {
         // Studio landing v2: a member who asked to join from the Studio page lands on the Studio list.
         // Part of this transaction, so a failed signup files nothing.
         await fileStudioAccessRequestForInvite(manager, inviteId, created.id);
+        // A member who asked to join from the Cinema page lands on the Cinema Waiting list; part of this transaction.
+        await fileCinemaAccessRequestForInvite(manager, inviteId, created.id);
         // The inviter vouches for the member they personally brought in — the
         // real endorsement edge behind the "X vouched for you" card the new
         // member sees during onboarding, carrying over the invite's vouch note.
@@ -1354,32 +1357,48 @@ export class AuthService {
 
   /**
    * Revoke the session a single-device logout presents. Resolves to the member
-   * whose live session was revoked, or `null` when the token was unknown or
-   * already dead. `AuthController.logout` uses the owner to remove this
-   * device's push subscription in the same request; the id comes only from a
-   * live row the caller actually held, so a stale cookie can remove nothing.
+   * whose session this call ended, or `null` when the token was unknown or its
+   * whole family was already dead. `AuthController.logout` uses the owner to
+   * remove this device's push subscription in the same request.
+   *
+   * SEC-156: the family's live rows are revoked whenever the presented row
+   * exists, even when that row itself is already revoked. Rotation stamps
+   * `revokedAt` on the parent, so a logout that carries the pre-rotation
+   * cookie while a refresh is still in flight presents a revoked row whose
+   * successor is live. Returning early on that row left the successor live,
+   * listed for 30 days and still receiving pushes. `revokeSessionForToken`
+   * already revokes the family regardless; this matches it.
+   *
+   * The owner id and `USER_SESSION_REVOKED` follow from a live session
+   * actually ending here (the presented row was live, or the family update
+   * stamped at least one row), so a cookie from a family that was already
+   * fully dead removes nothing and drops no sockets.
    */
   async revokeRefreshToken(rawRefreshToken: string): Promise<string | null> {
     const tokenHash = this.hashToken(rawRefreshToken);
-    // Look the row up first so we know whose live sockets to drop. A missing or
-    // already-revoked token is a no-op (logout is best-effort).
+    // Look the row up first so we know whose family to end and whose live
+    // sockets to drop. An unknown token is a no-op (logout is best-effort).
     const row = await this.refreshTokens.findOne({ where: { tokenHash } });
-    if (!row || row.revokedAt) {
+    if (!row) {
       return null;
     }
-    // Revoke the whole FAMILY, not just the presenting row. A device that lost
-    // a rotation race holds one live row while its stranded sibling holds
-    // another (see `issueGraceReplacement`); revoking only the row in hand left
-    // the sibling live and this device still listed as signed in.
+    // Revoke the whole FAMILY's live rows. A device that lost a rotation race
+    // holds one live row while its stranded sibling holds another (see
+    // `issueGraceReplacement`), and a pre-rotation cookie names a revoked
+    // parent whose child is the live row (SEC-156).
     const result = await this.refreshTokens.update(
       { familyId: row.familyId, revokedAt: IsNull() },
       { revokedAt: new Date() },
     );
-    // Never log the token itself — only that a revocation happened.
-    this.logger.log(
-      `Revoked ${result.affected ?? 0} refresh token(s) on logout`,
-    );
-    // Force-disconnect this member's live WebSocket sockets — an open socket
+    const revokedRowCount = result.affected ?? 0;
+    const wasPresentedRowLive = !row.revokedAt;
+    if (!wasPresentedRowLive && revokedRowCount === 0) {
+      // The whole family was already dead: nothing ended here.
+      return null;
+    }
+    // Never log the token itself, only that a revocation happened.
+    this.logger.log(`Revoked ${revokedRowCount} refresh token(s) on logout`);
+    // Force-disconnect this member's live WebSocket sockets: an open socket
     // otherwise outlives logout (the chat gateway consumes this event).
     this.eventEmitter.emit(USER_SESSION_REVOKED, {
       userId: row.userId,

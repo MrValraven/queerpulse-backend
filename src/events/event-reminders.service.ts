@@ -9,6 +9,7 @@ import { NotificationDeliveryService } from '../notifications/notification-deliv
 import { NotificationPreferenceCategory } from '../notifications/notification-preferences';
 import { NotificationPreferencesService } from '../notifications/notification-preferences.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { reportBackgroundError } from '../common/report-background-error';
 import { PushPreviewPrivacyService } from '../push/push-preview-privacy.service';
 import type { PushPayload } from '../push/push.service';
 import { isStorageKey } from '../storage/storage-key';
@@ -70,13 +71,12 @@ export class EventRemindersService {
   async sendDueReminders(): Promise<void> {
     // @nestjs/schedule does not wrap handlers, so an escaping rejection becomes
     // an unhandledRejection, which, absent a Sentry listener, takes the process
-    // down. A DB blip must not restart the server; the next tick retries.
+    // down. A DB blip must not restart the server; the failure is reported to
+    // Sentry and the next tick retries.
     try {
       await this.fanOutDueReminders();
     } catch (error) {
-      this.logger.error(
-        `Event reminder sweep failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
-      );
+      reportBackgroundError(this.logger, 'event-reminders-send', error);
     }
   }
 

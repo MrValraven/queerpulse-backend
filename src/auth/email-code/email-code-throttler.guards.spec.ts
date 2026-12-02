@@ -146,6 +146,37 @@ describe('email code throttler guards', () => {
     ).resolves.toBe('email-code-ip:203.0.113.9');
   });
 
+  it('ip trackers group an IPv6 client by its /64 (SEC-106)', async () => {
+    const guard = expose(EmailCodeRequestIpThrottlerGuard);
+    await expect(
+      guard.publicGetTracker({ ip: '2001:db8:1:2::a' }),
+    ).resolves.toBe('email-code-ip:2001:db8:1:2::/64');
+    await expect(
+      guard.publicGetTracker({ ip: '2001:db8:1:2:ffff:eeee:dddd:b' }),
+    ).resolves.toBe('email-code-ip:2001:db8:1:2::/64');
+    await expect(
+      expose(EmailCodeVerifyIpThrottlerGuard).publicGetTracker({
+        ip: '::ffff:203.0.113.9',
+      }),
+    ).resolves.toBe('email-code-ip:203.0.113.9');
+  });
+
+  it('address tracker is the same for two IPv6 addresses in one /64', async () => {
+    const guard = expose(EmailCodeRequestAddressThrottlerGuard);
+    const body = { email: 'sam@example.com' };
+    const first = await guard.publicGetTracker({ ip: '2001:db8:1:2::a', body });
+    const second = await guard.publicGetTracker({
+      ip: '2001:db8:1:2::b',
+      body,
+    });
+    const otherNetwork = await guard.publicGetTracker({
+      ip: '2001:db8:1:3::a',
+      body,
+    });
+    expect(second).toBe(first);
+    expect(otherNetwork).not.toBe(first);
+  });
+
   it('each guard hands its own limit and window to the base handler', async () => {
     expect(
       await limitsHandedToBase(expose(EmailCodeRequestAddressThrottlerGuard)),

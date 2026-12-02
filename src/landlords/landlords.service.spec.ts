@@ -183,6 +183,7 @@ describe('LandlordsService', () => {
   let introRequests: {
     find: jest.Mock;
     findOne: jest.Mock;
+    exists: jest.Mock;
     create: jest.Mock;
     save: jest.Mock;
     createQueryBuilder: jest.Mock;
@@ -205,9 +206,16 @@ describe('LandlordsService', () => {
   // The takedown/restore pair opens its own transaction, because
   // `ContentModerationService`'s writes take the caller's `EntityManager` so
   // they can enlist in `ModerationService`'s action transaction. The stub runs
-  // the callback straight through with a sentinel manager.
+  // the callback straight through with a sentinel manager. ENG-720 runs the
+  // suggestion and intro-request writes in a transaction too, so the manager
+  // also answers `query` (the advisory lock) and hands back these same
+  // repository mocks from `getRepository`.
   let dataSource: { transaction: jest.Mock };
-  const transactionManager = { sentinel: 'entity-manager' };
+  let transactionManager: {
+    sentinel: string;
+    query: jest.Mock;
+    getRepository: jest.Mock;
+  };
   let adminQueueNotifications: { announce: jest.Mock };
 
   beforeEach(async () => {
@@ -235,6 +243,7 @@ describe('LandlordsService', () => {
     introRequests = {
       find: jest.fn().mockResolvedValue([]),
       findOne: jest.fn().mockResolvedValue(null),
+      exists: jest.fn().mockResolvedValue(false),
       create: jest.fn((row: unknown) => row),
       save: jest.fn((row: unknown) => Promise.resolve(row)),
       createQueryBuilder: jest.fn(() => makePaginatedBuilder([], 0)),
@@ -254,6 +263,13 @@ describe('LandlordsService', () => {
       statesFor: jest.fn().mockResolvedValue(new Map()),
       applyAction: jest.fn().mockResolvedValue(undefined),
       revert: jest.fn().mockResolvedValue(undefined),
+    };
+    transactionManager = {
+      sentinel: 'entity-manager',
+      query: jest.fn().mockResolvedValue([]),
+      getRepository: jest.fn((entity: unknown) =>
+        entity === LandlordIntroRequest ? introRequests : landlords,
+      ),
     };
     dataSource = {
       transaction: jest.fn(
@@ -463,6 +479,24 @@ describe('LandlordsService', () => {
       );
     });
 
+    it('refuses a second suggestion of the same name still in review with a 409 code (ENG-720)', async () => {
+      // The first `exists` call is the pending-suggestion check.
+      landlords.exists.mockResolvedValueOnce(true);
+
+      const suggestion = service.suggest('user-1', { name: '  new   ONE ' });
+
+      await expect(suggestion).rejects.toThrow(ConflictException);
+      await expect(suggestion).rejects.toMatchObject({
+        response: { code: 'LANDLORD_SUGGESTION_ALREADY_PENDING' },
+      });
+      expect(transactionManager.query).toHaveBeenCalledWith(
+        'SELECT pg_advisory_xact_lock(hashtext($1))',
+        ['landlord_suggestion:user-1:new one'],
+      );
+      expect(landlords.save).not.toHaveBeenCalled();
+      expect(adminQueueNotifications.announce).not.toHaveBeenCalled();
+    });
+
     it('tells nobody when the affirming pledge has not been accepted', async () => {
       affirmingPledge.requireAccepted.mockRejectedValue(
         new Error('AFFIRMING_PLEDGE_REQUIRED'),
@@ -642,6 +676,35 @@ describe('LandlordsService', () => {
       );
     });
 
+    it('refuses a second pending intro request to the same landlord with a 409 code (ENG-720)', async () => {
+      landlords.findOne.mockResolvedValue(makeLandlord());
+      introRequests.exists.mockResolvedValue(true);
+
+      const request = service.createIntroRequest(
+        'friendly-landlord',
+        'user-1',
+        { name: 'Sam' },
+      );
+
+      await expect(request).rejects.toThrow(ConflictException);
+      await expect(request).rejects.toMatchObject({
+        response: { code: 'LANDLORD_INTRO_ALREADY_PENDING' },
+      });
+      expect(transactionManager.query).toHaveBeenCalledWith(
+        'SELECT pg_advisory_xact_lock(hashtext($1))',
+        ['landlord_intro:user-1:landlord-1'],
+      );
+      expect(introRequests.exists).toHaveBeenCalledWith({
+        where: {
+          landlordId: 'landlord-1',
+          userId: 'user-1',
+          status: LandlordIntroRequestStatus.Pending,
+        },
+      });
+      expect(introRequests.save).not.toHaveBeenCalled();
+      expect(adminQueueNotifications.announce).not.toHaveBeenCalled();
+    });
+
     it('tells nobody when the verification step-up is refused', async () => {
       landlords.findOne.mockResolvedValue(makeLandlord());
       verification.requireLevel.mockRejectedValue(
@@ -673,6 +736,8 @@ describe('LandlordsService', () => {
           submittedByUserId: null,
         }),
       );
+      // A staff create is no member submission: no pending lock.
+      expect(transactionManager.query).not.toHaveBeenCalled();
     });
 
     it('gives up with a 409 after exhausting slug attempts', async () => {

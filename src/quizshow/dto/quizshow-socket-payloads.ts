@@ -227,6 +227,17 @@ export class QuizshowPhaseCommandPayload {
   phaseId!: string;
 }
 
+/**
+ * `host:next` and `host:end`: the phase command, plus the host's "Count this
+ * game" for the command that finishes the night on the podium. With it an
+ * event game fewer than two members played still takes its game number.
+ */
+export class QuizshowFinishPayload extends QuizshowPhaseCommandPayload {
+  @IsOptional()
+  @IsBoolean()
+  shouldCountGame?: boolean;
+}
+
 export class QuizshowAddTimePayload {
   @Matches(PHASE_ID_PATTERN)
   phaseId!: string;

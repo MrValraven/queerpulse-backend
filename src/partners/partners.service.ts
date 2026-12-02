@@ -7,7 +7,14 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
+import { codedErrorBody } from '../common/coded-error';
 import { isUniqueViolation } from '../common/db-errors';
+import {
+  lockPendingSubmission,
+  normalisedSubmissionName,
+  sameSubmissionName,
+} from '../common/pending-submission-lock';
+import { refuseSelfReview } from '../common/refuse-self-review';
 import { FindOptionsWhere, In, IsNull, Repository } from 'typeorm';
 import { MemberLookup } from '../common/member-ref';
 import {
@@ -30,6 +37,7 @@ import { Profile } from '../users/entities/profile.entity';
 import { UserRole } from '../users/entities/user.entity';
 import { toStoredPlainText } from '../communities/community-plain-text';
 import { partnerApplicationDueAt } from './partner-application-sla';
+import { PARTNER_ERROR_CODE } from './partners.constants';
 import {
   toStoredAtGlance,
   toStoredJointWork,
@@ -388,16 +396,24 @@ export class PartnersService {
   async triage(
     id: string,
     action: 'approve' | 'reject',
-    note?: string,
-    // The admin making the decision. Used only to avoid notifying somebody
-    // about their own action (an admin who applied on behalf of their own
-    // organisation), the same guard `notifyReporterOfOutcomeBestEffort` uses.
-    actorId?: string,
+    note: string | undefined,
+    // The staff member making the decision. Required since SEC-144: the
+    // self-review refusal below needs it on every call.
+    actorId: string,
   ): Promise<PartnerApplicationDTO> {
     const partner = await this.partners.findOne({ where: { id } });
     if (!partner) {
       throw new NotFoundException('Partner application not found');
     }
+    // SEC-144: approval publishes the organisation into the public directory
+    // and hands the applicant its page, so the person who filed it, or who
+    // already maintains that page, cannot decide on it. Someone else reviews.
+    refuseSelfReview(
+      actorId,
+      [partner.submittedById, partner.ownerUserId],
+      PARTNER_ERROR_CODE.PARTNER_SELF_REVIEW,
+      'Someone else has to review a partner application you filed or a partner page you maintain',
+    );
 
     const decidedStatus =
       action === 'approve' ? PartnerStatus.Approved : PartnerStatus.Rejected;
@@ -717,63 +733,93 @@ export class PartnersService {
   // `slug` is the real backstop and turns that race into a 23505, forcing a
   // retry with a freshly recomputed slug (mirrors
   // `CompaniesService.createWithUniqueSlug`/
-  // `VolunteeringService.createWithUniqueSlug`). No child rows are seeded
-  // alongside a partner (unlike companies' team / volunteering's team), so
-  // there's no need for `DataSource.transaction` here — a single `save()`
-  // retry is enough.
+  // `VolunteeringService.createWithUniqueSlug`).
+  //
+  // ENG-720: each attempt is one transaction that takes the member's
+  // pending-application lock for this business name, refuses a second pending
+  // application for it, and inserts. The retry loop sits OUTSIDE the
+  // transaction on purpose: a 23505 aborts the Postgres transaction it happens
+  // in, so the next attempt has to start a fresh one.
   private async createWithUniqueSlug(
     memberId: string,
     dto: CreatePartnerApplicationInput,
   ): Promise<Partner> {
+    const storedName = toStoredPlainText(dto.name);
     const MAX_ATTEMPTS = 5;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      const slug = await allocateUniqueSlug(
-        slugify(dto.handle ?? dto.name, 'partner'),
-        (s) => this.partners.exists({ where: { slug: s } }),
-      );
-
       try {
-        return await this.partners.save(
-          this.partners.create({
-            slug,
-            // Every free-text field is stripped of markup HERE, on the way in
-            // (PRD-263), for the same reason the edit paths are: these strings
-            // land verbatim on two `@Public()` pages, and the write boundary
-            // is the one place that catches a crafted API call as well as the
-            // form. `email`/`website` inside `contact` are left alone by
-            // `normalizeContact` — their own validators already constrain them.
-            name: toStoredPlainText(dto.name),
-            logo: toStoredPlainText(dto.logo),
-            region: dto.region,
-            regionLabel: toStoredPlainText(dto.regionLabel),
-            city: toStoredPlainText(dto.city),
-            desc: toStoredPlainText(dto.desc),
-            tags: toStoredLines(dto.tags ?? []),
-            tier: toStoredPlainText(dto.tier),
-            since: toStoredPlainText(dto.since),
-            eyebrow: toStoredPlainText(dto.eyebrow),
-            tagline: toStoredPlainText(dto.tagline),
-            about: toStoredLines(dto.about ?? []),
-            stats: toStoredStats(dto.stats ?? []),
-            aboutMore: toStoredSections(dto.aboutMore ?? []),
-            jointWork: toStoredJointWork(dto.jointWork ?? []),
-            timeline: toStoredTimeline(dto.timeline ?? []),
-            how: toStoredSections(dto.how ?? []),
-            funding: toStoredPlainText(dto.funding ?? ''),
-            atGlance: toStoredAtGlance(dto.atGlance ?? []),
-            contact: normalizeContact(dto.contact),
-            status: PartnerStatus.Pending,
-            // A pending application has no public profile to maintain, so it
-            // has no owner. `triage` stamps one on approval.
-            ownerUserId: null,
-            submittedById: memberId,
-            reviewNote: null,
-            // OPS-04. Stamped once, from the single window in
-            // `partner-application-sla.ts`. Fourteen days is slow and honest;
-            // the point is that six weeks now goes red.
-            dueAt: partnerApplicationDueAt(new Date()),
-          }),
-        );
+        return await this.partners.manager.transaction(async (manager) => {
+          await lockPendingSubmission(
+            manager,
+            'partner_application',
+            memberId,
+            normalisedSubmissionName(storedName),
+          );
+          const partnersInTransaction = manager.getRepository(Partner);
+          // One member can run several organisations (see `listOwned`), so
+          // the dedupe is per business name, compared case and space blind.
+          const hasPendingApplication = await partnersInTransaction.exists({
+            where: {
+              submittedById: memberId,
+              status: PartnerStatus.Pending,
+              name: sameSubmissionName(storedName),
+            },
+          });
+          if (hasPendingApplication) {
+            throw new ConflictException(
+              codedErrorBody(
+                PARTNER_ERROR_CODE.PARTNER_APPLICATION_ALREADY_PENDING,
+                'You already have a pending application for this organisation',
+              ),
+            );
+          }
+          const slug = await allocateUniqueSlug(
+            slugify(dto.handle ?? dto.name, 'partner'),
+            (candidateSlug) =>
+              partnersInTransaction.exists({ where: { slug: candidateSlug } }),
+          );
+          return partnersInTransaction.save(
+            partnersInTransaction.create({
+              slug,
+              // Every free-text field is stripped of markup HERE, on the way in
+              // (PRD-263), for the same reason the edit paths are: these strings
+              // land verbatim on two `@Public()` pages, and the write boundary
+              // is the one place that catches a crafted API call as well as the
+              // form. `email`/`website` inside `contact` are left alone by
+              // `normalizeContact`: their own validators already constrain them.
+              name: storedName,
+              logo: toStoredPlainText(dto.logo),
+              region: dto.region,
+              regionLabel: toStoredPlainText(dto.regionLabel),
+              city: toStoredPlainText(dto.city),
+              desc: toStoredPlainText(dto.desc),
+              tags: toStoredLines(dto.tags ?? []),
+              tier: toStoredPlainText(dto.tier),
+              since: toStoredPlainText(dto.since),
+              eyebrow: toStoredPlainText(dto.eyebrow),
+              tagline: toStoredPlainText(dto.tagline),
+              about: toStoredLines(dto.about ?? []),
+              stats: toStoredStats(dto.stats ?? []),
+              aboutMore: toStoredSections(dto.aboutMore ?? []),
+              jointWork: toStoredJointWork(dto.jointWork ?? []),
+              timeline: toStoredTimeline(dto.timeline ?? []),
+              how: toStoredSections(dto.how ?? []),
+              funding: toStoredPlainText(dto.funding ?? ''),
+              atGlance: toStoredAtGlance(dto.atGlance ?? []),
+              contact: normalizeContact(dto.contact),
+              status: PartnerStatus.Pending,
+              // A pending application has no public profile to maintain, so it
+              // has no owner. `triage` stamps one on approval.
+              ownerUserId: null,
+              submittedById: memberId,
+              reviewNote: null,
+              // OPS-04. Stamped once, from the single window in
+              // `partner-application-sla.ts`. Fourteen days is slow and honest;
+              // the point is that six weeks now goes red.
+              dueAt: partnerApplicationDueAt(new Date()),
+            }),
+          );
+        });
       } catch (err) {
         if (isUniqueViolation(err)) {
           if (attempt < MAX_ATTEMPTS) {

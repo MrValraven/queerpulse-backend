@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   HttpException,
+  NotFoundException,
 } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
@@ -13,10 +14,14 @@ import { EventAudienceGateService } from '../events/event-audience-gate.service'
 import { EventsService } from '../events/events.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { BlockFilterService } from '../social/block-filter.service';
 import { Profile } from '../users/entities/profile.entity';
 import { EventMatchConfig } from './entities/event-match-config.entity';
 import { EventMatchEntry } from './entities/event-match-entry.entity';
-import { GoTogetherEligibilityService } from './go-together-eligibility.service';
+import {
+  GoTogetherEligibilityService,
+  type MemberBlocker,
+} from './go-together-eligibility.service';
 import { GoTogetherEntryService } from './go-together-entry.service';
 import { GoTogetherHostService } from './go-together-host.service';
 import { GoTogetherProfileService } from './go-together-profile.service';
@@ -103,6 +108,7 @@ describe('GoTogetherEntryService', () => {
   };
   let connections: { areConnected: jest.Mock };
   let notifications: { create: jest.Mock };
+  let blockFilter: { isBlockedEitherWay: jest.Mock };
 
   beforeEach(async () => {
     entryRows = [];
@@ -150,6 +156,7 @@ describe('GoTogetherEntryService', () => {
     };
     connections = { areConnected: jest.fn().mockResolvedValue(true) };
     notifications = { create: jest.fn().mockResolvedValue(null) };
+    blockFilter = { isBlockedEitherWay: jest.fn().mockResolvedValue(false) };
 
     const moduleRef = await Test.createTestingModule({
       providers: [
@@ -174,6 +181,7 @@ describe('GoTogetherEntryService', () => {
         { provide: GoTogetherProfileService, useValue: profileService },
         { provide: ConnectionsService, useValue: connections },
         { provide: NotificationsService, useValue: notifications },
+        { provide: BlockFilterService, useValue: blockFilter },
       ],
     }).compile();
     service = moduleRef.get(GoTogetherEntryService);
@@ -270,6 +278,140 @@ describe('GoTogetherEntryService', () => {
       }),
       'me',
     );
+  });
+
+  describe('pair invites answer the same whatever the friend RSVP (SEC-118)', () => {
+    const pairOptIn = {
+      mode: 'pair' as const,
+      partnerSlug: 'friend-slug',
+      hostAnswers: { q1: 'o1' },
+    };
+
+    /** Keeps saved rows so the card read after the write sees them. */
+    function persistSaves(): void {
+      entries.save.mockImplementation((row: EventMatchEntry) => {
+        entryRows = entryRows.filter((stored) => stored.userId !== row.userId);
+        entryRows.push(row);
+        return Promise.resolve(row);
+      });
+    }
+
+    function friendBlocker(blocker: MemberBlocker | null): void {
+      eligibility.memberBlockers.mockImplementation(
+        (_eventId: string, userIds: string[]) =>
+          Promise.resolve(
+            new Map(
+              blocker && userIds.includes('friend')
+                ? [['friend', blocker]]
+                : [],
+            ),
+          ),
+      );
+    }
+
+    it('returns the identical card for a friend who is going and one who is not', async () => {
+      persistSaves();
+      friendBlocker(null);
+      const liveCard = await service.optIn('picnic', 'me', pairOptIn);
+      expect(notifications.create).toHaveBeenCalledTimes(1);
+
+      entryRows = [];
+      notifications.create.mockClear();
+      friendBlocker('notGoing');
+      const dormantCard = await service.optIn('picnic', 'me', pairOptIn);
+
+      expect(dormantCard).toEqual(liveCard);
+      expect(dormantCard.pair).toMatchObject({
+        partner: { slug: 'friend-slug' },
+        status: 'pending',
+        direction: 'sent',
+      });
+      // The dormant invite is stored but reaches the friend only once they
+      // could answer it.
+      expect(entries.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          userId: 'me',
+          pairPartnerId: 'friend',
+          pairStatus: 'pending',
+        }),
+      );
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+
+    it('stores a dormant invite to a friend who is already grouped', async () => {
+      entryRows.push({
+        id: 'entry-friend',
+        eventId: 'event-1',
+        userId: 'friend',
+        pairPartnerId: null,
+        pairStatus: 'none',
+        status: 'grouped',
+        lens: null,
+      });
+      await service.optIn('picnic', 'me', pairOptIn);
+      expect(entries.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'me',
+          pairPartnerId: 'friend',
+          pairStatus: 'pending',
+        }),
+      );
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+
+    it('answers a block either way exactly like a member who is not a connection', async () => {
+      connections.areConnected.mockResolvedValue(false);
+      const notConnected = await expectRejection(
+        service.optIn('picnic', 'me', pairOptIn),
+        ConflictException,
+        { code: 'GO_TOGETHER_PARTNER_UNAVAILABLE' },
+      );
+      connections.areConnected.mockResolvedValue(true);
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      const blocked = await expectRejection(
+        service.optIn('picnic', 'me', pairOptIn),
+        ConflictException,
+        { code: 'GO_TOGETHER_PARTNER_UNAVAILABLE' },
+      );
+      expect(blocked.getStatus()).toBe(notConnected.getStatus());
+      expect(blocked.getResponse()).toEqual(notConnected.getResponse());
+      expect(entries.save).not.toHaveBeenCalled();
+    });
+
+    it('keeps an invite off the card of a member who cannot answer it yet', async () => {
+      entryRows.push({
+        id: 'entry-friend',
+        eventId: 'event-1',
+        userId: 'friend',
+        pairPartnerId: 'me',
+        pairStatus: 'pending',
+        status: 'waiting',
+        lens: null,
+      });
+      eligibility.memberBlockers.mockResolvedValue(
+        new Map([['me', 'notGoing']]),
+      );
+      const card = await service.card('picnic', 'me');
+      expect(card.state).toBe('ineligible');
+      expect(card.pair).toBeNull();
+    });
+
+    it('refuses an acceptance across a block as an invite that is no longer open', async () => {
+      entryRows.push({
+        id: 'entry-friend',
+        eventId: 'event-1',
+        userId: 'friend',
+        pairPartnerId: 'me',
+        pairStatus: 'pending',
+        status: 'waiting',
+        lens: null,
+      });
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      await expect(
+        service.acceptPair('picnic', 'me', { hostAnswers: { q1: 'o2' } }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
   });
 
   it('refuses to accept an invite with a different group focus than the inviter', async () => {

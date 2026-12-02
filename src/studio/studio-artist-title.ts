@@ -23,7 +23,10 @@ import type { SubprofileKind } from '../subprofiles/subprofile-kinds';
  *
  * Privacy: the owner name is read only for linked personas, the same rule as
  * the persona card's `ownerName` (`subprofile-response.ts`). An unlinked
- * persona keeps its bare name, and no owner id ever reaches a response.
+ * persona keeps its bare name, and no owner id ever reaches a response. A
+ * `@Public()` Studio route (the landing) is never retitled at all: its body
+ * reaches signed-out visitors and a shared cache, so the interceptor skips it
+ * and Linked personas keep their bare names there (SEC-134).
  */
 
 /** How deep the walk follows nested objects and arrays. Studio responses nest

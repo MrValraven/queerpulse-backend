@@ -7,6 +7,7 @@ import { toImageUrl } from '../common/image-url';
 import { MemberLookup, MemberRef } from '../common/member-ref';
 import { isForeignKeyViolation } from '../common/db-errors';
 import { toStoredPlainTextOrNull } from '../communities/community-plain-text';
+import { SubprofileLinkVisibility } from '../subprofiles/entities/subprofile.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { CreateStudioPurchaseDto } from './dto/create-studio-purchase.dto';
 import { UpdateStudioPurchaseWallDto } from './dto/update-studio-purchase-wall.dto';
@@ -94,7 +95,9 @@ function callerPurchaseIdSql(
  * true when it exists, `pending_purchase_id` is the caller's pending
  * purchase of this exact item, `is_blocked` a block either way with any
  * member of a LINKED persona (an unlinked one sells to anyone alike, so a
- * refusal cannot test who runs it, SEC-02), `payment_method_count` the persona's methods.
+ * refusal cannot test who runs it, SEC-02), `payment_method_count` the persona's methods,
+ * `is_persona_unlinked` true unless the persona is linked (a gone persona
+ * reads as unlinked, so its methods stay hidden until a purchase starts).
  */
 export const OFFER_FACTS_SQL = `SELECT "facts".*,
        ("facts"."owned_purchase_id" IS NOT NULL) AS "is_owned"
@@ -112,7 +115,12 @@ export const OFFER_FACTS_SQL = `SELECT "facts".*,
            ${blockedWithAnyLinkedPersonaMemberSql('$3::uuid', '"release"."subprofile_id"')} AS "is_blocked",
            (SELECT COUNT(*)::int
               FROM "studio_payment_methods" "method"
-             WHERE "method"."subprofile_id" = "release"."subprofile_id") AS "payment_method_count"
+             WHERE "method"."subprofile_id" = "release"."subprofile_id") AS "payment_method_count",
+           NOT EXISTS (
+             SELECT 1 FROM "subprofiles" "persona"
+              WHERE "persona"."id" = "release"."subprofile_id"
+                AND "persona"."link_visibility" = '${SubprofileLinkVisibility.Linked}'
+           ) AS "is_persona_unlinked"
       FROM "studio_releases" "release"
      WHERE "release"."id" = $1::uuid
   ) "facts"`;
@@ -252,6 +260,7 @@ interface OfferFactsRow {
   pending_purchase_id: string | null;
   is_blocked: boolean;
   payment_method_count: number;
+  is_persona_unlinked: boolean;
 }
 
 interface TrackOfferRow {
@@ -572,11 +581,17 @@ export class StudioPurchasesService {
     );
     const personaId = item.row.artist_id;
     // A block between the viewer and the artist hides the payment methods in
-    // every state, a pending purchase included.
-    const paymentMethods =
-      !factsRow.is_blocked && (state === 'can_buy' || state === 'pending')
-        ? await this.paymentMethodsOf(personaId)
-        : [];
+    // every state, a pending purchase included. An unlinked persona's MB WAY
+    // number or IBAN holder name shows who runs it, so its methods wait until
+    // the viewer starts a purchase (SEC-149).
+    const hasPaymentMethodsAfterStart = factsRow.is_persona_unlinked === true;
+    const isPaymentMethodsShown =
+      !factsRow.is_blocked &&
+      (state === 'pending' ||
+        (state === 'can_buy' && !hasPaymentMethodsAfterStart));
+    const paymentMethods = isPaymentMethodsShown
+      ? await this.paymentMethodsOf(personaId)
+      : [];
     const identityOptions =
       state === 'can_buy'
         ? (await this.identityOptionsFor(this.dataSource, userId, personaId))
@@ -603,6 +618,7 @@ export class StudioPurchasesService {
           purchasesById.get(factsRow.owned_purchase_id ?? '') ?? null,
       },
       paymentMethods,
+      hasPaymentMethodsAfterStart,
       identityOptions,
     };
     if (item.trackId === null) {

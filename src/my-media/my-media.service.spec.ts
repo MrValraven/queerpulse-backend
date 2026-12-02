@@ -10,6 +10,8 @@ import { MediaReferenceResolver } from '../media-references/media-reference.reso
 import { MediaReference } from '../media-references/media-reference.types';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
+import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import { storageKeyOwnerId } from '../storage/storage-key';
 
 /** No upload in these suites has a saved crop. */
 const noCrops = {
@@ -29,11 +31,33 @@ const personaKeysProvider = () => ({
   useValue: personaImageKeys,
 });
 
+/** SEC-136: the owner-free member avatar registry. No owner-free avatars
+ *  unless a test stages some; a legacy key resolves to its middle segment,
+ *  like the real `resolveOwnerId`. */
+let memberStorageKeys: {
+  listObjectsOf: jest.Mock;
+  resolveOwnerId: jest.Mock;
+  forgetDeletedKeys: jest.Mock;
+};
+const memberKeysProvider = () => ({
+  provide: MemberStorageKeysService,
+  useValue: memberStorageKeys,
+});
+
 beforeEach(() => {
   personaImageKeys = {
     listObjectsUploadedBy: jest.fn().mockResolvedValue([]),
     findRegistration: jest.fn().mockResolvedValue(null),
     unregister: jest.fn().mockResolvedValue(undefined),
+  };
+  memberStorageKeys = {
+    listObjectsOf: jest.fn().mockResolvedValue([]),
+    resolveOwnerId: jest
+      .fn()
+      .mockImplementation((key: string) =>
+        Promise.resolve(storageKeyOwnerId(key)),
+      ),
+    forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
   };
 });
 
@@ -60,6 +84,7 @@ describe('MyMediaService.listMine', () => {
         },
         noCrops,
         personaKeysProvider(),
+        memberKeysProvider(),
       ],
     }).compile();
   }
@@ -248,6 +273,7 @@ describe('MyMediaService.deleteMine', () => {
         },
         noCrops,
         personaKeysProvider(),
+        memberKeysProvider(),
       ],
     }).compile();
   }
@@ -368,6 +394,7 @@ describe('MyMediaService persona-scoped uploads', () => {
         },
         noCrops,
         personaKeysProvider(),
+        memberKeysProvider(),
       ],
     }).compile();
   }
@@ -460,5 +487,130 @@ describe('MyMediaService persona-scoped uploads', () => {
     ).rejects.toBeInstanceOf(ConflictException);
     expect(deleteObjectByReference).not.toHaveBeenCalled();
     expect(personaImageKeys.unregister).not.toHaveBeenCalled();
+  });
+});
+
+// SEC-136: a new avatar lives under an owner-free key; the
+// `member_storage_keys` registry records it as the caller's.
+describe('MyMediaService owner-free member avatars', () => {
+  const userId = '11111111-1111-1111-1111-111111111111';
+  const otherId = '22222222-2222-2222-2222-222222222222';
+  const MEMBER_AVATAR_KEY =
+    'member-avatars/33333333-3333-4333-8333-333333333333/44444444-4444-4444-8444-444444444444.jpg';
+  const LEGACY_KEY = `avatars/${userId}/55555555-5555-4555-8555-555555555555.jpg`;
+
+  function makeService(
+    deleteObjectByReference: jest.Mock = jest.fn().mockResolvedValue(true),
+    listObjects: jest.Mock = jest
+      .fn()
+      .mockResolvedValue({ objects: [], nextContinuationToken: null }),
+  ) {
+    return Test.createTestingModule({
+      providers: [
+        MyMediaService,
+        {
+          provide: StorageService,
+          useValue: { listObjects, deleteObjectByReference },
+        },
+        {
+          provide: MediaReferenceResolver,
+          useValue: {
+            resolve: jest.fn().mockResolvedValue({
+              references: new Map<string, MediaReference[]>(),
+              degraded: false,
+            }),
+          },
+        },
+        noCrops,
+        personaKeysProvider(),
+        memberKeysProvider(),
+      ],
+    }).compile();
+  }
+
+  it('lists them as avatars and leaves out the legacy object they were copied from', async () => {
+    memberStorageKeys.listObjectsOf.mockResolvedValue([
+      {
+        key: MEMBER_AVATAR_KEY,
+        size: 9,
+        lastModified: '2026-03-01T00:00:00.000Z',
+        uploadKind: 'avatar',
+        legacyKey: LEGACY_KEY,
+      },
+    ]);
+    const listObjects = jest.fn().mockImplementation(({ prefix }) =>
+      Promise.resolve({
+        objects:
+          prefix === `avatars/${userId}/`
+            ? [
+                {
+                  key: LEGACY_KEY,
+                  size: 9,
+                  lastModified: '2026-01-01T00:00:00.000Z',
+                },
+              ]
+            : [],
+        nextContinuationToken: null,
+      }),
+    );
+    const service = (await makeService(undefined, listObjects)).get(
+      MyMediaService,
+    );
+
+    const response = await service.listMine(userId);
+
+    expect(memberStorageKeys.listObjectsOf).toHaveBeenCalledWith(userId);
+    expect(response.items).toEqual([
+      expect.objectContaining({
+        key: MEMBER_AVATAR_KEY,
+        kind: 'avatar',
+        fileUrl: `/files/${MEMBER_AVATAR_KEY}`,
+      }),
+    ]);
+  });
+
+  it('deletes one the caller owns, then forgets its registry row', async () => {
+    memberStorageKeys.resolveOwnerId.mockResolvedValue(userId);
+    const deleteObjectByReference = jest.fn().mockResolvedValue(true);
+    const service = (await makeService(deleteObjectByReference)).get(
+      MyMediaService,
+    );
+
+    await service.deleteMine(userId, MEMBER_AVATAR_KEY);
+
+    expect(memberStorageKeys.resolveOwnerId).toHaveBeenCalledWith(
+      MEMBER_AVATAR_KEY,
+    );
+    expect(deleteObjectByReference).toHaveBeenCalledWith(MEMBER_AVATAR_KEY);
+    expect(memberStorageKeys.forgetDeletedKeys).toHaveBeenCalledWith([
+      MEMBER_AVATAR_KEY,
+    ]);
+  });
+
+  it('refuses one the registry records as somebody else', async () => {
+    memberStorageKeys.resolveOwnerId.mockResolvedValue(otherId);
+    const deleteObjectByReference = jest.fn();
+    const service = (await makeService(deleteObjectByReference)).get(
+      MyMediaService,
+    );
+
+    await expect(
+      service.deleteMine(userId, MEMBER_AVATAR_KEY),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(deleteObjectByReference).not.toHaveBeenCalled();
+    expect(memberStorageKeys.forgetDeletedKeys).not.toHaveBeenCalled();
+  });
+
+  it('refuses one no registry row names', async () => {
+    memberStorageKeys.resolveOwnerId.mockResolvedValue(null);
+    const deleteObjectByReference = jest.fn();
+    const service = (await makeService(deleteObjectByReference)).get(
+      MyMediaService,
+    );
+
+    await expect(
+      service.deleteMine(userId, MEMBER_AVATAR_KEY),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(deleteObjectByReference).not.toHaveBeenCalled();
   });
 });

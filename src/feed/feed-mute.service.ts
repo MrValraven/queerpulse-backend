@@ -5,6 +5,7 @@ import { communityPathFor } from '../communities/community-paths';
 import { Community } from '../communities/entities/community.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import {
+  CINEMA_FEED_SOURCE_ID,
   FeedSourceKind,
   FeedSourceMute,
 } from './entities/feed-source-mute.entity';
@@ -14,16 +15,19 @@ import { FeedMutedSourceResponse } from './feed-mute-response';
  * The source ids one viewer has muted, split by kind so `fetchCandidates`
  * can apply each to the columns that actually carry it. Empty arrays mean
  * "nothing muted" and every caller must skip the predicate entirely rather
- * than emitting an `IN ()`, which is invalid SQL.
+ * than emitting an `IN ()`, which is invalid SQL. `isCinemaMuted` is true when
+ * the viewer has turned off the "New on Cinema" card.
  */
 export interface MutedFeedSources {
   communityIds: string[];
   forumThreadIds: string[];
+  isCinemaMuted?: boolean;
 }
 
 export const NO_MUTED_SOURCES: MutedFeedSources = {
   communityIds: [],
   forumThreadIds: [],
+  isCinemaMuted: false,
 };
 
 /**
@@ -62,14 +66,22 @@ export class FeedMuteService {
     const rows = await this.mutes.find({ where: { userId: viewerId } });
     const communityIds: string[] = [];
     const forumThreadIds: string[] = [];
+    let isCinemaMuted = false;
     for (const row of rows) {
       if (row.sourceKind === FeedSourceKind.Community) {
         communityIds.push(row.sourceId);
-      } else {
+      } else if (row.sourceKind === FeedSourceKind.ForumThread) {
         forumThreadIds.push(row.sourceId);
+      } else if (
+        row.sourceKind === FeedSourceKind.Cinema &&
+        row.sourceId === CINEMA_FEED_SOURCE_ID
+      ) {
+        isCinemaMuted = true;
       }
     }
-    return { communityIds, forumThreadIds };
+    return isCinemaMuted
+      ? { communityIds, forumThreadIds, isCinemaMuted }
+      : { communityIds, forumThreadIds };
   }
 
   /**
@@ -144,6 +156,17 @@ export class FeedMuteService {
 
     const resolved: FeedMutedSourceResponse[] = [];
     for (const row of rows) {
+      if (row.sourceKind === FeedSourceKind.Cinema) {
+        if (row.sourceId !== CINEMA_FEED_SOURCE_ID) continue;
+        resolved.push({
+          sourceKind: FeedSourceKind.Cinema,
+          sourceId: row.sourceId,
+          name: 'New on Cinema',
+          link: '/cinema',
+          mutedAt: row.createdAt.toISOString(),
+        });
+        continue;
+      }
       if (row.sourceKind === FeedSourceKind.Community) {
         const community = communityById.get(row.sourceId);
         if (!community) continue;
@@ -156,6 +179,7 @@ export class FeedMuteService {
         });
         continue;
       }
+      if (row.sourceKind !== FeedSourceKind.ForumThread) continue;
       const thread = threadById.get(row.sourceId);
       if (!thread) continue;
       resolved.push({
@@ -173,10 +197,17 @@ export class FeedMuteService {
     sourceKind: FeedSourceKind,
     sourceId: string,
   ): Promise<void> {
-    const exists =
-      sourceKind === FeedSourceKind.Community
-        ? await this.communities.exist({ where: { id: sourceId } })
-        : await this.forumThreads.exist({ where: { id: sourceId } });
+    let exists: boolean;
+    if (sourceKind === FeedSourceKind.Cinema) {
+      // One fixed source, so there is nothing to query and no grant to check.
+      exists = sourceId === CINEMA_FEED_SOURCE_ID;
+    } else if (sourceKind === FeedSourceKind.Community) {
+      exists = await this.communities.exist({ where: { id: sourceId } });
+    } else if (sourceKind === FeedSourceKind.ForumThread) {
+      exists = await this.forumThreads.exist({ where: { id: sourceId } });
+    } else {
+      exists = false;
+    }
     if (!exists) {
       throw new NotFoundException('That source does not exist.');
     }

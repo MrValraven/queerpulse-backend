@@ -7,6 +7,7 @@ import {
   HttpStatus,
   Logger,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -236,12 +237,26 @@ export class AdminListingsController {
   @ApiOperation({ summary: 'Accept or dismiss an edit suggestion' })
   @ApiOkResponse({ description: 'The resolved edit suggestion.' })
   @ApiNotFoundResponse({ description: 'No edit suggestion or listing found.' })
+  @ApiBadRequestResponse({ description: 'The id is not a uuid.' })
+  @ApiForbiddenResponse({
+    description:
+      'The resolver filed the suggestion (`code: EDIT_SUGGESTION_SELF_REVIEW`), ' +
+      'owns or co-manages the listing (`code: EDIT_SUGGESTION_OWN_LISTING`), ' +
+      'or typed a replacement value without the admin role ' +
+      '(`code: EDIT_SUGGESTION_OVERRIDE_NEEDS_ADMIN`).',
+  })
+  @ApiConflictResponse({
+    description:
+      'The suggestion was already accepted or dismissed (`code: EDIT_SUGGESTION_ALREADY_DECIDED`).',
+  })
   resolveEditSuggestion(
     @CurrentUser() user: CurrentUserData,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: ResolveEditSuggestionDto,
   ) {
-    return this.editSuggestionsService.resolve(id, user.userId, dto);
+    // The account tier comes off the authenticated user, so a
+    // `directory_moderator` grant never counts as Admin for an override.
+    return this.editSuggestionsService.resolve(id, user.userId, dto, user.role);
   }
 
   @Get('claims')
@@ -264,9 +279,10 @@ export class AdminListingsController {
   @ApiOkResponse({ description: 'The reviewed claim.' })
   @ApiNotFoundResponse({ description: 'No claim or listing found.' })
   @ApiConflictResponse({ description: 'This claim has already been reviewed.' })
+  @ApiBadRequestResponse({ description: 'The id is not a uuid.' })
   reviewClaim(
     @CurrentUser() user: CurrentUserData,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: ReviewListingClaimDto,
   ) {
     return this.listingClaimsService.review(id, user.userId, dto.decision);

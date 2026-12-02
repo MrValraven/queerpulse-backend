@@ -1,6 +1,5 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-// DO NOT RUN: authored for review only; the maintainer runs migrations.
 /**
  * Tightens `messages.sender_identity_id`, added nullable by `1821220000000`,
  * once its backfill has run: the index and the CHECK that a message with a

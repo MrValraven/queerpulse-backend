@@ -7,6 +7,7 @@ import {
 } from '../communities/entities/community.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import {
+  CINEMA_FEED_SOURCE_ID,
   FeedSourceKind,
   FeedSourceMute,
 } from './entities/feed-source-mute.entity';
@@ -193,6 +194,85 @@ describe('FeedMuteService', () => {
 
     expect(list).toHaveLength(1);
     expect(list[0]?.link).toBe('/book-club/club');
+  });
+
+  it('mutes New on Cinema with the sentinel id, idempotently', async () => {
+    await expect(
+      service.mute('viewer-1', FeedSourceKind.Cinema, CINEMA_FEED_SOURCE_ID),
+    ).resolves.toEqual({ muted: true });
+
+    expect(communities.exist).not.toHaveBeenCalled();
+    expect(forumThreads.exist).not.toHaveBeenCalled();
+    expect(builder.orIgnore).toHaveBeenCalled();
+    expect(builder.values).toHaveBeenCalledWith({
+      userId: 'viewer-1',
+      sourceKind: FeedSourceKind.Cinema,
+      sourceId: CINEMA_FEED_SOURCE_ID,
+    });
+  });
+
+  it('refuses a Cinema mute with any other id', async () => {
+    await expect(
+      service.mute(
+        'viewer-1',
+        FeedSourceKind.Cinema,
+        '11111111-1111-1111-1111-111111111111',
+      ),
+    ).rejects.toThrow('That source does not exist.');
+    expect(builder.execute).not.toHaveBeenCalled();
+  });
+
+  it('reads a Cinema mute row as isCinemaMuted and keeps it out of the thread ids', async () => {
+    mutes.find.mockResolvedValue([
+      muteRow({
+        id: 'mute-3',
+        sourceKind: FeedSourceKind.Cinema,
+        sourceId: CINEMA_FEED_SOURCE_ID,
+      }),
+      muteRow({
+        id: 'mute-2',
+        sourceKind: FeedSourceKind.ForumThread,
+        sourceId: 'thread-1',
+      }),
+    ]);
+
+    await expect(service.mutedSources('viewer-1')).resolves.toEqual({
+      communityIds: [],
+      forumThreadIds: ['thread-1'],
+      isCinemaMuted: true,
+    });
+  });
+
+  it('lists the Cinema mute with its label and link', async () => {
+    mutes.find.mockResolvedValue([
+      muteRow({
+        id: 'mute-3',
+        sourceKind: FeedSourceKind.Cinema,
+        sourceId: CINEMA_FEED_SOURCE_ID,
+      }),
+    ]);
+
+    await expect(service.list('viewer-1')).resolves.toEqual([
+      {
+        sourceKind: FeedSourceKind.Cinema,
+        sourceId: CINEMA_FEED_SOURCE_ID,
+        name: 'New on Cinema',
+        link: '/cinema',
+        mutedAt: '2026-08-10T00:00:00.000Z',
+      },
+    ]);
+  });
+
+  it('unmutes New on Cinema', async () => {
+    await expect(
+      service.unmute('viewer-1', FeedSourceKind.Cinema, CINEMA_FEED_SOURCE_ID),
+    ).resolves.toEqual({ muted: false });
+
+    expect(mutes.delete).toHaveBeenCalledWith({
+      userId: 'viewer-1',
+      sourceKind: FeedSourceKind.Cinema,
+      sourceId: CINEMA_FEED_SOURCE_ID,
+    });
   });
 
   it('drops a row whose subject no longer exists rather than showing a dead entry', async () => {

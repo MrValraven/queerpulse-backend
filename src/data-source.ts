@@ -33,7 +33,9 @@ export default new DataSource({
   // identically, or `migration:run:prod` succeeds against a connection the app
   // then cannot open. See src/config/database-ssl.ts.
   ssl: resolvePostgresSsl(),
-  // Turn an undefined value in a `where` clause into an error instead of a
-  // silently-dropped predicate (which would match/mutate an unintended row).
-  invalidWhereValuesBehavior: { undefined: 'throw' },
+  // Turn an undefined or null value in a `where` clause into an error. The
+  // default drops the predicate, so the query would match or mutate an
+  // unintended row (an update or delete whose criteria keys are all null
+  // loses its whole WHERE). Use `IsNull()` to match NULL on purpose.
+  invalidWhereValuesBehavior: { undefined: 'throw', null: 'throw' },
 });
