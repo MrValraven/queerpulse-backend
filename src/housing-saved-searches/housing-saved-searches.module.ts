@@ -5,6 +5,7 @@ import { HousingSavedSearch } from './entities/housing-saved-search.entity';
 import { HousingSavedSearchAlertsListener } from './housing-saved-search-alerts.listener';
 import { HousingSavedSearchesController } from './housing-saved-searches.controller';
 import { HousingSavedSearchesService } from './housing-saved-searches.service';
+import { HousingSavedSearchesExportContributor } from './housing-saved-searches-export-contributors';
 
 /**
  * Member saved housing searches + the go-live alert fan-out (Wave B3 P2.5).
@@ -19,6 +20,10 @@ import { HousingSavedSearchesService } from './housing-saved-searches.service';
     NotificationsModule,
   ],
   controllers: [HousingSavedSearchesController],
-  providers: [HousingSavedSearchesService, HousingSavedSearchAlertsListener],
+  providers: [
+    HousingSavedSearchesService,
+    HousingSavedSearchAlertsListener,
+    HousingSavedSearchesExportContributor,
+  ],
 })
 export class HousingSavedSearchesModule {}

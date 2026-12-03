@@ -25,6 +25,10 @@ import { NotificationsController } from './notifications.controller';
 import { NotificationsListener } from './notifications.listener';
 import { NotificationsService } from './notifications.service';
 import { ReportNotificationsListener } from './report-notifications.listener';
+import {
+  NotificationPreferencesExportContributor,
+  NotificationsExportContributor,
+} from './notifications-export-contributors';
 
 @Module({
   imports: [
@@ -100,6 +104,8 @@ import { ReportNotificationsListener } from './report-notifications.listener';
     NotificationPushThrottleService,
     // Cron-only; registering it starts the daily read-notification purge.
     NotificationRetentionService,
+    NotificationPreferencesExportContributor,
+    NotificationsExportContributor,
   ],
   // `NotificationPreferencesService` is exported so the push listener can honour
   // the same per-category switch on the push channel.

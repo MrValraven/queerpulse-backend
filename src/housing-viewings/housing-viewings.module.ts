@@ -11,6 +11,7 @@ import { HousingViewing } from './entities/housing-viewing.entity';
 import { HousingViewingsController } from './housing-viewings.controller';
 import { HousingViewingsService } from './housing-viewings.service';
 import { HousingViewingsBlockListener } from './housing-viewings-block.listener';
+import { HousingViewingsExportContributor } from './housing-viewings-export-contributors';
 
 /**
  * Viewing scheduling for member housing listings (P2.3). Registers a read-only
@@ -47,7 +48,11 @@ import { HousingViewingsBlockListener } from './housing-viewings-block.listener'
     ContentModerationModule,
   ],
   controllers: [HousingViewingsController],
-  providers: [HousingViewingsService, HousingViewingsBlockListener],
+  providers: [
+    HousingViewingsService,
+    HousingViewingsBlockListener,
+    HousingViewingsExportContributor,
+  ],
   // Exported for the housing-listings address gate and the housing-reviews
   // completed-viewing gate.
   exports: [HousingViewingsService],

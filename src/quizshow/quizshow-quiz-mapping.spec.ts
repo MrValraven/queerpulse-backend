@@ -206,9 +206,10 @@ describe('quiz mapping', () => {
     );
     const [multipleChoice, closest] = quiz.rounds[0]?.questions ?? [];
     expect(multipleChoice?.answer).toEqual({ correctIndexes: [1] });
+    // A stored whole year before 1990 reads with the v2 migration's 10 year band.
     expect(closest?.answer).toEqual({
       value: 1969,
-      tolerance: { mode: 'percent', amount: 10 },
+      tolerance: { mode: 'absolute', amount: 10 },
     });
     expect(multipleChoice).toMatchObject({
       id: 'question-1',

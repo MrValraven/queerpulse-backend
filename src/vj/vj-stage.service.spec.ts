@@ -751,13 +751,14 @@ describe('VjStageService', () => {
           EMPTY_VJ_LOOKUP_RESULTS,
           START_AT,
         );
-      expect(appliedOf(apply(2, { mode: 'cut' })).success.revision).toBe(1);
+      // A new stage starts on `cut`, so `fade` is the change that bumps it.
+      expect(appliedOf(apply(2, { mode: 'fade' })).success.revision).toBe(1);
       for (const commandSequence of [2, 1]) {
-        const failure = failureOf(apply(commandSequence, { mode: 'fade' }));
+        const failure = failureOf(apply(commandSequence, { mode: 'cut' }));
         expect(failure.code).toBe('vj_stale_command');
         expect(failure.state?.revision).toBe(1);
       }
-      expect(stateOf(service).transition.mode).toBe('cut');
+      expect(stateOf(service).transition.mode).toBe('fade');
     });
 
     it('records the sequence of a refused command', () => {
@@ -852,14 +853,15 @@ describe('VjStageService', () => {
 
     it('applies a change, bumps the revision and names the source client', () => {
       const remote = createRemote(service);
+      // A new stage starts on `cut`, so `fade` is a change.
       const frame = frameOf(
-        remote.send('stage:setTransition', { mode: 'cut' }, 5000),
+        remote.send('stage:setTransition', { mode: 'fade' }, 5000),
       );
       expect(frame).toEqual({
         state: expect.objectContaining({
           revision: 1,
           updatedAt: 5000,
-          transition: { mode: 'cut', length: { unit: 'ms', value: 800 } },
+          transition: { mode: 'fade', length: { unit: 'ms', value: 800 } },
         }) as VjStageState,
         cause: 'command',
         sourceClientId: remote.clientId,

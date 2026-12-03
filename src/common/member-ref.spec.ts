@@ -2,6 +2,11 @@ import { In, Repository } from 'typeorm';
 import {
   inactiveMemberRef,
   MemberLookup,
+  photoVisibleSql,
+  type MemberPhotoViewer,
+  shownAvatarKeys,
+  shownAvatarValue,
+  type ShownAvatarSource,
   toMemberRef,
   toVisibleAvatarUrl,
 } from './member-ref';
@@ -32,21 +37,109 @@ afterEach(() => {
 // organisers, connection cards, the card issuer roster) call directly, so it
 // is asserted here rather than only through `toMemberRef`.
 describe('toVisibleAvatarUrl', () => {
-  it('resolves the avatar when photoVisible is on', () => {
-    expect(
-      toVisibleAvatarUrl({ avatarUrl: AVATAR_KEY, photoVisible: true }),
-    ).toBe(`https://api.test/files/${AVATAR_KEY}`);
+  it('shows the member their own hidden photo only with the self viewer', () => {
+    const hidden = { avatarUrl: AVATAR_KEY, photoVisible: false };
+    expect(toVisibleAvatarUrl(hidden, 'self')).toBe(
+      `https://api.test/files/${AVATAR_KEY}`,
+    );
+    expect(toVisibleAvatarUrl(hidden, 'others')).toBeNull();
+  });
+});
+
+// OT-10. The SQL spelling of the same gate, used by the files route and the
+// public-copy eligibility statements. It carries the caller's alias verbatim
+// and holds only for `photo_visible = true`, so a null column reads as hidden
+// just as `toVisibleAvatarUrl` treats a missing `photoVisible`.
+describe('photoVisibleSql', () => {
+  it('spells the gate over an unquoted alias', () => {
+    expect(photoVisibleSql('p')).toBe('p."photo_visible" = true');
   });
 
-  it('returns null when photoVisible is off, even with a stored key', () => {
+  it('spells the gate over a quoted alias', () => {
+    expect(photoVisibleSql('"p"')).toBe('"p"."photo_visible" = true');
+  });
+
+  it('keeps hidden and null photos out, matching the TypeScript gate', () => {
+    expect(photoVisibleSql('p')).toMatch(/= true$/);
+    expect(photoVisibleSql('p')).not.toMatch(/IS NOT FALSE|IS NOT DISTINCT/);
     expect(
       toVisibleAvatarUrl({ avatarUrl: AVATAR_KEY, photoVisible: false }),
     ).toBeNull();
+    expect(
+      toVisibleAvatarUrl({
+        avatarUrl: AVATAR_KEY,
+        photoVisible: null as unknown as boolean,
+      }),
+    ).toBeNull();
+  });
+});
+
+// C6 (2026-12-03): the photo gate every member avatar goes through. One table
+// over the rule: visible or hidden, the member or anyone else, and every kind
+// of stored value. The gate hands the stored value back as it is; each
+// projection (URL, crop key, matched chat route, public copy) decides which
+// values it can serve.
+describe('shownAvatarValue', () => {
+  const EXTERNAL_AVATAR = 'https://photos.example.com/ana.jpg';
+  const VISIBLE_KEY = { avatarUrl: AVATAR_KEY, photoVisible: true };
+  const HIDDEN_KEY = { avatarUrl: AVATAR_KEY, photoVisible: false };
+  const VISIBLE_EXTERNAL = { avatarUrl: EXTERNAL_AVATAR, photoVisible: true };
+  const VISIBLE_EMPTY = { avatarUrl: '', photoVisible: true };
+  const VISIBLE_NO_AVATAR = { avatarUrl: null, photoVisible: true };
+  const VISIBLE_UNSET_AVATAR = { photoVisible: true };
+  const NULL_TOGGLE = { avatarUrl: AVATAR_KEY, photoVisible: null };
+  const MISSING_TOGGLE = { avatarUrl: AVATAR_KEY };
+  const cases: [
+    string,
+    ShownAvatarSource | null | undefined,
+    MemberPhotoViewer,
+    string | null,
+  ][] = [
+    ['visible key, others', VISIBLE_KEY, 'others', AVATAR_KEY],
+    ['visible key, the member', VISIBLE_KEY, 'self', AVATAR_KEY],
+    ['hidden key, others', HIDDEN_KEY, 'others', null],
+    ['hidden key, the member', HIDDEN_KEY, 'self', AVATAR_KEY],
+    ['visible external URL', VISIBLE_EXTERNAL, 'others', EXTERNAL_AVATAR],
+    ['visible empty value, passed through', VISIBLE_EMPTY, 'others', ''],
+    ['visible, no avatar', VISIBLE_NO_AVATAR, 'others', null],
+    ['visible, avatar unset', VISIBLE_UNSET_AVATAR, 'others', null],
+    ['null toggle reads as hidden', NULL_TOGGLE, 'others', null],
+    ['missing toggle reads as hidden', MISSING_TOGGLE, 'others', null],
+    ['no profile, others', null, 'others', null],
+    ['no profile, the member', undefined, 'self', null],
+  ];
+
+  it.each(cases)('%s', (_label, source, viewer, expected) => {
+    expect(shownAvatarValue(source, viewer)).toBe(expected);
   });
 
-  it('returns null for an unresolved profile', () => {
-    expect(toVisibleAvatarUrl(null)).toBeNull();
-    expect(toVisibleAvatarUrl(undefined)).toBeNull();
+  it('defaults to the others viewer', () => {
+    expect(
+      shownAvatarValue({ avatarUrl: AVATAR_KEY, photoVisible: false }),
+    ).toBeNull();
+  });
+});
+
+describe('shownAvatarKeys', () => {
+  it('keeps visible keys in order, drops hidden photos and blanks, and keeps duplicates', () => {
+    expect(
+      shownAvatarKeys([
+        { avatarUrl: 'first-key', photoVisible: true },
+        { avatarUrl: 'hidden-key', photoVisible: false },
+        { avatarUrl: null, photoVisible: true },
+        { avatarUrl: '', photoVisible: true },
+        { avatarUrl: 'second-key', photoVisible: true },
+        { avatarUrl: 'first-key', photoVisible: true },
+        { avatarUrl: 'unknown-toggle-key', photoVisible: null },
+      ]),
+    ).toEqual(['first-key', 'second-key', 'first-key']);
+  });
+
+  it('accepts any iterable', () => {
+    const rows = new Map([
+      ['member-1', { avatarUrl: 'first-key', photoVisible: true }],
+    ]);
+    expect(shownAvatarKeys(rows.values())).toEqual(['first-key']);
   });
 });
 

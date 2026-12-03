@@ -13,9 +13,28 @@ import { EventPhoto } from '../events/entities/event-photo.entity';
 import { Event as Gathering } from '../events/entities/event.entity';
 import { IdentityKind } from '../identities/entities/identity.entity';
 import { IdentitiesService } from '../identities/identities.service';
-import { Report, ReportSubjectType } from '../reports/entities/report.entity';
+import { Report } from '../reports/entities/report.entity';
 import { formatReportReference } from '../reports/report-reference';
 import { REPORT_CREATED, ReportCreatedEvent } from '../reports/report.events';
+import {
+  BusinessStaffSource,
+  bySlug,
+  byUuid,
+  FanOutCommunitySource,
+  ReportedMemberSource,
+  SubjectLookup,
+} from '../reports/subjects/report-subject-descriptor';
+import {
+  COMPANY_REVIEW_SQL,
+  FORUM_POST_SQL,
+  GROUP_LISTING_SQL,
+  HOUSING_LISTING_SQL,
+  HOUSING_REVIEW_SQL,
+  LISTING_REVIEW_SQL,
+  LISTING_SQL,
+  MAGAZINE_COMMENT_SQL,
+} from '../reports/subjects/report-subject-lookup-statements';
+import { REPORT_SUBJECTS } from '../reports/subjects/report-subjects';
 import { Profile } from '../users/entities/profile.entity';
 import { User, UserRole, UserStatus } from '../users/entities/user.entity';
 import { NotificationType } from './entities/notification.entity';
@@ -54,6 +73,70 @@ interface EventPhotoSubject {
   /** The member who attached the photograph. */
   uploaderId: string | null;
 }
+
+/**
+ * OT-06: the member who wrote a reported persona post. `subprofile_posts`
+ * records its own author, and any co-owner of the persona can post, so the
+ * persona's creator (what `PERSONA_POST_SQL` names for the moderation drawer)
+ * is the wrong person to leave out. An erased author reads as NULL.
+ */
+const PERSONA_POST_AUTHOR_SQL = `
+  SELECT p.author_user_id AS user_id
+  FROM subprofile_posts p
+  WHERE p.id = ANY($1::uuid[])
+`;
+
+/**
+ * OT-06: every owner of the persona a reported Studio release belongs to.
+ * `studio_releases` records no author, and every `subprofile_members` row of
+ * the persona is an owner who could have made it, so all of them are left
+ * out, with the persona's creator added in case their member row is missing.
+ * `$1` names a release or a track: a track resolves through the release it
+ * sits on. Release and track ids are uuids from disjoint tables, so one id
+ * can only ever match one of the two.
+ */
+const STUDIO_RELEASE_OWNERS_SQL = `
+  WITH reported_release AS (
+    SELECT r.subprofile_id
+    FROM studio_releases r
+    WHERE r.id = ANY($1::uuid[])
+       OR r.id IN (
+         SELECT t.release_id FROM studio_tracks t WHERE t.id = ANY($1::uuid[])
+       )
+  )
+  SELECT s.user_id AS user_id
+  FROM reported_release rr
+  JOIN subprofiles s ON s.id = rr.subprofile_id
+  UNION
+  SELECT sm.user_id AS user_id
+  FROM reported_release rr
+  JOIN subprofile_members sm ON sm.subprofile_id = rr.subprofile_id
+`;
+
+/** Finds the reported members for one `fanOut.reportedMember` tag: one
+ *  person for most tags, every owner for a Studio release or track. */
+type ReportedMemberLookup = (
+  subjectId: string,
+  photoSubject: EventPhotoSubject | null,
+) => Promise<string[]>;
+
+/** One resolved member as the list `ReportedMemberLookup` answers. */
+async function asMemberList(
+  pendingUserId: Promise<string | null>,
+): Promise<string[]> {
+  const userId = await pendingUserId;
+  return userId ? [userId] : [];
+}
+
+/** Finds the reported business's staff for one `fanOut.businessStaff` tag. */
+type BusinessStaffLookup = (subjectId: string) => Promise<string[]>;
+
+/** Finds the id of the community a report belongs to for one
+ *  `fanOut.community` tag. */
+type CommunityIdLookup = (
+  subjectId: string,
+  photoSubject: EventPhotoSubject | null,
+) => Promise<string | null>;
 
 /**
  * Tells the people who can act on a report that one has landed (TS-04).
@@ -225,19 +308,33 @@ export class ReportNotificationsListener {
     // needs the uploader (to leave out of the fan-out) and the gathering's
     // community (to fan out TO), and both live on the same row. Resolving it
     // twice would be two round trips for one photograph, and on the emergency
-    // band this listener exists for that is the wrong way round.
-    const photoSubject =
-      event.subjectType === ReportSubjectType.EventPhoto
-        ? await this.resolvePhotoSubject(event.subjectId)
-        : null;
+    // band this listener exists for that is the wrong way round. Either
+    // event-photo tag on the subject's `REPORT_SUBJECTS` fan-out asks for it.
+    const fanOut = REPORT_SUBJECTS[event.subjectType].fanOut;
+    const isPhotoSubjectNeeded =
+      fanOut.reportedMember === 'event_photo_uploader' ||
+      fanOut.community === 'event_photo_gathering';
+    const photoSubject = isPhotoSubjectNeeded
+      ? await this.resolvePhotoSubject(event.subjectId)
+      : null;
 
     const excludedUserIds = new Set<string>();
     if (report.reporterId) excludedUserIds.add(report.reporterId);
-    const reportedUserId = await this.resolveReportedUserId(
-      event,
-      photoSubject,
-    );
-    if (reportedUserId) excludedUserIds.add(reportedUserId);
+    // Its own try/catch for the reason the business staff lookup below gives:
+    // a failed author read must not skip the staff pages that follow it.
+    let reportedUserIds: string[] = [];
+    try {
+      reportedUserIds = await this.resolveReportedUserIds(event, photoSubject);
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'report-notifications-reported-member-lookup',
+        error,
+      );
+    }
+    for (const reportedUserId of reportedUserIds) {
+      excludedUserIds.add(reportedUserId);
+    }
     // This lookup gets its OWN try/catch, separate from the one around the
     // whole of `notifyResponders` in `onReportCreated`: that outer catch
     // would otherwise let a failure here skip `notifyPlatformStaff` and
@@ -308,10 +405,12 @@ export class ReportNotificationsListener {
   }
 
   /**
-   * The community's own responders, when the report is attributable to one of
-   * the three subject types `resolveCommunity` answers for: a post, a reply,
-   * or a gathering photograph. They see the same report from the mod-tools
-   * side, where the actions available to them live, so the payload carries
+   * The community's own responders, when the report is attributable to one:
+   * its subject's `REPORT_SUBJECTS` descriptor names a `fanOut.community`
+   * source, which today is a post, a reply, or a gathering photograph, the
+   * subjects `resolveCommunity` answers for. They see the same report from
+   * the mod-tools side, where the actions available to them live, so the
+   * payload carries
    * the community's slug and name for the deep link and the copy.
    *
    * A report on the community itself never reaches this fan-out (ENG-481).
@@ -363,9 +462,11 @@ export class ReportNotificationsListener {
    * Post and reply subjects resolve through `CommunityMembershipService`,
    * which already owns that mapping and its own uuid guard.
    *
-   * The three arms here are exactly the three `ModerationService
-   * .communityIdForReportSubject` answers for, and they have to keep
-   * agreeing: that resolver decides which community may ACT on a report, and
+   * Which subjects resolve is read from each descriptor's `fanOut.community`
+   * tag in `REPORT_SUBJECTS`, and the tagged subjects are exactly the three
+   * `ModerationService.communityIdForReportSubject` answers for, and they
+   * have to keep agreeing: that resolver decides which community may ACT on
+   * a report, and
    * telling a room about a report it cannot act on is the same drift read
    * from either end.
    *
@@ -388,21 +489,32 @@ export class ReportNotificationsListener {
     event: ReportCreatedEvent,
     photoSubject: EventPhotoSubject | null,
   ): Promise<Community | null> {
-    if (event.subjectType === ReportSubjectType.EventPhoto) {
-      if (!photoSubject?.communityId) return null;
-      return this.communities.findOne({
-        where: { id: photoSubject.communityId },
-      });
-    }
-    const communityId =
-      event.subjectType === ReportSubjectType.Post
-        ? await this.membership.communityIdForPost(event.subjectId)
-        : event.subjectType === ReportSubjectType.Reply
-          ? await this.membership.communityIdForReply(event.subjectId)
-          : null;
+    const source = REPORT_SUBJECTS[event.subjectType].fanOut.community;
+    if (source === 'none') return null;
+    const communityId = await this.communityIdLookups[source](
+      event.subjectId,
+      photoSubject,
+    );
     if (!communityId) return null;
     return this.communities.findOne({ where: { id: communityId } });
   }
+
+  /**
+   * One arm per `fanOut.community` tag, so a new tag does not compile until
+   * it says where its community comes from. Each answers the community id,
+   * or `null` when the subject belongs to no community.
+   */
+  private readonly communityIdLookups: Record<
+    Exclude<FanOutCommunitySource, 'none'>,
+    CommunityIdLookup
+  > = {
+    event_photo_gathering: (_subjectId, photoSubject) =>
+      Promise.resolve(photoSubject?.communityId ?? null),
+    community_post: (subjectId) =>
+      this.membership.communityIdForPost(subjectId),
+    community_reply: (subjectId) =>
+      this.membership.communityIdForReply(subjectId),
+  };
 
   /**
    * One reported photograph read once: the community that hosts the gathering
@@ -442,46 +554,175 @@ export class ReportNotificationsListener {
 
   /**
    * The member a report is about, so they are never told about it even when
-   * they hold a staff role. Resolvable for the six subject types that name a
-   * member: a post or reply through its author, an event photograph through
-   * its uploader (TS-13, the only member `event_photos` records: nothing on
-   * that row says who is depicted), a member subject through its `subjectId`,
-   * which is addressed by slug or by user id exactly as
+   * they hold a staff role. Resolvable for every subject whose
+   * `REPORT_SUBJECTS` descriptor names a `fanOut.reportedMember` source: a
+   * community or forum post or reply through its author, an event photograph
+   * through its uploader (TS-13, the only member `event_photos` records:
+   * nothing on that row says who is depicted), a member subject through its
+   * `subjectId`, which is addressed by slug or by user id exactly as
    * `ModerationService.resolveReportedProfiles` reads it, (PRD-356) a group
-   * conversation through its current owner, and a community gift through its
-   * sender. Every other subject type (a venue, a listing, a message) yields
-   * `null`, which only means there is nobody to exclude on that axis.
+   * conversation through its current owner, a community gift through its
+   * sender, and (OT-06) a review, a listing, a housing listing, a group room
+   * or a magazine comment through the person `ReportSubjectResolverService`
+   * names as its author, a persona post through the member who wrote it, and
+   * a Studio release or track through every owner of its persona. Every
+   * other subject type (a venue, a message, an event) is tagged `none` and
+   * yields an empty list, which only means there is nobody to exclude on
+   * that axis.
    *
-   * An erased uploader yields `null` on the same terms: there is no account
-   * left to leave out, and the fan-out carries on.
+   * An erased uploader or author yields an empty list on the same terms:
+   * there is no account left to leave out, and the fan-out carries on.
    */
-  private async resolveReportedUserId(
+  private async resolveReportedUserIds(
     event: ReportCreatedEvent,
     photoSubject: EventPhotoSubject | null,
+  ): Promise<string[]> {
+    const source = REPORT_SUBJECTS[event.subjectType].fanOut.reportedMember;
+    if (source === 'none') return [];
+    return this.reportedMemberLookups[source](event.subjectId, photoSubject);
+  }
+
+  /**
+   * One arm per `fanOut.reportedMember` tag, so a new tag does not compile
+   * until it says who the reported member is.
+   */
+  private readonly reportedMemberLookups: Record<
+    Exclude<ReportedMemberSource, 'none'>,
+    ReportedMemberLookup
+  > = {
+    event_photo_uploader: (_subjectId, photoSubject) =>
+      Promise.resolve(
+        photoSubject?.uploaderId ? [photoSubject.uploaderId] : [],
+      ),
+    // A `post` or `reply` id names a community post or reply, or a forum
+    // post (`forum_post` backs both a thread's opening post and its replies).
+    // The tables are disjoint, so the forum read runs only when the
+    // community read found nobody.
+    community_or_forum_post_author: async (subjectId) => {
+      const authorUserId =
+        (await this.membership.authorIdForPost(subjectId)) ??
+        (await this.resolveAuthorFromLookups(subjectId, [
+          byUuid(FORUM_POST_SQL),
+        ]));
+      return authorUserId ? [authorUserId] : [];
+    },
+    community_or_forum_reply_author: async (subjectId) => {
+      const authorUserId =
+        (await this.membership.authorIdForReply(subjectId)) ??
+        (await this.resolveAuthorFromLookups(subjectId, [
+          byUuid(FORUM_POST_SQL),
+        ]));
+      return authorUserId ? [authorUserId] : [];
+    },
+    // OT-06: each arm below runs the statements its subject's descriptor
+    // lists in `REPORT_SUBJECTS`, in the same order, so the member left out
+    // here is the member the moderation drawer names as the author.
+    review_author: (subjectId) =>
+      asMemberList(
+        this.resolveAuthorFromLookups(subjectId, [
+          byUuid(LISTING_REVIEW_SQL),
+          byUuid(COMPANY_REVIEW_SQL),
+          byUuid(HOUSING_REVIEW_SQL),
+        ]),
+      ),
+    listing_owner_by_slug: (subjectId) =>
+      asMemberList(
+        this.resolveAuthorFromLookups(subjectId, [bySlug(LISTING_SQL)]),
+      ),
+    housing_listing_owner_by_slug: (subjectId) =>
+      asMemberList(
+        this.resolveAuthorFromLookups(subjectId, [bySlug(HOUSING_LISTING_SQL)]),
+      ),
+    group_listing_poster: (subjectId) =>
+      asMemberList(
+        this.resolveAuthorFromLookups(subjectId, [byUuid(GROUP_LISTING_SQL)]),
+      ),
+    magazine_comment_author: (subjectId) =>
+      asMemberList(
+        this.resolveAuthorFromLookups(subjectId, [
+          byUuid(MAGAZINE_COMMENT_SQL),
+        ]),
+      ),
+    // These two read the content's own rows (see the statements above):
+    // the moderation drawer's statements name the persona's creator, and
+    // the person to leave out here is whoever wrote or owns the content.
+    persona_post_author: (subjectId) =>
+      this.resolveUserIdsByUuid(subjectId, PERSONA_POST_AUTHOR_SQL),
+    studio_release_owners: (subjectId) =>
+      this.resolveUserIdsByUuid(subjectId, STUDIO_RELEASE_OWNERS_SQL),
+    conversation_owner: (subjectId) =>
+      asMemberList(this.resolveConversationOwnerId(subjectId)),
+    community_gift_sender: (subjectId) =>
+      asMemberList(this.resolveCommunityGiftSenderId(subjectId)),
+    member_by_slug_or_user_id: async (subjectId) => {
+      const profile = await this.profiles.findOne({
+        where: UUID_RE.test(subjectId)
+          ? [{ slug: subjectId }, { userId: subjectId }]
+          : { slug: subjectId },
+        select: { userId: true },
+      });
+      return profile?.userId ? [profile.userId] : [];
+    },
+  };
+
+  /**
+   * Every `user_id` one uuid-keyed statement answers for one subject id, in
+   * one scoped, read-only, parameterized query on the shared `DataSource`.
+   * `$1` is a one-element uuid array, the shape every report subject
+   * statement takes. A non-uuid subject id is dropped before it reaches the
+   * `uuid` column, and a NULL (an erased account) is left out.
+   */
+  private async resolveUserIdsByUuid(
+    subjectId: string,
+    statement: string,
+  ): Promise<string[]> {
+    if (!UUID_RE.test(subjectId)) return [];
+    const userRows = await this.dataSource.query<{ user_id: string | null }[]>(
+      statement,
+      [[subjectId]],
+    );
+    return [
+      ...new Set(
+        userRows
+          .map((userRow) => userRow.user_id)
+          .filter((userId): userId is string => !!userId),
+      ),
+    ];
+  }
+
+  /**
+   * The author one report subject's lookup statements name, read through the
+   * same statements `ReportSubjectResolverService` runs
+   * (`report-subject-lookup-statements.ts`), each a scoped, read-only,
+   * parameterized query on the shared `DataSource`. Every statement takes an
+   * array of subject ids as `$1`, so this passes a one-element array.
+   *
+   * A lookup keyed by a `uuid` column is skipped for a non-uuid subject id,
+   * the guard every resolver of a report subject keeps. The statements run
+   * together and a LATER statement that found a row wins, the merge order the
+   * resolver uses. An unknown id or an erased author answers `null`.
+   */
+  private async resolveAuthorFromLookups(
+    subjectId: string,
+    lookups: readonly SubjectLookup[],
   ): Promise<string | null> {
-    if (event.subjectType === ReportSubjectType.EventPhoto) {
-      return photoSubject?.uploaderId ?? null;
+    const runnableLookups = lookups.filter(
+      (lookup) => lookup.keyedBy === 'slug' || UUID_RE.test(subjectId),
+    );
+    const authorRowsPerLookup = await Promise.all(
+      runnableLookups.map((lookup) =>
+        this.dataSource.query<{ author_user_id: string | null }[]>(
+          lookup.statement,
+          [[subjectId]],
+        ),
+      ),
+    );
+    let authorUserId: string | null = null;
+    for (const authorRows of authorRowsPerLookup) {
+      const authorRow = authorRows[0];
+      if (authorRow) authorUserId = authorRow.author_user_id ?? null;
     }
-    if (event.subjectType === ReportSubjectType.Post) {
-      return this.membership.authorIdForPost(event.subjectId);
-    }
-    if (event.subjectType === ReportSubjectType.Reply) {
-      return this.membership.authorIdForReply(event.subjectId);
-    }
-    if (event.subjectType === ReportSubjectType.Conversation) {
-      return this.resolveConversationOwnerId(event.subjectId);
-    }
-    if (event.subjectType === ReportSubjectType.CommunityGift) {
-      return this.resolveCommunityGiftSenderId(event.subjectId);
-    }
-    if (event.subjectType !== ReportSubjectType.Member) return null;
-    const profile = await this.profiles.findOne({
-      where: UUID_RE.test(event.subjectId)
-        ? [{ slug: event.subjectId }, { userId: event.subjectId }]
-        : { slug: event.subjectId },
-      select: { userId: true },
-    });
-    return profile?.userId ?? null;
+    return authorUserId;
   }
 
   /**
@@ -506,46 +747,64 @@ export class ReportNotificationsListener {
   /**
    * Everyone who owns or staffs the business or persona a report is about, so
    * a platform or community moderator who runs it is never paged about a
-   * report on it. `resolveReportedUserId` names one person, and a business or
-   * persona is answered for by a team.
+   * report on it. `resolveReportedUserIds` names the content's own people,
+   * and a business or persona is answered for by a team.
    *
-   * - `identity`: the reported mailbox identity's `staffUserIds`.
-   * - `listing` and `business`: both address the same `listings` row by slug
+   * The source is each descriptor's `fanOut.businessStaff` tag in
+   * `REPORT_SUBJECTS`, and today the tags are:
+   *
+   * - `identity_staff` (`identity`): the reported mailbox identity's
+   *   `staffUserIds`.
+   * - `listing_staff_by_slug` (`listing` and `business`): both address the
+   *   same `listings` row by slug
    *   (`ReportSubjectResolverService` reads them through one arm), and its
    *   staff are the listing mailbox's `staffUserIds`: the owner plus every
    *   active co-manager.
-   * - `company`: addressed by slug, exactly as `ReportSubjectResolverService`
+   * - `company_staff_by_slug` (`company`): addressed by slug, exactly as
+   *   `ReportSubjectResolverService`
    *   reads it (`COMPANY_SQL`). Its staff are the company mailbox's
    *   `staffUserIds`: the owner plus the team.
-   * - `subprofile`: addressed by uuid or by slug, exactly as
+   * - `subprofile_staff_by_uuid_or_slug` (`subprofile`): addressed by uuid or
+   *   by slug, exactly as
    *   `ReportSubjectResolverService` reads it (`SUBPROFILE_BY_ID_SQL` /
    *   `SUBPROFILE_BY_SLUG_SQL`). Its staff are the persona mailbox's
    *   `staffUserIds`: the owner plus every co-owner.
    *
-   * Every arm but `identity` reads the owning entity's mailbox identity
+   * Every arm but `identity_staff` reads the owning entity's mailbox identity
    * through `ensureIdentityFor`, the public way to reach it, which creates
    * the row for an entity made before the `identities` table the same way the
    * mailbox switcher does.
    *
-   * Every other subject answers an empty list. A non-uuid identity id or an
+   * Every other subject is tagged `none` and answers an empty list. A
+   * non-uuid identity id or an
    * unknown slug does too, and the fan-out proceeds.
    */
   private async resolveReportedBusinessStaffIds(
     event: ReportCreatedEvent,
   ): Promise<string[]> {
-    if (event.subjectType === ReportSubjectType.Identity) {
-      if (!UUID_RE.test(event.subjectId)) return [];
-      return this.identities.staffUserIds(event.subjectId);
-    }
-    if (
-      event.subjectType === ReportSubjectType.Listing ||
-      event.subjectType === ReportSubjectType.Business
-    ) {
+    const source = REPORT_SUBJECTS[event.subjectType].fanOut.businessStaff;
+    if (source === 'none') return [];
+    return this.businessStaffLookups[source](event.subjectId);
+  }
+
+  /**
+   * One arm per `fanOut.businessStaff` tag, so a new tag does not compile
+   * until it says who staffs the reported business.
+   */
+  private readonly businessStaffLookups: Record<
+    Exclude<BusinessStaffSource, 'none'>,
+    BusinessStaffLookup
+  > = {
+    identity_staff: async (subjectId) => {
+      if (!UUID_RE.test(subjectId)) return [];
+      return this.identities.staffUserIds(subjectId);
+    },
+    listing_staff_by_slug: async (subjectId) => {
       const listingRow = await this.dataSource
         .createQueryBuilder()
         .select('listing.id', 'listingId')
         .from('listings', 'listing')
-        .where('listing.slug = :slug', { slug: event.subjectId })
+        .where('listing.slug = :slug', { slug: subjectId })
         .getRawOne<{ listingId: string }>();
       if (!listingRow) return [];
       const listingIdentity = await this.identities.ensureIdentityFor(
@@ -553,13 +812,13 @@ export class ReportNotificationsListener {
         listingRow.listingId,
       );
       return this.identities.staffUserIds(listingIdentity.id);
-    }
-    if (event.subjectType === ReportSubjectType.Company) {
+    },
+    company_staff_by_slug: async (subjectId) => {
       const companyRow = await this.dataSource
         .createQueryBuilder()
         .select('company.id', 'companyId')
         .from('companies', 'company')
-        .where('company.slug = :slug', { slug: event.subjectId })
+        .where('company.slug = :slug', { slug: subjectId })
         .getRawOne<{ companyId: string }>();
       if (!companyRow) return [];
       const companyIdentity = await this.identities.ensureIdentityFor(
@@ -567,17 +826,17 @@ export class ReportNotificationsListener {
         companyRow.companyId,
       );
       return this.identities.staffUserIds(companyIdentity.id);
-    }
-    if (event.subjectType === ReportSubjectType.Subprofile) {
+    },
+    subprofile_staff_by_uuid_or_slug: async (subjectId) => {
       const subprofileRow = await this.dataSource
         .createQueryBuilder()
         .select('subprofile.id', 'subprofileId')
         .from('subprofiles', 'subprofile')
         .where(
-          UUID_RE.test(event.subjectId)
+          UUID_RE.test(subjectId)
             ? 'subprofile.id = :subjectId OR subprofile.slug = :subjectId'
             : 'subprofile.slug = :subjectId',
-          { subjectId: event.subjectId },
+          { subjectId },
         )
         .getRawOne<{ subprofileId: string }>();
       if (!subprofileRow) return [];
@@ -586,9 +845,8 @@ export class ReportNotificationsListener {
         subprofileRow.subprofileId,
       );
       return this.identities.staffUserIds(subprofileIdentity.id);
-    }
-    return [];
-  }
+    },
+  };
 
   /**
    * PRD-356: the current owner of a reported GROUP conversation, the seated

@@ -318,6 +318,20 @@ function createHarness(options: HarnessOptions = {}): Harness {
   const sockets = new Map<string, FakeClient>();
   const namespace = {
     sockets,
+    // Room membership as socket.io's adapter keeps it, read from each connected fake socket's rooms.
+    adapter: {
+      get rooms(): Map<string, Set<string>> {
+        const socketIdsByRoom = new Map<string, Set<string>>();
+        for (const [socketId, client] of sockets) {
+          for (const room of client.rooms) {
+            const socketIds = socketIdsByRoom.get(room) ?? new Set<string>();
+            socketIds.add(socketId);
+            socketIdsByRoom.set(room, socketIds);
+          }
+        }
+        return socketIdsByRoom;
+      },
+    },
     to: (room: string) => ({
       emit: (event: string, payload: unknown) => {
         roomEmits.push({ room, event, payload });

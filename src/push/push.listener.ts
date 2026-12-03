@@ -9,7 +9,7 @@ import {
 } from '../cinema/cinema-share-link';
 import { storageKeyFromImageUrl } from '../common/image-url';
 import { reportBackgroundError } from '../common/report-background-error';
-import { MemberLookup } from '../common/member-ref';
+import { MemberLookup, shownAvatarValue } from '../common/member-ref';
 import { extractMentions, messageMentionText } from '../common/mentions';
 import { countCharacters, truncateCharacters } from '../common/text-characters';
 import { ConnectionsService } from '../connections/connections.service';
@@ -757,10 +757,9 @@ export class PushMessageListener {
       // avatar URL names the sender's account to the other members.
       const rawSenderAvatar = mailboxSenderAuthors
         ? mailboxAvatarUrl && storageKeyFromImageUrl(mailboxAvatarUrl)
-        : senderProfile?.photoVisible &&
-            !memberNameOptionsFor(conversation).isMatchedGroup
-          ? senderProfile.avatarUrl
-          : undefined;
+        : memberNameOptionsFor(conversation).isMatchedGroup
+          ? undefined
+          : (shownAvatarValue(senderProfile) ?? undefined);
       const senderAvatar =
         rawSenderAvatar &&
         !isStorageKey(rawSenderAvatar) &&

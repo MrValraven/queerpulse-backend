@@ -55,6 +55,14 @@ import { ListingVenueEventsService } from './listing-venue-events.service';
 import { MySuggestedListingsService } from './my-suggested-listings.service';
 import { ListingsController } from './listings.controller';
 import { ListingsService } from './listings.service';
+import { CompanyReview } from '../companies/entities/company-review.entity';
+import { HousingReview } from '../housing-reviews/entities/housing-review.entity';
+import { ListingDraft } from '../listing-drafts/entities/listing-draft.entity';
+import {
+  ListingActivityExportContributor,
+  ListingsExportContributor,
+  ReviewsExportContributor,
+} from './listings-export-contributors';
 
 @Module({
   imports: [
@@ -106,6 +114,9 @@ import { ListingsService } from './listings.service';
       // vouches into the safe-space detail DTO. Writes live in
       // `SafeSpaceVouchesModule`.
       SafeSpaceMemberVouch,
+      ListingDraft,
+      CompanyReview,
+      HousingReview,
     ]),
     UsersModule,
     // `IdentitiesService`/`IdentityMailboxSyncService`, used by
@@ -258,6 +269,9 @@ import { ListingsService } from './listings.service';
     DirectoryService,
     // The admin side of the directory partners row. Not exported.
     DirectoryPartnersService,
+    ListingsExportContributor,
+    ListingActivityExportContributor,
+    ReviewsExportContributor,
   ],
   exports: [
     DirectoryService,

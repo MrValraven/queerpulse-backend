@@ -16,6 +16,10 @@ import { JoinRequestsController } from './join-requests.controller';
 import { JoinRequestsService } from './join-requests.service';
 import { WelcomeInviteMailer } from './welcome-invite.mailer';
 import { WelcomeInviteService } from './welcome-invite.service';
+import {
+  InvitesSentExportContributor,
+  JoinApplicationExportContributor,
+} from './membership-export-contributors';
 
 @Module({
   imports: [
@@ -47,6 +51,8 @@ import { WelcomeInviteService } from './welcome-invite.service';
     // The reviewer-triggered welcome email (ConfigModule is global).
     WelcomeInviteMailer,
     WelcomeInviteService,
+    JoinApplicationExportContributor,
+    InvitesSentExportContributor,
   ],
   // JoinRequestsService is exported for ONE caller: the Google callback's
   // `invite_required` branch (`AuthController`), which asks

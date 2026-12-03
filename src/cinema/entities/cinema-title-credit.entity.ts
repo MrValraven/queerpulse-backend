@@ -48,7 +48,11 @@ export class CinemaTitleCredit {
   @Column({ type: 'uuid', nullable: true })
   personaId!: string | null;
 
-  @ManyToOne(() => Subprofile, { nullable: true, onDelete: 'SET NULL' })
+  @ManyToOne(() => Subprofile, {
+    nullable: true,
+    onDelete: 'SET NULL',
+    onUpdate: 'CASCADE',
+  })
   @JoinColumn({
     name: 'persona_id',
     foreignKeyConstraintName: 'FK_cinema_title_credits_persona',

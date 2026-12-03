@@ -3270,8 +3270,9 @@ describe('CommunityPostsService', () => {
       expect(row.content).toMatchObject({
         kind: 'event_photo',
         id: 'photo-1',
-        // The shape `EVENT_PHOTO_SQL` in the platform-side subject resolver
-        // produces, mirrored so there is one description of a photograph.
+        // The shape `EVENT_PHOTO_SQL` in
+        // `reports/subjects/report-subject-lookup-statements.ts` produces,
+        // mirrored so there is one description of a photograph.
         excerpt:
           '(photo in the album for: Trans Joy Night) caption: the back room',
         isExcerptTruncated: false,

@@ -30,12 +30,13 @@ import { ExportMediaContribution, parseExportMedia } from './export-media';
  * the export, not a category of member data, and it stays JSON.
  *
  * The first six are the original core contributions
- * (`AccountExportService.coreContributions`); the rest are the newer-domain
- * contributors registered in `data-export-contributors.ts` /
- * `NEW_DOMAIN_EXPORT_CONTRIBUTORS`. Both lists build the archive the same way —
- * a category missing from here would still land in the `json`/`both` payload
+ * (`AccountExportService.coreContributions`); the rest are the domain
+ * contributors `ExportContributorRegistry` finds, in `ARCHIVE_KEY_ORDER`
+ * (`archive-key-order.ts`). Both lists build the archive the same way. A
+ * category missing from here would still land in the `json`/`both` payload
  * (built from `job.data`) but silently vanish from a `csv`-only export, so
- * every registered contributor's `archiveKey` must appear here too.
+ * every registered contributor's `archiveKey` must appear here too, in
+ * archive order (`data-export-registry.spec.ts` checks it).
  *
  * ONE registered contributor is deliberately absent: `media`. Its archive value
  * is not a table of rows but a listing of the member's uploaded FILES, and the
@@ -60,8 +61,8 @@ export const EXPORT_CSV_CATEGORIES = [
   'listings',
   'housing',
   // ENG-495: the rest of the `housing` category and the member-held safety
-  // and consent tables (`data-export-contributors-safety.ts`), in the order
-  // `NEW_DOMAIN_EXPORT_CONTRIBUTORS` builds them.
+  // and consent tables, each written by its own domain's export contributors,
+  // in `ARCHIVE_KEY_ORDER`.
   'flatmateProfile',
   'viewings',
   'groupJoinRequests',
@@ -95,8 +96,8 @@ export const EXPORT_CSV_CATEGORIES = [
   // contributor that was missing here, so a csv-only export dropped it.
   'nowHistory',
   'go-together',
-  // ENG-495b: the entity-audit contributors (`data-export-contributors-more.ts`),
-  // in the order `MORE_EXPORT_CONTRIBUTORS` builds them.
+  // ENG-495b: the entity-audit contributors, each in its own domain's export
+  // contributors file, in `ARCHIVE_KEY_ORDER`.
   'preferences',
   'profileSections',
   'handles',
@@ -105,6 +106,8 @@ export const EXPORT_CSV_CATEGORIES = [
   'joinApplication',
   'staffRoles',
   'messageActivity',
+  // OT-09: the messages the member pinned, one row per pin.
+  'pinnedMessages',
   'forumActivity',
   'communityMemberships',
   'communityActivity',
@@ -132,11 +135,16 @@ export const EXPORT_CSV_CATEGORIES = [
   'work',
   'magazineContributions',
   'magazinePayments',
+  // OT-09: earlier snapshots of the member's articles, one row per snapshot
+  // with its blocks flattened into indexed columns.
+  'magazineArticleVersions',
   'governanceActivity',
   'appeals',
   'cardScans',
   'volunteeringRoles',
   'personaActivity',
+  // OT-09: the persona addresses the member released.
+  'personaAddressHistory',
   'personaContent',
   // Studio v2: the member's playlists, one row per playlist with its tracks
   // flattened into indexed columns.
@@ -151,8 +159,13 @@ export const EXPORT_CSV_CATEGORIES = [
   // track added to another member's playlist.
   'studioPlaylistSeats',
   'studioPlaylistAdditions',
-  // Studio safety and moderation: the copyright claims the member filed.
+  // Studio playlist folders: one row per folder, the playlists filed in it
+  // flattened into indexed columns.
+  'studioPlaylistFolders',
+  // Studio safety and moderation: the copyright claims the member filed,
+  // then the takedown disputes on the releases of their personas.
   'studioCopyrightClaims',
+  'studioReleaseDisputes',
   'studioListening',
   // Studio purchases: the member's purchases as buyer, then the sales and
   // payment methods of their personas.

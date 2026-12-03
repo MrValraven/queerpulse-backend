@@ -1,6 +1,7 @@
 import type { AmbassadorFocusArea } from '../ambassadors/ambassador-focus-areas';
 import type { Ambassador } from '../ambassadors/entities/ambassador.entity';
 import { toImageUrl } from '../common/image-url';
+import { shownAvatarValue, toVisibleAvatarUrl } from '../common/member-ref';
 import type { CropRect } from '../media-crops/crop-rect';
 import { cropFor } from '../media-crops/crop-response';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
@@ -186,9 +187,9 @@ export function buildBoardResponderSummary(
           responder.last ?? null,
         ),
         tint: responder.tint ?? 'default',
-        avatarUrl: responder.photoVisible
-          ? (responder.avatarUrl ?? null)
-          : null,
+        // The caller hands over an already resolved URL, so the shared photo
+        // gate passes the value through as it is, or `null` when hidden.
+        avatarUrl: shownAvatarValue(responder),
       })),
   };
 }
@@ -500,7 +501,7 @@ function tenureYears(joinedAt: Date): number {
  * other.
  */
 export function gateAvatarUrl(p: Profile, isOwner: boolean): string | null {
-  return isOwner || p.photoVisible ? toImageUrl(p.avatarUrl) : null;
+  return toVisibleAvatarUrl(p, isOwner ? 'self' : 'others');
 }
 
 /**

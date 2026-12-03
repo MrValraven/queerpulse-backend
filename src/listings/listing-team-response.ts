@@ -1,6 +1,6 @@
 import type { FindOptionsSelect } from 'typeorm';
 import { toImageUrl } from '../common/image-url';
-import { toVisibleAvatarUrl } from '../common/member-ref';
+import { shownAvatarKeys, toVisibleAvatarUrl } from '../common/member-ref';
 import { cropFor } from '../media-crops/crop-response';
 import type { CropRect } from '../media-crops/crop-rect';
 import {
@@ -399,9 +399,5 @@ export function personaAvatarKeys(
 export function memberAvatarKeys(
   profiles: Pick<ListingTeamMemberColumns, 'avatarUrl' | 'photoVisible'>[],
 ): string[] {
-  const keys: string[] = [];
-  for (const profile of profiles) {
-    if (profile.avatarUrl && profile.photoVisible) keys.push(profile.avatarUrl);
-  }
-  return keys;
+  return shownAvatarKeys(profiles);
 }

@@ -104,7 +104,11 @@ export class PublicCopy {
   @Column({ type: 'uuid', nullable: true })
   subprofileId!: string | null;
 
-  @ManyToOne(() => Subprofile, { onDelete: 'CASCADE', nullable: true })
+  @ManyToOne(() => Subprofile, {
+    onDelete: 'CASCADE',
+    onUpdate: 'CASCADE',
+    nullable: true,
+  })
   @JoinColumn({
     name: 'subprofile_id',
     foreignKeyConstraintName: 'FK_public_copies_subprofile',

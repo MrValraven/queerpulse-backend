@@ -8,13 +8,13 @@ const LISTENING_TABLES =
   /studio_listens|studio_supporters|studio_track_play_daily/;
 
 const FILES_ALLOWED_TO_NAME_LISTENING_TABLES = [
-  'src/account/data-export-contributors-studio.ts',
   'src/migrations/1837800000000-AddStudioListening.ts',
   'src/migrations/1838600000000-AddStudioSupporterHidden.ts',
   'src/studio/entities/studio-listen.entity.ts',
   'src/studio/entities/studio-supporter.entity.ts',
   'src/studio/entities/studio-track-play-daily.entity.ts',
   'src/studio/studio-artist-plays.service.ts',
+  'src/studio/studio-export-contributors.ts',
   'src/studio/studio-listening-history.service.ts',
   'src/studio/studio-listening-prune.service.ts',
   'src/studio/studio-listening-unlink.ts',

@@ -61,7 +61,11 @@ export class CinemaSubmission {
   @Column({ type: 'uuid', nullable: true })
   personaId!: string | null;
 
-  @ManyToOne(() => Subprofile, { nullable: true, onDelete: 'SET NULL' })
+  @ManyToOne(() => Subprofile, {
+    nullable: true,
+    onDelete: 'SET NULL',
+    onUpdate: 'CASCADE',
+  })
   @JoinColumn({
     name: 'persona_id',
     foreignKeyConstraintName: 'FK_cinema_submissions_persona',

@@ -1,6 +1,6 @@
 import type { CursorPage } from '../common/cursor-pagination';
 import { toImageUrl } from '../common/image-url';
-import { toVisibleAvatarUrl } from '../common/member-ref';
+import { shownAvatarValue, toVisibleAvatarUrl } from '../common/member-ref';
 import { isStorageKey } from '../storage/storage-key';
 import { truncateCharacters } from '../common/text-characters';
 import { readableMessageBody } from './legacy-message-body';
@@ -1311,10 +1311,11 @@ export function memberAvatarUrlFor(
   options: MemberNameOptions = FULL_MEMBER_NAMES,
 ): string | null {
   if (!options.isMatchedGroup) return toVisibleAvatarUrl(profile);
-  const storedAvatar = profile.avatarUrl;
+  // The shared photo gate hands back the stored value only while the photo
+  // shows; the matched chat route is minted from that value.
+  const storedAvatar = shownAvatarValue(profile);
   if (
     !options.matchedConversationId ||
-    !profile.photoVisible ||
     !storedAvatar ||
     // Only a value `toImageUrl` would serve: a storage key or https URL.
     !(isStorageKey(storedAvatar) || storedAvatar.startsWith('https://'))

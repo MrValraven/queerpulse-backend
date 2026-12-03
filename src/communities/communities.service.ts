@@ -5450,7 +5450,8 @@ export class CommunitiesService {
       // PRD-140. The bell says which community, so the row reads as an
       // invitation rather than as an unnamed nudge. The slug beside it is the
       // deep link; the name is the only part a person can read. Forwarded by
-      // `PAYLOAD_ALLOWLIST`, which strips everything not named there.
+      // the kind's `clientPayloadKeys` (in `src/notifications/kinds/`), which
+      // strips everything not named there.
       communityName: community.name,
     };
     try {

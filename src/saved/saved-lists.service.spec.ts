@@ -65,7 +65,7 @@ describe('SavedListsService', () => {
   // Resolves the shared page's subjects through the RECIPIENT's eyes
   // (PRD-169). Defaults to "nothing resolves" so a test that cares has to say
   // which refs are live.
-  let availability: { availableRefs: jest.Mock };
+  let availability: { availableRefs: jest.Mock; filmHrefs: jest.Mock };
   // Repositories the in-transaction helpers reach for through the manager.
   let managerRepos: Map<unknown, Record<string, jest.Mock>>;
   let dataSource: { transaction: jest.Mock };
@@ -112,6 +112,8 @@ describe('SavedListsService', () => {
     };
     availability = {
       availableRefs: jest.fn().mockResolvedValue(new Set<string>()),
+      // Cinema v1: no saved film on these lists, so no current-slug href.
+      filmHrefs: jest.fn().mockResolvedValue(new Map<string, string>()),
     };
 
     managerRepos = new Map<unknown, Record<string, jest.Mock>>([

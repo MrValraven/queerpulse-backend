@@ -1,5 +1,6 @@
 import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { toImageUrl } from '../common/image-url';
+import { shownAvatarValue } from '../common/member-ref';
 import type { CropRect } from '../media-crops/crop-rect';
 import { cropFor } from '../media-crops/crop-response';
 import {
@@ -243,14 +244,6 @@ function avatarOf(
   };
 }
 
-/** The avatar key a staff profile shows: its stored key while the member
- *  shows their photo, else `null`. A `null` key resolves to no url and no crop. */
-function shownStaffAvatarKey(
-  profile: Pick<CulturalStaffProfileRow, 'avatarUrl' | 'photoVisible'> | null,
-): string | null {
-  return profile?.photoVisible ? profile.avatarUrl : null;
-}
-
 /** Maps a staff member to their summary, built field by field so no other
  *  profile column reaches the answer. A missing profile gives an empty slug
  *  and name and no avatar; a hidden photo gives no avatar. */
@@ -259,7 +252,9 @@ export function toCulturalStaffSummary(
   profile: CulturalStaffProfileRow | null,
   crops: Map<string, CropRect>,
 ): CulturalStaffSummaryDTO {
-  const avatar = avatarOf(shownStaffAvatarKey(profile), crops);
+  // The shared photo gate: a hidden photo gives a `null` key, which resolves
+  // to no url and no crop.
+  const avatar = avatarOf(shownAvatarValue(profile), crops);
   return {
     id: userId,
     slug: profile ? profile.slug : '',

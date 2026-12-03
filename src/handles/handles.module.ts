@@ -4,6 +4,7 @@ import { Handle } from './entities/handle.entity';
 import { HandleHistory } from './entities/handle-history.entity';
 import { HandlesController } from './handles.controller';
 import { HandlesService } from './handles.service';
+import { HandlesExportContributor } from './handles-export-contributors';
 
 /**
  * Owns the `handles` registry — the ONE global username namespace (design plan
@@ -14,7 +15,7 @@ import { HandlesService } from './handles.service';
 @Module({
   imports: [TypeOrmModule.forFeature([Handle, HandleHistory])],
   controllers: [HandlesController],
-  providers: [HandlesService],
+  providers: [HandlesService, HandlesExportContributor],
   exports: [HandlesService],
 })
 export class HandlesModule {}

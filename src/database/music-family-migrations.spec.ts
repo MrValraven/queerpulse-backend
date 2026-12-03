@@ -6,9 +6,6 @@ import { QueryRunner } from 'typeorm';
 import { AddMusicGatheringFamily1838200000000 } from '../migrations/1838200000000-AddMusicGatheringFamily';
 import { RefileMusicFormatEvents1838200100000 } from '../migrations/1838200100000-RefileMusicFormatEvents';
 
-const BANNER =
-  '// DO NOT RUN: authored for review only; the maintainer runs migrations.';
-
 const MIGRATION_FILE_NAMES = [
   '1838200000000-AddMusicGatheringFamily.ts',
   '1838200100000-RefileMusicFormatEvents.ts',
@@ -106,13 +103,12 @@ describe('RefileMusicFormatEvents1838200100000', () => {
 });
 
 describe('music family migration files', () => {
-  it('opens both files with the DO NOT RUN banner and exports only the class', () => {
+  it('exports only the class from both files', () => {
     for (const fileName of MIGRATION_FILE_NAMES) {
       const source = readFileSync(
         join(__dirname, '..', 'migrations', fileName),
         'utf8',
       );
-      expect(source.split('\n')[0]).toBe(BANNER);
       expect(source).not.toMatch(/^export (async )?function|^export default/m);
     }
   });

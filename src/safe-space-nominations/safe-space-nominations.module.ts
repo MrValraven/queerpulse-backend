@@ -25,6 +25,8 @@ import {
 import { SafeSpaceNominationsService } from './safe-space-nominations.service';
 import { SafeSpaceNotifierService } from './safe-space-notifier.service';
 import { SafeSpaceReviewSweeperService } from './safe-space-review-sweeper.service';
+import { SafeSpaceMemberVouch } from '../safe-space-vouches/entities/safe-space-vouch.entity';
+import { SafeSpacesExportContributor } from './safe-space-nominations-export-contributors';
 
 /**
  * Safe-space GOVERNANCE: nominations and their review, member flags, temporary
@@ -56,6 +58,7 @@ import { SafeSpaceReviewSweeperService } from './safe-space-review-sweeper.servi
       SafeSpaceDecisionAudit,
       Listing,
       User,
+      SafeSpaceMemberVouch,
     ]),
     NotificationsModule,
     SafeSpaceVouchesModule,
@@ -77,6 +80,7 @@ import { SafeSpaceReviewSweeperService } from './safe-space-review-sweeper.servi
     SafeSpaceAuditService,
     SafeSpaceNotifierService,
     SafeSpaceReviewSweeperService,
+    SafeSpacesExportContributor,
   ],
   exports: [SafeSpaceBadgeService],
 })

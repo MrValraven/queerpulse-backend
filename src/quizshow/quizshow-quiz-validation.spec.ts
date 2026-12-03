@@ -475,7 +475,9 @@ describe('quiz validation', () => {
 
   it('flags a closest number value beyond the absolute maximum', () => {
     const round = quizRound([
-      questionOfType('closest_number', { answer: { value: 1e13 } }),
+      questionOfType('closest_number', {
+        answer: { value: 1e13, tolerance: { mode: 'exact', amount: 0 } },
+      }),
     ]);
     expect(structuralProblems(quizOf([round]))).toEqual([
       {
@@ -489,7 +491,9 @@ describe('quiz validation', () => {
 
   it('flags a closest number value that is not finite', () => {
     const round = quizRound([
-      questionOfType('closest_number', { answer: { value: Number.NaN } }),
+      questionOfType('closest_number', {
+        answer: { value: Number.NaN, tolerance: { mode: 'exact', amount: 0 } },
+      }),
     ]);
     expect(structuralProblems(quizOf([round]))).toEqual([
       {

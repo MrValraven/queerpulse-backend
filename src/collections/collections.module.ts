@@ -6,6 +6,7 @@ import { CollectionsController } from './collections.controller';
 import { CollectionsService } from './collections.service';
 import { CollectionItem } from './entities/collection-item.entity';
 import { Collection } from './entities/collection.entity';
+import { CollectionsExportContributor } from './collections-export-contributors';
 
 @Module({
   // `SavedItem` is registered read-only here so `CollectionsService` can hydrate
@@ -21,7 +22,7 @@ import { Collection } from './entities/collection.entity';
     SavedModule,
   ],
   controllers: [CollectionsController],
-  providers: [CollectionsService],
+  providers: [CollectionsService, CollectionsExportContributor],
   exports: [CollectionsService],
 })
 export class CollectionsModule {}

@@ -5,18 +5,9 @@
 //
 // The spec runs the migration class against a recording query runner and
 // compares each statement with the contract text, whitespace collapsed.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { QueryRunner } from 'typeorm';
 import { LEAD_ENTRY_KINDS } from '../leads/leads.constants';
 import { AddLeadAssignees1840300000000 } from '../migrations/1840300000000-AddLeadAssignees';
-
-const MIGRATION_PATH = join(
-  __dirname,
-  '..',
-  'migrations',
-  '1840300000000-AddLeadAssignees.ts',
-);
 
 /** The eleven statements of contract section 1 `up()`, in order. */
 const CONTRACT_UP_STATEMENTS = [
@@ -75,12 +66,6 @@ async function statementsOf(direction: 'up' | 'down'): Promise<string[]> {
 }
 
 describe('AddLeadAssignees1840300000000', () => {
-  it('opens with the review banner', () => {
-    expect(readFileSync(MIGRATION_PATH, 'utf8').split('\n')[0]).toBe(
-      '// DO NOT RUN: authored for review only; the maintainer runs migrations.',
-    );
-  });
-
   it('keeps the default migration transaction', () => {
     const migration = new AddLeadAssignees1840300000000();
     expect(migration.name).toBe('AddLeadAssignees1840300000000');

@@ -1,5 +1,5 @@
 import { toImageUrl } from '../common/image-url';
-import { toVisibleAvatarUrl } from '../common/member-ref';
+import { shownAvatarValue, toVisibleAvatarUrl } from '../common/member-ref';
 import {
   MemberPhotoFraming,
   normalizeMemberPhotoFraming,
@@ -144,13 +144,17 @@ export function resolveMemberPhoto(
   landingPhotoUrl: string | null;
   photoFraming: MemberPhotoFraming | null;
 } {
-  if (!profile.photoVisible) {
-    return { avatarUrl: null, landingPhotoUrl: null, photoFraming: null };
-  }
+  // The slot's photo is the member's face whichever value it comes from, so
+  // the shared photo gate reads it under the member's own toggle: a hidden
+  // photo gives `null` here, and every value below follows as `null`.
+  const shownPhotoValue = shownAvatarValue({
+    avatarUrl: shownPhotoValueOf(copy, profile.avatarUrl),
+    photoVisible: profile.photoVisible,
+  });
   // The scoped key's two segments are random, so it names nobody and
   // `toImageUrl` is the public form (the SEC-04 rule for such keys). An
   // external URL passes `toImageUrl` unchanged.
-  const avatarUrl = toImageUrl(shownPhotoValueOf(copy, profile.avatarUrl));
+  const avatarUrl = toImageUrl(shownPhotoValue);
   return {
     avatarUrl,
     landingPhotoUrl: avatarUrl,

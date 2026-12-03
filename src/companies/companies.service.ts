@@ -153,7 +153,8 @@ export class CompaniesService {
   // no tombstone: it simply stops rendering.
   //
   // KNOWN GAP, deliberately not papered over here: `ReportSubjectType.Review`
-  // resolves its moderator-queue excerpt through `LISTING_REVIEW_SQL` only, so
+  // resolves its moderator-queue excerpt through `LISTING_REVIEW_SQL` only
+  // (a constant in `reports/subjects/report-subject-lookup-statements.ts`), so
   // a report filed against a COMPANY review reaches the queue and is actionable
   // but shows no excerpt or author. Closing that is a `mergeSources` arm in
   // `moderation/report-subject-resolver.service.ts` (the `post` subject already

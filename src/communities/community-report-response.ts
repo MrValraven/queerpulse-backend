@@ -129,7 +129,8 @@ export interface CommunityReportContentInput {
  * The text a photo report's excerpt is cut from.
  *
  * MIRRORS `EVENT_PHOTO_SQL` in
- * `moderation/report-subject-resolver.service.ts`, which produces this exact
+ * `reports/subjects/report-subject-lookup-statements.ts` (run by
+ * `moderation/report-subject-resolver.service.ts`), which produces this exact
  * shape for the platform queue: `(photo in the album for: <gathering>)
  * <caption clause>`, with the gathering named by its trimmed title falling
  * back to its slug, and `no caption` where a caption clause would otherwise be

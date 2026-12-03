@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { CINEMA_CREDIT_ROLES } from '../cinema/cinema.constants';
 import {
   RICH_PUSH_COPY_PT,
   localizeRichPayload,
@@ -160,40 +161,83 @@ describe('localizeRichPayload (PRD-325)', () => {
 });
 
 /**
- * Every rich push key a listener sends must have Portuguese copy, or a
+ * Every rich push key a sender sends must have Portuguese copy, or a
  * Portuguese member's iPhone prints the English text. The keys are read from
- * the listener sources themselves, so a new push picks this check up without
- * anyone remembering to list it here.
+ * the sender sources themselves, so a new push picks this check up without
+ * anyone remembering to list it here. The generic path renders each kind's
+ * push from its spec in `src/notifications/kinds/*.kinds.ts`, so those files
+ * are read beside the three listeners that build their own payloads.
  */
 describe('RICH_PUSH_COPY_PT coverage of the push listeners (PRD-325)', () => {
-  const LISTENER_SOURCES = [
+  const KINDS_DIRECTORY = join(__dirname, '..', 'notifications', 'kinds');
+  const LISTINGS_KINDS_PATH = join(KINDS_DIRECTORY, 'listings.kinds.ts');
+  const SENDER_SOURCES = [
     join(__dirname, 'push-notification.listener.ts'),
     join(__dirname, 'push.listener.ts'),
     join(__dirname, '..', 'events', 'event-reminders.service.ts'),
+    ...readdirSync(KINDS_DIRECTORY)
+      .filter((fileName) => /\.kinds\.ts$/.test(fileName))
+      .map((fileName) => join(KINDS_DIRECTORY, fileName)),
   ];
-  const QUOTED_PUSH_KEY = /'(push:[A-Za-z0-9_.]+)'/g;
-  const TEMPLATED_PUSH_KEY = /`push:[^`]*`/g;
+  // A key a sender uses. A kind's `copy` entry (`'push:x': {`) only declares
+  // its text. A book club variant is declared there and only the service
+  // worker ever picks it, so the lookahead leaves declarations out.
+  const QUOTED_PUSH_KEY = /'(push:[A-Za-z0-9_.]+)'(?!\s*:\s*\{)/g;
+  // A key, so `push:` is followed straight by its name. Prose such as
+  // "`push: null`" in a doc comment has a space there and is left out.
+  const TEMPLATED_PUSH_KEY = /`push:[^`\s][^`]*`/g;
   const HOUSING_DECISION_TITLE_TEMPLATE =
-    '`push:housing.decision.${copy.key}.title`';
+    '`push:housing.decision.${copyVariant}.title`';
   const HOUSING_DECISION_BODY_TEMPLATE =
-    '`push:housing.decision.${copy.key}.body`';
+    '`push:housing.decision.${copyVariant}.body`';
+  const GROUP_LISTING_TITLE_TEMPLATE =
+    '`push:groupListing.${copyVariant}.title`';
+  const GROUP_LISTING_BODY_TEMPLATE = '`push:groupListing.${copyVariant}.body`';
+  const CINEMA_CREDITED_BODY_TEMPLATE = '`push:cinemaCredited.body.${role}`';
 
-  const sources = LISTENER_SOURCES.map((path) => readFileSync(path, 'utf8'));
+  const sources = SENDER_SOURCES.map((path) => readFileSync(path, 'utf8'));
+  const listingsKindsSource = readFileSync(LISTINGS_KINDS_PATH, 'utf8');
 
-  /** `pushHousingDecision` builds its keys from each decision's `key`, so
-   *  those are read from its own `COPY` table and expanded here. */
+  /** The text of `listingsKindsSource` from `startMarker` to the next `}`
+   *  that closes a top-level block. */
+  function listingsBlock(startMarker: string): string {
+    const start = listingsKindsSource.indexOf(startMarker);
+    if (start === -1) return '';
+    const end = listingsKindsSource.indexOf('\n}', start);
+    return listingsKindsSource.slice(start, end);
+  }
+
+  /** The housing decision kind builds its keys from
+   *  `HOUSING_DECISION_COPY_VARIANTS`, so its values are read and expanded. */
   function housingDecisionKeys(): string[] {
-    const listenerSource = sources[0] ?? '';
-    const start = listenerSource.indexOf('private async pushHousingDecision(');
-    const end = listenerSource.indexOf(HOUSING_DECISION_TITLE_TEMPLATE, start);
-    const copyTable = listenerSource.slice(start, end);
-    const decisionKeys = [...copyTable.matchAll(/key: '(\w+)'/g)].map(
+    const variantTable = listingsBlock('const HOUSING_DECISION_COPY_VARIANTS');
+    const copyVariants = [...variantTable.matchAll(/: '(\w+)'/g)].map(
       (match) => match[1] ?? '',
     );
-    return decisionKeys.flatMap((decisionKey) => [
-      `push:housing.decision.${decisionKey}.title`,
-      `push:housing.decision.${decisionKey}.body`,
+    return copyVariants.flatMap((copyVariant) => [
+      `push:housing.decision.${copyVariant}.title`,
+      `push:housing.decision.${copyVariant}.body`,
     ]);
+  }
+
+  /** The group listing kind builds its keys from what
+   *  `groupListingCopyVariant` returns, so those values are read and expanded. */
+  function groupListingKeys(): string[] {
+    const variantFunction = listingsBlock('function groupListingCopyVariant(');
+    const copyVariants = [...variantFunction.matchAll(/return '(\w+)'/g)].map(
+      (match) => match[1] ?? '',
+    );
+    return copyVariants.flatMap((copyVariant) => [
+      `push:groupListing.${copyVariant}.title`,
+      `push:groupListing.${copyVariant}.body`,
+    ]);
+  }
+
+  /** The cinema credit kind sends one body per credit role it accepts. */
+  function cinemaCreditedKeys(): string[] {
+    return CINEMA_CREDIT_ROLES.map(
+      (role) => `push:cinemaCredited.body.${role}`,
+    );
   }
 
   it('reads the listener sources (a scan that matched nothing would pass vacuously)', () => {
@@ -204,16 +248,23 @@ describe('RICH_PUSH_COPY_PT coverage of the push listeners (PRD-325)', () => {
     );
     expect(quotedKeys.size).toBeGreaterThan(80);
     expect(housingDecisionKeys()).toHaveLength(8);
+    expect(groupListingKeys()).toHaveLength(8);
   });
 
-  it('only builds keys from a template in the one place this check expands', () => {
+  it('only builds keys from a template in the places this check expands', () => {
     const templatedKeys = sources.flatMap((source) =>
       [...source.matchAll(TEMPLATED_PUSH_KEY)].map((match) => match[0]),
     );
     // A new templated key needs its own expansion above; add it there and
     // to this list together.
     expect(templatedKeys.sort()).toEqual(
-      [HOUSING_DECISION_BODY_TEMPLATE, HOUSING_DECISION_TITLE_TEMPLATE].sort(),
+      [
+        HOUSING_DECISION_BODY_TEMPLATE,
+        HOUSING_DECISION_TITLE_TEMPLATE,
+        GROUP_LISTING_BODY_TEMPLATE,
+        GROUP_LISTING_TITLE_TEMPLATE,
+        CINEMA_CREDITED_BODY_TEMPLATE,
+      ].sort(),
     );
   });
 
@@ -223,6 +274,8 @@ describe('RICH_PUSH_COPY_PT coverage of the push listeners (PRD-325)', () => {
         [...source.matchAll(QUOTED_PUSH_KEY)].map((match) => match[1] ?? ''),
       ),
       ...housingDecisionKeys(),
+      ...groupListingKeys(),
+      ...cinemaCreditedKeys(),
     ]);
 
     const missingKeys = [...listenerKeys].filter(

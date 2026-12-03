@@ -22,6 +22,7 @@ import { HousingListingsService } from './housing-listings.service';
 import { HousingListingExpirySweeperService } from './housing-listing-expiry-sweeper.service';
 import { HousingListingGeocodeRetryService } from './housing-listing-geocode-retry.service';
 import { HousingListing } from './entities/housing-listing.entity';
+import { HousingExportContributor } from './housing-listings-export-contributors';
 
 @Module({
   imports: [
@@ -95,6 +96,7 @@ import { HousingListing } from './entities/housing-listing.entity';
     // ENG-469 hourly retry of private-address geocodes that failed at save
     // time. A background job, registered the same way as the sweep above.
     HousingListingGeocodeRetryService,
+    HousingExportContributor,
   ],
   // HousingDirectoryService is exported for the cross-entity SearchModule
   // (public LIVE-listing search); the owner-mutation HousingListingsService

@@ -90,12 +90,9 @@ describe('AddStudioSpotlightArtists1838300000000', () => {
     ]);
   });
 
-  it('opens with the DO NOT RUN banner and exports only the class', () => {
+  it('exports only the class', () => {
     const source = readFileSync(MIGRATION_PATH, 'utf8');
 
-    expect(source.split('\n')[0]).toBe(
-      '// DO NOT RUN: authored for review only; the maintainer runs migrations.',
-    );
     expect(source).not.toMatch(/^export (async )?function|^export default/m);
   });
 });

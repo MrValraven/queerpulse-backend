@@ -8,7 +8,9 @@ const PURCHASE_TABLES =
   /\b(?:studio_purchases|studio_payment_methods|studio_kept_tracks|studio_purchase_kept_tracks)\b/;
 
 const FILES_ALLOWED_TO_NAME_PURCHASE_TABLES = [
-  'src/account/data-export-contributors-studio.ts',
+  // Names the tables only to keep their query parameters (IBANs, MB WAY
+  // numbers, payer names) out of the database log; it reads no row.
+  'src/database/private-parameters-logger.ts',
   'src/migrations/1838000000000-AddStudioPurchases.ts',
   'src/storage/storage-maintenance.service.ts',
   'src/studio/entities/studio-kept-track.entity.ts',
@@ -16,6 +18,7 @@ const FILES_ALLOWED_TO_NAME_PURCHASE_TABLES = [
   'src/studio/entities/studio-purchase-kept-track.entity.ts',
   'src/studio/entities/studio-purchase.entity.ts',
   'src/studio/studio-buyer-purchases.service.ts',
+  'src/studio/studio-export-contributors.ts',
   'src/studio/studio-kept-audio.service.ts',
   'src/studio/studio-kept-tracks.ts',
   'src/studio/studio-payment-method-lock.ts',

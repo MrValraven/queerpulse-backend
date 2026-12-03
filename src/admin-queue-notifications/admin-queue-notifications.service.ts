@@ -61,7 +61,8 @@ export class AdminQueueNotificationsService {
   /**
    * @param queue which review queue received an item
    * @param itemId the row's id, stored for correlation. It is NOT forwarded to
-   *   the client (see `PAYLOAD_ALLOWLIST`): the bell links to the queue, and
+   *   the client (the allowlist is the kind's `clientPayloadKeys` in
+   *   `src/notifications/kinds/`): the bell links to the queue, and
    *   the item is read behind the console's own authentication.
    * @param excludeUserIds staff who must not hear about this particular
    *   arrival, even though they can otherwise work the queue. See the

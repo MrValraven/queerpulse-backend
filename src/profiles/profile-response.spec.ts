@@ -27,6 +27,7 @@ import { WorkItem } from './entities/work-item.entity';
 import { OpenToEntry } from './open-to';
 import {
   ProfileRelations,
+  buildBoardResponderSummary,
   gateAvatarUrl,
   gateLocation,
   sortShapings,
@@ -598,6 +599,7 @@ describe('profile-response mappers', () => {
     expect(dto.featuredCommunities[0]).toEqual({
       slug: 'queer-devs',
       name: 'Queer Devs',
+      kind: 'community',
       tagline: 'Ship together',
       type: 'professional',
       typeLabel: 'Professional',
@@ -976,5 +978,109 @@ describe('member card photo framing', () => {
   it('answers null for a photo never framed', () => {
     const card = toMemberCard(profile({ avatarUrl: 'https://x/a.png' }), 1);
     expect(card.photoFraming).toBeNull();
+  });
+});
+
+// C6 (2026-12-03): pins every profile avatar surface as it was served before
+// the photo gate moved into `common/member-ref.ts`.
+describe('profile avatar gate (C6 pin)', () => {
+  const STORED_AVATAR_KEY =
+    'avatars/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222.jpg';
+  const RESOLVED_AVATAR_URL = `https://api.test/files/${STORED_AVATAR_KEY}`;
+
+  beforeEach(() => setImageUrlBase('https://api.test'));
+  afterEach(() => resetImageUrlBaseForTesting());
+
+  describe('photo visible', () => {
+    it('serves the resolved URL on every card, to the owner and to everyone else', () => {
+      const visible = profile({ avatarUrl: STORED_AVATAR_KEY });
+      expect(gateAvatarUrl(visible, false)).toBe(RESOLVED_AVATAR_URL);
+      expect(gateAvatarUrl(visible, true)).toBe(RESOLVED_AVATAR_URL);
+      expect(toMemberCard(visible, 1).avatarUrl).toBe(RESOLVED_AVATAR_URL);
+      expect(toFullProfile(visible, emptyRels, 1).avatarUrl).toBe(
+        RESOLVED_AVATAR_URL,
+      );
+    });
+
+    it('passes the board responder value through as the caller resolved it', () => {
+      const view = buildBoardResponderSummary(
+        [
+          {
+            slug: 'ana',
+            first: 'Ana',
+            avatarUrl: RESOLVED_AVATAR_URL,
+            photoVisible: true,
+          },
+          { slug: 'bea', first: 'Bea', photoVisible: true },
+        ],
+        2,
+      );
+      expect(view.responders.map((responder) => responder.avatarUrl)).toEqual([
+        RESOLVED_AVATAR_URL,
+        null,
+      ]);
+    });
+  });
+
+  describe('photo hidden', () => {
+    it('serves no avatar to anyone but the owner', () => {
+      const hidden = profile({
+        avatarUrl: STORED_AVATAR_KEY,
+        photoVisible: false,
+      });
+      expect(gateAvatarUrl(hidden, false)).toBeNull();
+      expect(toMemberCard(hidden, 1).avatarUrl).toBeNull();
+      expect(toFullProfile(hidden, emptyRels, 1).avatarUrl).toBeNull();
+      expect(toLimitedProfile(hidden, 1).avatarUrl).toBeNull();
+    });
+
+    it('shows a board responder as initials only, and treats a missing toggle as hidden', () => {
+      const view = buildBoardResponderSummary(
+        [
+          {
+            slug: 'ana',
+            first: 'Ana',
+            last: 'Silva',
+            avatarUrl: RESOLVED_AVATAR_URL,
+            photoVisible: false,
+          },
+          { slug: 'bea', first: 'Bea', avatarUrl: RESOLVED_AVATAR_URL },
+        ],
+        2,
+      );
+      expect(view.responders.map((responder) => responder.avatarUrl)).toEqual([
+        null,
+        null,
+      ]);
+      expect(view.responders[0]?.initials).toBe('AS');
+    });
+  });
+
+  describe('viewer is the owner', () => {
+    it('shows the owner their own hidden photo on their profile, their card and their search row', () => {
+      const hidden = profile({
+        avatarUrl: STORED_AVATAR_KEY,
+        photoVisible: false,
+      });
+      expect(gateAvatarUrl(hidden, true)).toBe(RESOLVED_AVATAR_URL);
+      expect(toMemberCard(hidden, 1, true).avatarUrl).toBe(RESOLVED_AVATAR_URL);
+      expect(toFullProfile(hidden, emptyRels, 1, true).avatarUrl).toBe(
+        RESOLVED_AVATAR_URL,
+      );
+    });
+  });
+
+  describe('no photo linked', () => {
+    it('serves null for a member with no stored avatar, owner included', () => {
+      const withoutAvatar = profile({ avatarUrl: null });
+      expect(gateAvatarUrl(withoutAvatar, false)).toBeNull();
+      expect(gateAvatarUrl(withoutAvatar, true)).toBeNull();
+    });
+
+    it('serves null for a stored value toImageUrl refuses, owner included', () => {
+      const insecure = profile({ avatarUrl: 'http://insecure.example/a.png' });
+      expect(gateAvatarUrl(insecure, false)).toBeNull();
+      expect(gateAvatarUrl(insecure, true)).toBeNull();
+    });
   });
 });

@@ -17,6 +17,12 @@ import { CommunityGiftsService } from './community-gifts.service';
 import { CommunityBadgeAward } from './entities/community-badge-award.entity';
 import { CommunityBadge } from './entities/community-badge.entity';
 import { CommunityGift } from './entities/community-gift.entity';
+import {
+  CommunityBadgesExportContributor,
+  CommunityEventsAttendedExportContributor,
+  CommunityGiftsReceivedExportContributor,
+  CommunityGiftsSentExportContributor,
+} from './community-badges-export-contributors';
 
 /**
  * Community badges, staff gifts and name flair: the twelve
@@ -72,6 +78,10 @@ import { CommunityGift } from './entities/community-gift.entity';
     CommunityBadgeAwardingService,
     CommunityBadgeTriggersListener,
     CommunityBadgeJobsService,
+    CommunityBadgesExportContributor,
+    CommunityEventsAttendedExportContributor,
+    CommunityGiftsReceivedExportContributor,
+    CommunityGiftsSentExportContributor,
   ],
 })
 export class CommunityBadgesModule {}

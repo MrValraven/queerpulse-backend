@@ -8,6 +8,7 @@ import {
 } from 'typeorm';
 import type { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 import { escapeLikeTerm } from '../common/like-escape';
+import { shownAvatarKeys } from '../common/member-ref';
 import { PRIVATE_PARAMETERS_COMMENT } from '../database/private-parameters-logger';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
@@ -271,10 +272,7 @@ export class CulturalTasksService {
     const rows = await builder.getRawMany<CulturalStaffPickerRow>();
     const profileRows = rows.map(profileRowOf);
     const crops = await this.mediaCropService.getMany(
-      profileRows
-        .filter((profile) => profile.photoVisible)
-        .map((profile) => profile.avatarUrl)
-        .filter((avatarKey): avatarKey is string => Boolean(avatarKey)),
+      shownAvatarKeys(profileRows),
     );
     return {
       items: profileRows.map((profile) =>

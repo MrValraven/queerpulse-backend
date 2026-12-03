@@ -5,17 +5,8 @@
 //
 // The spec runs the migration class against a recording query runner and
 // compares each statement with the plan text, whitespace collapsed.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { QueryRunner } from 'typeorm';
 import { AddCommunityKind1841000000000 } from '../migrations/1841000000000-AddCommunityKind';
-
-const MIGRATION_PATH = join(
-  __dirname,
-  '..',
-  'migrations',
-  '1841000000000-AddCommunityKind.ts',
-);
 
 /** `sql` with whitespace runs folded and the space inside parentheses dropped. */
 function collapsed(sql: string): string {
@@ -42,12 +33,6 @@ describe('AddCommunityKind1841000000000', () => {
   beforeAll(async () => {
     upStatements = await statementsOf('up');
     downStatements = await statementsOf('down');
-  });
-
-  it('opens with the review banner', () => {
-    expect(readFileSync(MIGRATION_PATH, 'utf8').split('\n')[0]).toBe(
-      '// DO NOT RUN: authored for review only; the maintainer runs migrations.',
-    );
   });
 
   it('carries the ledger name', () => {

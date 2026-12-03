@@ -1020,4 +1020,73 @@ describe('DirectoryService', () => {
       expect(cards.map((card) => card.slug)).toEqual(['lux-cafe']);
     });
   });
+
+  // C6 (2026-12-03): pins the review author's avatar as the directory served
+  // it before the photo gate moved into `common/member-ref.ts`. The editing
+  // member is the review's subject, so every case is also the owner case.
+  describe('review author avatar gate (C6 pin)', () => {
+    const AUTHOR_AVATAR_KEY =
+      'avatars/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222.jpg';
+
+    const editOwnReview = () =>
+      service.updateReview('lux-cafe', 'review-1', 'member-1', {
+        stars: 4,
+        text: 'Better now.',
+      });
+
+    beforeEach(() => {
+      reviews.findOne.mockResolvedValue(existingReview());
+    });
+
+    it('serves the resolved avatar URL while the photo is visible', async () => {
+      profiles.findOne.mockResolvedValue({
+        slug: 'ana-silva',
+        avatarUrl: AUTHOR_AVATAR_KEY,
+        photoVisible: true,
+      });
+
+      const dto = await editOwnReview();
+
+      expect(dto.avatarUrl).toBe(`https://api.test/files/${AUTHOR_AVATAR_KEY}`);
+      expect(dto.authorSlug).toBe('ana-silva');
+    });
+
+    it('serves no avatar while the photo is hidden and keeps the profile link', async () => {
+      profiles.findOne.mockResolvedValue({
+        slug: 'ana-silva',
+        avatarUrl: AUTHOR_AVATAR_KEY,
+        photoVisible: false,
+      });
+
+      const dto = await editOwnReview();
+
+      expect(dto.avatarUrl).toBeNull();
+      expect(dto.authorSlug).toBe('ana-silva');
+    });
+
+    it('gives the author no owner exception: their own hidden photo stays hidden', async () => {
+      profiles.findOne.mockResolvedValue({
+        slug: 'ana-silva',
+        avatarUrl: AUTHOR_AVATAR_KEY,
+        photoVisible: false,
+      });
+
+      const dto = await editOwnReview();
+
+      expect(profiles.findOne).toHaveBeenCalledWith({
+        where: { userId: 'member-1' },
+        select: { slug: true, avatarUrl: true, photoVisible: true },
+      });
+      expect(dto.avatarUrl).toBeNull();
+    });
+
+    it('serves neither avatar nor link when no profile is linked to the review', async () => {
+      profiles.findOne.mockResolvedValue(null);
+
+      const dto = await editOwnReview();
+
+      expect(dto.avatarUrl).toBeNull();
+      expect(dto.authorSlug).toBeNull();
+    });
+  });
 });

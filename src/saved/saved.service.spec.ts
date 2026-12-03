@@ -46,7 +46,11 @@ describe('SavedService', () => {
   // Answers "does this bookmark still point at something?" for the whole page
   // at once (PRD-169). Defaults to "nothing resolves" so a test that cares has
   // to say which refs are live.
-  let availability: { availableRefs: jest.Mock; withdrawnRefs: jest.Mock };
+  let availability: {
+    availableRefs: jest.Mock;
+    withdrawnRefs: jest.Mock;
+    filmHrefs: jest.Mock;
+  };
 
   const now = new Date('2026-07-15T12:00:00.000Z');
 
@@ -82,6 +86,8 @@ describe('SavedService', () => {
       availableRefs: jest.fn().mockResolvedValue(new Set<string>()),
       // Studio open demo pages: nothing reads withdrawn unless a test says so.
       withdrawnRefs: jest.fn().mockResolvedValue(new Set<string>()),
+      // Cinema v1: no saved film on these pages, so no current-slug href.
+      filmHrefs: jest.fn().mockResolvedValue(new Map<string, string>()),
     };
 
     const module: TestingModule = await Test.createTestingModule({

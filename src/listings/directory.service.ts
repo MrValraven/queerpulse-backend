@@ -20,7 +20,6 @@ import {
   SelectQueryBuilder,
 } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
-import { toImageUrl } from '../common/image-url';
 import { StorageService } from '../storage/storage.service';
 import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
 import { planSlotPhotoAdoption } from '../storage/slot-photo-adoption';
@@ -35,7 +34,7 @@ import {
   LISTING_DIRECTORY_SEARCH_COLUMNS,
   qualifyColumn,
 } from '../search/search-text';
-import { MemberLookup } from '../common/member-ref';
+import { MemberLookup, toVisibleAvatarUrl } from '../common/member-ref';
 import {
   DEFAULT_LIST_LIMIT,
   normalizePage,
@@ -1287,26 +1286,6 @@ export class DirectoryService {
   }
 
   /**
-   * The publicly renderable avatar for any member reference on a directory
-   * surface (listing owner, review author).
-   *
-   * A raw `profiles.avatarUrl` column value is a bare STORAGE KEY for every
-   * member who UPLOADED their photo (only a Google sign-in leaves an absolute
-   * URL there), and a bare key renders as a broken relative image on the
-   * client. `toImageUrl` turns it into the `/files/:key` URL the browser can
-   * actually load. It also honours the member's own `photoVisible` switch, so
-   * someone who turned their face off does not have it reappear here. This is
-   * the same contract `toMemberRef` applies to every other cross-domain member
-   * reference.
-   */
-  private static publicAvatarUrl(profile: {
-    avatarUrl: string | null;
-    photoVisible: boolean;
-  }): string | null {
-    return profile.photoVisible ? toImageUrl(profile.avatarUrl) : null;
-  }
-
-  /**
    * The listing owner's public profile slug + avatar for the "Who runs it"
    * card ("View profile" deep link + real photo) — but only when they linked
    * their profile (`linkToProfile`) AND their chosen visibility exposes their
@@ -1337,7 +1316,9 @@ export class DirectoryService {
           });
     return {
       slug: profile?.slug ?? null,
-      avatarUrl: profile ? DirectoryService.publicAvatarUrl(profile) : null,
+      // Every member avatar on a directory surface (listing owner, review
+      // author) goes through the shared photo gate in `common/member-ref.ts`.
+      avatarUrl: toVisibleAvatarUrl(profile),
     };
   }
 
@@ -1375,10 +1356,7 @@ export class DirectoryService {
       select: { userId: true, avatarUrl: true, photoVisible: true },
     });
     return new Map(
-      profiles.map((profile) => [
-        profile.userId,
-        DirectoryService.publicAvatarUrl(profile),
-      ]),
+      profiles.map((profile) => [profile.userId, toVisibleAvatarUrl(profile)]),
     );
   }
 
@@ -1409,7 +1387,7 @@ export class DirectoryService {
         profile.userId,
         {
           slug: profile.slug,
-          avatarUrl: DirectoryService.publicAvatarUrl(profile),
+          avatarUrl: toVisibleAvatarUrl(profile),
         },
       ]),
     );
@@ -1637,7 +1615,7 @@ export class DirectoryService {
       profile
         ? {
             slug: profile.slug,
-            avatarUrl: DirectoryService.publicAvatarUrl(profile),
+            avatarUrl: toVisibleAvatarUrl(profile),
           }
         : null,
     );
@@ -1769,7 +1747,7 @@ export class DirectoryService {
       profile
         ? {
             slug: profile.slug,
-            avatarUrl: DirectoryService.publicAvatarUrl(profile),
+            avatarUrl: toVisibleAvatarUrl(profile),
           }
         : null,
     );

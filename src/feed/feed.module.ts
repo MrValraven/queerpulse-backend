@@ -22,6 +22,7 @@ import { FeedInteractionsService } from './feed-interactions.service';
 import { FeedMuteController } from './feed-mute.controller';
 import { FeedMuteService } from './feed-mute.service';
 import { FeedService } from './feed.service';
+import { FeedPreferencesExportContributor } from './feed-export-contributors';
 
 /**
  * Read-time feed aggregation (spec §3 Tier 3 "feed"). No entity/migration of
@@ -97,6 +98,11 @@ import { FeedService } from './feed.service';
     CinemaModule,
   ],
   controllers: [FeedController, FeedMuteController],
-  providers: [FeedService, FeedInteractionsService, FeedMuteService],
+  providers: [
+    FeedService,
+    FeedInteractionsService,
+    FeedMuteService,
+    FeedPreferencesExportContributor,
+  ],
 })
 export class FeedModule {}

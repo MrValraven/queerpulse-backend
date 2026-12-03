@@ -70,6 +70,12 @@ import { CinemaTitle } from './entities/cinema-title.entity';
 import { WatchProgress } from './entities/watch-progress.entity';
 import { MuxService } from './mux.service';
 import { CinemaWebhooksController } from './webhooks.controller';
+import {
+  CinemaAccessRequestExportContributor,
+  CinemaCreditsExportContributor,
+  CinemaSubmissionsExportContributor,
+  WatchHistoryExportContributor,
+} from './cinema-export-contributors';
 
 /**
  * Cinema v1. Member routes first (the access routes, the credit owner routes,
@@ -185,6 +191,10 @@ import { CinemaWebhooksController } from './webhooks.controller';
     CinemaSubmissionAlertsListener,
     // Staff console.
     AdminCinemaConsoleService,
+    CinemaAccessRequestExportContributor,
+    CinemaSubmissionsExportContributor,
+    CinemaCreditsExportContributor,
+    WatchHistoryExportContributor,
   ],
   // Read by `SearchModule` (title and people search) and `FeedModule` (the
   // Cinema feed source).

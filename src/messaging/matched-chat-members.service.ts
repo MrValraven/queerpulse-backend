@@ -11,6 +11,7 @@ import type { FiledReportDTO } from '../reports/reports.service';
 import { ReportsService } from '../reports/reports.service';
 import type { BlockOptionsDto } from '../social/dto/block-options.dto';
 import { SocialService } from '../social/social.service';
+import { shownAvatarValue } from '../common/member-ref';
 import { isStorageKey } from '../storage/storage-key';
 import { Profile } from '../users/entities/profile.entity';
 import { User, UserStatus } from '../users/entities/user.entity';
@@ -193,7 +194,7 @@ export class MatchedChatMembersService {
       where: { userId },
       select: { userId: true, avatarUrl: true, photoVisible: true },
     });
-    const storedAvatar = profile?.photoVisible ? profile.avatarUrl : null;
+    const storedAvatar = shownAvatarValue(profile);
     if (!storedAvatar) {
       throw new NotFoundException('Member not found');
     }

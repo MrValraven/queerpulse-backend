@@ -66,6 +66,11 @@ import { HiddenEventCommunitiesController } from './hidden-event-communities.con
 import { HiddenEventCommunitiesService } from './hidden-event-communities.service';
 import { MemberEventInvitesService } from './member-event-invites.service';
 import { RsvpService } from './rsvp.service';
+import {
+  EventParticipationExportContributor,
+  EventPreferencesExportContributor,
+  HiddenEventCommunitiesExportContributor,
+} from './events-export-contributors';
 
 @Module({
   imports: [
@@ -215,6 +220,9 @@ import { RsvpService } from './rsvp.service';
     // Provided here because `@UseGuards` on `createBatch` resolves it from
     // this module, as `ReportsModule` provides `ReportFilingThrottlerGuard`.
     EventBatchThrottlerGuard,
+    EventPreferencesExportContributor,
+    HiddenEventCommunitiesExportContributor,
+    EventParticipationExportContributor,
   ],
   // The music events admin calls the last seven as the house account.
   exports: [

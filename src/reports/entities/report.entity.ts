@@ -13,6 +13,12 @@ import {
 // moderator-facing `GET /mod/reports` endpoints are built against (NOT the
 // stale `src/shared/contracts/contracts.ts`, which used a disjoint vocabulary
 // — see `.superpowers/sdd/connect-FINAL-review.md` C3).
+//
+// Every value needs an entry in `REPORT_SUBJECTS`
+// (`../subjects/report-subjects.ts`): its reasons, how it resolves, whether a
+// takedown can hide it and who is left out of the staff fan-out. The map is a
+// complete `Record`, so a value added here fails the build until its entry
+// exists. The per-value comments below still say why each subject exists.
 export enum ReportSubjectType {
   Member = 'member',
   Post = 'post',

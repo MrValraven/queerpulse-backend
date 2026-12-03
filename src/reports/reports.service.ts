@@ -110,6 +110,7 @@ import {
   UNLINKED_SUBJECT_RE,
   UNLINKED_SUBJECT_TYPES,
 } from './unlinked-subject';
+import { subjectTypesWhere } from './subjects/report-subjects';
 import {
   CommunityGiftSnapshotEvidence,
   GROUP_LISTING_SNAPSHOT_TYPE,
@@ -301,9 +302,11 @@ const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Studio safety: the subjects whose `copyright` reports go to the claim
- *  form (`POST /studio/tracks/:id/copyright-claims`). */
+ *  form (`POST /studio/tracks/:id/copyright-claims`): `studio_release` and
+ *  `studio_track`, the entries of `REPORT_SUBJECTS` whose
+ *  `isCopyrightRoutedToClaimForm` is true. */
 export const STUDIO_COPYRIGHT_CLAIM_SUBJECT_TYPES: readonly ReportSubjectType[] =
-  [ReportSubjectType.StudioTrack, ReportSubjectType.StudioRelease];
+  subjectTypesWhere((descriptor) => descriptor.isCopyrightRoutedToClaimForm);
 
 /** Studio safety: a track a listener can play right now, by its uuid. The
  *  same rule every Studio listener read applies, blocks aside. */

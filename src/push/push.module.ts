@@ -18,6 +18,7 @@ import { PushService } from './push.service';
 import { PushSubscriptionRetentionService } from './push-subscription-retention.service';
 import { Notification } from '../notifications/entities/notification.entity';
 import { PushSubscription } from './entities/push-subscription.entity';
+import { PushDevicesExportContributor } from './push-export-contributors';
 
 @Module({
   imports: [
@@ -74,6 +75,7 @@ import { PushSubscription } from './entities/push-subscription.entity';
     PushPreviewPrivacyService,
     // Cron-only; registering it starts the daily stale-subscription purge.
     PushSubscriptionRetentionService,
+    PushDevicesExportContributor,
   ],
   // Exported so other domains can deliver a push. `PushPreviewPrivacyService`
   // is the one a content-bearing push should use (`EventRemindersService` sends

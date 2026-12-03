@@ -15,7 +15,7 @@ import {
   foldedSearchTerm,
   PROFILE_NAME_SEARCH_COLUMNS,
 } from '../search/search-text';
-import { toVisibleAvatarUrl } from '../common/member-ref';
+import { shownAvatarValue, toVisibleAvatarUrl } from '../common/member-ref';
 import {
   AccessTier,
   Community,
@@ -727,7 +727,7 @@ export class LandingService {
           profile.slug,
           `${profile.firstName} ${profile.lastName}`,
           // The picker honours "Show your photo" like `memberSummary`.
-          profile.photoVisible ? profile.avatarUrl : null,
+          shownAvatarValue(profile),
         ),
       );
     }

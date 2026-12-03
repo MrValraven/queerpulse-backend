@@ -35,6 +35,15 @@ import { PlatformStaffModule } from '../platform-staff/platform-staff.module';
 // council seat holder's face on the signed-out governance page as a public
 // copy (`PublicCopiesService.publicValueFor`).
 import { PublicCopiesModule } from '../public-copies/public-copies.module';
+import { ChangemakerNomination } from '../changemakers/entities/changemaker-nomination.entity';
+import { IntakeSubmission } from '../intakes/entities/intake-submission.entity';
+import { RoadmapIdea } from '../roadmap/entities/roadmap-idea.entity';
+import { RoadmapItemComment } from '../roadmap/entities/roadmap-item-comment.entity';
+import { RoadmapVote } from '../roadmap/entities/roadmap-vote.entity';
+import {
+  GovernanceActivityExportContributor,
+  GovernanceExportContributor,
+} from './governance-export-contributors';
 
 @Module({
   imports: [
@@ -53,6 +62,11 @@ import { PublicCopiesModule } from '../public-copies/public-copies.module';
       // `UsersService`, which has no such role query, and TypeORM permits one
       // entity's repository in more than one module.
       User,
+      RoadmapIdea,
+      RoadmapItemComment,
+      RoadmapVote,
+      ChangemakerNomination,
+      IntakeSubmission,
     ]),
     UsersModule,
     NotificationsModule,
@@ -76,6 +90,8 @@ import { PublicCopiesModule } from '../public-copies/public-copies.module';
     // (same precedent as `CommunityActivityCounterService` and
     // `HousingListingExpirySweeperService`).
     GovernanceMotionSweeperService,
+    GovernanceExportContributor,
+    GovernanceActivityExportContributor,
   ],
   // `GovernanceFinanceService` is reused directly by `AdminReportsModule`
   // (the consolidated `/admin/reports` page's finance section) so that page

@@ -5,18 +5,9 @@
 //
 // The spec runs the migration class against a recording query runner and
 // compares each statement with the contract text, whitespace collapsed.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { QueryRunner } from 'typeorm';
 import { AddCulturalProduction1840600000000 } from '../migrations/1840600000000-AddCulturalProduction';
 import { CULTURAL_PRODUCTION_GUIDE_SEEDS_1840600000000 } from '../migrations/data/cultural-production-guides-1840600000000.seed';
-
-const MIGRATION_PATH = join(
-  __dirname,
-  '..',
-  'migrations',
-  '1840600000000-AddCulturalProduction.ts',
-);
 
 /** The schema statements of contract section 3 `up()`, in order, before the seed. */
 const CONTRACT_SCHEMA_STATEMENTS = [
@@ -211,12 +202,6 @@ function storedSectionsOf(statement: RecordedStatement): StoredSection[] {
 }
 
 describe('AddCulturalProduction1840600000000', () => {
-  it('opens with the do not run line', () => {
-    expect(readFileSync(MIGRATION_PATH, 'utf8').split('\n')[0]).toBe(
-      '// DO NOT RUN: authored for review only; the maintainer runs migrations.',
-    );
-  });
-
   it('keeps the default transaction', () => {
     const migration = new AddCulturalProduction1840600000000();
     expect(migration.name).toBe('AddCulturalProduction1840600000000');

@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { normalizeHandle } from '../common/handles';
+import { shownAvatarValue } from '../common/member-ref';
 import {
   ContentModerationService,
   type ContentModerationState,
@@ -272,9 +273,9 @@ export class SubprofileCreditGraphService {
       memberByHandle.set(row.name, {
         userId: profile.userId,
         name: `${profile.firstName} ${profile.lastName}`.trim(),
-        // The member's own `photoVisible` toggle, the gate `toVisibleAvatarUrl`
-        // applies: a hidden photo is never shown as a credit face.
-        avatarUrl: profile.photoVisible ? profile.avatarUrl : null,
+        // The member's own `photoVisible` toggle through the shared photo
+        // gate: a hidden photo is never shown as a credit face.
+        avatarUrl: shownAvatarValue(profile),
         isBlocked: blockedUserIds.has(profile.userId),
       });
     }

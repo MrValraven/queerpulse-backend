@@ -12,6 +12,7 @@ import { IDENTITY_VERIFICATION_PROVIDER } from './providers/identity-verificatio
 import { StubIdentityVerificationProvider } from './providers/stub-identity-verification.provider';
 import { VerificationController } from './verification.controller';
 import { VerificationService } from './verification.service';
+import { VerificationExportContributor } from './verification-export-contributors';
 
 /**
  * Tiered identity verification. Exports `VerificationService` so the high-risk
@@ -76,6 +77,7 @@ import { VerificationService } from './verification.service';
       },
       inject: [ConfigService, StubIdentityVerificationProvider],
     },
+    VerificationExportContributor,
   ],
   exports: [VerificationService],
 })

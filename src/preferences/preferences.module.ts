@@ -5,6 +5,7 @@ import { PublicEligibilityModule } from '../public-eligibility/public-eligibilit
 import { MemberPreferences } from './entities/member-preferences.entity';
 import { PreferencesController } from './preferences.controller';
 import { PreferencesService } from './preferences.service';
+import { MemberPreferencesExportContributor } from './preferences-export-contributors';
 
 @Module({
   imports: [
@@ -17,7 +18,7 @@ import { PreferencesService } from './preferences.service';
     PublicCopiesModule,
   ],
   controllers: [PreferencesController],
-  providers: [PreferencesService],
+  providers: [PreferencesService, MemberPreferencesExportContributor],
   exports: [PreferencesService],
 })
 export class PreferencesModule {}

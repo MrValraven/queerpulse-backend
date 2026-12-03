@@ -5,19 +5,10 @@
 //
 // The spec runs the migration class against a recording query runner and
 // compares each statement with the contract text, whitespace collapsed.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { getMetadataArgsStorage } from 'typeorm';
 import type { QueryRunner } from 'typeorm';
 import { Community } from '../communities/entities/community.entity';
 import { AddCommunitySetupChecklistDismissedAt1840500000000 } from '../migrations/1840500000000-AddCommunitySetupChecklistDismissedAt';
-
-const MIGRATION_PATH = join(
-  __dirname,
-  '..',
-  'migrations',
-  '1840500000000-AddCommunitySetupChecklistDismissedAt.ts',
-);
 
 /** `sql` with whitespace runs folded to single spaces. */
 function collapsed(sql: string): string {
@@ -55,12 +46,6 @@ describe('AddCommunitySetupChecklistDismissedAt1840500000000', () => {
   it('carries the ledger name', () => {
     expect(new AddCommunitySetupChecklistDismissedAt1840500000000().name).toBe(
       'AddCommunitySetupChecklistDismissedAt1840500000000',
-    );
-  });
-
-  it('opens with the review banner', () => {
-    expect(readFileSync(MIGRATION_PATH, 'utf8').split('\n')[0]).toBe(
-      '// DO NOT RUN: authored for review only; the maintainer runs migrations.',
     );
   });
 

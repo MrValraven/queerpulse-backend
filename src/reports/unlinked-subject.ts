@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { ReportSubjectType } from './entities/report.entity';
+import { subjectTypesWhere } from './subjects/report-subjects';
 
 /**
  * Subject ids for a report that names no record (ENG-483).
@@ -32,11 +33,10 @@ export const UNLINKED_SUBJECT_PREFIX = 'unlinked:';
 export const LEGACY_UNLINKED_SUBJECT_ID = 'unspecified';
 
 /** The only subject types the public form files, and so the only ones an
- *  unlinked id may be filed under. */
-export const UNLINKED_SUBJECT_TYPES: readonly ReportSubjectType[] = [
-  ReportSubjectType.Member,
-  ReportSubjectType.Venue,
-];
+ *  unlinked id may be filed under: `member` and `venue`, the entries of
+ *  `REPORT_SUBJECTS` whose `isUnlinkedFilingAllowed` is true. */
+export const UNLINKED_SUBJECT_TYPES: readonly ReportSubjectType[] =
+  subjectTypesWhere((descriptor) => descriptor.isUnlinkedFilingAllowed);
 
 /** A well-formed unlinked id: the prefix followed by a uuid. */
 export const UNLINKED_SUBJECT_RE = /^unlinked:[0-9a-f-]{36}$/i;

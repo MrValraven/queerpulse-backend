@@ -42,6 +42,7 @@ import {
   EmailCodeVerifyIpThrottlerGuard,
 } from './email-code/email-code-throttler.guards';
 import { EmailSignInChallenge } from './email-code/email-sign-in-challenge.entity';
+import { SessionsExportContributor } from './auth-export-contributors';
 
 @Module({
   imports: [
@@ -166,6 +167,7 @@ import { EmailSignInChallenge } from './email-code/email-sign-in-challenge.entit
     // silently split the ticket store in two and make every redemption fail
     // as "unknown ticket".
     { provide: SocketTicketService, useValue: socketTicketService },
+    SessionsExportContributor,
   ],
   exports: [AuthService],
 })

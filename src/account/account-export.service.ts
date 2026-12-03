@@ -4,6 +4,7 @@ import { In, Repository } from 'typeorm';
 import {
   DATA_EXPORT_CONTRIBUTORS,
   DataExportContribution,
+  ExportedTable,
 } from './data-export-contributor';
 import { MEDIA_ZIP_ONLY_NOTE } from './export-media';
 import {
@@ -29,10 +30,28 @@ import {
   LandingSection,
 } from '../landing/entities/landing-feature.entity';
 import { Message } from '../messaging/entities/message.entity';
+import { ConversationParticipant } from '../messaging/entities/conversation-participant.entity';
+import { Conversation } from '../messaging/entities/conversation.entity';
 import { Activity } from '../profiles/entities/activity.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { User } from '../users/entities/user.entity';
 import { Vouch } from '../vouch/entities/vouch.entity';
+
+/**
+ * The member-keyed tables each core section exports, keyed by archive key.
+ * The seven core sections are built inline below and carry no
+ * `@ExportContributor` mark, so the coverage tripwire
+ * (`data-export-coverage.spec.ts`) reads their tables from here.
+ */
+export const CORE_EXPORT_COVERS = {
+  profile: [User, Profile, LandingFeature],
+  messages: [Message, ConversationParticipant],
+  reportedConversations: [Conversation, ConversationParticipant, Message],
+  posts: [ForumThread, ForumPost],
+  events: [Event, EventRsvp],
+  connections: [Connection, Vouch],
+  activity: [Activity],
+} satisfies Record<string, readonly ExportedTable[]>;
 
 /**
  * The Art. 20 archive builder behind `POST /account/export`.

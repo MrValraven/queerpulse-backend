@@ -38,6 +38,13 @@ import { DiscoverableIdentitiesService } from './discoverable-identities.service
 import { MembersController, ProfilesController } from './profiles.controller';
 import { NowInsightsService } from './now-insights.service';
 import { ProfilesService } from './profiles.service';
+import { Ambassador } from '../ambassadors/entities/ambassador.entity';
+import { MediaCrop } from '../media-crops/entities/media-crop.entity';
+import {
+  BoardExportContributor,
+  ProfileNowHistoryExportContributor,
+  ProfileSectionsExportContributor,
+} from './profiles-export-contributors';
 
 @Module({
   imports: [
@@ -67,6 +74,8 @@ import { ProfilesService } from './profiles.service';
       // names. Neither ever writes to these tables.
       GatheringEvent,
       Subprofile,
+      MediaCrop,
+      Ambassador,
     ]),
     UsersModule,
     VouchModule,
@@ -123,6 +132,9 @@ import { ProfilesService } from './profiles.service';
     // The read-only aggregate behind the profile Now card (hellos/replies,
     // per-chip counts, status history, coarse response time).
     NowInsightsService,
+    ProfileSectionsExportContributor,
+    BoardExportContributor,
+    ProfileNowHistoryExportContributor,
   ],
   exports: [ProfilesService, NowInsightsService],
 })

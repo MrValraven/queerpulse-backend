@@ -28,15 +28,12 @@ import { TopicFollow } from './entities/topic-follow.entity';
  * at all: a follower who blocked or muted the hidden writer would otherwise
  * be skipped, and a missing notification would confirm who wrote it.
  *
- * PREFERENCE GATING: no dedicated `NotificationPreferenceCategory` exists for
- * "new post in a topic I follow". `CommunityReplies` governs REPLIES to a
- * thread you're already in (a different axis), and the settings pane's own
- * "new post in a community" toggle is still `comingSoon`/unwired
- * (`SettingsPanes.tsx`) for the exact same reason: no notification type backs
- * it yet. So this type follows the `HousingListingMatch` precedent and stays
- * off any mismatched existing toggle: the FOLLOW itself is the member's
- * consent (they opted into this specific topic), so no additional preference
- * toggle gates it here. Block/mute above still fully applies.
+ * PREFERENCE GATING: the FOLLOW itself is the member's consent to the in-app
+ * notification (they opted into this specific topic), so no preference toggle
+ * gates its creation here. The push takes the kind's default gate, the
+ * member's Topics you follow push switch (`topic_follows`, see
+ * `notifications/kinds/community.kinds.ts`). Block/mute above still fully
+ * applies.
  */
 @Injectable()
 export class TopicFollowNotificationsListener {

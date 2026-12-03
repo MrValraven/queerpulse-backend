@@ -42,6 +42,10 @@ import { QuizshowTemplatesService } from './quizshow-templates.service';
 import { QuizshowController } from './quizshow.controller';
 import { QuizshowGateway } from './quizshow.gateway';
 import { QuizshowLobbyOpenRecord } from './entities/quizshow-lobby-open.entity';
+import {
+  QuizshowGamesExportContributor,
+  QuizshowPlaysExportContributor,
+} from './quizshow-export-contributors';
 
 /**
  * Pulse Live (`quizshow`): live quiz and party games on events, and games
@@ -134,6 +138,8 @@ import { QuizshowLobbyOpenRecord } from './entities/quizshow-lobby-open.entity';
     // Pending TV and helper pairings (memory only) and device tickets; the
     // gateway in this module reaches it, so no export.
     QuizshowDevicePairingService,
+    QuizshowPlaysExportContributor,
+    QuizshowGamesExportContributor,
   ],
 })
 export class QuizshowModule {}

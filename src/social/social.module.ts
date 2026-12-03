@@ -16,6 +16,11 @@ import { IdentityBlocksController } from './identity-blocks.controller';
 import { IdentityBlocksService } from './identity-blocks.service';
 import { MutesController } from './mutes.controller';
 import { SocialService } from './social.service';
+import {
+  BlocksExportContributor,
+  HiddenMembersExportContributor,
+  MutesExportContributor,
+} from './social-export-contributors';
 
 /**
  * Blocks, mutes & hidden-from — always-on safety primitives (spec §2/§3 Tier
@@ -78,6 +83,9 @@ import { SocialService } from './social.service';
     BlockFilterService,
     HiddenFromService,
     IdentityBlocksService,
+    MutesExportContributor,
+    HiddenMembersExportContributor,
+    BlocksExportContributor,
   ],
   exports: [BlockFilterService, SocialService, HiddenFromService],
 })

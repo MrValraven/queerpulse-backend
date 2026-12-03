@@ -62,7 +62,11 @@ export class CinemaCollectionTitle {
   @Column({ type: 'uuid', nullable: true })
   whyCuratorPersonaId!: string | null;
 
-  @ManyToOne(() => Subprofile, { nullable: true, onDelete: 'SET NULL' })
+  @ManyToOne(() => Subprofile, {
+    nullable: true,
+    onDelete: 'SET NULL',
+    onUpdate: 'CASCADE',
+  })
   @JoinColumn({
     name: 'why_curator_persona_id',
     foreignKeyConstraintName: 'FK_cinema_collection_titles_why_curator',

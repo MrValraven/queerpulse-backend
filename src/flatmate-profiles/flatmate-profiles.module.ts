@@ -13,6 +13,10 @@ import { FlatmateDirectoryService } from './flatmate-directory.service';
 import { FlatmateLikesService } from './flatmate-likes.service';
 import { FlatmateProfilesController } from './flatmate-profiles.controller';
 import { FlatmateProfilesService } from './flatmate-profiles.service';
+import {
+  FlatmateLikesExportContributor,
+  FlatmateProfileExportContributor,
+} from './flatmate-profiles-export-contributors';
 
 @Module({
   imports: [
@@ -33,6 +37,8 @@ import { FlatmateProfilesService } from './flatmate-profiles.service';
     FlatmateProfilesService,
     FlatmateDirectoryService,
     FlatmateLikesService,
+    FlatmateLikesExportContributor,
+    FlatmateProfileExportContributor,
   ],
 })
 export class FlatmateProfilesModule {}

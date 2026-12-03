@@ -12,6 +12,7 @@ import { ConnectionsService } from './connections.service';
 import { Connection } from './entities/connection.entity';
 import { ConnectionDecline } from './entities/connection-decline.entity';
 import { ConnectionNote } from './entities/connection-note.entity';
+import { ConnectionNotesExportContributor } from './connections-export-contributors';
 
 @Module({
   imports: [
@@ -47,7 +48,7 @@ import { ConnectionNote } from './entities/connection-note.entity';
     VouchModule,
   ],
   controllers: [ConnectionsController],
-  providers: [ConnectionsService],
+  providers: [ConnectionsService, ConnectionNotesExportContributor],
   exports: [ConnectionsService],
 })
 export class ConnectionsModule {}

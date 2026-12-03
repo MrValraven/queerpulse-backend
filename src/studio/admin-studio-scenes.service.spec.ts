@@ -9,6 +9,10 @@ import {
   resetImageUrlBaseForTesting,
   setImageUrlBase,
 } from '../common/image-url';
+import {
+  clearMemberKeyOwners,
+  setMemberKeyOwner,
+} from '../storage/member-storage-key-owners';
 import { StorageService } from '../storage/storage.service';
 import {
   AdminStudioScenesService,
@@ -231,25 +235,48 @@ describe('AdminStudioScenesService', () => {
     });
 
     // SEC-136: an owner-free member avatar key names no user id, yet it is
-    // still a member's upload, so it is copied to the scene scope too.
-    it('copies an owner-free member avatar cover to a scene-scoped key', async () => {
+    // still a member's upload, so it is copied to the scene scope too. Its
+    // owner comes from the registry memo, which the storage key ownership
+    // interceptor fills for the request before the handler runs.
+    describe('with an owner-free member avatar cover', () => {
       const memberAvatarCover =
         'member-avatars/f2000000-0000-4000-8000-000000000001/f2000000-0000-4000-8000-000000000002.jpg';
-      query.mockResolvedValue([{ ...sceneRow, cover_key: SCENE_COVER }]);
 
-      await service.create(STAFF_ID, {
-        name: 'Porto nights',
-        city: 'Porto',
-        coverKey: memberAvatarCover,
+      afterEach(() => clearMemberKeyOwners());
+
+      it('copies the staff member own avatar cover to a scene-scoped key', async () => {
+        setImageUrlBase('https://api.example.test');
+        setMemberKeyOwner(memberAvatarCover, STAFF_ID);
+        query.mockResolvedValue([{ ...sceneRow, cover_key: SCENE_COVER }]);
+
+        await service.create(STAFF_ID, {
+          name: 'Porto nights',
+          city: 'Porto',
+          coverKey: memberAvatarCover,
+        });
+
+        expect(storage.copyObjectToStudioSceneScope).toHaveBeenCalledWith(
+          memberAvatarCover,
+        );
+        expect(manager.create).toHaveBeenCalledWith(
+          StudioScene,
+          expect.objectContaining({ coverKey: SCENE_COVER }),
+        );
       });
 
-      expect(storage.copyObjectToStudioSceneScope).toHaveBeenCalledWith(
-        memberAvatarCover,
-      );
-      expect(manager.create).toHaveBeenCalledWith(
-        StudioScene,
-        expect.objectContaining({ coverKey: SCENE_COVER }),
-      );
+      it('refuses another member avatar cover before copying anything', async () => {
+        setMemberKeyOwner(memberAvatarCover, OTHER_STAFF_ID);
+
+        await expect(
+          service.create(STAFF_ID, {
+            name: 'Porto nights',
+            city: 'Porto',
+            coverKey: memberAvatarCover,
+          }),
+        ).rejects.toThrow(ForbiddenException);
+        expect(storage.copyObjectToStudioSceneScope).not.toHaveBeenCalled();
+        expect(manager.create).not.toHaveBeenCalled();
+      });
     });
 
     it('refuses an explicit slug another scene holds', async () => {

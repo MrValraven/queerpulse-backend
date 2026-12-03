@@ -38,6 +38,7 @@
     "storage:public-copies": "ts-node -r tsconfig-paths/register src/public-copies/public-copies-backfill-cli.ts",
     "storage:public-copies:prod": "node dist/public-copies/public-copies-backfill-cli.js",
     "landing:backfill-images": "ts-node -r tsconfig-paths/register src/landing/landing-image-backfill-cli.ts",
+    "notifications:emit-kinds": "ts-node -r tsconfig-paths/register src/notifications/kinds/emit-notification-kinds-cli.ts",
     "landing:backfill-images:prod": "node dist/landing/landing-image-backfill-cli.js",
     "seed": "ts-node -r tsconfig-paths/register src/database/seed.ts",
     "recognition:rebase": "ts-node -r tsconfig-paths/register src/recognition/recognition-xp-rebase-cli.ts",

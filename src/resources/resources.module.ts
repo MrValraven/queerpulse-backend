@@ -29,6 +29,7 @@ import { ResourceSuggestionsService } from './resource-suggestions.service';
 import { ResourcesService } from './resources.service';
 import { ResourceGuideRatingsService } from './resource-guide-ratings.service';
 import { AdminResourceGuideRatingsService } from './admin-resource-guide-ratings.service';
+import { ResourceFeedbackExportContributor } from './resources-export-contributors';
 
 @Module({
   // `Profile` is registered here (overlapping `forFeature` is permitted) so
@@ -87,6 +88,7 @@ import { AdminResourceGuideRatingsService } from './admin-resource-guide-ratings
     // `AppModule`, so a `@Cron` provider only needs to appear here — same
     // precedent as `SafeSpaceNominationsModule` and `GovernanceModule`.
     ResourceReviewSweeperService,
+    ResourceFeedbackExportContributor,
   ],
   // Exported for the cross-entity SearchModule (resource search).
   exports: [ResourcesService],

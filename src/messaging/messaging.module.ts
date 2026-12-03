@@ -39,6 +39,11 @@ import { MatchedChatAvatarController } from './matched-chat-avatar.controller';
 import { MatchedChatMembersController } from './matched-chat-members.controller';
 import { MatchedChatMembersService } from './matched-chat-members.service';
 import { MessagingService } from './messaging.service';
+import { IdentityStaffPreference } from '../identities/entities/identity-staff-preference.entity';
+import {
+  MessageActivityExportContributor,
+  PinnedMessagesExportContributor,
+} from './messaging-export-contributors';
 
 /**
  * The god `MessagingService` (2,565 lines) has been split into five
@@ -74,6 +79,7 @@ import { MessagingService } from './messaging.service';
       // block themselves, to name it. Registered as an entity only, the same
       // overlap TypeORM permits for `ModAuditLog` and `Report` above.
       Block,
+      IdentityStaffPreference,
     ]),
     UsersModule,
     ConnectionsModule,
@@ -150,6 +156,8 @@ import { MessagingService } from './messaging.service';
     MessageEvidenceHoldSweepService,
     // PRD-423: resolves a matched chat's member keys for its member actions.
     MatchedChatMembersService,
+    MessageActivityExportContributor,
+    PinnedMessagesExportContributor,
   ],
   exports: [
     MessagingService,

@@ -1,3 +1,4 @@
+import { photoVisibleSql } from '../../common/member-ref';
 import { GOVERNANCE_OVERVIEW_ID } from '../../governance/entities/governance-overview.entity';
 import { InviteStatus } from '../../membership/entities/invite.entity';
 import { PublicCopySurface } from '../entities/public-copy.entity';
@@ -30,7 +31,7 @@ import type { PublicCopyCandidateSource } from './public-copy-candidate-source';
  * `avatar_url` still holds the copied value.
  */
 const VISIBLE_MEMBER_AVATAR_WHERE_SQL = `"u"."status" = 'active'
-      AND "p"."photo_visible" = true`;
+      AND ${photoVisibleSql('"p"')}`;
 
 /**
  * Every council seat on the singleton overview row, one `"seat"."entry"`

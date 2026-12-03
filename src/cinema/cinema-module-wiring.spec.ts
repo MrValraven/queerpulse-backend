@@ -89,6 +89,12 @@ import { CinemaSubmission } from './entities/cinema-submission.entity';
 import { CinemaTitleCredit } from './entities/cinema-title-credit.entity';
 import { CinemaTitle } from './entities/cinema-title.entity';
 import { WatchProgress } from './entities/watch-progress.entity';
+import {
+  CinemaAccessRequestExportContributor,
+  CinemaCreditsExportContributor,
+  CinemaSubmissionsExportContributor,
+  WatchHistoryExportContributor,
+} from './cinema-export-contributors';
 import { MuxService } from './mux.service';
 import { CinemaWebhooksController } from './webhooks.controller';
 
@@ -230,6 +236,11 @@ const expectedProviders = [
   CinemaCreditAlertsListener,
   CinemaSubmissionAlertsListener,
   AdminCinemaConsoleService,
+  // C5: the module provides its own sections of the member data export.
+  CinemaAccessRequestExportContributor,
+  CinemaSubmissionsExportContributor,
+  CinemaCreditsExportContributor,
+  WatchHistoryExportContributor,
 ];
 
 const expectedEntities = [

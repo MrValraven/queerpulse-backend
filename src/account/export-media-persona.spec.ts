@@ -4,7 +4,7 @@ import type { MemberStorageKeysService } from '../storage/member-storage-keys.se
 import type { PersonaImageKeysService } from '../storage/persona-image-keys.service';
 import type { StorageService } from '../storage/storage.service';
 import type { StudioAudioUploadsService } from '../storage/studio-audio-uploads.service';
-import { MediaExportContributor } from './data-export-contributors';
+import { MediaExportContributor } from './account-export-contributors';
 import {
   PERSONA_EXPORT_FOLDER,
   mediaEntryNameForKey,

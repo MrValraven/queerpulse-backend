@@ -204,7 +204,9 @@ describe('StudioPurchaseAlertsListener', () => {
 
     const logged = errorSpy.mock.calls.flat().join(' ');
     expect(logged).toBe('studio-purchase-alerts-claimed failed: Error');
-    expect(logged).not.toMatch(/QP7K3F|PT50|purchase-|Night Shift/);
+    // `purchase-0000` is the fixture purchase id and the id in the error
+    // text. The bare `purchase-` would also hit the job name itself.
+    expect(logged).not.toMatch(/QP7K3F|PT50|purchase-0000|Night Shift/);
     expect(notifications.createForRecipients).not.toHaveBeenCalled();
   });
 });

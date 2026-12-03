@@ -188,7 +188,8 @@ export enum NotificationType {
   // Payload carries `{ source: 'intake', kind, status }`: `kind` names the form
   // back to the member ("your playlist submission"), `status` is the terminal
   // outcome (`resolved`/`dismissed`) the copy branches on. The submitted
-  // payload itself never rides along — see `PAYLOAD_ALLOWLIST`. No deep link:
+  // payload itself never rides along: see the kind's `clientPayloadKeys`
+  // (`src/notifications/kinds/`). No deep link:
   // there is no member-facing page for an intake submission. See migration
   // `AddIntakeAndDsarNotificationTypes1794660000000`.
   IntakeReviewed = 'intake_reviewed',

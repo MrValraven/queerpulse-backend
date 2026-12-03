@@ -22,6 +22,7 @@ import { RecognitionEntitlementsModule } from './recognition-entitlements.module
 import { RecognitionService } from './recognition.service';
 import { RecognitionAwardingService } from './recognition-awarding.service';
 import { RecognitionListener } from './recognition.listener';
+import { RecognitionExportContributor } from './recognition-export-contributors';
 
 /**
  * Recognition — badges/kudos a member has earned, level + perks (spec §3
@@ -66,6 +67,7 @@ import { RecognitionListener } from './recognition.listener';
     RecognitionService,
     RecognitionAwardingService,
     RecognitionListener,
+    RecognitionExportContributor,
   ],
   exports: [RecognitionEntitlementsModule],
 })

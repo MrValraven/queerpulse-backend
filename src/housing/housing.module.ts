@@ -8,6 +8,7 @@ import { CoopJoinRequest } from './entities/coop-join-request.entity';
 import { HousingCoop } from './entities/housing-coop.entity';
 import { HousingController } from './housing.controller';
 import { HousingService } from './housing.service';
+import { CoopJoinRequestsExportContributor } from './housing-export-contributors';
 
 @Module({
   imports: [
@@ -28,7 +29,7 @@ import { HousingService } from './housing.service';
     ModerationModule,
   ],
   controllers: [HousingController],
-  providers: [HousingService],
+  providers: [HousingService, CoopJoinRequestsExportContributor],
   exports: [HousingService],
 })
 export class HousingModule {}

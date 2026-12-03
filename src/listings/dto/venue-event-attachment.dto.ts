@@ -1,4 +1,4 @@
-import { toImageUrl } from '../../common/image-url';
+import { toVisibleAvatarUrl } from '../../common/member-ref';
 import {
   Event,
   EventVenueConfirmation,
@@ -132,10 +132,10 @@ export function toVenueEventAttachmentDTO(
           slug: host.slug,
           firstName: host.firstName,
           lastName: host.lastName,
-          // Honours the member's own "show my photo" switch, the same call
-          // `DirectoryService.publicAvatarUrl` makes for every other member
-          // reference this domain resolves.
-          avatarUrl: host.photoVisible ? toImageUrl(host.avatarUrl) : null,
+          // Honours the member's own "show my photo" switch through the
+          // shared photo gate every other member reference in this domain
+          // goes through.
+          avatarUrl: toVisibleAvatarUrl(host),
         }
       : null,
   };

@@ -10,6 +10,11 @@ import { CompaniesService } from './companies.service';
 import { CompanyReview } from './entities/company-review.entity';
 import { CompanyTeamMember } from './entities/company-team-member.entity';
 import { Company } from './entities/company.entity';
+import { Affiliation } from '../affiliation/entities/affiliation.entity';
+import { JobApplication } from '../jobs/entities/job-application.entity';
+import { Job } from '../jobs/entities/job.entity';
+import { Partner } from '../partners/entities/partner.entity';
+import { WorkExportContributor } from './companies-export-contributors';
 
 @Module({
   imports: [
@@ -18,6 +23,10 @@ import { Company } from './entities/company.entity';
       CompanyTeamMember,
       CompanyReview,
       Profile,
+      Affiliation,
+      Partner,
+      Job,
+      JobApplication,
     ]),
     UsersModule,
     // Open-role counts/lists for company cards + detail. `CompanyOpenRolesModule`
@@ -40,7 +49,7 @@ import { Company } from './entities/company.entity';
     SubmissionsModule,
   ],
   controllers: [CompaniesController],
-  providers: [CompaniesService],
+  providers: [CompaniesService, WorkExportContributor],
   exports: [CompaniesService],
 })
 export class CompaniesModule {}

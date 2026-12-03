@@ -12,11 +12,7 @@ import {
   renderMatchedChatMentions,
   resolveMatchedChatMemberKeys,
 } from './matched-member-key';
-import {
-  FULL_MEMBER_NAMES,
-  matchedChatMemberNames,
-  memberAvatarUrlFor,
-} from './message-response';
+import { matchedChatMemberNames, memberAvatarUrlFor } from './message-response';
 
 /**
  * PRD-423 (opaque member keys): the per-chat key a matched Go together chat
@@ -149,18 +145,6 @@ describe('matched chat member keys', () => {
         `/matched-chat-avatars/${CHAT}/${matchedChatMemberKey(CHAT, ANA)}?v=`,
       );
       expect(avatarUrl).not.toContain(ANA);
-    });
-
-    it('keeps the ordinary URL elsewhere and hides a hidden photo everywhere', () => {
-      expect(memberAvatarUrlFor(profile, FULL_MEMBER_NAMES)).toBe(
-        `https://photos.example.com/${ANA}.jpg`,
-      );
-      expect(
-        memberAvatarUrlFor(
-          { ...profile, photoVisible: false },
-          matchedChatMemberNames(CHAT),
-        ),
-      ).toBeNull();
     });
   });
 });

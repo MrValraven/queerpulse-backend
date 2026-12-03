@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, SelectQueryBuilder } from 'typeorm';
+import { shownAvatarValue } from '../common/member-ref';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { HandlesService } from '../handles/handles.service';
 import { MemberPreferences } from '../preferences/entities/member-preferences.entity';
@@ -206,18 +207,22 @@ export class PublicProfilesService {
     const sourceValues: (string | null)[] = work.map(
       (workItem) => workItem.imageUrl,
     );
-    if (profile.photoVisible) {
+    // The shared photo gate: a hidden photo, or none at all, asks for no
+    // avatar copy. A null source would have answered null with no read.
+    const shownAvatar = shownAvatarValue(profile);
+    const isAvatarCopyWanted = shownAvatar !== null;
+    if (isAvatarCopyWanted) {
       targets.unshift({
         surface: PublicCopySurface.ProfileAvatar,
         userId: profile.userId,
       });
-      sourceValues.unshift(profile.avatarUrl);
+      sourceValues.unshift(shownAvatar);
     }
     const publicValues = await this.publicCopies.publicValuesFor(
       targets,
       sourceValues,
     );
-    const avatarValue = profile.photoVisible
+    const avatarValue = isAvatarCopyWanted
       ? (publicValues.shift() ?? null)
       : null;
     const workImageValues = publicValues;

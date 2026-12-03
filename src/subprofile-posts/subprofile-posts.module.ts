@@ -17,6 +17,7 @@ import { PersonaPostEditsController } from './persona-post-edits.controller';
 import { PersonaPostsController } from './persona-posts.controller';
 import { SubprofilePostModerationService } from './subprofile-post-moderation.service';
 import { SubprofilePostsService } from './subprofile-posts.service';
+import { PersonaPostsExportContributor } from './subprofile-posts-export-contributors';
 
 /**
  * Studio v3 persona posts (`QUEERPULSE-STUDIO-V3-ARTIST-TOOLS-DESIGN-2026-10-13.md`,
@@ -55,6 +56,7 @@ import { SubprofilePostsService } from './subprofile-posts.service';
     SubprofilePostsService,
     PersonaPostAlertsService,
     SubprofilePostModerationService,
+    PersonaPostsExportContributor,
   ],
 })
 export class SubprofilePostsModule {}

@@ -72,7 +72,8 @@ const GAME_SESSION_ID = 'session-game-1';
 const OTHER_GAME_SESSION_ID = 'session-game-2';
 const OWNER_USER_ID = 'owner-user';
 const HOST_USER_ID = 'host-user';
-const READ_PHASE_MS = 4000;
+// readPhaseMsFor (contract 6.12) gives the short true or false fixture prompt its 3 s floor.
+const READ_PHASE_MS = QUIZSHOW_LIMITS.readPhaseMinMs;
 const OPEN_PHASE_WITH_GRACE_MS = 20_500;
 const ADDED_SECONDS = 10;
 const ROLE_ROOMS: readonly QuizshowRoleRoom[] = ['screen', 'players', 'hosts'];

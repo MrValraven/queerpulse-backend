@@ -476,7 +476,8 @@ export class BarterService {
     //
     // The payload carries the listing's own PUBLIC headline and nothing the
     // proposer wrote: `message` is member-authored private text that belongs
-    // in the DM thread. `PAYLOAD_ALLOWLIST` would strip it at the response
+    // in the DM thread. The kind's `clientPayloadKeys` (in
+    // `src/notifications/kinds/`) would strip it at the response
     // boundary regardless, but it is never written here in the first place.
     // The proposer goes in as the `actorId` argument so block/mute is honoured
     // at write time like any member-driven type.

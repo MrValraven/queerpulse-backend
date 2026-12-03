@@ -1309,7 +1309,16 @@ describe('ListingEditSuggestionsService', () => {
       );
 
       expect(result.status).toBe(ListingEditSuggestionStatus.Dismissed);
-      expect(listings.findOne).not.toHaveBeenCalled();
+      // The one listing read is the stakeholder check (SEC-143): an owner or
+      // co-manager may not decide edits to their own listing. Dismissing
+      // writes nothing to the listing or its history.
+      expect(listings.findOne).toHaveBeenCalledTimes(1);
+      expect(listings.findOne).toHaveBeenCalledWith({
+        where: { id: 'listing-1' },
+      });
+      expect(listings.save).not.toHaveBeenCalled();
+      expect(listings.manager.transaction).not.toHaveBeenCalled();
+      expect(moderationEvents.save).not.toHaveBeenCalled();
       expect(notifications.create).not.toHaveBeenCalled();
     });
 

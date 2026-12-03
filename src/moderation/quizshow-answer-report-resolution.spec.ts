@@ -6,7 +6,6 @@ import {
   ReportStatus,
   ReportSubjectType,
 } from '../reports/entities/report.entity';
-import { ModerationService } from './moderation.service';
 import { ReportSubjectResolverService } from './report-subject-resolver.service';
 
 const answerId = '11111111-2222-3333-4444-555555555555';
@@ -105,17 +104,5 @@ describe('a Pulse Live answer report', () => {
       'spam',
       'other',
     ]);
-  });
-
-  it('keeps the subject out of content takedowns', () => {
-    const takedownSubjectTypes = (
-      ModerationService as unknown as {
-        CONTENT_TAKEDOWN_SUBJECT_TYPES: ReadonlySet<ReportSubjectType>;
-      }
-    ).CONTENT_TAKEDOWN_SUBJECT_TYPES;
-
-    expect(takedownSubjectTypes.has(ReportSubjectType.QuizshowAnswer)).toBe(
-      false,
-    );
   });
 });

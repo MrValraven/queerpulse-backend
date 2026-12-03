@@ -11,6 +11,7 @@ import { VouchModule } from '../vouch/vouch.module';
 import { MemberSuggestionDismissal } from './entities/member-suggestion-dismissal.entity';
 import { MemberSuggestionsController } from './member-suggestions.controller';
 import { MemberSuggestionsService } from './member-suggestions.service';
+import { SuggestionDismissalsExportContributor } from './member-suggestions-export-contributors';
 
 /**
  * People discovery (SOC-05).
@@ -50,7 +51,7 @@ import { MemberSuggestionsService } from './member-suggestions.service';
     VouchModule,
   ],
   controllers: [MemberSuggestionsController],
-  providers: [MemberSuggestionsService],
+  providers: [MemberSuggestionsService, SuggestionDismissalsExportContributor],
   exports: [MemberSuggestionsService],
 })
 export class MemberSuggestionsModule {}

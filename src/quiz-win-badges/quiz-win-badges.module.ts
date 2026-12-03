@@ -14,6 +14,10 @@ import { QuizBadgeAwardingService } from './quiz-badge-awarding.service';
 import { QuizBadgeLibraryService } from './quiz-badge-library.service';
 import { QuizEventBadgesService } from './quiz-event-badges.service';
 import { QuizGameWinnersListener } from './quiz-game-winners.listener';
+import {
+  QuizBadgeWinsExportContributor,
+  QuizGameWinsExportContributor,
+} from './quiz-win-badges-export-contributors';
 
 /**
  * Quiz win badges: the staff badge library, the per event badge setup, the
@@ -58,6 +62,8 @@ import { QuizGameWinnersListener } from './quiz-game-winners.listener';
     QuizEventBadgesService,
     QuizBadgeAwardingService,
     QuizGameWinnersListener,
+    QuizBadgeWinsExportContributor,
+    QuizGameWinsExportContributor,
   ],
 })
 export class QuizWinBadgesModule {}

@@ -17,6 +17,19 @@ import {
   ReportSubjectType,
 } from '../reports/entities/report.entity';
 import { ReportCreatedEvent } from '../reports/report.events';
+import {
+  COMPANY_REVIEW_SQL,
+  FORUM_POST_SQL,
+  GROUP_LISTING_SQL,
+  HOUSING_LISTING_SQL,
+  HOUSING_REVIEW_SQL,
+  LISTING_REVIEW_SQL,
+  LISTING_SQL,
+  MAGAZINE_COMMENT_SQL,
+  PERSONA_POST_SQL,
+  STUDIO_RELEASE_SQL,
+  STUDIO_TRACK_SQL,
+} from '../reports/subjects/report-subject-lookup-statements';
 import { Profile } from '../users/entities/profile.entity';
 import { User, UserStatus } from '../users/entities/user.entity';
 import { NotificationType } from './entities/notification.entity';
@@ -94,7 +107,7 @@ describe('ReportNotificationsListener', () => {
   let profiles: { findOne: jest.Mock };
   let communities: { findOne: jest.Mock };
   let communityMembers: { find: jest.Mock };
-  let dataSource: { createQueryBuilder: jest.Mock };
+  let dataSource: { createQueryBuilder: jest.Mock; query: jest.Mock };
   let membership: {
     communityIdForPost: jest.Mock;
     communityIdForReply: jest.Mock;
@@ -136,6 +149,9 @@ describe('ReportNotificationsListener', () => {
     });
     dataSource = {
       createQueryBuilder: jest.fn(() => photoQueryBuilder),
+      // OT-06: the content-author arms read through the shared lookup
+      // statements. No row by default, so nobody extra is left out.
+      query: jest.fn().mockResolvedValue([]),
     };
     membership = {
       communityIdForPost: jest.fn().mockResolvedValue(null),
@@ -832,6 +848,251 @@ describe('ReportNotificationsListener', () => {
 
       expect(giftQuery).not.toHaveBeenCalled();
       expect(platformRecipients()).toEqual(['user-staff']);
+    });
+  });
+
+  // OT-06: a moderator who wrote the reported review, listing, Studio
+  // release, persona post, magazine comment or forum post is left out of the
+  // page about it, and everyone else on shift is still paged.
+  describe('a report on content a staff member wrote', () => {
+    const CONTENT_ID = '0e000000-0000-4000-8000-000000000001';
+
+    const platformRecipients = (): string[] | null => {
+      const call = fanOutCalls().find(
+        ([, notificationType]) =>
+          notificationType === NotificationType.ReportFiled,
+      );
+      return call ? call[0] : null;
+    };
+
+    /** Answers `author_user_id` for `authoredStatement` and no row for any
+     *  other statement. */
+    const stubAuthorRow = (authoredStatement: string): void => {
+      dataSource.query.mockImplementation((statement: string) =>
+        Promise.resolve(
+          statement === authoredStatement
+            ? [{ author_user_id: 'user-author' }]
+            : [],
+        ),
+      );
+    };
+
+    const contentReport = (
+      subjectType: ReportSubjectType,
+      subjectId: string,
+    ): ReportCreatedEvent => ({
+      reportId: 'report-6',
+      subjectType,
+      subjectId,
+      severity: ReportSeverity.High,
+      reasonCode: 'harassment',
+    });
+
+    beforeEach(() => {
+      // A listing slug that names no `listings` row, so the business staff
+      // lookup for `listing` and `business` reports answers nobody and only
+      // the author arm under test can leave anyone out.
+      const emptyEntityLookup: QueryBuilderStub = {};
+      for (const chainedMethod of ['select', 'from', 'where']) {
+        emptyEntityLookup[chainedMethod] = jest
+          .fn()
+          .mockReturnValue(emptyEntityLookup);
+      }
+      emptyEntityLookup.getRawOne = jest.fn().mockResolvedValue(undefined);
+      dataSource.createQueryBuilder.mockReturnValue(emptyEntityLookup);
+      users.find.mockResolvedValue([
+        { id: 'user-author' },
+        { id: 'user-on-shift' },
+      ]);
+    });
+
+    it.each([
+      {
+        tag: 'community_or_forum_post_author',
+        subjectType: ReportSubjectType.Post,
+        subjectId: CONTENT_ID,
+        authoredStatement: FORUM_POST_SQL,
+      },
+      {
+        tag: 'community_or_forum_reply_author',
+        subjectType: ReportSubjectType.Reply,
+        subjectId: CONTENT_ID,
+        authoredStatement: FORUM_POST_SQL,
+      },
+      {
+        tag: 'review_author',
+        subjectType: ReportSubjectType.Review,
+        subjectId: CONTENT_ID,
+        authoredStatement: COMPANY_REVIEW_SQL,
+      },
+      {
+        tag: 'listing_owner_by_slug',
+        subjectType: ReportSubjectType.Listing,
+        subjectId: 'corner-bakery',
+        authoredStatement: LISTING_SQL,
+      },
+      {
+        tag: 'housing_listing_owner_by_slug',
+        subjectType: ReportSubjectType.Housing,
+        subjectId: 'sunny-room-in-arroios',
+        authoredStatement: HOUSING_LISTING_SQL,
+      },
+      {
+        tag: 'group_listing_poster',
+        subjectType: ReportSubjectType.GroupListing,
+        subjectId: CONTENT_ID,
+        authoredStatement: GROUP_LISTING_SQL,
+      },
+      {
+        tag: 'magazine_comment_author',
+        subjectType: ReportSubjectType.MagazineComment,
+        subjectId: CONTENT_ID,
+        authoredStatement: MAGAZINE_COMMENT_SQL,
+      },
+    ])(
+      '$tag leaves the author out of the platform page and pages everyone else',
+      async ({ subjectType, subjectId, authoredStatement }) => {
+        reports.findOne.mockResolvedValue({
+          ...PHOTO_REPORT,
+          id: 'report-6',
+          subjectType,
+          subjectId,
+          severity: ReportSeverity.High,
+          reasonCode: 'harassment',
+        });
+        stubAuthorRow(authoredStatement);
+
+        await listener.onReportCreated(contentReport(subjectType, subjectId));
+
+        expect(dataSource.query).toHaveBeenCalledWith(authoredStatement, [
+          [subjectId],
+        ]);
+        expect(platformRecipients()).toEqual(['user-on-shift']);
+      },
+    );
+
+    /** Answers `user_id` rows for the one statement that reads `tableName`,
+     *  and no row for any other statement. */
+    const stubUserRows = (tableName: string, userIds: string[]): void => {
+      dataSource.query.mockImplementation((statement: string) =>
+        Promise.resolve(
+          statement.includes(tableName)
+            ? userIds.map((userId) => ({ user_id: userId }))
+            : [],
+        ),
+      );
+    };
+
+    it('persona_post_author leaves out the co-owner who wrote the post, and pages the persona creator', async () => {
+      users.find.mockResolvedValue([
+        { id: 'user-persona-creator' },
+        { id: 'user-co-owner' },
+        { id: 'user-on-shift' },
+      ]);
+      stubUserRows('FROM subprofile_posts p', ['user-co-owner']);
+
+      await listener.onReportCreated(
+        contentReport(ReportSubjectType.PersonaPost, CONTENT_ID),
+      );
+
+      expect(dataSource.query).toHaveBeenCalledWith(
+        expect.stringContaining('p.author_user_id AS user_id'),
+        [[CONTENT_ID]],
+      );
+      // The moderation drawer's statement names the persona creator; the
+      // fan-out reads the post's own author.
+      expect(dataSource.query).not.toHaveBeenCalledWith(PERSONA_POST_SQL, [
+        [CONTENT_ID],
+      ]);
+      expect(platformRecipients()).toEqual([
+        'user-persona-creator',
+        'user-on-shift',
+      ]);
+    });
+
+    it.each([
+      {
+        subjectType: ReportSubjectType.StudioRelease,
+        drawerStatement: STUDIO_RELEASE_SQL,
+      },
+      {
+        subjectType: ReportSubjectType.StudioTrack,
+        drawerStatement: STUDIO_TRACK_SQL,
+      },
+    ])(
+      'studio_release_owners leaves every owner of the persona out of a $subjectType report',
+      async ({ subjectType, drawerStatement }) => {
+        users.find.mockResolvedValue([
+          { id: 'user-persona-creator' },
+          { id: 'user-co-owner' },
+          { id: 'user-on-shift' },
+        ]);
+        stubUserRows('subprofile_members sm', [
+          'user-persona-creator',
+          'user-co-owner',
+        ]);
+
+        await listener.onReportCreated(contentReport(subjectType, CONTENT_ID));
+
+        expect(dataSource.query).toHaveBeenCalledTimes(1);
+        expect(dataSource.query).toHaveBeenCalledWith(
+          expect.stringContaining('FROM studio_tracks t'),
+          [[CONTENT_ID]],
+        );
+        expect(dataSource.query).not.toHaveBeenCalledWith(drawerStatement, [
+          [CONTENT_ID],
+        ]);
+        expect(platformRecipients()).toEqual(['user-on-shift']);
+      },
+    );
+
+    it('reads all three review tables for one review report', async () => {
+      stubAuthorRow(HOUSING_REVIEW_SQL);
+
+      await listener.onReportCreated(
+        contentReport(ReportSubjectType.Review, CONTENT_ID),
+      );
+
+      for (const reviewStatement of [
+        LISTING_REVIEW_SQL,
+        COMPANY_REVIEW_SQL,
+        HOUSING_REVIEW_SQL,
+      ]) {
+        expect(dataSource.query).toHaveBeenCalledWith(reviewStatement, [
+          [CONTENT_ID],
+        ]);
+      }
+      expect(platformRecipients()).toEqual(['user-on-shift']);
+    });
+
+    it('reads no forum row when the community post already named its author', async () => {
+      membership.authorIdForPost.mockResolvedValue('user-author');
+
+      await listener.onReportCreated(
+        contentReport(ReportSubjectType.Post, CONTENT_ID),
+      );
+
+      expect(dataSource.query).not.toHaveBeenCalled();
+      expect(platformRecipients()).toEqual(['user-on-shift']);
+    });
+
+    it('sends no non-uuid id to a uuid-keyed author lookup', async () => {
+      await listener.onReportCreated(
+        contentReport(ReportSubjectType.StudioRelease, 'not-a-uuid'),
+      );
+
+      expect(dataSource.query).not.toHaveBeenCalled();
+      expect(platformRecipients()).toEqual(['user-author', 'user-on-shift']);
+    });
+
+    it('still pages everyone on shift when the author lookup throws', async () => {
+      dataSource.query.mockRejectedValue(new Error('connection reset'));
+
+      await listener.onReportCreated(
+        contentReport(ReportSubjectType.MagazineComment, CONTENT_ID),
+      );
+
+      expect(platformRecipients()).toEqual(['user-author', 'user-on-shift']);
     });
   });
 });

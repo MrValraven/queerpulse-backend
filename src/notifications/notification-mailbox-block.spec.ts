@@ -1,6 +1,6 @@
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, FindOperator, Repository } from 'typeorm';
-import { NotificationsExportContributor } from '../account/data-export-contributors';
+import { NotificationsExportContributor } from './notifications-export-contributors';
 import { Community } from '../communities/entities/community.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import { IdentityKind } from '../identities/entities/identity.entity';

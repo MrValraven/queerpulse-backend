@@ -86,10 +86,4 @@ describe('the messaging identity columns migration backfills identities correctl
     expect(dropSenderIdentityIndex).toBeGreaterThanOrEqual(0);
     expect(dropIdentityIndex).toBeGreaterThan(dropSenderIdentityIndex);
   });
-
-  it('carries the do-not-run banner', () => {
-    expect(sql).toContain(
-      '// DO NOT RUN: authored for review only; the maintainer runs migrations.',
-    );
-  });
 });

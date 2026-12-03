@@ -94,7 +94,8 @@ export interface ReviewReplyNotice {
  *
  * THE REPLY TEXT NEVER RIDES ALONG, and this method takes no parameter for it.
  * It is subject-authored prose, it is already published one click away, and
- * `PAYLOAD_ALLOWLIST` would drop it regardless. There is nothing to pass.
+ * the kind's `clientPayloadKeys` (in `src/notifications/kinds/`) would drop it
+ * regardless. There is nothing to pass.
  *
  * BEST EFFORT, ALWAYS: the reply has already committed by the time this is
  * called, so a bell failure is logged and swallowed rather than rolled back

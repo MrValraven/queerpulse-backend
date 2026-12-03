@@ -9,6 +9,7 @@ import { BarterController } from './barter.controller';
 import { BarterService } from './barter.service';
 import { BarterListing } from './entities/barter-listing.entity';
 import { BarterProposal } from './entities/barter-proposal.entity';
+import { BarterExportContributor } from './barter-export-contributors';
 
 /**
  * The skill exchange (`/barter`): swap listings and the proposals members make
@@ -42,6 +43,6 @@ import { BarterProposal } from './entities/barter-proposal.entity';
     SubmissionsModule,
   ],
   controllers: [BarterController],
-  providers: [BarterService],
+  providers: [BarterService, BarterExportContributor],
 })
 export class BarterModule {}

@@ -73,7 +73,8 @@ function normaliseStoredAnswer(type: unknown, answer: unknown): unknown {
 
 /**
  * Contract 2.4 read table: MC `correctIndex` becomes `correctIndexes`, a
- * closest answer without a tolerance reads "Within 10%", and the four
+ * closest answer without a tolerance gets the band `legacyClosestTolerance`
+ * names (a year margin for a whole year, "Within 10%" otherwise), and the four
  * question fields added in v2 get their defaults. Every other key, `id`,
  * `mediaUrl` and `shownOptions` included, is copied as stored.
  */

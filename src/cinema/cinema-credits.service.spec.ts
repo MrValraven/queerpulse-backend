@@ -4,6 +4,10 @@ import { validate } from 'class-validator';
 import { DataSource, Repository } from 'typeorm';
 import { ModAuditService } from '../moderation/mod-audit.service';
 import {
+  ASSIGN_CREDIT_POSITIONS_SQL,
+  SHIFT_CREDIT_POSITIONS_SQL,
+} from './cinema-credit-positions';
+import {
   CINEMA_CREDIT_OWNER_SQL,
   CINEMA_LOCK_TITLE_SQL,
   CINEMA_MY_CREDITS_SQL,
@@ -246,10 +250,19 @@ describe('CinemaCreditsService', () => {
     expect(deleteCredit).toHaveBeenCalledWith(CinemaTitleCredit, {
       id: CREDIT_ID,
     });
-    const positionCalls = (
+    // The two-pass rewrite: shift every position out of the way, then write
+    // the remaining credits back as 0, 1 in their old order.
+    const positionWrites = (
       transactionQuery.mock.calls as [string, unknown[]][]
-    ).filter(([sql]) => sql.includes('"position"'));
-    expect(positionCalls[1]?.[1]).toEqual([TITLE_ID, ['credit-2', 'credit-3']]);
+    ).filter(
+      ([sql]) =>
+        sql === SHIFT_CREDIT_POSITIONS_SQL ||
+        sql === ASSIGN_CREDIT_POSITIONS_SQL,
+    );
+    expect(positionWrites).toEqual([
+      [SHIFT_CREDIT_POSITIONS_SQL, [TITLE_ID]],
+      [ASSIGN_CREDIT_POSITIONS_SQL, [TITLE_ID, ['credit-2', 'credit-3']]],
+    ]);
     expect(writeAuditLog).toHaveBeenCalledWith(
       null,
       OWNER,

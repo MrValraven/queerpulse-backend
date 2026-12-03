@@ -47,6 +47,13 @@ import { SubprofileMembershipService } from './subprofile-membership.service';
 import { SubprofilePublicReadService } from './subprofile-public-read.service';
 import { SubprofileUpdatesService } from './subprofile-updates.service';
 import { SubprofilesService } from './subprofiles.service';
+import { SubprofileFeed } from './entities/subprofile-feed.entity';
+import {
+  PersonaActivityExportContributor,
+  PersonaAddressHistoryExportContributor,
+  PersonaContentExportContributor,
+  SubprofilesExportContributor,
+} from './subprofiles-export-contributors';
 
 @Module({
   imports: [
@@ -78,6 +85,7 @@ import { SubprofilesService } from './subprofiles.service';
       // Read-only: `RolesOrStaffGuard` on `AdminPersonaWallController` injects
       // this repository, so the module that mounts the controller registers it.
       UserStaffRole,
+      SubprofileFeed,
     ]),
     // Exports the `Profile` repository (used to resolve an owner slug → user).
     UsersModule,
@@ -148,6 +156,10 @@ import { SubprofilesService } from './subprofiles.service';
     // "Part of" links: may the persona's owners link (or keep showing) an
     // event or community, and which targets can they pick.
     SubprofileAffiliationEligibilityService,
+    SubprofilesExportContributor,
+    PersonaActivityExportContributor,
+    PersonaAddressHistoryExportContributor,
+    PersonaContentExportContributor,
   ],
   // Exported for the cross-entity SearchModule (standalone-persona search).
   // `SubprofileEndorsementsService` is also exported: `PublicEligibilityModule`

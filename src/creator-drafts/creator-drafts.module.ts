@@ -24,6 +24,7 @@ import {
 import { CreatorDraftsController } from './creator-drafts.controller';
 import { CreatorDraftsService } from './creator-drafts.service';
 import { CreatorDraft } from './entities/creator-draft.entity';
+import { CreatorDraftsExportContributor } from './creator-drafts-export-contributors';
 
 /**
  * Creator drafts: the author's own routes at `me/creator-drafts` and the
@@ -80,6 +81,7 @@ import { CreatorDraft } from './entities/creator-draft.entity';
       provide: CREATOR_DRAFT_VISIBILITY,
       useValue: DEFAULT_CREATOR_DRAFT_VISIBILITY,
     },
+    CreatorDraftsExportContributor,
   ],
 })
 export class CreatorDraftsModule {}

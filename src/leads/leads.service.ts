@@ -18,6 +18,7 @@ import {
   foldedTextExpression,
 } from '../search/search-text';
 import { escapeLikeTerm } from '../common/like-escape';
+import { shownAvatarKeys } from '../common/member-ref';
 import { lisbonWallDay } from '../subprofiles/persona-wall.rules';
 import { Profile } from '../users/entities/profile.entity';
 import type {
@@ -246,12 +247,14 @@ function assigneeProfileOf(row: LeadAssigneeRow): LeadStaffProfileRow | null {
 }
 
 /** The avatar keys of assignee rows whose photo is visible, blanks dropped.
- *  A hidden photo never reaches the crop batch. */
+ *  A hidden photo never reaches the crop batch (the shared photo gate). */
 function assigneeAvatarKeysOf(rows: Iterable<LeadAssigneeRow>): string[] {
-  return [...rows]
-    .filter((row) => row.photo_visible === true)
-    .map((row) => row.avatar_url)
-    .filter((avatarKey): avatarKey is string => Boolean(avatarKey));
+  return shownAvatarKeys(
+    [...rows].map((row) => ({
+      avatarUrl: row.avatar_url,
+      photoVisible: row.photo_visible,
+    })),
+  );
 }
 
 /** Whether two link lists hold the same text in the same order. */
@@ -572,10 +575,7 @@ export class LeadsService {
     );
     const crops = await this.mediaCropService.getMany([
       ...personaAvatarKeysOf(personaRecords.values()),
-      ...profiles
-        .filter((profile) => profile.photoVisible)
-        .map((profile) => profile.avatarUrl)
-        .filter((avatarKey): avatarKey is string => Boolean(avatarKey)),
+      ...shownAvatarKeys(profiles),
       ...assigneeAvatarKeysOf(assigneeRows),
     ]);
 

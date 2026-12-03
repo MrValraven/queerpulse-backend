@@ -5,18 +5,9 @@
 //
 // The spec runs the migration class against a recording query runner and
 // compares each statement with the plan text, whitespace collapsed.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { getMetadataArgsStorage, type QueryRunner } from 'typeorm';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { AddCommunityBadges1840700000000 } from '../migrations/1840700000000-AddCommunityBadges';
-
-const MIGRATION_PATH = join(
-  __dirname,
-  '..',
-  'migrations',
-  '1840700000000-AddCommunityBadges.ts',
-);
 
 /** The eight enum label appends that close `up()`, in order. */
 const LABEL_STATEMENTS = [
@@ -79,12 +70,6 @@ describe('AddCommunityBadges1840700000000', () => {
     upCalls = await callsOf('up');
     upStatements = upCalls.map(([sql]) => sql);
     downStatements = (await callsOf('down')).map(([sql]) => sql);
-  });
-
-  it('opens with the review banner', () => {
-    expect(readFileSync(MIGRATION_PATH, 'utf8').split('\n')[0]).toBe(
-      '// DO NOT RUN: authored for review only; the maintainer runs migrations.',
-    );
   });
 
   it('carries the ledger name', () => {

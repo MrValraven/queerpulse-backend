@@ -219,17 +219,25 @@ describe('AdminMediaService.list', () => {
       avatarKey,
       communityAvatarKey,
     ]);
-    expect(listObjects).toHaveBeenCalledTimes(2);
-    expect(listObjects).toHaveBeenNthCalledWith(1, {
-      prefix: 'avatars/',
-      continuationToken: undefined,
-      maxKeys: 2,
-    });
-    expect(listObjects).toHaveBeenNthCalledWith(2, {
-      prefix: 'community-avatars/',
-      continuationToken: undefined,
-      maxKeys: 1,
-    });
+    // The walk visits every browsable prefix in lexical order, so the empty
+    // ones that sort between the two (the cinema prefixes today) are asked
+    // for the one row still missing and come back empty.
+    const browseOrder = [...new Set(publicPrefixes)].sort();
+    const walkedPrefixes = browseOrder.slice(
+      browseOrder.indexOf('avatars'),
+      browseOrder.indexOf('community-avatars') + 1,
+    );
+    expect(walkedPrefixes[0]).toBe('avatars');
+    expect(walkedPrefixes.at(-1)).toBe('community-avatars');
+    expect(listObjects.mock.calls).toEqual(
+      walkedPrefixes.map((prefix, walkIndex) => [
+        {
+          prefix: `${prefix}/`,
+          continuationToken: undefined,
+          maxKeys: walkIndex === 0 ? 2 : 1,
+        },
+      ]),
+    );
     expect(firstPage.nextContinuationToken).toBe(
       encodeBrowseCursor({
         prefix: 'community-avatars',

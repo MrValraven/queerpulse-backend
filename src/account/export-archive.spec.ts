@@ -134,9 +134,8 @@ describe('describeExportDownload', () => {
     });
 
     it('includes the newer-domain categories (subprofiles/listings/housing/saved/notifications/consent), not just the original six', () => {
-      // These are registered via DATA_EXPORT_CONTRIBUTORS
-      // (data-export-contributors.ts) rather than
-      // AccountExportService.coreContributions, and used to be silently
+      // These come from the domain contributors ExportContributorRegistry
+      // finds, outside AccountExportService.coreContributions, and used to be silently
       // dropped from the csv/zip format even though the json/both formats
       // (built straight from job.data) always carried them.
       const result = describeExportDownload(

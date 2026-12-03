@@ -1,4 +1,4 @@
-import { toImageUrl } from '../../common/image-url';
+import { toVisibleAvatarUrl } from '../../common/member-ref';
 import { CommunityKind } from '../../communities/entities/community.entity';
 import { Notification } from '../../notifications/entities/notification.entity';
 import { Profile } from '../../users/entities/profile.entity';
@@ -138,10 +138,9 @@ export function toMentionResponse(
           // same `photoVisible` gate the bell applies. Name and link stay.
           // PRD-423: a Go together chat mention shows none either, since the
           // stored URL names the member's account.
-          avatarUrl:
-            actorProfile.photoVisible && !isGoTogetherChatMention
-              ? toImageUrl(actorProfile.avatarUrl)
-              : null,
+          avatarUrl: isGoTogetherChatMention
+            ? null
+            : toVisibleAvatarUrl(actorProfile),
         }
       : null,
     source,

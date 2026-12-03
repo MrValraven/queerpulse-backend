@@ -30,6 +30,7 @@ import { FundingDeadlineReminderService } from './funding-deadline-reminder.serv
 import { FundingDeadlineChangedListener } from './funding-deadline-changed.listener';
 import { ForumCoAuthorBlockListener } from './forum-co-author-block.listener';
 import { SavedItem } from '../saved/entities/saved-item.entity';
+import { ForumActivityExportContributor } from './forum-export-contributors';
 
 @Module({
   imports: [
@@ -117,6 +118,7 @@ import { SavedItem } from '../saved/entities/saved-item.entity';
     FundingDeadlineChangedListener,
     // PRD-408: a block placed after a co-author credit drops that credit.
     ForumCoAuthorBlockListener,
+    ForumActivityExportContributor,
   ],
   exports: [
     ForumThreadsService,

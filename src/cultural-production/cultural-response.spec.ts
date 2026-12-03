@@ -237,6 +237,42 @@ describe('cultural-response', () => {
     });
   });
 
+  // C6 (2026-12-03): pins the staff summary avatar as it was served before
+  // the photo gate moved into `common/member-ref.ts`.
+  describe('staff summary avatar gate (C6 pin)', () => {
+    it('serves the resolved URL and its crop while the photo is visible', () => {
+      const summary = toCulturalStaffSummary(AUTHOR_ID, profileRow(), CROPS);
+      expect(summary.avatarUrl).toBe(`${API_BASE_URL}/files/${AVATAR_KEY}`);
+      expect(summary.avatarCrop).toEqual(AVATAR_CROP);
+    });
+
+    it('serves neither URL nor crop while the photo is hidden', () => {
+      const summary = toCulturalStaffSummary(
+        AUTHOR_ID,
+        profileRow({ photoVisible: false }),
+        CROPS,
+      );
+      expect(summary.avatarUrl).toBeNull();
+      expect(summary.avatarCrop).toBeNull();
+    });
+
+    it('gives the caller no owner exception: their own hidden photo stays hidden', () => {
+      const ownSummary = toCulturalStaffSummary(
+        AUTHOR_CALLER.userId,
+        profileRow({ userId: AUTHOR_CALLER.userId, photoVisible: false }),
+        CROPS,
+      );
+      expect(ownSummary.avatarUrl).toBeNull();
+      expect(ownSummary.avatarCrop).toBeNull();
+    });
+
+    it('serves no avatar when no profile is linked to the user id', () => {
+      const summary = toCulturalStaffSummary(OTHER_ID, null, CROPS);
+      expect(summary.avatarUrl).toBeNull();
+      expect(summary.avatarCrop).toBeNull();
+    });
+  });
+
   describe('canDeleteCulturalItem', () => {
     it('lets the author and the staff tier delete', () => {
       expect(canDeleteCulturalItem(AUTHOR_ID, AUTHOR_CALLER)).toBe(true);

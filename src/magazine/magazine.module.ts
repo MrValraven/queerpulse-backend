@@ -60,6 +60,12 @@ import { MagazineService } from './magazine.service';
 import { StorySubmissionsService } from './story-submissions.service';
 import { WriterApplicationsController } from './writer-applications.controller';
 import { WriterApplicationsService } from './writer-applications.service';
+import {
+  MagazineArticleVersionsExportContributor,
+  MagazineContributionsExportContributor,
+  MagazineExportContributor,
+  MagazinePaymentsExportContributor,
+} from './magazine-export-contributors';
 
 @Module({
   imports: [
@@ -158,6 +164,10 @@ import { WriterApplicationsService } from './writer-applications.service';
     // Who is viewing which piece on the desk (namespace `/magazine-desk`).
     MagazineDeskPresenceService,
     MagazineDeskPresenceGateway,
+    MagazineExportContributor,
+    MagazineContributionsExportContributor,
+    MagazinePaymentsExportContributor,
+    MagazineArticleVersionsExportContributor,
   ],
   exports: [StorySubmissionsService, MagazineService],
 })

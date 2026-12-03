@@ -1,4 +1,5 @@
 import { In, type EntityManager } from 'typeorm';
+import { shownAvatarKeys } from '../common/member-ref';
 import type { MediaCropService } from '../media-crops/media-crops.service';
 import { Profile } from '../users/entities/profile.entity';
 import {
@@ -82,10 +83,7 @@ export async function readCulturalStaffSummaries(
     ]),
   );
   const crops = await mediaCrops.getMany(
-    [...profileByUserId.values()]
-      .filter((profile) => profile.photoVisible)
-      .map((profile) => profile.avatarUrl)
-      .filter((avatarKey): avatarKey is string => Boolean(avatarKey)),
+    shownAvatarKeys(profileByUserId.values()),
   );
   for (const userId of distinctIds) {
     summaries.set(

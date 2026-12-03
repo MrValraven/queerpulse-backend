@@ -97,6 +97,7 @@ import {
   reportAboutActorRefusal,
 } from './report-about-actor';
 import { MESSAGE_SNAPSHOT_TYPE } from '../reports/report-evidence';
+import { subjectTypesWhere } from '../reports/subjects/report-subjects';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   ACCOUNT_REINSTATED,
@@ -362,45 +363,18 @@ export class ModerationService {
    * ENG-484. The subject types a `hide_content` / `remove_content` can land on:
    * exactly the ones with a read path that honours `content_moderation`.
    *
-   * AN ALLOWLIST ON PURPOSE. A takedown on a subject nobody reads writes a row,
-   * resolves the report and tells the moderator it worked while the content
-   * stays up. Listing what IS wired means a subject type added to the taxonomy
-   * later refuses takedowns until someone gives it a reader and adds it here.
-   *
-   * Left out, each for a reason: `conversation` is moderated one `message` at
-   * a time, `identity` through the `listing` / `business` / `company` behind
-   * it, and a `venue` report describes a place in prose with nothing to hide.
-   * A takedown on any of them answers {@link contentActionUnsupported}.
+   * A takedown on a subject nobody reads writes a row, resolves the report
+   * and tells the moderator it worked while the content stays up. So every
+   * entry of `REPORT_SUBJECTS` (`src/reports/subjects/report-subjects.ts`)
+   * must state its `takedown`: the read path that honours it, or a refusal
+   * with its reason. A new subject cannot compile without choosing, and this
+   * set is derived from those answers. A takedown on a refused subject answers
+   * {@link contentActionUnsupported}.
    */
   private static readonly CONTENT_TAKEDOWN_SUBJECT_TYPES: ReadonlySet<ReportSubjectType> =
-    new Set<ReportSubjectType>([
-      ReportSubjectType.Member,
-      ReportSubjectType.Post,
-      ReportSubjectType.Reply,
-      ReportSubjectType.Message,
-      ReportSubjectType.Community,
-      ReportSubjectType.Housing,
-      ReportSubjectType.Flatmate,
-      ReportSubjectType.Landlord,
-      ReportSubjectType.LandlordRecommendation,
-      ReportSubjectType.Listing,
-      ReportSubjectType.Business,
-      ReportSubjectType.Review,
-      ReportSubjectType.Company,
-      ReportSubjectType.Job,
-      ReportSubjectType.Event,
-      ReportSubjectType.EventPhoto,
-      ReportSubjectType.Subprofile,
-      ReportSubjectType.MagazineComment,
-      ReportSubjectType.Volunteering,
-      // PRD-443: `HousingGroupsService.listVisibleListings` and its enquiry
-      // path both skip a group room with a hidden or removed row.
-      ReportSubjectType.GroupListing,
-      // A community gift has no hidden state: `removeCommunityGiftOnTakedown`
-      // (called from `ContentModerationService.applyAction`) removes it for
-      // either takedown action.
-      ReportSubjectType.CommunityGift,
-    ]);
+    new Set<ReportSubjectType>(
+      subjectTypesWhere((descriptor) => descriptor.takedown.isSupported),
+    );
 
   // The actions that produce a member-facing outcome the sanctioned member
   // should be told about. `warn` has no account effect (so `enforceAgainstUser`

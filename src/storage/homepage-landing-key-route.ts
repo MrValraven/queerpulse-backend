@@ -1,3 +1,4 @@
+import { photoVisibleSql } from '../common/member-ref';
 import { isHomepageLandingScopedKey } from './storage-key';
 
 /**
@@ -43,7 +44,7 @@ export const SERVABLE_HOMEPAGE_LANDING_KEY_SQL = `SELECT 1 AS "found"
        AND lf."copy"->>'photoKey' = $1
        AND (lf."copy"->>'photoSource' IS DISTINCT FROM 'avatar'
          OR lf."copy"->>'photoSourceKey' = p."avatar_url")
-       AND p."photo_visible" = true
+       AND ${photoVisibleSql('p')}
        AND p."featured_consent" = true
        AND p."visibility" = 'open'
        AND (p."hidden_until" IS NULL OR p."hidden_until" <= now())

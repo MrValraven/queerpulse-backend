@@ -1,3 +1,4 @@
+import { photoVisibleSql } from '../../common/member-ref';
 import { PublicCopySurface } from '../entities/public-copy.entity';
 import type { PublicCopyCandidateSource } from './public-copy-candidate-source';
 
@@ -36,7 +37,7 @@ const PROFILE_AVATAR_PUBLIC_COPY_SQL = `("pc"."surface" = '${PublicCopySurface.P
     SELECT 1 FROM ${PUBLISHED_PROFILE_FROM_SQL}
     WHERE "p"."user_id" = "pc"."user_id"
       AND ${PUBLISHED_PROFILE_WHERE_SQL}
-      AND "p"."photo_visible" = true
+      AND ${photoVisibleSql('"p"')}
       AND "p"."avatar_url" = "pc"."source_key"
   ))`;
 
@@ -69,7 +70,7 @@ export const PROFILE_PUBLIC_COPY_CANDIDATES: readonly PublicCopyCandidateSource[
         "p"."avatar_url" AS "sourceValue"
       FROM ${PUBLISHED_PROFILE_FROM_SQL}
       WHERE ${PUBLISHED_PROFILE_WHERE_SQL}
-        AND "p"."photo_visible" = true
+        AND ${photoVisibleSql('"p"')}
         AND "p"."avatar_url" IS NOT NULL
       ORDER BY "p"."user_id"`,
     },

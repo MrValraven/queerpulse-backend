@@ -169,6 +169,20 @@ import { StudioLandingController } from './studio-landing.controller';
 import { StudioLandingPreviewsController } from './studio-landing-previews.controller';
 import { StudioLandingPreviewsService } from './studio-landing-previews.service';
 import { StudioLandingReadService } from './studio-landing-read.service';
+import {
+  StudioAccessRequestExportContributor,
+  StudioCopyrightClaimsExportContributor,
+  StudioListeningExportContributor,
+  StudioPersonaCreditsExportContributor,
+  StudioPlaylistAdditionsExportContributor,
+  StudioPlaylistFoldersExportContributor,
+  StudioPlaylistSeatsExportContributor,
+  StudioPlaylistsExportContributor,
+  StudioPurchasesExportContributor,
+  StudioReleaseDisputesExportContributor,
+  StudioReleaseRemindersExportContributor,
+  StudioSalesExportContributor,
+} from './studio-export-contributors';
 
 const STUDIO_CONTROLLERS = [
   StudioMeController,
@@ -421,6 +435,18 @@ for (const controller of STUDIO_CONTROLLERS) {
     StudioKeptAudioService,
     StudioPurchaseExpiryService,
     StudioPurchaseAlertsListener,
+    StudioPlaylistsExportContributor,
+    StudioPersonaCreditsExportContributor,
+    StudioReleaseRemindersExportContributor,
+    StudioPlaylistSeatsExportContributor,
+    StudioPlaylistAdditionsExportContributor,
+    StudioPlaylistFoldersExportContributor,
+    StudioCopyrightClaimsExportContributor,
+    StudioReleaseDisputesExportContributor,
+    StudioListeningExportContributor,
+    StudioAccessRequestExportContributor,
+    StudioPurchasesExportContributor,
+    StudioSalesExportContributor,
   ],
   // The Admin creator drafts preview (`CreatorDraftsModule`) reads a release
   // as its preview link shows it. That module imports this one; nothing here

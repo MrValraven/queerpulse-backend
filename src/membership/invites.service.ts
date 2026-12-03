@@ -28,6 +28,7 @@ import { User, UserStatus } from '../users/entities/user.entity';
 import { UsersService } from '../users/users.service';
 import { SignupRejectedError } from '../auth/errors/signup-rejected.error';
 import { toImageUrl } from '../common/image-url';
+import { shownAvatarValue } from '../common/member-ref';
 import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
 import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { Invite, InviteStatus } from './entities/invite.entity';
@@ -383,15 +384,15 @@ export class InvitesService {
     invite: Invite,
     inviter: User,
   ): Promise<string | null> {
-    const profile = inviter.profile;
-    if (!profile?.photoVisible || !profile.avatarUrl) return null;
+    const shownAvatar = shownAvatarValue(inviter.profile);
+    if (!shownAvatar) return null;
     const publicAvatarValue = await this.publicCopies.publicValueFor(
       {
         surface: PublicCopySurface.InviteInviterAvatar,
         userId: inviter.id,
         targetRef: invite.id,
       },
-      profile.avatarUrl,
+      shownAvatar,
     );
     return toImageUrl(publicAvatarValue);
   }

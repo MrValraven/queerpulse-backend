@@ -1,4 +1,5 @@
 import { NotificationType } from './entities/notification.entity';
+import { notificationKindSpec } from './kinds/notification-kinds';
 
 /**
  * Collapsing same-subject notification rows on write.
@@ -72,8 +73,8 @@ export const NOTIFICATION_BUNDLE_KEY_MAX_LENGTH = 200;
  *    A review verdict is an outcome on ONE thread, it is written at most once
  *    per thread (`ForumThreadsService.reviewThread` refuses a thread that is
  *    not still `pending`), and an author with two threads in the queue is owed
- *    two answers, not one row saying two threads were decided. It is absent
- *    from `subjectFor` below and therefore never bundles.
+ *    two answers, one row per thread. Its spec lists no `bundleOn` key, so
+ *    it never bundles.
  *
  * The key must identify the SUBJECT, never the actor: it is what makes two
  * events "the same thing happening again". A type whose payload is missing its
@@ -90,104 +91,21 @@ export function bundleKeyFor(
   return `${type}:${subject}`.slice(0, NOTIFICATION_BUNDLE_KEY_MAX_LENGTH);
 }
 
+/**
+ * The kind's subject: the first of its spec's `bundleOn` payload keys that
+ * holds a non-empty string. Each kind lists its keys, and the reason it
+ * bundles on them, on its entry in `src/notifications/kinds/`; a kind with an
+ * empty list never bundles.
+ */
 function subjectFor(
   type: NotificationType,
   payload: Record<string, unknown>,
 ): string | null {
-  switch (type) {
-    // Replies collapse onto the thread or post they are replies to.
-    case NotificationType.ForumReply:
-    case NotificationType.ForumThreadReply:
-      return (
-        stringField(payload, 'threadSlug') ?? stringField(payload, 'threadId')
-      );
-    case NotificationType.CommunityReply:
-      return stringField(payload, 'postId') ?? stringField(payload, 'threadId');
-    // Posts and resources collapse onto the community they landed in.
-    case NotificationType.CommunityNewPost:
-    case NotificationType.CommunityResourceAdded:
-      return stringField(payload, 'communitySlug');
-    // A followed topic's new posts collapse onto the topic.
-    case NotificationType.TopicNewPost:
-      return (
-        stringField(payload, 'topicSlug') ?? stringField(payload, 'topicLabel')
-      );
-    // "Someone RSVP'd" collapses onto the gathering.
-    case NotificationType.EventRsvp:
-      return (
-        stringField(payload, 'eventSlug') ?? stringField(payload, 'eventId')
-      );
-    // A cancellation collapses onto its SERIES, and only onto a series
-    // (ENG-141). This is the second exception to the always-delivered rule
-    // above, and it is narrower than `AdminQueueItem`'s: a standalone
-    // cancellation has no `seriesId`, returns null here, and keeps its own row
-    // exactly as every other outcome does. Two occurrences of the same weekly
-    // group coming off the calendar, though, are one decision said twice, and
-    // "your Tuesday group is cancelled" is not made truer by arriving thirty
-    // times. `EventsService.cancel` already sends one message for a whole
-    // series; this is the guard for any path that ever cancels them singly.
-    case NotificationType.EventCancelled:
-      return stringField(payload, 'seriesId');
-    // A new follower collapses onto the persona that was followed.
-    case NotificationType.PersonaFollowed:
-      return (
-        stringField(payload, 'subprofileId') ??
-        stringField(payload, 'personaId')
-      );
-    // New work from a persona you follow collapses onto that PERSONA
-    // (PRD-208). An owner filling in a section publishes a run of items in one
-    // sitting, and "GRAIN posted a new photo" twenty times over is one act of
-    // attention said twenty ways. The bundle carries the newest item's title
-    // and floats back to the top, so the row stays worth opening.
-    case NotificationType.PersonaUpdate:
-      return stringField(payload, 'subprofileId');
-    // Studio v2: releases from a persona you follow collapse onto that
-    // persona, so a label putting out three singles in an evening is one row.
-    case NotificationType.StudioReleasePublished:
-      return stringField(payload, 'subprofileId');
-    // Studio v3: updates from a persona you follow collapse onto that
-    // persona, so three posts in an evening are one row.
-    case NotificationType.PersonaPost:
-      return stringField(payload, 'subprofileId');
-    // Studio artist kinds: episodes of one show collapse onto the show, so
-    // a back catalogue released in an evening is one row.
-    case NotificationType.StudioEpisodePublished:
-      return stringField(payload, 'releaseId');
-    // Studio discovery: several credit requests to one persona in an evening
-    // (a whole album crediting the same producer) are one row, and several
-    // roles accepted on one track are one row.
-    case NotificationType.StudioCreditRequested:
-      return stringField(payload, 'creditedSubprofileId');
-    case NotificationType.StudioCreditAccepted:
-      return stringField(payload, 'trackId');
-    // Studio landing page: requests and live notices on one persona in an
-    // evening are one row. The access grant notice stays unbundled.
-    case NotificationType.StudioLandingPreviewRequested:
-    case NotificationType.StudioLandingPreviewLive:
-      return stringField(payload, 'subprofileId');
-    // Studio purchases: several claims on one persona in an evening are one
-    // row. The three buyer types stay unbundled.
-    case NotificationType.StudioPurchaseClaimed:
-      return stringField(payload, 'subprofileId');
-    // New podcast episodes waiting for review collapse onto the PERSONA, so
-    // several feeds on one persona syncing within the window stay one row.
-    case NotificationType.PersonaImportReady:
-      return stringField(payload, 'subprofileId');
-    // An admin queue's arrivals collapse onto the QUEUE.
-    //
-    // This is the one always-delivered type that bundles, which the docstring
-    // above otherwise rules out. The reason that rule holds elsewhere is that
-    // an outcome (a ban, a decision, a security alert) has no shared subject
-    // to collapse onto: each is its own distinct fact. A queue does have one,
-    // and it is the queue itself. A second arrival in the same queue says only
-    // "there are more", which is exactly what a bundle is for. Twelve invite
-    // requests then read as one row rather than twelve, and once the row is
-    // read the next arrival opens a fresh one.
-    case NotificationType.AdminQueueItem:
-      return stringField(payload, 'queue');
-    default:
-      return null;
+  for (const key of notificationKindSpec(type).bundleOn) {
+    const subject = stringField(payload, key);
+    if (subject !== null) return subject;
   }
+  return null;
 }
 
 /** A non-empty string field from a notification payload, or `null`. */

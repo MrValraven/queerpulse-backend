@@ -17,6 +17,7 @@ import { ReportPhotoEvidenceController } from './report-photo-evidence.controlle
 import reportsConfig from './reports.config';
 import { ReportsController } from './reports.controller';
 import { ReportsService } from './reports.service';
+import { ReportsFiledExportContributor } from './reports-export-contributors';
 
 @Module({
   imports: [
@@ -84,7 +85,11 @@ import { ReportsService } from './reports.service';
   // extends `ThrottlerGuard`, whose `onModuleInit` is what resolves the
   // configured throttlers, so it has to be instantiated by this module's
   // injector.
-  providers: [ReportsService, ReportFilingThrottlerGuard],
+  providers: [
+    ReportsService,
+    ReportFilingThrottlerGuard,
+    ReportsFiledExportContributor,
+  ],
   // `ModerationModule` imports `ReportsModule` (not its own
   // `TypeOrmModule.forFeature([Report])`) to get `Repository<Report>` for
   // its queue/detail/status-update/audit endpoints — mirrors

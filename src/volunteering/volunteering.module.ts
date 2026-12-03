@@ -13,6 +13,11 @@ import { VolunteerSignup } from './entities/volunteer-signup.entity';
 import { AdminVolunteeringController } from './admin-volunteering.controller';
 import { VolunteeringController } from './volunteering.controller';
 import { VolunteeringService } from './volunteering.service';
+import { CommissionInterest } from '../culture/entities/commission-interest.entity';
+import {
+  VolunteeringExportContributor,
+  VolunteeringRolesExportContributor,
+} from './volunteering-export-contributors';
 
 @Module({
   imports: [
@@ -21,6 +26,7 @@ import { VolunteeringService } from './volunteering.service';
       VolunteerOpportunityTeam,
       VolunteerSignup,
       Profile,
+      CommissionInterest,
     ]),
     UsersModule,
     // One-way: `VolunteeringService` injects `PartnersService` to resolve
@@ -50,7 +56,11 @@ import { VolunteeringService } from './volunteering.service';
   // is already a provider here and `CommunityMembershipModule` (imported above
   // for slug resolution) exports the service it uses to name communities.
   controllers: [VolunteeringController, AdminVolunteeringController],
-  providers: [VolunteeringService],
+  providers: [
+    VolunteeringService,
+    VolunteeringExportContributor,
+    VolunteeringRolesExportContributor,
+  ],
   exports: [VolunteeringService],
 })
 export class VolunteeringModule {}

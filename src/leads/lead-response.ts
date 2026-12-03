@@ -1,5 +1,6 @@
 import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { toImageUrl } from '../common/image-url';
+import { shownAvatarValue } from '../common/member-ref';
 import type { CropRect } from '../media-crops/crop-rect';
 import { cropFor } from '../media-crops/crop-response';
 import type { Subprofile } from '../subprofiles/entities/subprofile.entity';
@@ -237,15 +238,6 @@ function avatarOf(
   };
 }
 
-/** The avatar key a staff profile shows: its stored key while the member
- *  shows their photo, else `null`, the same `photoVisible` gate every profile
- *  surface applies. A `null` key resolves to no url and no crop. */
-function shownStaffAvatarKey(
-  profile: Pick<LeadStaffProfileRow, 'avatarUrl' | 'photoVisible'> | null,
-): string | null {
-  return profile?.photoVisible ? profile.avatarUrl : null;
-}
-
 /** Maps a persona row to the persona-only projection. The object is built
  *  field by field and the row is never spread, so an owner column the row
  *  happens to hold stays out. */
@@ -288,7 +280,9 @@ export function toLeadEntryAuthor(
   profile: LeadAuthorProfileRow | null,
   crops: Map<string, CropRect>,
 ): LeadEntryAuthorDTO {
-  const avatar = avatarOf(shownStaffAvatarKey(profile), crops);
+  // The shared photo gate: a hidden photo gives a `null` key, which resolves
+  // to no url and no crop.
+  const avatar = avatarOf(shownAvatarValue(profile), crops);
   const displayName = profile
     ? `${profile.firstName} ${profile.lastName}`.trim()
     : '';
@@ -309,7 +303,9 @@ export function toLeadStaffSummary(
   profile: LeadStaffProfileRow | null,
   crops: Map<string, CropRect>,
 ): LeadStaffSummaryDTO {
-  const avatar = avatarOf(shownStaffAvatarKey(profile), crops);
+  // The shared photo gate: a hidden photo gives a `null` key, which resolves
+  // to no url and no crop.
+  const avatar = avatarOf(shownAvatarValue(profile), crops);
   return {
     id: userId,
     slug: profile ? profile.slug : '',

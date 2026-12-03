@@ -62,6 +62,10 @@ import { QuizshowRuntimeService } from './quizshow-runtime.service';
 import { QuizshowSessionsService } from './quizshow-sessions.service';
 import { QuizshowTemplatesService } from './quizshow-templates.service';
 import { QuizshowController } from './quizshow.controller';
+import {
+  QuizshowGamesExportContributor,
+  QuizshowPlaysExportContributor,
+} from './quizshow-export-contributors';
 import { QuizshowGateway } from './quizshow.gateway';
 import { QuizshowModule } from './quizshow.module';
 import { QuizshowTemplateRecord } from './entities/quizshow-template.entity';
@@ -842,6 +846,9 @@ describe('Pulse Live controllers', () => {
       QuizshowRetentionService,
       QuizshowEventLifecycleListener,
       QuizshowDevicePairingService,
+      // C5: the module provides its own sections of the member data export.
+      QuizshowPlaysExportContributor,
+      QuizshowGamesExportContributor,
     ]);
     expect(
       Reflect.getMetadata(MODULE_METADATA.EXPORTS, QuizshowModule),

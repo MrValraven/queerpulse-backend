@@ -84,6 +84,14 @@ import { Community } from './entities/community.entity';
 import { MeCommunitiesController } from './me-communities.controller';
 import { SubcommunitiesController } from './subcommunities.controller';
 import { SubcommunitiesService } from './subcommunities.service';
+import { ReadingGroupProposal } from '../reading-group-proposals/entities/reading-group-proposal.entity';
+import {
+  CommunitiesExportContributor,
+  CommunityActivityExportContributor,
+  CommunityMembershipsExportContributor,
+  CommunityOwnershipOffersExportContributor,
+  CommunityRequestsExportContributor,
+} from './communities-export-contributors';
 
 @Module({
   imports: [
@@ -169,6 +177,7 @@ import { SubcommunitiesService } from './subcommunities.service';
       // trips have to resolve it back to `events.community_id`. Same
       // cross-module `forFeature` reuse as `Report` and `Event` above.
       EventPhoto,
+      ReadingGroupProposal,
     ]),
     UsersModule,
     // `ConnectionsService` — `suggestedCommunities` reads the viewer's accepted
@@ -340,6 +349,11 @@ import { SubcommunitiesService } from './subcommunities.service';
     // Roster writes the platform makes with no human actor (the ambassadors'
     // circle). Emits the same join/leave events as a human join or leave.
     CommunitySystemMembershipService,
+    CommunitiesExportContributor,
+    CommunityMembershipsExportContributor,
+    CommunityActivityExportContributor,
+    CommunityRequestsExportContributor,
+    CommunityOwnershipOffersExportContributor,
   ],
   // `CommunityOwnerOrphanService` is exported so `AccountModule` can call
   // `handleOwnerErasure(userId)` from `AccountDeletionProcessorService.eraseAccount`,

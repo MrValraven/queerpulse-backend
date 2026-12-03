@@ -24,6 +24,10 @@ import { CommunityCardsController } from './community-cards.controller';
 import { MembershipCardsController } from './membership-cards.controller';
 import { MembershipCardsService } from './membership-cards.service';
 import { MyCardsService } from './my-cards.service';
+import {
+  CardScansExportContributor,
+  MembershipCardsExportContributor,
+} from './membership-cards-export-contributors';
 
 /**
  * Wires every provider from the earlier membership-cards tasks into DI. Until
@@ -93,6 +97,8 @@ import { MyCardsService } from './my-cards.service';
     CardScanRetentionService,
     CardExpiryWarningService,
     MembershipCardListener,
+    MembershipCardsExportContributor,
+    CardScansExportContributor,
   ],
   // `MembershipCardsService` and `MyCardsService` are exported so
   // `AccountModule` can inject `MyCardsService.forUser(userId)` into the

@@ -16,6 +16,10 @@ import { HousingGroup } from './entities/housing-group.entity';
 import { AdminHousingGroupListingsController } from './admin-housing-group-listings.controller';
 import { HousingGroupsController } from './housing-groups.controller';
 import { HousingGroupsService } from './housing-groups.service';
+import {
+  GroupJoinRequestsExportContributor,
+  GroupListingsExportContributor,
+} from './housing-groups-export-contributors';
 
 // `Connection` is registered read-only here (via `forFeature`) so the service
 // can derive the mutual-connections trust signal without depending on
@@ -66,7 +70,11 @@ import { HousingGroupsService } from './housing-groups.service';
     SocialModule,
   ],
   controllers: [HousingGroupsController, AdminHousingGroupListingsController],
-  providers: [HousingGroupsService],
+  providers: [
+    HousingGroupsService,
+    GroupJoinRequestsExportContributor,
+    GroupListingsExportContributor,
+  ],
   exports: [HousingGroupsService],
 })
 export class HousingGroupsModule {}

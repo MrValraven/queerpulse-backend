@@ -26,6 +26,7 @@ import { ReportConversationContextService } from './report-conversation-context.
 import { ReportSubjectResolverService } from './report-subject-resolver.service';
 import { CinemaTakedownReportService } from './cinema-takedown-report.service';
 import { StudioTakedownReportService } from './studio-takedown-report.service';
+import { AppealsExportContributor } from './moderation-export-contributors';
 
 @Module({
   imports: [
@@ -143,6 +144,7 @@ import { StudioTakedownReportService } from './studio-takedown-report.service';
     // removes, inside the takedown's transaction. Exported for `CinemaModule`;
     // it injects only `NotificationsService`.
     CinemaTakedownReportService,
+    AppealsExportContributor,
   ],
   // `ModAuditService` is the single writer into `mod_audit_logs` and the
   // reader behind `GET /mod/audit` + its CSV export. `ForumModule` imports

@@ -179,7 +179,17 @@ describe('CinemaAccessRequestsService', () => {
       where: { userId: In(rows.slice(0, 30).map((row) => row.user_id)) },
     });
 
+    // The second page holds the 15 requests left after the first 30, so no
+    // probe row comes back and the cursor ends.
+    const remainingRows = Array.from({ length: 15 }, (_unused, index) =>
+      requestRow(index + 31),
+    );
     query.mockClear();
+    query.mockImplementation((sql: string) =>
+      Promise.resolve(
+        sql.includes('COUNT(*)') ? [{ total_count: 45 }] : remainingRows,
+      ),
+    );
     const nextPage = await service.listWaiting(page.nextCursor ?? undefined);
     const resumeCursor = decodeCinemaAccessRequestCursor(
       page.nextCursor ?? undefined,

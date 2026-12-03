@@ -12,6 +12,10 @@ import { LandlordRecommendation } from './entities/landlord-recommendation.entit
 import { Landlord } from './entities/landlord.entity';
 import { LandlordsController } from './landlords.controller';
 import { LandlordsService } from './landlords.service';
+import {
+  LandlordRecommendationsExportContributor,
+  LandlordsExportContributor,
+} from './landlords-export-contributors';
 
 @Module({
   imports: [
@@ -37,6 +41,10 @@ import { LandlordsService } from './landlords.service';
     AdminQueueNotificationsModule,
   ],
   controllers: [LandlordsController, AdminLandlordsController],
-  providers: [LandlordsService],
+  providers: [
+    LandlordsService,
+    LandlordsExportContributor,
+    LandlordRecommendationsExportContributor,
+  ],
 })
 export class LandlordsModule {}

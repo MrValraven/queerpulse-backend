@@ -40,6 +40,7 @@ import { GoTogetherGroupsController } from './go-together-groups.controller';
 import { GoTogetherListener } from './go-together.listener';
 import { GoTogetherMatchingService } from './go-together-matching.service';
 import { GoTogetherPairInviteNoticeService } from './go-together-pair-invite-notice.service';
+import { GoTogetherExportContributor } from './go-together-export-contributors';
 
 /**
  * Go together: friend matching for members attending a gathering alone or
@@ -97,6 +98,7 @@ import { GoTogetherPairInviteNoticeService } from './go-together-pair-invite-not
     GoTogetherGroupService,
     GoTogetherFeedbackService,
     GoTogetherListener,
+    GoTogetherExportContributor,
   ],
   exports: [
     GoTogetherProfileService,

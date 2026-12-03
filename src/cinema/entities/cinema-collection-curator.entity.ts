@@ -42,7 +42,7 @@ export class CinemaCollectionCurator {
   @Column({ type: 'uuid' })
   personaId!: string;
 
-  @ManyToOne(() => Subprofile, { onDelete: 'CASCADE' })
+  @ManyToOne(() => Subprofile, { onDelete: 'CASCADE', onUpdate: 'CASCADE' })
   @JoinColumn({
     name: 'persona_id',
     foreignKeyConstraintName: 'FK_cinema_collection_curators_persona',

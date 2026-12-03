@@ -2,6 +2,7 @@ import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { isUUID } from 'class-validator';
 import { DataSource, EntityManager } from 'typeorm';
 import { escapeLikeTerm } from '../common/like-escape';
+import { shownAvatarKeys } from '../common/member-ref';
 import { PRIVATE_PARAMETERS_COMMENT } from '../database/private-parameters-logger';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
@@ -175,10 +176,7 @@ export class LeadAssigneesService {
       profile: profileRowOf(row),
     }));
     const crops = await this.mediaCropService.getMany(
-      profileRows
-        .filter(({ profile }) => profile.photoVisible)
-        .map(({ profile }) => profile.avatarUrl)
-        .filter((avatarKey): avatarKey is string => Boolean(avatarKey)),
+      shownAvatarKeys(profileRows.map(({ profile }) => profile)),
     );
     return {
       items: profileRows.map(({ userId, profile }) =>

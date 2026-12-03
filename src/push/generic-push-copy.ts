@@ -14,8 +14,14 @@
  * bundled into the service worker, so an engine that runs the worker localises
  * these. The plain `title`/`body` are the English fallback iOS renders
  * directly, and on iOS they are the ONLY thing rendered, which is the whole
- * reason this file exists rather than the substitution living in `sw.ts`.
+ * reason the substitution lives in this file and never in `sw.ts`.
+ *
+ * Each text is written once, on its key in `PUSH_COPY_EXTRA`
+ * (`src/notifications/kinds/push-copy-extra.ts`), the same entry the service
+ * worker table is generated from, so the English and Portuguese here cannot
+ * drift from what the worker shows.
  */
+import { PUSH_COPY_EXTRA } from '../notifications/kinds/push-copy-extra';
 
 export interface GenericPushCopy {
   /** English fallback title: what iOS prints verbatim. */
@@ -30,14 +36,30 @@ export interface GenericPushCopy {
    * The Portuguese title and body, which replace the English fallback for a
    * member whose `member_preferences.language` is `pt` (PRD-325). iOS prints
    * the plain fields verbatim, so this is the only way a Portuguese member's
-   * iPhone shows Portuguese. Each string must stay word-for-word the PT value
-   * of the matching key in `queerpulse/src/pushMessages.ts`.
+   * iPhone shows Portuguese. Both read the `pt` text of the matching key.
    */
   pt: { title: string; body: string };
 }
 
-const GENERIC_TITLE = 'QueerPulse';
 const GENERIC_TITLE_KEY = 'push:preview.hidden.title';
+
+/** One generic copy, read from its two catalog keys. */
+function genericCopy(titleKey: string, bodyKey: string): GenericPushCopy {
+  const title = PUSH_COPY_EXTRA[titleKey];
+  const body = PUSH_COPY_EXTRA[bodyKey];
+  if (!title || !body) {
+    throw new Error(
+      `Generic push copy needs ${titleKey} and ${bodyKey} in PUSH_COPY_EXTRA`,
+    );
+  }
+  return {
+    title: title.en,
+    body: body.en,
+    titleKey,
+    bodyKey,
+    pt: { title: title.pt, body: body.pt },
+  };
+}
 
 /**
  * `notification` and `message` are the hidden-preview variants. Calling it a
@@ -55,41 +77,11 @@ const GENERIC_TITLE_KEY = 'push:preview.hidden.title';
  * or Portuguese plain fields per recipient (PRD-325).
  */
 export const GENERIC_PUSH_COPY = {
-  notification: {
-    title: GENERIC_TITLE,
-    body: 'You have a new notification.',
-    titleKey: GENERIC_TITLE_KEY,
-    bodyKey: 'push:preview.hidden.body',
-    pt: { title: GENERIC_TITLE, body: 'Tens uma notificação nova.' },
-  },
-  message: {
-    title: GENERIC_TITLE,
-    body: 'You have a new message.',
-    titleKey: GENERIC_TITLE_KEY,
-    bodyKey: 'push:preview.hidden.message',
-    pt: { title: GENERIC_TITLE, body: 'Tens uma mensagem nova.' },
-  },
+  notification: genericCopy(GENERIC_TITLE_KEY, 'push:preview.hidden.body'),
+  message: genericCopy(GENERIC_TITLE_KEY, 'push:preview.hidden.message'),
   // ID-06 / ENG-228: "a new device signed in". The same product-name title a
   // hidden-preview push uses, so the two never drift apart on a lock screen.
-  newSignIn: {
-    title: GENERIC_TITLE,
-    body: 'A new device signed in to your account.',
-    titleKey: GENERIC_TITLE_KEY,
-    bodyKey: 'push:security.newSignIn.body',
-    pt: {
-      title: GENERIC_TITLE,
-      body: 'Um novo dispositivo iniciou sessão na tua conta.',
-    },
-  },
+  newSignIn: genericCopy(GENERIC_TITLE_KEY, 'push:security.newSignIn.body'),
   // `POST /push/test`: the member's own check that delivery works.
-  test: {
-    title: 'Test notification',
-    body: 'This is a test. Your notifications are working.',
-    titleKey: 'push:test.title',
-    bodyKey: 'push:test.body',
-    pt: {
-      title: 'Notificação de teste',
-      body: 'Isto é um teste. As tuas notificações estão a funcionar.',
-    },
-  },
+  test: genericCopy('push:test.title', 'push:test.body'),
 } as const satisfies Record<string, GenericPushCopy>;

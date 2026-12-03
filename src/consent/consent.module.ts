@@ -6,6 +6,10 @@ import { ConsentService } from './consent.service';
 import { ConsentRecord } from './entities/consent-record.entity';
 import { PolicyAcceptance } from './entities/policy-acceptance.entity';
 import { PolicyAcceptanceService } from './policy-acceptance.service';
+import {
+  ConsentExportContributor,
+  PolicyAcceptancesExportContributor,
+} from './consent-export-contributors';
 
 /**
  * Two append-only logs that must not be confused with each other:
@@ -23,7 +27,12 @@ import { PolicyAcceptanceService } from './policy-acceptance.service';
     UsersModule,
   ],
   controllers: [ConsentController],
-  providers: [ConsentService, PolicyAcceptanceService],
+  providers: [
+    ConsentService,
+    PolicyAcceptanceService,
+    PolicyAcceptancesExportContributor,
+    ConsentExportContributor,
+  ],
   exports: [PolicyAcceptanceService],
 })
 export class ConsentModule {}

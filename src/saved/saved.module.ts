@@ -10,6 +10,10 @@ import { SavedListsController } from './saved-lists.controller';
 import { SavedListsService } from './saved-lists.service';
 import { SavedService } from './saved.service';
 import { SharedSavedListController } from './shared-saved-list.controller';
+import {
+  SavedExportContributor,
+  SavedListsExportContributor,
+} from './saved-export-contributors';
 
 @Module({
   // `SocialModule` for `BlockFilterService`, which `SavedAvailabilityService`
@@ -33,7 +37,13 @@ import { SharedSavedListController } from './shared-saved-list.controller';
     SavedController,
     SharedSavedListController,
   ],
-  providers: [SavedService, SavedListsService, SavedAvailabilityService],
+  providers: [
+    SavedService,
+    SavedListsService,
+    SavedAvailabilityService,
+    SavedExportContributor,
+    SavedListsExportContributor,
+  ],
   // `SavedAvailabilityService` is exported for `CollectionsModule`: a collection
   // hydrates the same `saved_item` rows, so it needs the same subject-resolution
   // pass or it keeps rendering dead links the saved surface no longer shows.
