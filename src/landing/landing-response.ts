@@ -33,6 +33,9 @@ export interface LandingMemberFeatureDTO {
   id: string;
   slug: string;
   name: string;
+  /** The member's own profile pronouns as they wrote them ("he/him"), or
+   *  null when they set none. Shown beside the name on the homepage. */
+  pronouns: string | null;
   /** The slot's subtitle override, else the profile tagline. */
   tagline: string | null;
   /** Null while the member hides their photo. Else the slot's own
@@ -240,6 +243,7 @@ export function toLandingMemberFeatureDTO(
     id: feature.id,
     slug: profile.slug,
     name: `${profile.firstName} ${profile.lastName}`,
+    pronouns: profile.pronouns ?? null,
     tagline: copy.subtitle ?? profile.tagline,
     avatarUrl: resolvedPhoto.avatarUrl,
     quote: copy.quote,
