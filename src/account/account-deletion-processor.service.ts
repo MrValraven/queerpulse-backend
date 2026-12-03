@@ -27,6 +27,7 @@ import { toBareKey } from '../storage/bare-key';
 import { StorageService } from '../storage/storage.service';
 import { StudioAudioUploadsService } from '../storage/studio-audio-uploads.service';
 import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { describeMuxFailure } from '../cinema/cinema-submission-video.service';
 import { MuxService } from '../cinema/mux.service';
 import { restoreTracksHeldByClaimantWithin } from '../studio/studio-claim-store';
@@ -38,7 +39,7 @@ import { releaseHandleWithin } from '../handles/handles.service';
 import { Subprofile } from '../subprofiles/entities/subprofile.entity';
 import { ContentOwnerErasureService } from './content-owner-erasure.service';
 import { reportBackgroundError } from '../common/report-background-error';
-import { forumThreadVisibleSql } from '../forum/forum-threads.service';
+import { forumThreadLiveSql } from '../forum/forum-threads.service';
 import { User } from '../users/entities/user.entity';
 import { PersonaStorageKey } from '../storage/entities/persona-storage-key.entity';
 import {
@@ -205,6 +206,11 @@ export class AccountDeletionProcessorService {
     // from it and step 4 forgets the ones it deletes. `StorageModule` exports
     // it and `AccountModule` already imports `StorageModule`.
     private readonly memberStorageKeys: MemberStorageKeysService,
+    // Members-only images: the public copies made of this member's own images
+    // (`public-copies/<uuid>/<uuid><ext>`, recorded in `public_copies`). Step
+    // 0e reads their keys and step 4e deletes the objects after commit.
+    // `PublicCopiesModule` imports only `StorageModule`, so no cycle.
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
@@ -455,6 +461,23 @@ export class AccountDeletionProcessorService {
     //     Avatars still under the legacy `avatars/<userId>/...` prefix are
     //     found by step 4's per-prefix listing, as before.
     const memberAvatarKeys = await this.memberStorageKeys.listKeysOf(userId);
+    // 0e. Members-only images: the public copies of this member's own images
+    //     (public profile avatar and work, council seat and inviter faces),
+    //     every row whose `public_copies.user_id` is this member, which
+    //     `keysOfUser` reads. Two other surfaces hold no such row. A press
+    //     contact copy is keyed by the admin-curated contact with a null
+    //     `user_id`, so it is no member's own image: it stops serving once the
+    //     contact is unpublished or its photo changes, and the nightly
+    //     `pruneIneligible` deletes it. No read writes a quiz host copy at
+    //     all (`public-faces.eligibility.ts`), and the same prune removes any
+    //     that appears. The member's own copy keys name nobody, so step 4's
+    //     per-prefix listing cannot find them, and `public_copies.user_id` is
+    //     `ON DELETE CASCADE`, so step 3 removes the rows that record them.
+    //     Read them now; step 4e deletes the objects after commit. The rows
+    //     going with the user row is also what stops `GET /files/*` serving
+    //     them at once. A failed read throws and parks the request before
+    //     anything is deleted, like step 0d.
+    const publicCopyKeys = await this.publicCopies.keysOfUser(userId);
 
     // Step 2f fills this inside the transaction; step 4b deletes the objects
     // after commit.
@@ -885,6 +908,21 @@ export class AccountDeletionProcessorService {
         );
       }
     }
+
+    // 4e. Delete the public copies step 0e read, after commit for the reason
+    //     step 4 gives. Their rows cascaded with the user row, so nothing
+    //     references them any more. Best effort: a failure is logged and the
+    //     committed erasure stays committed; the orphan sweep reclaims a copy
+    //     no row records.
+    for (const publicCopyKey of publicCopyKeys) {
+      try {
+        await this.storage.deleteObjectByKey(publicCopyKey);
+      } catch (err) {
+        this.logger.error(
+          `Public copy deletion failed for account ${userId} (DB erasure already committed): ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+        );
+      }
+    }
   }
 
   /**
@@ -1142,12 +1180,15 @@ export class AccountDeletionProcessorService {
    *
    * WHAT, in two arms, each scoped so it can never reach another member's
    * thread:
-   *  - not yet visible (the negation of `forumThreadVisibleSql`) with a NULL
+   *  - not yet visible (the negation of `forumThreadLiveSql`, which also
+   *    counts a thread its community's archive holds, ENG-765) with a NULL
    *    author. `author_id` is NULL only after its author's erasure, and a
    *    thread that was visible at that moment stays visible: `published_at`
-   *    is fixed at creation and a review decision is only ever made on a
-   *    pending thread. So this arm matches only threads an erasure should
-   *    have deleted, this member's and any an earlier failed run left behind;
+   *    is fixed at creation, a review decision is only ever made on a
+   *    pending thread, and a later archive is stamped after a past
+   *    `published_at`, so it cannot hold that thread. So this arm matches
+   *    only threads an erasure should have deleted, this member's and any an
+   *    earlier failed run left behind;
    *  - withdrawn (`deleted_at` stamped) with a NULL author AND among the ids
    *    step 2c read for this member. A surviving authorless thread that a
    *    moderator took down after an earlier erasure is kept for staff, as
@@ -1164,7 +1205,7 @@ export class AccountDeletionProcessorService {
       `DELETE FROM "forum_thread" AS "t"
         WHERE "t"."author_id" IS NULL
           AND (
-            NOT (${forumThreadVisibleSql('"t"')})
+            NOT (${forumThreadLiveSql('"t"')})
             OR (
               "t"."deleted_at" IS NOT NULL
               AND "t"."id" = ANY($1::uuid[])

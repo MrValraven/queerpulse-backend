@@ -2,11 +2,15 @@ import type { EntityMetadata, EntityTarget, ObjectLiteral } from 'typeorm';
 import { MEDIA_REFERENCE_SOURCES } from '../media-references/media-reference-sources';
 import {
   buildCountStatement,
+  buildForumPhotoAvatarCountStatement,
+  buildForumPhotoHeldKeysStatement,
   buildSwapStatement,
   findUncoveredReferenceFields,
+  formatRekeySummary,
   parseRekeyArguments,
   redactStorageKey,
   REKEY_EXCLUDED_FIELDS,
+  REKEY_FORUM_PHOTO_COLUMNS,
   REKEY_SWAP_COLUMNS,
   resolveRekeySwapPlan,
   runRekeyApply,
@@ -66,6 +70,8 @@ function createPorts(overrides: Partial<RekeyPorts> = {}): {
     areUnreferenced: jest
       .fn()
       .mockResolvedValue({ isDegraded: false, unreferencedKeys: new Set() }),
+    countForumPhotoAvatarReferences: jest.fn().mockResolvedValue(0),
+    findForumPhotoHeldKeys: jest.fn().mockResolvedValue(new Set()),
     deleteObject: jest.fn().mockResolvedValue(undefined),
     clearLegacyKey: jest.fn().mockResolvedValue(undefined),
     ...overrides,
@@ -127,6 +133,21 @@ describe('reference coverage tripwire', () => {
     for (const excluded of REKEY_EXCLUDED_FIELDS) {
       expect(excluded.reason.length).toBeGreaterThan(0);
     }
+  });
+
+  it('never swaps a forum photo column to the avatar key (SEC-170)', () => {
+    const forumFields = ['ForumPost.image', 'ForumPostPhoto.storageKey'];
+    expect(REKEY_FORUM_PHOTO_COLUMNS.map((column) => column.field)).toEqual(
+      forumFields,
+    );
+    expect(
+      REKEY_SWAP_COLUMNS.filter((column) => forumFields.includes(column.field)),
+    ).toEqual([]);
+    expect(
+      REKEY_EXCLUDED_FIELDS.filter((excluded) =>
+        forumFields.includes(excluded.field),
+      ).map((excluded) => excluded.field),
+    ).toEqual(forumFields);
   });
 });
 
@@ -200,6 +221,16 @@ describe('resolveRekeySwapPlan', () => {
       shape: 'jsonb',
       personaIdColumnName: 'subprofile_id',
     });
+    expect(byField.has('ForumPost.image')).toBe(false);
+    expect(plan.forumPhotoColumns.map((column) => column.field)).toEqual([
+      'ForumPost.image',
+      'ForumPostPhoto.storageKey',
+    ]);
+    expect(plan.forumPhotoColumns[1]).toMatchObject({
+      tableName: 'forum_post_photo',
+      columnName: 'storage_key',
+      shape: 'text',
+    });
     expect(plan.mediaCrops.keyColumnName).toBe('storage_key');
     expect(plan.mediaCrops.otherColumnNames).not.toContain('storage_key');
     expect(plan.personas.editVersionColumnName).toBe('edit_version');
@@ -250,6 +281,39 @@ describe('swap SQL', () => {
     expect(statement).toContain('$2::text');
     expect(statement).not.toContain('$3');
   });
+
+  const forumPhotoColumns: ResolvedSwapColumn[] = [
+    {
+      field: 'ForumPost.image',
+      tableName: 'forum_post',
+      columnName: 'image',
+      shape: 'text',
+      personaIdColumnName: null,
+    },
+    {
+      field: 'ForumPostPhoto.storageKey',
+      tableName: 'forum_post_photo',
+      columnName: 'storage_key',
+      shape: 'text',
+      personaIdColumnName: null,
+    },
+  ];
+
+  it('finds the old keys a forum photo holds in any form, reading both tables (SEC-170)', () => {
+    const statement = buildForumPhotoHeldKeysStatement(forumPhotoColumns);
+    expect(statement).toContain('FROM "forum_post" AS "target"');
+    expect(statement).toContain('FROM "forum_post_photo" AS "target"');
+    expect(statement).toContain('"target"."image" = "mapping"."old_key"');
+    expect(statement).toContain('$2::text || "mapping"."old_key"');
+    expect(statement).not.toContain('UPDATE');
+  });
+
+  it('counts forum photo values ending in an avatar key across both tables (SEC-170)', () => {
+    const statement = buildForumPhotoAvatarCountStatement(forumPhotoColumns);
+    expect(statement).toContain('"target"."image" ~ $1::text');
+    expect(statement).toContain('"target"."storage_key" ~ $1::text');
+    expect(statement).toContain('UNION ALL');
+  });
 });
 
 describe('swapReferencesInTransaction', () => {
@@ -270,6 +334,7 @@ describe('swapReferencesInTransaction', () => {
         personaIdColumnName: null,
       },
     ],
+    forumPhotoColumns: [],
     mediaCrops: {
       tableName: 'media_crops',
       keyColumnName: 'storage_key',
@@ -605,6 +670,47 @@ describe('runRekeyDeleteOld', () => {
     expect(summary.failureCount).toBe(0);
   });
 
+  it('keeps an old key a forum photo still holds, even when the reference check calls it unreferenced (SEC-170)', async () => {
+    const { ports, outputLines } = createPorts({
+      listPendingLegacyKeys: jest
+        .fn()
+        .mockResolvedValue([LEGACY_KEY, SECOND_LEGACY_KEY]),
+      areUnreferenced: jest.fn().mockResolvedValue({
+        isDegraded: false,
+        unreferencedKeys: new Set([LEGACY_KEY, SECOND_LEGACY_KEY]),
+      }),
+      findForumPhotoHeldKeys: jest
+        .fn()
+        .mockResolvedValue(new Set([LEGACY_KEY])),
+    });
+    const summary = await runRekeyDeleteOld(ports);
+    expect(ports.deleteObject).toHaveBeenCalledTimes(1);
+    expect(ports.deleteObject).toHaveBeenCalledWith(SECOND_LEGACY_KEY);
+    expect(ports.clearLegacyKey).not.toHaveBeenCalledWith(LEGACY_KEY);
+    expect(summary.keptForumPhotoCount).toBe(1);
+    expect(summary.keptReferencedCount).toBe(1);
+    expect(summary.failureCount).toBe(0);
+    const output = outputLines.join('\n');
+    expect(output).toContain('slot-photo-realign-cli.js --apply --forum');
+    expect(output).not.toContain(OWNER_ID);
+  });
+
+  it('deletes nothing when the forum photo lookup fails (SEC-170)', async () => {
+    const { ports } = createPorts({
+      listPendingLegacyKeys: jest.fn().mockResolvedValue([LEGACY_KEY]),
+      areUnreferenced: jest.fn().mockResolvedValue({
+        isDegraded: false,
+        unreferencedKeys: new Set([LEGACY_KEY]),
+      }),
+      findForumPhotoHeldKeys: jest
+        .fn()
+        .mockRejectedValue(new Error('connection lost')),
+    });
+    await expect(runRekeyDeleteOld(ports)).rejects.toThrow('connection lost');
+    expect(ports.deleteObject).not.toHaveBeenCalled();
+    expect(ports.clearLegacyKey).not.toHaveBeenCalled();
+  });
+
   it('leaves an old object with no re-keyed copy alone', async () => {
     const { ports } = createPorts({
       listLegacyAvatarObjectKeys: jest.fn().mockResolvedValue([LEGACY_KEY]),
@@ -650,6 +756,47 @@ describe('runRekeyDryRun', () => {
     expect(summary.resumedCount).toBe(1);
     expect(summary.changedRowCountByField.get('Profile.avatarUrl')).toBe(2);
     expect(summary.deletedCount).toBe(1);
+  });
+
+  it('counts forum photos holding an avatar key and leaves a forum-held key out of what --delete-old could delete (SEC-170)', async () => {
+    const { ports, outputLines } = createPorts({
+      listPendingLegacyKeys: jest.fn().mockResolvedValue([LEGACY_KEY]),
+      areUnreferenced: jest.fn().mockResolvedValue({
+        isDegraded: false,
+        unreferencedKeys: new Set([LEGACY_KEY]),
+      }),
+      countForumPhotoAvatarReferences: jest.fn().mockResolvedValue(3),
+      findForumPhotoHeldKeys: jest
+        .fn()
+        .mockResolvedValue(new Set([LEGACY_KEY])),
+    });
+    const summary = await runRekeyDryRun(ports);
+    expect(summary.forumPhotoAvatarCount).toBe(3);
+    expect(summary.deletedCount).toBe(0);
+    expect(summary.keptForumPhotoCount).toBe(1);
+    expect(outputLines.join('\n')).toContain(
+      '3 forum photo(s) still hold an avatar key',
+    );
+    expect(formatRekeySummary('dry-run', summary).join('\n')).toContain(
+      'Forum photos holding an avatar key, left for the forum realign: 3.',
+    );
+  });
+});
+
+describe('runRekeyApply: forum photos (SEC-170)', () => {
+  it('warns about forum photos holding an avatar key and still swaps the avatar', async () => {
+    const { ports, outputLines } = createPorts({
+      countForumPhotoAvatarReferences: jest.fn().mockResolvedValue(2),
+    });
+    const summary = await runRekeyApply(ports);
+    expect(summary.forumPhotoAvatarCount).toBe(2);
+    expect(summary.failureCount).toBe(0);
+    expect(ports.swapReferences).toHaveBeenCalledWith([
+      { legacyKey: LEGACY_KEY, newKey: NEW_KEY },
+    ]);
+    expect(outputLines.join('\n')).toContain(
+      'slot-photo-realign-cli.js --apply --forum',
+    );
   });
 });
 

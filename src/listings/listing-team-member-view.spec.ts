@@ -12,18 +12,16 @@ import { Profile } from '../users/entities/profile.entity';
 import { UserStatus } from '../users/entities/user.entity';
 import { DirectoryController } from './directory.controller';
 import {
-  loadPublicTeam,
+  loadMemberViewTeam,
   type ListingTeamViewer,
-} from './listing-team-public-team';
+} from './listing-team-member-view';
 import type {
   ListingTeamMemberColumns,
   ListingTeamMemberProfile,
-  ListingTeamMemberPublic,
+  ListingTeamMemberView,
   ListingTeamPersonaColumns,
 } from './listing-team-response';
 import {
-  anonymousVisibleMemberSql,
-  anonymousVisiblePersonaSql,
   eligibleMemberSql,
   eligiblePersonaSql,
   notBlockedEitherWaySql,
@@ -31,6 +29,8 @@ import {
 } from './listing-team-visibility';
 
 const LISTING_ID = 'listing-1';
+/** The directory is members only, so every read comes from an active member. */
+const MEMBER_VIEWER: ListingTeamViewer = { userId: 'viewer-1' };
 const MEMBER_AVATAR_KEY =
   'avatars/33333333-3333-4333-8333-333333333333/44444444-4444-4444-8444-444444444444.jpg';
 const PERSONA_AVATAR_KEY =
@@ -61,7 +61,7 @@ function makeMemberProfile(
 }
 
 /** The member half of an entry; fails the test for a persona entry. */
-function memberOf(entry: ListingTeamMemberPublic): ListingTeamMemberProfile {
+function memberOf(entry: ListingTeamMemberView): ListingTeamMemberProfile {
   if (entry.kind !== 'member') {
     throw new Error('expected a member entry');
   }
@@ -69,7 +69,7 @@ function memberOf(entry: ListingTeamMemberPublic): ListingTeamMemberProfile {
 }
 
 /** The only entry of a one-entry team; fails the test when it is missing. */
-function entryOf(team: ListingTeamMemberPublic[]): ListingTeamMemberPublic {
+function entryOf(team: ListingTeamMemberView[]): ListingTeamMemberView {
   const [entry] = team;
   if (!entry) {
     throw new Error('expected a team entry');
@@ -87,7 +87,7 @@ function firstFindEntity(find: jest.Mock): unknown {
 }
 
 /** The persona handle, or the member slug, of each entry. */
-function subjectsOf(team: ListingTeamMemberPublic[]): string[] {
+function subjectsOf(team: ListingTeamMemberView[]): string[] {
   return team.map((entry) =>
     entry.kind === 'persona' ? entry.persona.handle : entry.member.slug,
   );
@@ -107,7 +107,7 @@ function makePersona(
   };
 }
 
-describe('loadPublicTeam', () => {
+describe('loadMemberViewTeam', () => {
   let manager: { query: jest.Mock; find: jest.Mock };
   let mediaCropService: { getMany: jest.Mock };
 
@@ -127,12 +127,12 @@ describe('loadPublicTeam', () => {
     mediaCropService = { getMany: jest.fn().mockResolvedValue(new Map()) };
   });
 
-  const load = (viewer: ListingTeamViewer) =>
-    loadPublicTeam(
+  const load = () =>
+    loadMemberViewTeam(
       manager as unknown as EntityManager,
       mediaCropService as unknown as MediaCropService,
       LISTING_ID,
-      viewer,
+      MEMBER_VIEWER,
     );
 
   /** The SQL text and parameters of the one team query. */
@@ -144,30 +144,20 @@ describe('loadPublicTeam', () => {
     return { sql: firstCall[0], parameters: firstCall[1] };
   };
 
-  it('builds the anonymous team with no viewer parameter and open unlinked personas alone', async () => {
-    await load({ isActiveMember: false, userId: null });
+  it('shows the member every eligible persona, members-only and linked ones included', async () => {
+    await load();
 
     const { sql, parameters } = teamQuery();
-    expect(sql).toContain(anonymousVisiblePersonaSql('persona'));
-    expect(sql).not.toContain('"blocks"');
-    expect(sql).not.toContain('$2');
-    expect(parameters).toEqual([LISTING_ID]);
-  });
-
-  it("widens an active member's team to members-only and linked personas and drops blocked owners", async () => {
-    await load({ isActiveMember: true, userId: 'viewer-1' });
-
-    const { sql, parameters } = teamQuery();
-    expect(sql).not.toContain(anonymousVisiblePersonaSql('persona'));
-    expect(sql).toContain(notBlockedEitherWaySql('$2', '"persona"."user_id"'));
+    expect(sql).toContain(eligiblePersonaSql('persona'));
+    expect(sql).not.toContain(`"persona"."visibility" = 'open'`);
+    expect(sql).not.toContain(`"persona"."link_visibility" <> 'linked'`);
     expect(parameters).toEqual([LISTING_ID, 'viewer-1']);
   });
 
-  it('drops a linked persona whose owner has a block either way with a signed-in viewer', async () => {
-    await load({ isActiveMember: false, userId: 'viewer-1' });
+  it('drops a linked persona whose owner has a block either way with the reading member', async () => {
+    await load();
 
     const { sql, parameters } = teamQuery();
-    expect(sql).toContain(anonymousVisiblePersonaSql('persona'));
     expect(sql).toContain(notBlockedEitherWaySql('$2', '"persona"."user_id"'));
     // SEC-02: an unlinked persona stays whoever the viewer blocked.
     expect(sql).toContain(
@@ -177,7 +167,7 @@ describe('loadPublicTeam', () => {
   });
 
   it('reads accepted rows of eligible personas alone, in position order, at most 40', async () => {
-    await load({ isActiveMember: false, userId: null });
+    await load();
 
     const { sql } = teamQuery();
     expect(sql).toContain(eligiblePersonaSql('persona'));
@@ -190,7 +180,7 @@ describe('loadPublicTeam', () => {
   });
 
   it('returns members in the order the SQL gave and skips the persona query when empty', async () => {
-    const empty = await load({ isActiveMember: false, userId: null });
+    const empty = await load();
 
     expect(empty).toEqual([]);
     expect(manager.find).not.toHaveBeenCalled();
@@ -210,7 +200,7 @@ describe('loadPublicTeam', () => {
       }),
     ]);
 
-    const team = await load({ isActiveMember: false, userId: null });
+    const team = await load();
 
     expect(team.map((entry) => [entry.kind, entry.roleLabel])).toEqual([
       ['persona', 'Bartender'],
@@ -249,7 +239,7 @@ describe('loadPublicTeam', () => {
         { userId: 'owner-linked', firstName: 'Rui', lastName: 'Mendes' },
       ]);
 
-    const team = await load({ isActiveMember: true, userId: 'viewer-1' });
+    const team = await load();
 
     expect(manager.find).toHaveBeenCalledTimes(2);
     const [profileEntity, profileOptions] = manager.find.mock.calls[1] as [
@@ -271,22 +261,8 @@ describe('loadPublicTeam', () => {
   });
 
   describe('member entries', () => {
-    it('shows a member to an anonymous caller only while public_profile_enabled is on', async () => {
-      await load({ isActiveMember: false, userId: null });
-
-      const { sql, parameters } = teamQuery();
-      expect(sql).toContain(
-        anonymousVisibleMemberSql('member_profile', 'member_user'),
-      );
-      expect(sql).toContain('"public_profile_enabled" = true');
-      expect(sql).not.toContain('"hidden_from_members"');
-      expect(sql).not.toContain('"blocks"');
-      expect(sql).not.toContain('$2');
-      expect(parameters).toEqual([LISTING_ID]);
-    });
-
     it('joins the persona, profile and user rows so one query serves both kinds', async () => {
-      await load({ isActiveMember: false, userId: null });
+      await load();
 
       const { sql } = teamQuery();
       expect(sql).not.toContain('INNER JOIN');
@@ -304,8 +280,8 @@ describe('loadPublicTeam', () => {
       expect(sql).toContain(eligiblePersonaSql('persona'));
     });
 
-    it('drops a member with a block either way and one who hid the profile from a signed-in active member', async () => {
-      await load({ isActiveMember: true, userId: 'viewer-1' });
+    it('drops a member with a block either way and one who hid the profile from the reading member', async () => {
+      await load();
 
       const { sql, parameters } = teamQuery();
       expect(sql).toContain(eligibleMemberSql('member_profile', 'member_user'));
@@ -315,37 +291,20 @@ describe('loadPublicTeam', () => {
       expect(parameters).toEqual([LISTING_ID, 'viewer-1']);
     });
 
-    it('keeps the public_profile_enabled gate for a signed-in caller who is not an active member', async () => {
-      await load({ isActiveMember: false, userId: 'viewer-1' });
+    it('requires an active account, an open profile, no self-hide and no takedown', async () => {
+      await load();
 
       const { sql } = teamQuery();
+      expect(sql).toContain(`"member_user"."status" = 'active'`);
+      expect(sql).toContain(`"member_profile"."visibility" = 'open'`);
+      expect(sql).toContain('"member_profile"."hidden_until"');
       expect(sql).toContain(
-        anonymousVisibleMemberSql('member_profile', 'member_user'),
+        '"member_profile_moderation"."subject_type" = \'member\'',
       );
-      expect(sql).toContain(notBlockedEitherWaySql('$2', '"member"."user_id"'));
-      expect(sql).toContain(notHiddenFromViewerSql('$2', '"member"."user_id"'));
-    });
-
-    it('requires an active account, an open profile, no self-hide and no takedown for every viewer', async () => {
-      for (const viewer of [
-        { isActiveMember: false, userId: null },
-        { isActiveMember: false, userId: 'viewer-1' },
-        { isActiveMember: true, userId: 'viewer-1' },
-      ]) {
-        manager.query.mockClear();
-        await load(viewer);
-        const { sql } = teamQuery();
-        expect(sql).toContain(`"member_user"."status" = 'active'`);
-        expect(sql).toContain(`"member_profile"."visibility" = 'open'`);
-        expect(sql).toContain('"member_profile"."hidden_until"');
-        expect(sql).toContain(
-          '"member_profile_moderation"."subject_type" = \'member\'',
-        );
-      }
     });
 
     it('applies LIMIT 40 in the same query after the eligibility filter and the ordering', async () => {
-      await load({ isActiveMember: false, userId: null });
+      await load();
 
       expect(manager.query).toHaveBeenCalledTimes(1);
       const { sql } = teamQuery();
@@ -377,7 +336,7 @@ describe('loadPublicTeam', () => {
           makeMemberProfile(),
         ]);
 
-      const team = await load({ isActiveMember: true, userId: 'viewer-1' });
+      const team = await load();
 
       expect(team.map((entry) => [entry.kind, entry.roleLabel])).toEqual([
         ['member', 'Owner'],
@@ -401,9 +360,7 @@ describe('loadPublicTeam', () => {
         new Map([[MEMBER_AVATAR_KEY, { x: 0.1, y: 0.2, w: 0.5, h: 0.5 }]]),
       );
 
-      const entry = entryOf(
-        await load({ isActiveMember: false, userId: null }),
-      );
+      const entry = entryOf(await load());
 
       expect(entry).toMatchObject({
         kind: 'member',
@@ -422,9 +379,7 @@ describe('loadPublicTeam', () => {
         makeMemberProfile({ photoVisible: false }),
       ]);
 
-      const entry = entryOf(
-        await load({ isActiveMember: false, userId: null }),
-      );
+      const entry = entryOf(await load());
 
       expect(memberOf(entry).avatarUrl).toBeNull();
       expect(memberOf(entry)).not.toHaveProperty('avatarCrop');
@@ -434,7 +389,7 @@ describe('loadPublicTeam', () => {
     it('queries the persona columns only when a persona is on the team and the member columns only when a member is', async () => {
       manager.query.mockResolvedValue([memberRow('user-ana', null)]);
       manager.find.mockResolvedValueOnce([makeMemberProfile()]);
-      await load({ isActiveMember: false, userId: null });
+      await load();
 
       expect(manager.find).toHaveBeenCalledTimes(1);
       expect(firstFindEntity(manager.find)).toBe(Profile);
@@ -444,7 +399,7 @@ describe('loadPublicTeam', () => {
       manager.find.mockResolvedValueOnce([
         { ...makePersona(), userId: 'owner-1' },
       ]);
-      await load({ isActiveMember: false, userId: null });
+      await load();
 
       expect(manager.find).toHaveBeenCalledTimes(1);
       expect(firstFindEntity(manager.find)).not.toBe(Profile);
@@ -457,7 +412,7 @@ describe('loadPublicTeam', () => {
       ]);
       manager.find.mockResolvedValueOnce([makeMemberProfile()]);
 
-      const team = await load({ isActiveMember: false, userId: null });
+      const team = await load();
 
       expect(subjectsOf(team)).toEqual(['ana-silva']);
     });
@@ -471,7 +426,7 @@ describe('loadPublicTeam', () => {
         .mockResolvedValueOnce([{ ...makePersona(), userId: 'owner-1' }])
         .mockResolvedValueOnce([makeMemberProfile()]);
 
-      const team = await load({ isActiveMember: true, userId: 'viewer-1' });
+      const team = await load();
 
       const wire = JSON.stringify(team);
       expect(wire).not.toContain('user-ana');
@@ -483,7 +438,7 @@ describe('loadPublicTeam', () => {
 });
 
 describe('DirectoryController.getDirectoryListing viewer', () => {
-  it('passes the viewer id from the controller and null for an anonymous caller', async () => {
+  it('passes the signed-in member id from the controller on every call', async () => {
     const directoryService = {
       getDirectoryBySlug: jest.fn().mockResolvedValue({}),
     };
@@ -492,11 +447,18 @@ describe('DirectoryController.getDirectoryListing viewer', () => {
       {} as never,
     );
 
-    await controller.getDirectoryListing(undefined, 'casa-t');
+    await controller.getDirectoryListing(
+      {
+        userId: 'user-2',
+        email: 'other-member@example.com',
+        status: UserStatus.Active,
+        role: 'member',
+      },
+      'casa-t',
+    );
     expect(directoryService.getDirectoryBySlug).toHaveBeenLastCalledWith(
       'casa-t',
-      false,
-      null,
+      'user-2',
     );
 
     await controller.getDirectoryListing(
@@ -510,7 +472,6 @@ describe('DirectoryController.getDirectoryListing viewer', () => {
     );
     expect(directoryService.getDirectoryBySlug).toHaveBeenLastCalledWith(
       'casa-t',
-      true,
       'user-1',
     );
   });

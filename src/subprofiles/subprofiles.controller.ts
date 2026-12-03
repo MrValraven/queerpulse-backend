@@ -998,16 +998,13 @@ export class ProfileSubprofilesController {
   }
 
   // Single linked+published persona nested under a member's profile, by its
-  // per-owner slug — the nested-linked counterpart to `SubprofilesController
+  // per-owner slug: the nested-linked counterpart to `SubprofilesController
   // .getByHandle` (design plan Phase 1b Task 1: a single fetch is what lets
   // this one persona carry its own `restrictedState` signal, which the bulk
-  // list above cannot). Same public, best-effort-auth treatment as
-  // `by-handle/:handle` — `@Public()` (which the class-level `ActiveMemberGuard`
-  // steps aside for) + `OptionalJwtAuthGuard`, and the anonymous-only
-  // `Cache-Control` interceptor.
-  @Public()
-  @UseGuards(OptionalJwtAuthGuard)
-  @UseInterceptors(AnonymousPublicCacheInterceptor)
+  // list above cannot). Members only, like the rest of this controller (the
+  // class-level `ActiveMemberGuard`): only a linked persona answers here, a
+  // linked persona names its owner, and member profiles and member images
+  // are members only. A signed-out caller gets the global guard's 401.
   @Throttle({ default: { limit: 30, ttl: seconds(60) } })
   @Get(':slug/subprofiles/:subslug')
   @ApiOperation({
@@ -1023,8 +1020,11 @@ export class ProfileSubprofilesController {
     description:
       'No such member/persona, or an unpublished draft viewed by a non-owner. When the member slug is one its owner renamed away from and the reclaim cooldown is still running, the body carries code PROFILE_MOVED and the current slug to redirect to. When the persona was handed to a new creator after its creator left it, the body carries code PERSONA_REHOMED with the current ownerSlug and slug to redirect to.',
   })
+  @ApiUnauthorizedResponse({
+    description: 'Not an authenticated active member.',
+  })
   getBySlug(
-    @CurrentUser() user: CurrentUserData | undefined,
+    @CurrentUser() user: CurrentUserData,
     @Param('slug') slug: string,
     @Param('subslug') subslug: string,
   ) {

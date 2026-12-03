@@ -26,7 +26,10 @@ import { Appeal, AppealStatus } from './entities/appeal.entity';
 import { ModAuditLog } from './entities/mod-audit-log.entity';
 import { AccountEnforcementService } from './account-enforcement.service';
 import { ModAuditService } from './mod-audit.service';
-import { ModerationService } from './moderation.service';
+import {
+  evidenceForReportDrawer,
+  ModerationService,
+} from './moderation.service';
 import { BanRatificationService } from './ban-ratification.service';
 import { BanRatification } from './entities/ban-ratification.entity';
 import { BAN_PENDING_AUDIT_ACTION } from './ban-ratification-window';
@@ -4763,5 +4766,69 @@ describe('ModerationService', () => {
         );
       });
     });
+  });
+});
+
+// Members-only images (2026-12-02): the drawer never receives a message
+// attachment's storage key, which names its uploader; it reads a
+// `hasStoredFile` flag and opens the file by report id.
+describe('evidenceForReportDrawer', () => {
+  const UPLOADER_ID = '11111111-2222-4333-8444-555555555555';
+  const STORAGE_KEY = `message-images/${UPLOADER_ID}/66666666-7777-4888-8999-aaaaaaaaaaaa.jpg`;
+  const messageSnapshot = (storageKey: string | null) => ({
+    type: 'message-snapshot',
+    messageId: '7f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b',
+    body: '',
+    senderId: UPLOADER_ID,
+    createdAt: '2026-11-20T10:00:00.000Z',
+    editedAt: null,
+    deletedAtTimeOfReport: false,
+    attachment: {
+      storageKey,
+      fileName: null,
+      mimeType: 'image/jpeg',
+      sizeBytes: 1024,
+      provider: 'upload',
+      caption: 'at the beach',
+    },
+  });
+
+  it('drops the storage key for a hasStoredFile flag and keeps every fact', () => {
+    const stored = [messageSnapshot(STORAGE_KEY)];
+
+    const [drawerEntry] = evidenceForReportDrawer(stored) as Array<{
+      attachment: Record<string, unknown>;
+    }>;
+
+    expect(drawerEntry?.attachment).toEqual({
+      fileName: null,
+      mimeType: 'image/jpeg',
+      sizeBytes: 1024,
+      provider: 'upload',
+      caption: 'at the beach',
+      hasStoredFile: true,
+    });
+    expect(JSON.stringify(drawerEntry)).not.toContain(STORAGE_KEY);
+    // The stored row is left as it was.
+    expect(stored[0]?.attachment.storageKey).toBe(STORAGE_KEY);
+  });
+
+  it('reads a GIF or sticker snapshot with no stored file as hasStoredFile false', () => {
+    const [drawerEntry] = evidenceForReportDrawer([
+      messageSnapshot(null),
+    ]) as Array<{ attachment: Record<string, unknown> }>;
+
+    expect(drawerEntry?.attachment.hasStoredFile).toBe(false);
+    expect(drawerEntry?.attachment).not.toHaveProperty('storageKey');
+  });
+
+  it('passes every other evidence entry through unchanged', () => {
+    const screenshot = { type: 'screenshot', uploadId: 'upload-1' };
+    const withoutAttachment = { ...messageSnapshot(null), attachment: null };
+
+    expect(evidenceForReportDrawer([screenshot, withoutAttachment])).toEqual([
+      screenshot,
+      withoutAttachment,
+    ]);
   });
 });

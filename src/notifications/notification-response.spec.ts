@@ -3,6 +3,7 @@ import { Notification, NotificationType } from './entities/notification.entity';
 import {
   actorIdOf,
   communitySlugOf,
+  eventReminderSlugOf,
   toClientPayload,
   toNotificationResponse,
 } from './notification-response';
@@ -548,5 +549,74 @@ describe('toNotificationResponse (community kind)', () => {
 
   it('communitySlugOf answers the slug of a payload that names a community', () => {
     expect(communitySlugOf(rowWith({ communitySlug: 'club' }))).toBe('club');
+  });
+});
+
+describe('toNotificationResponse (event reminder cover)', () => {
+  const COVER_URL = 'https://images.example/picnic.jpg';
+  const reminderPayload = {
+    source: 'event',
+    eventSlug: 'picnic',
+    eventTitle: 'Picnic',
+  };
+
+  it('adds the resolved eventCoverUrl to an event_reminder row', () => {
+    const response = toNotificationResponse(
+      notificationRow(NotificationType.EventReminder, reminderPayload),
+      undefined,
+      undefined,
+      COVER_URL,
+    );
+    expect(response.payload).toEqual({
+      ...reminderPayload,
+      eventCoverUrl: COVER_URL,
+    });
+  });
+
+  it('leaves eventCoverUrl off a reminder whose cover did not resolve', () => {
+    const response = toNotificationResponse(
+      notificationRow(NotificationType.EventReminder, reminderPayload),
+      undefined,
+    );
+    expect(response.payload).not.toHaveProperty('eventCoverUrl');
+  });
+
+  it('leaves eventCoverUrl off every other type, even when one is handed in', () => {
+    const response = toNotificationResponse(
+      notificationRow(NotificationType.EventAnnouncement, reminderPayload),
+      undefined,
+      undefined,
+      COVER_URL,
+    );
+    expect(response.payload).not.toHaveProperty('eventCoverUrl');
+  });
+
+  it('never forwards a stored eventCoverUrl key', () => {
+    const response = toNotificationResponse(
+      notificationRow(NotificationType.EventReminder, {
+        ...reminderPayload,
+        eventCoverUrl: COVER_URL,
+      }),
+      undefined,
+    );
+    expect(response.payload).not.toHaveProperty('eventCoverUrl');
+  });
+
+  it('eventReminderSlugOf answers the slug of a reminder row only', () => {
+    expect(
+      eventReminderSlugOf(
+        notificationRow(NotificationType.EventReminder, reminderPayload),
+      ),
+    ).toBe('picnic');
+    expect(
+      eventReminderSlugOf(
+        notificationRow(NotificationType.EventAnnouncement, reminderPayload),
+      ),
+    ).toBeNull();
+    expect(
+      eventReminderSlugOf(
+        notificationRow(NotificationType.EventReminder, { eventSlug: 42 }),
+      ),
+    ).toBeNull();
   });
 });

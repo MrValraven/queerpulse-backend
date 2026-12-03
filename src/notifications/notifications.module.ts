@@ -4,6 +4,7 @@ import { CommunityMembershipModule } from '../communities/community-membership.m
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { Community } from '../communities/entities/community.entity';
 import { IdentitiesModule } from '../identities/identities.module';
+import { Event } from '../events/entities/event.entity';
 import { Conversation } from '../messaging/entities/conversation.entity';
 import { Report } from '../reports/entities/report.entity';
 import { Profile } from '../users/entities/profile.entity';
@@ -46,6 +47,9 @@ import { ReportNotificationsListener } from './report-notifications.listener';
     // `Conversation`: read-only, so `GroupNotificationsListener` can read a
     // group's kind and title on `group.members.added`. Registered here for the
     // same reason: importing `MessagingModule` is not needed for one lookup.
+    // `Event`: read-only, so `NotificationsService.list` can show the event's
+    // cover photo on a reminder row. The entity alone is registered;
+    // importing `EventsModule` would be a cycle, since it reaches back here.
     TypeOrmModule.forFeature([
       Notification,
       NotificationPreference,
@@ -58,6 +62,7 @@ import { ReportNotificationsListener } from './report-notifications.listener';
       Community,
       CommunityMember,
       Conversation,
+      Event,
     ]),
     // `BlockFilterService` — a notification triggered by a member the
     // recipient blocked/muted is never written (and so never pushed). Plain

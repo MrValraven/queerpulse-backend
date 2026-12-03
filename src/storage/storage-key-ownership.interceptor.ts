@@ -36,6 +36,7 @@ import {
   isMemberAvatarKey,
   isMemberScopedKey,
   isPersonaScopedKey,
+  isPublicCopyKey,
   isStudioLandingScopedKey,
   isStudioSceneScopedKey,
   isVjKey,
@@ -551,6 +552,14 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
     // the staff upload), and no client ever sends one back, so it is refused
     // on every route with no handler allowance. Bare and URL forms alike.
     if (isHomepageLandingScopedKey(normalized)) {
+      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
+    }
+    // Members-only images: a public copy key (`public-copies/...`) names no
+    // uploader either. `PublicCopiesService` mints it and records it in
+    // `public_copies` itself, and no client ever sends one back, so it is
+    // refused on every route with no handler allowance, exactly like the
+    // homepage rule above. Bare and URL forms alike.
+    if (isPublicCopyKey(normalized)) {
       throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
     }
     // VJ: a clip or thumbnail key names no uploader either. It is refused on

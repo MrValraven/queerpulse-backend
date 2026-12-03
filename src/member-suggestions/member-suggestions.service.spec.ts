@@ -140,7 +140,7 @@ describe('MemberSuggestionsService', () => {
   let dismissals: { createQueryBuilder: jest.Mock };
   let connectionsService: {
     getAcceptedConnectionUserIds: jest.Mock;
-    mutualCountsByUserIds: jest.Mock;
+    visibleMutualCountsByUserIds: jest.Mock;
   };
   let blockFilter: { excludeHidden: jest.Mock };
   let hiddenFrom: { excludeHiddenFrom: jest.Mock };
@@ -168,7 +168,7 @@ describe('MemberSuggestionsService', () => {
     dismissals = { createQueryBuilder: jest.fn(() => insertBuilder) };
     connectionsService = {
       getAcceptedConnectionUserIds: jest.fn().mockResolvedValue([]),
-      mutualCountsByUserIds: jest.fn().mockResolvedValue(new Map()),
+      visibleMutualCountsByUserIds: jest.fn().mockResolvedValue(new Map()),
     };
     blockFilter = { excludeHidden: jest.fn() };
     hiddenFrom = { excludeHiddenFrom: jest.fn() };

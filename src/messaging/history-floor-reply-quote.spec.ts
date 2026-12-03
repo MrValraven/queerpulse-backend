@@ -82,6 +82,10 @@ const PRIVATE_BODY = 'R1 PRIVATE old customer secret';
 const PRIVATE_PHOTO_KEY =
   'message-images/aaaaaaaa-0000-4000-8000-000000000001/bbbbbbbb-0000-4000-8000-000000000001.jpg';
 const PRIVATE_DOCUMENT_NAME = 'private-lease.pdf';
+// Members-only images: a quoted image or document renders by its message
+// reference, which needs a uuid message id.
+const PRIVATE_PHOTO_MESSAGE_ID = 'dddddddd-0000-4000-8000-000000000001';
+const PRIVATE_DOCUMENT_MESSAGE_ID = 'dddddddd-0000-4000-8000-000000000002';
 
 const CUSTOMER_PROFILE = {
   userId: CUSTOMER_ID,
@@ -270,7 +274,7 @@ const privateTextParent = () =>
 
 const privatePhotoParent = () =>
   messageRow({
-    id: 'm-private-photo',
+    id: PRIVATE_PHOTO_MESSAGE_ID,
     kind: MessageKind.Image,
     createdAt: PRE_FLOOR,
     attachment: {
@@ -284,7 +288,7 @@ const privatePhotoParent = () =>
 
 const privateDocumentParent = () =>
   messageRow({
-    id: 'm-private-document',
+    id: PRIVATE_DOCUMENT_MESSAGE_ID,
     kind: MessageKind.Document,
     createdAt: PRE_FLOOR,
     attachment: {
@@ -354,8 +358,8 @@ const UNAVAILABLE_QUOTE_FIELDS = {
 };
 
 describe('Task 13h: reply quotes honour the viewer history floor', () => {
-  // A quote's thumbnail resolves the stored key through `toImageUrl`, which
-  // needs its base wired.
+  // A quote's thumbnail resolves the message reference through
+  // `toImageUrl`, which needs its base wired.
   beforeEach(() => {
     setImageUrlBase('https://api.test');
   });
@@ -388,6 +392,9 @@ describe('Task 13h: reply quotes honour the viewer history floor', () => {
     expect(response.replyTo).toMatchObject(UNAVAILABLE_QUOTE_FIELDS);
     expect(JSON.stringify(response)).not.toContain(
       'bbbbbbbb-0000-4000-8000-000000000001',
+    );
+    expect(JSON.stringify(response)).not.toContain(
+      `/files/messages/${PRIVATE_PHOTO_MESSAGE_ID}/0`,
     );
   });
 
@@ -428,8 +435,10 @@ describe('Task 13h: reply quotes honour the viewer history floor', () => {
       privateDocumentParent(),
     );
 
-    expect(photoQuote.replyTo?.thumbnailUrl).toContain(
-      'bbbbbbbb-0000-4000-8000-000000000001',
+    // Members-only images: the thumbnail is the message reference, which
+    // names no uploader.
+    expect(photoQuote.replyTo?.thumbnailUrl).toBe(
+      `https://api.test/files/messages/${PRIVATE_PHOTO_MESSAGE_ID}/0`,
     );
     expect(documentQuote.replyTo?.fileName).toBe(PRIVATE_DOCUMENT_NAME);
   });
@@ -613,6 +622,9 @@ describe('Mailbox decisions task 1: clear is personal for staff too', () => {
     expect(response.replyTo).toMatchObject(UNAVAILABLE_QUOTE_FIELDS);
     expect(JSON.stringify(response)).not.toContain(
       'bbbbbbbb-0000-4000-8000-000000000001',
+    );
+    expect(JSON.stringify(response)).not.toContain(
+      `/files/messages/${PRIVATE_PHOTO_MESSAGE_ID}/0`,
     );
   });
 });

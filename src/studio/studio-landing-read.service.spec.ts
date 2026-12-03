@@ -4,6 +4,8 @@ import {
   resetImageUrlBaseForTesting,
   setImageUrlBase,
 } from '../common/image-url';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { StorageService } from '../storage/storage.service';
 import {
   invalidateStudioLandingMemo,
@@ -28,8 +30,18 @@ const HERO_KEY =
   'studio-landing/e7200000-0000-4000-8000-000000000001/e7200000-0000-4000-8000-000000000002.jpg';
 const SIGNED_URL = 'https://bucket.example.test/signed-preview';
 const EXPIRES_AT = '2026-10-28T10:15:00.000Z';
+const PERSONA_ID = 'e7300000-0000-4000-8000-000000000001';
+const STORED_AVATAR_KEY =
+  'persona/e7400000-0000-4000-8000-000000000001/e7400000-0000-4000-8000-000000000002.jpg';
+const STORED_COVER_KEY =
+  'persona/e7400000-0000-4000-8000-000000000003/e7400000-0000-4000-8000-000000000004.jpg';
+const AVATAR_COPY_KEY =
+  'public-copies/e7500000-0000-4000-8000-000000000001/e7500000-0000-4000-8000-000000000002.jpg';
+const COVER_COPY_KEY =
+  'public-copies/e7500000-0000-4000-8000-000000000003/e7500000-0000-4000-8000-000000000004.jpg';
 
 const PERSONA_COLUMNS = {
+  artist_id: PERSONA_ID,
   artist_handle: 'river-ink',
   artist_display_name: 'River Ink',
   artist_kind: 'musician',
@@ -97,6 +109,11 @@ function rowsFor(sql: string): unknown[] {
 describe('StudioLandingReadService', () => {
   let query: jest.Mock;
   let storage: { createPresignedAudioStream: jest.Mock };
+  // Like the real lookup: an external https image as it is, a stored key as
+  // the copy of its surface, nothing as null. `publicValuesFor` resolves
+  // each target of its batch through the `publicValueFor` stand-in, so the
+  // per-target assertions read every target the batch held.
+  let publicCopies: { publicValueFor: jest.Mock; publicValuesFor: jest.Mock };
   let service: StudioLandingReadService;
 
   beforeAll(() => {
@@ -115,9 +132,36 @@ describe('StudioLandingReadService', () => {
         .fn()
         .mockResolvedValue({ url: SIGNED_URL, expiresAt: EXPIRES_AT }),
     };
+    const publicValueFor = jest.fn(
+      (target: { surface: PublicCopySurface }, sourceValue: string | null) =>
+        Promise.resolve(
+          !sourceValue
+            ? null
+            : sourceValue.startsWith('https://')
+              ? sourceValue
+              : target.surface === PublicCopySurface.StudioPreviewCover
+                ? COVER_COPY_KEY
+                : AVATAR_COPY_KEY,
+        ),
+    );
+    publicCopies = {
+      publicValueFor,
+      publicValuesFor: jest.fn(
+        (
+          targets: { surface: PublicCopySurface }[],
+          sourceValues: (string | null)[],
+        ) =>
+          Promise.all(
+            targets.map((target, index) =>
+              publicValueFor(target, sourceValues[index] ?? null),
+            ),
+          ),
+      ),
+    };
     service = new StudioLandingReadService(
       { query } as unknown as DataSource,
       storage as unknown as StorageService,
+      publicCopies as unknown as PublicCopiesService,
     );
   });
 
@@ -204,6 +248,95 @@ describe('StudioLandingReadService', () => {
           manifesto: null,
         },
       });
+    });
+
+    it('emits public copies of stored persona avatars and preview covers and leaves the stored keys out', async () => {
+      query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          (rowsFor(sql) as Record<string, unknown>[]).map((row) =>
+            sql === LANDING_PHOTOS_SQL || sql === LANDING_COUNTS_SQL
+              ? row
+              : {
+                  ...row,
+                  artist_avatar_url: STORED_AVATAR_KEY,
+                  artist_link_visibility: 'unlinked',
+                  ...(sql === LANDING_PREVIEWS_SQL
+                    ? { cover_key: STORED_COVER_KEY }
+                    : {}),
+                },
+          ),
+        ),
+      );
+
+      const landing = await service.getPublicLanding();
+
+      const avatarUrl = `${API_BASE}/files/${AVATAR_COPY_KEY}`;
+      expect(landing.nextEvent?.artist.avatarUrl).toBe(avatarUrl);
+      expect(landing.artists[0]?.artist.avatarUrl).toBe(avatarUrl);
+      expect(landing.previews[0]?.artist.avatarUrl).toBe(avatarUrl);
+      expect(landing.previews[0]?.coverUrl).toBe(
+        `${API_BASE}/files/${COVER_COPY_KEY}`,
+      );
+      expect(publicCopies.publicValuesFor).toHaveBeenCalledTimes(1);
+      expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+        { surface: PublicCopySurface.PersonaAvatar, subprofileId: PERSONA_ID },
+        STORED_AVATAR_KEY,
+      );
+      expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+        {
+          surface: PublicCopySurface.StudioPreviewCover,
+          subprofileId: PERSONA_ID,
+          targetRef: PREVIEW_ID,
+        },
+        STORED_COVER_KEY,
+      );
+      const serializedLanding = JSON.stringify(landing);
+      expect(serializedLanding).not.toContain(STORED_AVATAR_KEY);
+      expect(serializedLanding).not.toContain(STORED_COVER_KEY);
+      expect(serializedLanding).not.toContain(PERSONA_ID);
+    });
+
+    it('looks up one persona avatar once however many places show it', async () => {
+      await service.getPublicLanding();
+
+      const avatarLookups = publicCopies.publicValueFor.mock.calls.filter(
+        ([target]: [{ surface: PublicCopySurface }]) =>
+          target.surface === PublicCopySurface.PersonaAvatar,
+      );
+      expect(avatarLookups).toHaveLength(1);
+    });
+
+    it("makes no copy of a member key on an unlinked persona's card", async () => {
+      const memberAvatarKey =
+        'avatars/e7600000-0000-4000-8000-000000000001/e7600000-0000-4000-8000-000000000002.jpg';
+      query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          sql === LANDING_ARTIST_CARDS_SQL
+            ? (rowsFor(sql) as Record<string, unknown>[]).map((row) => ({
+                ...row,
+                artist_avatar_url: memberAvatarKey,
+                artist_link_visibility: 'unlinked',
+              }))
+            : sql === LANDING_COUNTS_SQL || sql === LANDING_PHOTOS_SQL
+              ? rowsFor(sql)
+              : [],
+        ),
+      );
+
+      const landing = await service.getPublicLanding();
+
+      expect(landing.artists[0]?.artist.avatarUrl).toBeNull();
+      expect(publicCopies.publicValuesFor).not.toHaveBeenCalled();
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+    });
+
+    it('shows no image where the copy fails', async () => {
+      publicCopies.publicValueFor.mockResolvedValue(null);
+
+      const landing = await service.getPublicLanding();
+
+      expect(landing.artists[0]?.artist.avatarUrl).toBeNull();
+      expect(landing.previews[0]?.coverUrl).toBeNull();
     });
 
     it('reads null for the next event and empty lists when nothing qualifies', async () => {

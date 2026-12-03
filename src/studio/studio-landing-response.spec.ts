@@ -24,8 +24,8 @@ const REQUEST_ID = '6f1f0a52-3c1d-4f6e-9a55-0d8f6f0b9a11';
 const API_BASE_URL = 'https://api.example.test';
 const PERSONA_AVATAR_KEY =
   'persona/0b6a3a8e-79d4-4a1c-8d8e-6a77d2b0c001/0b6a3a8e-79d4-4a1c-8d8e-6a77d2b0c002.jpg';
-const MEMBER_AVATAR_KEY =
-  'avatars/0b6a3a8e-79d4-4a1c-8d8e-6a77d2b0c003/0b6a3a8e-79d4-4a1c-8d8e-6a77d2b0c004.jpg';
+const AVATAR_COPY_KEY =
+  'public-copies/0b6a3a8e-79d4-4a1c-8d8e-6a77d2b0c005/0b6a3a8e-79d4-4a1c-8d8e-6a77d2b0c006.jpg';
 
 beforeAll(() => {
   setImageUrlBase(API_BASE_URL);
@@ -122,6 +122,7 @@ describe('studio landing response shapes', () => {
   it('reads a stored kind outside the artist kinds as the fallback kind', () => {
     const persona = toStudioLandingPersona(
       {
+        artist_id: 'persona-1',
         artist_handle: 'nova',
         artist_display_name: 'Nova',
         artist_kind: 'venue',
@@ -129,55 +130,45 @@ describe('studio landing response shapes', () => {
         artist_link_visibility: 'linked',
       },
       'artist',
+      null,
     );
     expect(persona.kind).toBe('musician');
   });
 
-  it('serves a linked avatar and reads an unlinked member key as null', () => {
-    const linked = toStudioLandingPersona(
-      {
-        artist_handle: 'nova',
-        artist_display_name: 'Nova',
-        artist_kind: 'dj',
-        artist_avatar_url: MEMBER_AVATAR_KEY,
-        artist_link_visibility: 'linked',
-      },
-      'artist',
-    );
-    const unlinkedMemberKey = toStudioLandingPersona(
-      {
-        artist_handle: 'nova',
-        artist_display_name: 'Nova',
-        artist_kind: 'dj',
-        artist_avatar_url: MEMBER_AVATAR_KEY,
-        artist_link_visibility: 'unlinked',
-      },
-      'artist',
-    );
-    const unlinkedPersonaKey = toStudioLandingPersona(
-      {
-        artist_handle: 'nova',
-        artist_display_name: 'Nova',
-        artist_kind: 'dj',
-        artist_avatar_url: PERSONA_AVATAR_KEY,
-        artist_link_visibility: 'unlinked',
-      },
-      'artist',
-    );
-    expect([
-      linked.avatarUrl?.startsWith(API_BASE_URL),
-      unlinkedMemberKey.avatarUrl,
-      unlinkedPersonaKey.avatarUrl?.startsWith(API_BASE_URL),
-    ]).toEqual([true, null, true]);
+  it('emits the avatar from the public copy value and never from the stored column', () => {
+    const row = {
+      artist_id: 'persona-1',
+      artist_handle: 'nova',
+      artist_display_name: 'Nova',
+      artist_kind: 'dj',
+      artist_avatar_url: PERSONA_AVATAR_KEY,
+      artist_link_visibility: 'unlinked',
+    };
+
+    const withCopy = toStudioLandingPersona(row, 'artist', AVATAR_COPY_KEY);
+    const withoutCopy = toStudioLandingPersona(row, 'artist', null);
+
+    expect(withCopy).toEqual({
+      name: 'Nova',
+      handle: 'nova',
+      kind: 'dj',
+      avatarUrl: `${API_BASE_URL}/files/${AVATAR_COPY_KEY}`,
+    });
+    expect(withoutCopy.avatarUrl).toBeNull();
   });
 
-  it('selects the five public persona columns and no id', () => {
+  it('selects the persona id for the copy lookup beside the five public columns', () => {
     const sql = landingPersonaColumnsSql('persona', 'artist');
     expect(
-      ['_handle', '_display_name', '_kind', '_avatar_url', '_link_visibility']
-        .map((suffix) => sql.includes(`AS "artist${suffix}"`))
-        .concat(sql.includes('"id"')),
-    ).toEqual([true, true, true, true, true, false]);
+      [
+        '_id',
+        '_handle',
+        '_display_name',
+        '_kind',
+        '_avatar_url',
+        '_link_visibility',
+      ].map((suffix) => sql.includes(`AS "artist${suffix}"`)),
+    ).toEqual([true, true, true, true, true, true]);
   });
 
   it('derives the owner actions from relation and status', () => {

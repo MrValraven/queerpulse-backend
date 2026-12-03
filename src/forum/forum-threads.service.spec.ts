@@ -12,6 +12,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, In, IsNull } from 'typeorm';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { CommunityMembershipService } from '../communities/community-membership.service';
+import { RosterRole } from '../communities/entities/community-member.entity';
 import { TopicPostLinkService } from '../content/topic-post-link.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { ModAuditService } from '../moderation/mod-audit.service';
@@ -36,13 +37,22 @@ import {
   ResolvedFundingFields,
   fundingException,
 } from './forum-funding';
+import { ForumCoAuthorBlockListener } from './forum-co-author-block.listener';
 import { ForumFundingService } from './forum-funding.service';
 import { ForumSubscriptionsService } from './forum-subscriptions.service';
 import { FORUM_THREAD_CREATED } from './forum.events';
 import {
+  forumCommunityOpenToEveryoneSql,
+  forumThreadNotHeldByArchiveSql,
+  isThreadHeldByArchive,
+} from './forum-community-closure';
+import {
+  assertThreadCommunityNotArchived,
+  FORUM_COMMUNITY_ARCHIVED_CODE,
   FORUM_THREAD_VISIBLE_SQL,
   ForumThreadsService,
   forumOpNotTakenDownSql,
+  forumThreadLiveSql,
   forumThreadVisibleSql,
   isThreadPublished,
   THREAD_AUTHOR_FILTER_COLUMN_SQL,
@@ -138,10 +148,9 @@ function qbStub(rows: ForumThread[] = []): QbStub {
   return qb;
 }
 
-// A chainable `Community` query-builder stub for `isCommunityHiddenFrom`'s
+// A chainable `Community` query-builder stub for `isThreadForumWide`'s
 // existence probe (`this.threads.manager.createQueryBuilder(Community, 'com')`):
-// its terminal `getExists()` resolves to whether the thread's gated community
-// hides itself from the viewer (H1). Every tier but `public` is gated.
+// its terminal `getExists()` resolves to whether the probe matched.
 //
 // Typed rather than `Record<string, jest.Mock>` so a test can read
 // `andWhere.mock.calls` without the arguments coming back as `any` (the same
@@ -152,7 +161,7 @@ interface CommunityAccessQbStub {
   getExists: jest.Mock<Promise<boolean>, []>;
 }
 
-function communityAccessQbStub(isHidden: boolean): CommunityAccessQbStub {
+function communityAccessQbStub(hasMatch: boolean): CommunityAccessQbStub {
   const qb: CommunityAccessQbStub = {
     where: jest.fn<CommunityAccessQbStub, unknown[]>(),
     andWhere: jest.fn<CommunityAccessQbStub, unknown[]>(),
@@ -160,8 +169,27 @@ function communityAccessQbStub(isHidden: boolean): CommunityAccessQbStub {
   };
   qb.where.mockReturnValue(qb);
   qb.andWhere.mockReturnValue(qb);
-  qb.getExists.mockResolvedValue(isHidden);
+  qb.getExists.mockResolvedValue(hasMatch);
   return qb;
+}
+
+/**
+ * The community row the read gate (`isCommunityThreadHiddenFrom`) and the
+ * reply gate (`assertCanReplyInThread`) load through
+ * `threads.manager.findOne(Community, ...)`. Defaults to a live, public,
+ * top-level community.
+ */
+function communityRow(
+  overrides: Partial<Community> = {},
+): Pick<Community, 'id' | 'slug' | 'parentId' | 'archivedAt' | 'accessTier'> {
+  return {
+    id: 'community-1',
+    slug: 'lisbon-hikers',
+    parentId: null,
+    archivedAt: null,
+    accessTier: AccessTier.Public,
+    ...overrides,
+  };
 }
 
 /**
@@ -359,6 +387,8 @@ describe('ForumThreadsService', () => {
       createQueryBuilder: jest.Mock;
       query: jest.Mock;
       find: jest.Mock;
+      findOne: jest.Mock;
+      getRepository: jest.Mock;
     };
   };
   let posts: {
@@ -406,12 +436,14 @@ describe('ForumThreadsService', () => {
   };
   // Community roster lookups: `assertMemberBySlug` on create and `isMember`
   // on the reply gate (PRD-407 pins that cross-posting leaves it closed).
-  // `slugById` and `isOwnerOrMod` back the community takedown gate.
+  // `isOwnerOrMod` backs the community takedown gate on writes, and
+  // `effectiveRole` the read gate (`isCommunityThreadHiddenFrom`).
   let membership: {
     assertMemberBySlug: jest.Mock;
     isMember: jest.Mock;
     slugById: jest.Mock;
     isOwnerOrMod: jest.Mock;
+    effectiveRole: jest.Mock;
   };
   // The `EntityManager` `dataSource.transaction` hands its callback — hoisted
   // so `deleteThread`'s two `update` calls can be asserted on.
@@ -450,11 +482,20 @@ describe('ForumThreadsService', () => {
       update: jest.fn().mockResolvedValue(undefined),
       save: jest.fn((thread: unknown) => Promise.resolve(thread)),
       createQueryBuilder: jest.fn(() => qbStub()),
-      // Backs `isCommunityHiddenFrom`'s `Community` existence probe. Default:
-      // not hidden (community-scoped threads pass the access gate) so tests
-      // that don't opt into a Private community aren't affected.
+      // Backs `isThreadForumWide`'s `Community` existence probe. Default: not
+      // forum-wide.
       manager: {
         createQueryBuilder: jest.fn(() => communityAccessQbStub(false)),
+        // The community row `isCommunityThreadHiddenFrom` and
+        // `assertCanReplyInThread` read. Default: a live, public, top-level
+        // community, so community-scoped threads pass the gate unless a test
+        // opts into a gated tier, an archive, a takedown or a missing row.
+        findOne: jest.fn().mockResolvedValue(communityRow()),
+        // The parent lookup `assertCommunityInteriorReadable` makes for a
+        // space viewed with no role. Default: no parent row.
+        getRepository: jest.fn(() => ({
+          findOne: jest.fn().mockResolvedValue(null),
+        })),
         // C7/PRD-170 — `unreadReplyCountsByThread` is one grouped raw query per
         // page. Default: no watermark for anybody, so every card comes back
         // with `unreadReplyCount: null`.
@@ -577,6 +618,9 @@ describe('ForumThreadsService', () => {
       // community, and the caller is not its staff.
       slugById: jest.fn().mockResolvedValue('lisbon-hikers'),
       isOwnerOrMod: jest.fn().mockResolvedValue(false),
+      // The read gate's effective role. Default: no role at all, so a
+      // community-scoped thread opens only through a public, live community.
+      effectiveRole: jest.fn().mockResolvedValue(null),
     };
 
     funding = {
@@ -820,42 +864,43 @@ describe('ForumThreadsService', () => {
       expect(blockFilter.isBlockedEitherWay).not.toHaveBeenCalled();
     });
 
-    it('skips the community access probe for a flat/global thread (H1)', async () => {
+    it('skips the community gate for a flat/global thread (H1)', async () => {
       threads.findOne.mockResolvedValue(baseThread({ communityId: null }));
 
       await service.loadOr404('hello-world', 'viewer-1');
 
-      expect(threads.manager.createQueryBuilder).not.toHaveBeenCalled();
+      expect(threads.manager.findOne).not.toHaveBeenCalled();
     });
 
     it('404s a non-member reading a gated-community thread (H1)', async () => {
       threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
-      threads.manager.createQueryBuilder.mockReturnValue(
-        communityAccessQbStub(true),
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ id: 'com-1', accessTier: AccessTier.Private }),
       );
 
       await expect(
         service.loadOr404('hello-world', 'outsider-1'),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      ).rejects.toThrow('Thread not found');
     });
 
     it('returns the thread for a roster member of the community (H1)', async () => {
       threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
-      threads.manager.createQueryBuilder.mockReturnValue(
-        communityAccessQbStub(false),
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ id: 'com-1', accessTier: AccessTier.Private }),
       );
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
 
       const thread = await service.loadOr404('hello-world', 'member-1');
 
       expect(thread.slug).toBe('hello-world');
     });
 
-    it('bypasses the community access gate for a privileged caller (H1)', async () => {
+    it('bypasses the community gate for a privileged caller (H1)', async () => {
       threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
-      // Even though the probe would report the community hidden, the bypass
-      // skips it entirely so a moderator can still act on the thread.
-      threads.manager.createQueryBuilder.mockReturnValue(
-        communityAccessQbStub(true),
+      // Even though the community would hide the thread, the bypass skips the
+      // gate entirely so a moderator can still act on the thread.
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ id: 'com-1', accessTier: AccessTier.Private }),
       );
 
       const thread = await service.loadOr404('hello-world', 'mod-1', {
@@ -863,7 +908,138 @@ describe('ForumThreadsService', () => {
       });
 
       expect(thread.slug).toBe('hello-world');
-      expect(threads.manager.createQueryBuilder).not.toHaveBeenCalled();
+      expect(threads.manager.findOne).not.toHaveBeenCalled();
+    });
+  });
+
+  // SEC-166 and ENG-745: the community's own closures, the ones
+  // `assertCommunityInteriorReadable` draws for its board and roster, hold
+  // for its forum threads too, and a missing community row fails closed.
+  describe('loadOr404 community closures (SEC-166, ENG-745)', () => {
+    it('404s every viewer when the community row is gone', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
+      threads.manager.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.loadOr404('hello-world', 'viewer-1'),
+      ).rejects.toThrow('Thread not found');
+    });
+
+    it('404s a cross-posted thread whose community row is gone', async () => {
+      threads.findOne.mockResolvedValue(
+        baseThread({ communityId: 'com-1', crossPosted: true }),
+      );
+      threads.manager.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.loadOr404('hello-world', 'viewer-1'),
+      ).rejects.toThrow('Thread not found');
+    });
+
+    it('serves a thread whose community row is gone to a platform moderator', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
+      threads.manager.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.loadOr404('hello-world', 'mod-1', {
+          bypassCommunityAccess: true,
+        }),
+      ).resolves.toMatchObject({ slug: 'hello-world' });
+    });
+
+    it('404s a non-member reading a thread of an archived public community', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ id: 'com-1', archivedAt: new Date('2026-11-01') }),
+      );
+
+      await expect(
+        service.loadOr404('hello-world', 'outsider-1'),
+      ).rejects.toThrow('Thread not found');
+    });
+
+    it('404s a non-member reading a cross-posted thread of an archived community', async () => {
+      threads.findOne.mockResolvedValue(
+        baseThread({ communityId: 'com-1', crossPosted: true }),
+      );
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ id: 'com-1', archivedAt: new Date('2026-11-01') }),
+      );
+
+      await expect(
+        service.loadOr404('hello-world', 'outsider-1'),
+      ).rejects.toThrow('Thread not found');
+    });
+
+    it('keeps a thread of an archived community readable to its roster', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({
+          id: 'com-1',
+          archivedAt: new Date('2026-11-01'),
+          accessTier: AccessTier.Private,
+        }),
+      );
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+
+      await expect(
+        service.loadOr404('hello-world', 'member-1'),
+      ).resolves.toMatchObject({ slug: 'hello-world' });
+    });
+
+    it('404s a plain member reading a thread of a taken-down community', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: false,
+        removed: true,
+      });
+
+      await expect(
+        service.loadOr404('hello-world', 'member-1'),
+      ).rejects.toThrow('Thread not found');
+      expect(contentModeration.stateFor).toHaveBeenCalledWith(
+        'community',
+        'lisbon-hikers',
+      );
+    });
+
+    it('404s a cross-posted thread of a hidden community for a non-member', async () => {
+      threads.findOne.mockResolvedValue(
+        baseThread({ communityId: 'com-1', crossPosted: true }),
+      );
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      await expect(
+        service.loadOr404('hello-world', 'outsider-1'),
+      ).rejects.toThrow('Thread not found');
+    });
+
+    it('keeps a thread of a taken-down community readable to its staff', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
+      membership.effectiveRole.mockResolvedValue(RosterRole.CoOwner);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: false,
+        removed: true,
+      });
+
+      await expect(
+        service.loadOr404('hello-world', 'co-owner-1'),
+      ).resolves.toMatchObject({ slug: 'hello-world' });
+    });
+
+    it('404s a public space thread for a viewer with no role when its parent row is gone', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: 'space-1' }));
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ id: 'space-1', parentId: 'parent-1' }),
+      );
+
+      await expect(
+        service.loadOr404('hello-world', 'outsider-1'),
+      ).rejects.toThrow('Thread not found');
     });
   });
 
@@ -939,6 +1115,30 @@ describe('ForumThreadsService', () => {
       expect(sql).toContain('t.community_id IS NULL');
     });
 
+    it("ANDs the community's own closures on as a second predicate, cross-posted threads included (SEC-166, ENG-745)", async () => {
+      const qb = qbStub([baseThread()]);
+      threads.createQueryBuilder.mockReturnValue(qb);
+      await service.list('viewer-1', undefined, undefined, undefined);
+
+      const closureCall = qb.andWhere.mock.calls.find(
+        (call) => typeof call[0] === 'string' && call[0].includes('closure_c'),
+      );
+      expect(closureCall).toBeDefined();
+      const sql = String(closureCall?.[0]);
+      expect(sql).toMatch(
+        /t\.community_id IS NULL\s*OR EXISTS \(\s*SELECT 1 FROM "communities" "closure_c"\s*WHERE "closure_c"\."id" = t\."community_id"/,
+      );
+      expect(sql).not.toContain('cross_posted');
+      expect(sql).toContain('"closure_c"."archived_at" IS NULL');
+      expect(sql).toContain(`"closure_cm"."subject_type" = 'community'`);
+      expect(sql).toContain('"closure_cm"."subject_id" = "closure_c"."slug"');
+      expect(sql).toContain(
+        `"closure_staff_mem"."role" IN ('owner', 'co_owner', 'mod')`,
+      );
+      expect(sql).toContain('"closure_parent"."archived_at" IS NULL');
+      expect(closureCall?.[1]).toEqual({ viewerId: 'viewer-1' });
+    });
+
     it("never opens the public-tier arm for a space's thread to a non-member", async () => {
       // A space's own public tier alone must not admit its thread here. Only
       // the roster branch (tested above) or the space's PARENT being public
@@ -987,66 +1187,28 @@ describe('ForumThreadsService', () => {
     });
   });
 
-  // The single-thread counterpart, `isCommunityHiddenFrom`, reads the same rule
-  // inverted: it is TRUE when the community must be hidden, so its tier half
-  // asks for the gated tiers rather than for `public`. The list is derived from
-  // `isGatedTier`, so a tier added later hides its content until somebody
-  // deliberately opens it.
+  // The single-thread counterpart, `isCommunityThreadHiddenFrom`, reads the
+  // same rule inverted: it is TRUE when the community must be hidden, so its
+  // tier step asks `isGatedTier` about the community's tier and hides only
+  // from a viewer with no effective role. A tier added later hides its
+  // content until somebody deliberately opens it.
   describe('loadOr404 community access by tier (H1)', () => {
-    const gatedTiers = async (): Promise<AccessTier[]> => {
-      const probeQb = communityAccessQbStub(true);
+    const isHiddenFromNonMember = async (
+      tier: AccessTier,
+    ): Promise<boolean> => {
       threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
-      threads.manager.createQueryBuilder.mockReturnValue(probeQb);
-
-      await expect(
-        service.loadOr404('hello-world', 'outsider-1'),
-      ).rejects.toBeInstanceOf(NotFoundException);
-
-      const tierCall = probeQb.andWhere.mock.calls.find(
-        (call) => typeof call[0] === 'string' && call[0].includes('accessTier'),
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ id: 'com-1', accessTier: tier }),
       );
-      expect(tierCall).toBeDefined();
-      const parameters = (tierCall?.[1] ?? {}) as {
-        gatedTiers?: readonly AccessTier[];
-      };
-      return [...(parameters.gatedTiers ?? [])];
+      membership.effectiveRole.mockResolvedValue(null);
+      try {
+        await service.loadOr404('hello-world', 'outsider-1');
+        return false;
+      } catch (error) {
+        expect(error).toBeInstanceOf(NotFoundException);
+        return true;
+      }
     };
-
-    it('probes every gated tier, not `private` alone', async () => {
-      const probeQb = communityAccessQbStub(true);
-      threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
-      threads.manager.createQueryBuilder.mockReturnValue(probeQb);
-
-      await expect(
-        service.loadOr404('hello-world', 'outsider-1'),
-      ).rejects.toBeInstanceOf(NotFoundException);
-
-      expect(probeQb.andWhere).toHaveBeenCalledWith(
-        'com.accessTier IN (:...gatedTiers)',
-        {
-          gatedTiers: [
-            AccessTier.Request,
-            AccessTier.Invite,
-            AccessTier.Private,
-          ],
-        },
-      );
-    });
-
-    it('does not hide a public space thread from a reader who clears the parent gate, including parent staff with no space roster row', async () => {
-      // `isCommunityHiddenFrom` is a single-thread read gate reached from a
-      // direct link, the same door the space's own page and posts stay open
-      // through. Narrowing it to roster-membership-only would 404 a thread
-      // for a parent owner/co-owner/mod, who inherits staff standing in the
-      // space without holding a roster row there.
-      const probeQb = communityAccessQbStub(false);
-      threads.findOne.mockResolvedValue(baseThread({ communityId: 'space-1' }));
-      threads.manager.createQueryBuilder.mockReturnValue(probeQb);
-
-      const thread = await service.loadOr404('hello-world', 'parent-staff-1');
-
-      expect(thread.slug).toBe('hello-world');
-    });
 
     const hiddenTierCases: ReadonlyArray<[string, AccessTier]> = [
       ['request', AccessTier.Request],
@@ -1057,52 +1219,66 @@ describe('ForumThreadsService', () => {
     it.each(hiddenTierCases)(
       'hides a %s-tier community thread from a non-member',
       async (_tierName: string, tier: AccessTier) => {
-        expect(await gatedTiers()).toContain(tier);
+        expect(await isHiddenFromNonMember(tier)).toBe(true);
       },
     );
 
     it('never hides a public-tier community thread from a non-member', async () => {
-      expect(await gatedTiers()).not.toContain(AccessTier.Public);
+      expect(await isHiddenFromNonMember(AccessTier.Public)).toBe(false);
     });
 
-    it('requires the viewer to be off the roster before hiding anything', async () => {
-      // The membership half of the probe: a roster member of a gated community
-      // still reads the thread (the `returns the thread for a roster member`
-      // case above covers the outcome; this pins the predicate that produces
-      // it).
-      const probeQb = communityAccessQbStub(true);
-      threads.findOne.mockResolvedValue(baseThread({ communityId: 'com-1' }));
-      threads.manager.createQueryBuilder.mockReturnValue(probeQb);
-
-      await expect(
-        service.loadOr404('hello-world', 'outsider-1'),
-      ).rejects.toBeInstanceOf(NotFoundException);
-
-      const membershipCall = probeQb.andWhere.mock.calls.find(
-        (call) =>
-          typeof call[0] === 'string' && call[0].includes('community_members'),
-      );
-      expect(String(membershipCall?.[0])).toContain('NOT EXISTS');
-      expect(membershipCall?.[1]).toEqual({ viewerId: 'outsider-1' });
-    });
-
-    it('lets parent staff through a gated space and drops a space row without its parent row', async () => {
-      const probeQb = communityAccessQbStub(true);
+    it('does not hide a public space thread from a reader who clears the parent gate, including parent staff with no space roster row', async () => {
+      // `isCommunityThreadHiddenFrom` is a single-thread read gate reached
+      // from a direct link, the same door the space's own page and posts stay
+      // open through. A parent owner/co-owner/mod inherits staff standing in
+      // the space without holding a roster row there, which
+      // `effectiveRole` resolves.
       threads.findOne.mockResolvedValue(baseThread({ communityId: 'space-1' }));
-      threads.manager.createQueryBuilder.mockReturnValue(probeQb);
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ id: 'space-1', parentId: 'parent-1' }),
+      );
+      membership.effectiveRole.mockResolvedValue(RosterRole.CoOwner);
+
+      const thread = await service.loadOr404('hello-world', 'parent-staff-1');
+
+      expect(thread.slug).toBe('hello-world');
+    });
+
+    it('lets parent staff through a gated space on their inherited role', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: 'space-1' }));
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({
+          id: 'space-1',
+          parentId: 'parent-1',
+          accessTier: AccessTier.Private,
+        }),
+      );
+      membership.effectiveRole.mockResolvedValue(RosterRole.Mod);
+
+      await expect(
+        service.loadOr404('hello-world', 'parent-mod-1'),
+      ).resolves.toMatchObject({ slug: 'hello-world' });
+    });
+
+    it('resolves the viewer standing through the effective role, so a space row without its parent row grants nothing', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: 'space-1' }));
+      const spaceRow = communityRow({
+        id: 'space-1',
+        parentId: 'parent-1',
+        accessTier: AccessTier.Private,
+      });
+      threads.manager.findOne.mockResolvedValue(spaceRow);
+      // `effectiveRole` answers null for a leftover space row whose parent
+      // row is gone (`resolveEffectiveRole`).
+      membership.effectiveRole.mockResolvedValue(null);
 
       await expect(
         service.loadOr404('hello-world', 'outsider-1'),
-      ).rejects.toBeInstanceOf(NotFoundException);
-
-      const membershipCall = probeQb.andWhere.mock.calls.find(
-        (call) =>
-          typeof call[0] === 'string' && call[0].includes('community_members'),
+      ).rejects.toThrow('Thread not found');
+      expect(membership.effectiveRole).toHaveBeenCalledWith(
+        spaceRow,
+        'outsider-1',
       );
-      const predicateSql = String(membershipCall?.[0]);
-      expect(predicateSql).toContain('AND NOT EXISTS (');
-      expect(predicateSql).toContain('"staff_pm"."role" IN');
-      expect(predicateSql).toContain('"own_pm"."user_id" = :viewerId');
     });
   });
 
@@ -2682,9 +2858,12 @@ describe('ForumThreadsService', () => {
   describe('scheduled and under-review threads (read gate)', () => {
     // The `andWhere` calls carrying any part of the gate. One call, always: the
     // arms split across two would stop matching the partial index predicate.
+    // The archive hold (ENG-765) rides as its own conjunct and has its own
+    // cases in the ENG-765 describe.
     const gateCalls = (qb: QbStub): string[] =>
       qb.andWhere.mock.calls
         .map((call) => (typeof call[0] === 'string' ? call[0] : ''))
+        .filter((sql) => sql !== forumThreadNotHeldByArchiveSql('t'))
         .filter(
           (sql) => sql.includes('review_state') || sql.includes('published_at'),
         );
@@ -3287,12 +3466,11 @@ describe('ForumThreadsService', () => {
       await openOwingThread({ communityId: 'community-1' });
       expect(topicPostLink.linkThread).not.toHaveBeenCalled();
 
-      // A public, top-level, live community: the first probe is the read
-      // gate (not hidden), the second is the forum-wide question (yes).
+      // A public, top-level, live community: the read gate passes on the
+      // default community row, and the one probe is the forum-wide question
+      // (yes).
       const forumWideProbe = communityAccessQbStub(true);
-      threads.manager.createQueryBuilder
-        .mockReturnValueOnce(communityAccessQbStub(false))
-        .mockReturnValueOnce(forumWideProbe);
+      threads.manager.createQueryBuilder.mockReturnValueOnce(forumWideProbe);
       await openOwingThread({ communityId: 'community-1' });
       expect(topicPostLink.linkThread).toHaveBeenCalledTimes(1);
       expect(forumWideProbe.andWhere).toHaveBeenCalledWith(
@@ -3302,14 +3480,52 @@ describe('ForumThreadsService', () => {
       expect(forumWideProbe.andWhere).toHaveBeenCalledWith(
         'com.parentId IS NULL',
       );
+      // SEC-168: the archive, takedown and parent closures ride along.
       expect(forumWideProbe.andWhere).toHaveBeenCalledWith(
-        'com.archivedAt IS NULL',
+        forumCommunityOpenToEveryoneSql('"com"."id"'),
       );
 
       // A cross-posted thread is forum-wide by the author's choice, whatever
-      // its community's tier, so no probe is needed.
+      // its community's tier, so the probe skips the tier gate.
+      const crossPostedProbe = communityAccessQbStub(true);
+      threads.manager.createQueryBuilder.mockReturnValueOnce(crossPostedProbe);
       await openOwingThread({ communityId: 'community-1', crossPosted: true });
       expect(topicPostLink.linkThread).toHaveBeenCalledTimes(2);
+      expect(crossPostedProbe.andWhere).not.toHaveBeenCalledWith(
+        'com.accessTier = :publicTier',
+        { publicTier: AccessTier.Public },
+      );
+    });
+
+    // SEC-168: cross-posting opens the tier gate and nothing else, so the
+    // probe still asks the community closures of a cross-posted thread.
+    it('probes a cross-posted thread for the archive, takedown and missing-row closures', async () => {
+      const crossPostedProbe = communityAccessQbStub(false);
+      threads.manager.createQueryBuilder.mockReturnValueOnce(crossPostedProbe);
+
+      await openOwingThread({ communityId: 'community-1', crossPosted: true });
+
+      expect(topicPostLink.linkThread).not.toHaveBeenCalled();
+      expect(threadCreatedEmits()).toHaveLength(0);
+      expect(mentionPayload()).not.toHaveProperty('excerpt');
+      expect(crossPostedProbe.where).toHaveBeenCalledWith(
+        'com.id = :communityId',
+        { communityId: 'community-1' },
+      );
+      expect(crossPostedProbe.andWhere).toHaveBeenCalledWith(
+        forumCommunityOpenToEveryoneSql('"com"."id"'),
+      );
+    });
+
+    it('builds the forum-wide closure from the archive, takedown and parent checks', () => {
+      const closureSql = forumCommunityOpenToEveryoneSql('"com"."id"');
+
+      expect(closureSql).toContain('"closure_c"."id" = "com"."id"');
+      expect(closureSql).toContain('"closure_c"."archived_at" IS NULL');
+      expect(closureSql).toContain('"content_moderation"');
+      expect(closureSql).toContain('"closure_parent"."archived_at" IS NULL');
+      // No viewer: nothing in it binds a parameter.
+      expect(closureSql).not.toContain(':');
     });
 
     it('omits actorId from mention payloads on an anonymous thread', async () => {
@@ -3429,23 +3645,22 @@ describe('ForumThreadsService', () => {
       threads.findOne.mockResolvedValue(
         baseThread({ communityId: 'community-1', crossPosted: true }),
       );
-      // Were the community gate consulted, it would hide this thread.
-      threads.manager.createQueryBuilder.mockReturnValue(
-        communityAccessQbStub(true),
+      // Were the tier gate consulted, it would hide this thread.
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ accessTier: AccessTier.Private }),
       );
 
       await expect(
         service.loadOr404('hello-world', 'viewer-1'),
       ).resolves.toMatchObject({ slug: 'hello-world' });
-      expect(threads.manager.createQueryBuilder).not.toHaveBeenCalled();
     });
 
     it('still hides a gated thread that is not cross-posted', async () => {
       threads.findOne.mockResolvedValue(
         baseThread({ communityId: 'community-1' }),
       );
-      threads.manager.createQueryBuilder.mockReturnValue(
-        communityAccessQbStub(true),
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ accessTier: AccessTier.Private }),
       );
 
       await expect(
@@ -3488,7 +3703,10 @@ describe('ForumThreadsService', () => {
           'viewer-1',
         ),
       ).rejects.toBeInstanceOf(NotFoundException);
-      expect(membership.slugById).toHaveBeenCalledWith('community-1');
+      expect(threads.manager.findOne).toHaveBeenCalledWith(
+        Community,
+        expect.objectContaining({ where: { id: 'community-1' } }),
+      );
       expect(contentModeration.stateFor).toHaveBeenCalledWith(
         'community',
         'lisbon-hikers',
@@ -3569,6 +3787,1127 @@ describe('ForumThreadsService', () => {
         }),
       ).resolves.toBeDefined();
       expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // SEC-166 / ENG-745: an archived community takes no replies or poll votes
+  // from anyone, and a thread whose community row is gone takes none either.
+  // ---------------------------------------------------------------------------
+  describe('archived or missing community on the reply gate', () => {
+    it('assertCanReplyInThread refuses a member of an archived community with its reason code', async () => {
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ archivedAt: new Date('2026-11-01') }),
+      );
+
+      const attempt = service.assertCanReplyInThread(
+        baseThread({ communityId: 'community-1' }),
+        'member-1',
+      );
+
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      });
+    });
+
+    it('assertCanReplyInThread refuses the community staff in an archived community too', async () => {
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ archivedAt: new Date('2026-11-01') }),
+      );
+      membership.isOwnerOrMod.mockResolvedValue(true);
+
+      await expect(
+        service.assertCanReplyInThread(
+          baseThread({ communityId: 'community-1' }),
+          'owner-1',
+        ),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('assertCanReplyInThread 404s when the community row is gone', async () => {
+      threads.manager.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.assertCanReplyInThread(
+          baseThread({ communityId: 'community-1' }),
+          'member-1',
+        ),
+      ).rejects.toThrow('Thread not found');
+      expect(membership.isMember).not.toHaveBeenCalled();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // ENG-751: an archive freezes the rest of the thread's write side too
+  // ---------------------------------------------------------------------------
+  describe('archived community on thread writes (ENG-751)', () => {
+    const actor = (userId: string, role = 'member'): CurrentUserData => ({
+      userId,
+      email: '',
+      status: 'active',
+      role,
+    });
+
+    // A thread of an archived community, read by a member of its roster: the
+    // read gate passes, so each refusal below comes from the archive.
+    const openArchivedThread = (): void => {
+      threads.findOne.mockResolvedValue(
+        baseThread({ communityId: 'community-1' }),
+      );
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ archivedAt: new Date('2026-11-01') }),
+      );
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+      profiles.find.mockResolvedValue([baseProfile()]);
+    };
+
+    const expectArchivedRefusal = async (
+      attempt: Promise<unknown>,
+    ): Promise<void> => {
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      });
+    };
+
+    it('refuses the author editing the title in an archived community', async () => {
+      openArchivedThread();
+
+      await expectArchivedRefusal(
+        service.updateThread('hello-world', actor('author-1'), 'New title'),
+      );
+      expect(threads.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses a platform moderator moving the tags in an archived community', async () => {
+      openArchivedThread();
+
+      await expectArchivedRefusal(
+        service.updateThread(
+          'hello-world',
+          actor('mod-1', 'moderator'),
+          undefined,
+          ['housing'],
+        ),
+      );
+    });
+
+    it('refuses marking an accepted answer in an archived community', async () => {
+      openArchivedThread();
+      posts.findOne.mockResolvedValue({
+        id: 'reply-1',
+        threadId: 'thread-1',
+        isOp: false,
+        deletedAt: null,
+      });
+
+      await expectArchivedRefusal(
+        service.setAcceptedPost('hello-world', actor('author-1'), 'reply-1'),
+      );
+      expect(threads.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses clearing the accepted answer in an archived community', async () => {
+      openArchivedThread();
+
+      await expectArchivedRefusal(
+        service.setAcceptedPost('hello-world', actor('author-1'), null),
+      );
+    });
+
+    it('refuses following a thread in an archived community', async () => {
+      openArchivedThread();
+
+      await expectArchivedRefusal(
+        service.setSubscribed('hello-world', actor('member-1'), true),
+      );
+      expect(subscriptions.subscribe).not.toHaveBeenCalled();
+    });
+
+    it('lets a member unfollow a thread in an archived community, so its notifications can stop', async () => {
+      openArchivedThread();
+
+      await expect(
+        service.setSubscribed('hello-world', actor('member-1'), false),
+      ).resolves.toBeDefined();
+      expect(subscriptions.unsubscribe).toHaveBeenCalledWith(
+        'thread-1',
+        'member-1',
+      );
+    });
+
+    // ENG-761: an archive freezes deletes too, as the community board does.
+    it('refuses the author withdrawing their thread in an archived community, and writes nothing', async () => {
+      openArchivedThread();
+
+      await expectArchivedRefusal(
+        service.deleteThread('hello-world', actor('author-1')),
+      );
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(manager.update).not.toHaveBeenCalled();
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+    });
+
+    it('refuses a platform moderator taking down a thread in an archived community the same way', async () => {
+      openArchivedThread();
+
+      await expectArchivedRefusal(
+        service.deleteThread('hello-world', actor('mod-1', 'moderator')),
+      );
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+    });
+
+    it('lets the author withdraw their thread in a live community', async () => {
+      threads.findOne.mockResolvedValue(
+        baseThread({ communityId: 'community-1' }),
+      );
+      threads.manager.findOne.mockResolvedValue(communityRow());
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+      profiles.find.mockResolvedValue([baseProfile()]);
+
+      const dto = await service.deleteThread('hello-world', actor('author-1'));
+
+      expect(dto.isDeleted).toBe(true);
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('lets a platform moderator take down a thread in a live community', async () => {
+      threads.findOne.mockResolvedValue(
+        baseThread({ communityId: 'community-1' }),
+      );
+      threads.manager.findOne.mockResolvedValue(communityRow());
+      profiles.find.mockResolvedValue([baseProfile()]);
+
+      const dto = await service.deleteThread(
+        'hello-world',
+        actor('mod-1', 'moderator'),
+      );
+
+      expect(dto.isDeleted).toBe(true);
+      expect(modAudit.writeAuditLog).toHaveBeenCalledTimes(1);
+    });
+
+    it('lets the author withdraw a thread in no community without a community lookup', async () => {
+      threads.findOne.mockResolvedValue(baseThread({ communityId: null }));
+      profiles.find.mockResolvedValue([baseProfile()]);
+
+      const dto = await service.deleteThread('hello-world', actor('author-1'));
+
+      expect(dto.isDeleted).toBe(true);
+      expect(threads.manager.findOne).not.toHaveBeenCalledWith(
+        Community,
+        expect.anything(),
+      );
+    });
+
+    it('answers 404 to a moderator deleting a thread whose community row is gone', async () => {
+      threads.findOne.mockResolvedValue(
+        baseThread({ communityId: 'community-1' }),
+      );
+      threads.manager.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.deleteThread('hello-world', actor('mod-1', 'moderator')),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('assertThreadCommunityNotArchived passes a thread in no community without a lookup', async () => {
+      const manager = { findOne: jest.fn() };
+
+      await expect(
+        assertThreadCommunityNotArchived(manager as never, null),
+      ).resolves.toBeUndefined();
+      expect(manager.findOne).not.toHaveBeenCalled();
+    });
+
+    it('assertThreadCommunityNotArchived 404s when the community row is gone', async () => {
+      const manager = { findOne: jest.fn().mockResolvedValue(null) };
+
+      await expect(
+        assertThreadCommunityNotArchived(manager as never, 'community-1'),
+      ).rejects.toThrow('Thread not found');
+    });
+
+    it('assertThreadCommunityNotArchived passes a live community', async () => {
+      const manager = {
+        findOne: jest.fn().mockResolvedValue(communityRow()),
+      };
+
+      await expect(
+        assertThreadCommunityNotArchived(manager as never, 'community-1'),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // ENG-764: in an archived community the forum keeps three exits open beside
+  // unfollow and refuses every other thread write
+  // ---------------------------------------------------------------------------
+  describe('archive exits and refusals on thread writes (ENG-764)', () => {
+    const archivedCommunity = (): ReturnType<typeof communityRow> =>
+      communityRow({ archivedAt: new Date('2026-11-01') });
+
+    // The staff routes load past the community gate, so the community row
+    // read here is the archive check's own lookup.
+    const threadIn = (
+      community: ReturnType<typeof communityRow> | null,
+      overrides: Partial<ForumThread> = {},
+    ): void => {
+      threads.findOne.mockResolvedValue(
+        baseThread({ communityId: 'community-1', ...overrides }),
+      );
+      threads.manager.findOne.mockResolvedValue(community);
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+      profiles.find.mockResolvedValue([baseProfile()]);
+    };
+
+    const expectArchivedRefusal = async (
+      attempt: Promise<unknown>,
+    ): Promise<void> => {
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      });
+    };
+
+    const expectNoCommunityLookup = (): void => {
+      expect(threads.manager.findOne).not.toHaveBeenCalledWith(
+        Community,
+        expect.anything(),
+      );
+    };
+
+    describe('setLocked', () => {
+      it('refuses a moderator locking a thread in an archived community, and writes nothing', async () => {
+        threadIn(archivedCommunity(), { isLocked: false });
+
+        await expectArchivedRefusal(
+          service.setLocked('hello-world', moderator, true, 'Heated'),
+        );
+        expect(threads.save).not.toHaveBeenCalled();
+        expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+      });
+
+      it('refuses an admin unlocking a thread in an archived community, and writes nothing', async () => {
+        threadIn(archivedCommunity(), { isLocked: true });
+
+        await expectArchivedRefusal(
+          service.setLocked('hello-world', admin, false),
+        );
+        expect(threads.save).not.toHaveBeenCalled();
+        expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+      });
+
+      it('still locks a thread in a live community, audited', async () => {
+        threadIn(communityRow(), { isLocked: false });
+
+        const response = await service.setLocked(
+          'hello-world',
+          moderator,
+          true,
+        );
+
+        expect(response.isLocked).toBe(true);
+        expect(threads.save).toHaveBeenCalledTimes(1);
+        expect(modAudit.writeAuditLog).toHaveBeenCalledTimes(1);
+      });
+
+      it('locks a thread in no community without a community lookup', async () => {
+        threads.findOne.mockResolvedValue(
+          baseThread({ communityId: null, isLocked: false }),
+        );
+        profiles.find.mockResolvedValue([baseProfile()]);
+
+        const response = await service.setLocked(
+          'hello-world',
+          moderator,
+          true,
+        );
+
+        expect(response.isLocked).toBe(true);
+        expectNoCommunityLookup();
+      });
+
+      it('answers 404 when the community row is gone, and writes nothing', async () => {
+        threadIn(null, { isLocked: false });
+
+        await expect(
+          service.setLocked('hello-world', moderator, true),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(threads.save).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('setPinned', () => {
+      it('refuses a moderator pinning a thread in an archived community, and writes nothing', async () => {
+        threadIn(archivedCommunity(), { isPinned: false });
+
+        await expectArchivedRefusal(
+          service.setPinned('hello-world', moderator, true),
+        );
+        expect(threads.count).not.toHaveBeenCalled();
+        expect(threads.save).not.toHaveBeenCalled();
+        expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+      });
+
+      it('lets a moderator unpin a thread in an archived community, so its pin slot comes back', async () => {
+        threadIn(archivedCommunity(), {
+          isPinned: true,
+          pinnedAt: new Date(),
+        });
+
+        const response = await service.setPinned(
+          'hello-world',
+          moderator,
+          false,
+        );
+
+        const [saved] = threads.save.mock.calls[0] as [ForumThread];
+        expect(saved.isPinned).toBe(false);
+        expect(saved.pinnedAt).toBeNull();
+        expect(response.isPinned).toBe(false);
+        expect(modAudit.writeAuditLog).toHaveBeenCalledTimes(1);
+      });
+
+      it('still pins a thread in a live community', async () => {
+        threadIn(communityRow(), { isPinned: false });
+
+        const response = await service.setPinned(
+          'hello-world',
+          moderator,
+          true,
+        );
+
+        expect(response.isPinned).toBe(true);
+        expect(threads.save).toHaveBeenCalledTimes(1);
+      });
+
+      it('pins a thread in no community without a community lookup', async () => {
+        threads.findOne.mockResolvedValue(
+          baseThread({ communityId: null, isPinned: false }),
+        );
+        profiles.find.mockResolvedValue([baseProfile()]);
+
+        const response = await service.setPinned(
+          'hello-world',
+          moderator,
+          true,
+        );
+
+        expect(response.isPinned).toBe(true);
+        expectNoCommunityLookup();
+      });
+
+      it('answers 404 to a pin when the community row is gone, and writes nothing', async () => {
+        threadIn(null, { isPinned: false });
+
+        await expect(
+          service.setPinned('hello-world', moderator, true),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(threads.save).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('setOfficial', () => {
+      it('refuses an admin setting the official byline in an archived community, and writes nothing', async () => {
+        threadIn(archivedCommunity(), { isOfficial: false });
+
+        await expectArchivedRefusal(
+          service.setOfficial('hello-world', admin, true),
+        );
+        expect(threads.save).not.toHaveBeenCalled();
+        expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+      });
+
+      it('refuses an admin clearing the official byline in an archived community, and writes nothing', async () => {
+        threadIn(archivedCommunity(), { isOfficial: true });
+
+        await expectArchivedRefusal(
+          service.setOfficial('hello-world', admin, false),
+        );
+        expect(threads.save).not.toHaveBeenCalled();
+        expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+      });
+
+      it('still sets the official byline in a live community', async () => {
+        threadIn(communityRow(), { isOfficial: false });
+
+        await service.setOfficial('hello-world', admin, true);
+
+        const [saved] = threads.save.mock.calls[0] as [ForumThread];
+        expect(saved.isOfficial).toBe(true);
+        expect(modAudit.writeAuditLog).toHaveBeenCalledTimes(1);
+      });
+
+      it('sets the official byline on a thread in no community without a community lookup', async () => {
+        threads.findOne.mockResolvedValue(
+          baseThread({ communityId: null, isOfficial: false }),
+        );
+        profiles.find.mockResolvedValue([baseProfile()]);
+
+        await service.setOfficial('hello-world', admin, true);
+
+        expect(threads.save).toHaveBeenCalledTimes(1);
+        expectNoCommunityLookup();
+      });
+
+      it('answers 404 to the official byline when the community row is gone', async () => {
+        threadIn(null, { isOfficial: false });
+
+        await expect(
+          service.setOfficial('hello-world', admin, true),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(threads.save).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('reviewThread', () => {
+      beforeEach(() => {
+        posts.findOne.mockResolvedValue({
+          id: 'op-1',
+          threadId: 'thread-1',
+          authorId: 'author-1',
+          body: 'A guide, @ana',
+          deletedAt: null,
+          editedAt: null,
+        });
+      });
+
+      it('refuses approving a held thread in an archived community, with no verdict, audit row, fan-out or notification', async () => {
+        threadIn(archivedCommunity(), {
+          reviewState: 'pending',
+          fannedOutAt: null,
+          kind: 'ask',
+        });
+
+        await expectArchivedRefusal(
+          service.reviewThread('hello-world', moderator, true),
+        );
+        expect(dataSource.transaction).not.toHaveBeenCalled();
+        expect(funding.markAskApproved).not.toHaveBeenCalled();
+        expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+        expect(threads.createQueryBuilder).not.toHaveBeenCalled();
+        expect(mentions.notify).not.toHaveBeenCalled();
+        expect(notifications.create).not.toHaveBeenCalled();
+      });
+
+      it('refuses an admin approving a held thread in an archived community the same way', async () => {
+        threadIn(archivedCommunity(), { reviewState: 'pending' });
+
+        await expectArchivedRefusal(
+          service.reviewThread('hello-world', admin, true),
+        );
+        expect(dataSource.transaction).not.toHaveBeenCalled();
+        expect(notifications.create).not.toHaveBeenCalled();
+      });
+
+      it('still lets a moderator reject a held thread in an archived community, which keeps it out of sight', async () => {
+        threadIn(archivedCommunity(), {
+          reviewState: 'pending',
+          fannedOutAt: null,
+        });
+
+        const dto = await service.reviewThread(
+          'hello-world',
+          moderator,
+          false,
+          'This community is archived.',
+        );
+
+        expect(dto.reviewState).toBe('rejected');
+        expect(dto.isPublished).toBe(false);
+        expect(mentions.notify).not.toHaveBeenCalled();
+        expect(notifications.create).toHaveBeenCalledWith(
+          'author-1',
+          NotificationType.ForumThreadReviewed,
+          expect.objectContaining({ decision: 'rejected' }),
+        );
+      });
+
+      it('still approves a held thread in a live community', async () => {
+        threadIn(communityRow(), { reviewState: 'pending' });
+
+        const dto = await service.reviewThread('hello-world', moderator, true);
+
+        expect(dto.reviewState).toBe('approved');
+        expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+        expect(notifications.create).toHaveBeenCalledWith(
+          'author-1',
+          NotificationType.ForumThreadReviewed,
+          expect.objectContaining({ decision: 'approved' }),
+        );
+      });
+
+      it('approves a held thread in no community without a community lookup', async () => {
+        threads.findOne.mockResolvedValue(
+          baseThread({ communityId: null, reviewState: 'pending' }),
+        );
+        profiles.find.mockResolvedValue([baseProfile()]);
+
+        const dto = await service.reviewThread('hello-world', moderator, true);
+
+        expect(dto.reviewState).toBe('approved');
+        expectNoCommunityLookup();
+      });
+
+      it('answers 404 to an approval when the community row is gone, and writes nothing', async () => {
+        threadIn(null, { reviewState: 'pending' });
+
+        await expect(
+          service.reviewThread('hello-world', moderator, true),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(dataSource.transaction).not.toHaveBeenCalled();
+        expect(notifications.create).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('removeCoAuthor', () => {
+      it('refuses the author retracting a co-author credit in an archived community, and writes nothing', async () => {
+        threadIn(archivedCommunity(), {
+          authorId: 'member-1',
+          coAuthorId: 'bea-1',
+        });
+
+        await expectArchivedRefusal(
+          service.removeCoAuthor('hello-world', member),
+        );
+        expect(threads.update).not.toHaveBeenCalled();
+      });
+
+      it('lets the co-author remove their own name in an archived community', async () => {
+        threadIn(archivedCommunity(), { coAuthorId: 'member-1' });
+
+        const echo = await service.removeCoAuthor('hello-world', member);
+
+        expect(threads.update).toHaveBeenCalledWith(
+          { id: 'thread-1' },
+          { coAuthorId: null },
+        );
+        expect(echo.coAuthor).toBeNull();
+      });
+
+      it('still lets the author retract the credit in a live community', async () => {
+        threadIn(communityRow(), {
+          authorId: 'member-1',
+          coAuthorId: 'bea-1',
+        });
+
+        await service.removeCoAuthor('hello-world', member);
+
+        expect(threads.update).toHaveBeenCalledWith(
+          { id: 'thread-1' },
+          { coAuthorId: null },
+        );
+      });
+
+      it('lets the author retract the credit on a thread in no community without a community lookup', async () => {
+        threads.findOne.mockResolvedValue(
+          baseThread({
+            communityId: null,
+            authorId: 'member-1',
+            coAuthorId: 'bea-1',
+          }),
+        );
+        profiles.find.mockResolvedValue([baseProfile()]);
+
+        await service.removeCoAuthor('hello-world', member);
+
+        expect(threads.update).toHaveBeenCalledTimes(1);
+        expectNoCommunityLookup();
+      });
+
+      it('answers 404 to the author when the community row is gone, and writes nothing', async () => {
+        threadIn(null, { authorId: 'member-1', coAuthorId: 'bea-1' });
+
+        await expect(
+          service.removeCoAuthor('hello-world', member),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(threads.update).not.toHaveBeenCalled();
+      });
+
+      it('leaves the block listener clearing a credit on a thread in an archived community', async () => {
+        const repository = {
+          update: jest.fn().mockResolvedValue({ affected: 1 }),
+          manager: {
+            findOne: jest.fn().mockResolvedValue(archivedCommunity()),
+          },
+        };
+        const listener = new ForumCoAuthorBlockListener(repository as never);
+
+        await listener.handleMemberBlocked({
+          blockerId: 'author-1',
+          blockedId: 'bea-1',
+        });
+
+        expect(repository.update).toHaveBeenCalledWith(
+          { authorId: 'author-1', coAuthorId: 'bea-1', isAnonymous: false },
+          { coAuthorId: null },
+        );
+        expect(repository.manager.findOne).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('endFundingAsk', () => {
+      it('lets the author end their fundraiser in an archived community', async () => {
+        threadIn(archivedCommunity(), {
+          kind: 'ask',
+          category: 'funding',
+          authorId: 'member-1',
+          reviewState: 'approved',
+        });
+        const endedRow = makeFundingRow({
+          endedAt: new Date('2026-11-20T09:00:00.000Z'),
+          endedReason: 'goal_reached',
+        });
+        funding.endAsk.mockResolvedValue(endedRow);
+
+        await expect(
+          service.endFundingAsk('hello-world', member, 'goal_reached'),
+        ).resolves.toBeDefined();
+        expect(funding.endAsk).toHaveBeenCalledWith(
+          expect.objectContaining({ id: 'thread-1' }),
+          'member-1',
+          'goal_reached',
+          expect.any(Date),
+        );
+      });
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // ENG-765 (decision 8, "Held"): a thread scheduled for later stays
+  // unpublished while its community is archived
+  // ---------------------------------------------------------------------------
+  describe('held scheduled threads in an archived community (ENG-765)', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const archivedAt = new Date(Date.now() - 10 * DAY_MS);
+    const heldGateSql = forumThreadNotHeldByArchiveSql('t');
+
+    interface UpdateQbStub {
+      update: jest.Mock;
+      set: jest.Mock;
+      where: jest.Mock;
+      execute: jest.Mock;
+    }
+    const updateQbStub = (affected: number): UpdateQbStub => {
+      const qb: UpdateQbStub = {
+        update: jest.fn(() => qb),
+        set: jest.fn(() => qb),
+        where: jest.fn(() => qb),
+        execute: jest.fn(() => Promise.resolve({ affected })),
+      };
+      return qb;
+    };
+
+    const actor = (userId: string, role = 'member'): CurrentUserData => ({
+      userId,
+      email: '',
+      status: 'active',
+      role,
+    });
+
+    // Written before the archive for a moment after it, and never announced.
+    // Its time has come, so the archive is the only thing holding it.
+    const heldThread = (overrides: Partial<ForumThread> = {}): ForumThread =>
+      baseThread({
+        communityId: 'community-1',
+        coAuthorId: 'co-1',
+        fannedOutAt: null,
+        publishedAt: new Date(Date.now() - 2 * DAY_MS),
+        ...overrides,
+      });
+
+    // The thread's community, archived at `archivedAt` or live again after
+    // an unarchive (`null`). Every reader below is on its roster, so the
+    // archive's roster closure lets each one through and the hold decides.
+    const communityArchivedAt = (stamp: Date | null): void => {
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ archivedAt: stamp }),
+      );
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+      profiles.find.mockResolvedValue([baseProfile()]);
+      posts.findOne.mockResolvedValue({
+        id: 'op-1',
+        threadId: 'thread-1',
+        authorId: 'author-1',
+        body: 'Come along, @ana',
+        deletedAt: null,
+        editedAt: null,
+      });
+    };
+
+    const expectNoAnnouncement = (): void => {
+      // Not even the fan-out claim was attempted, so the debt stays owed.
+      expect(threads.createQueryBuilder).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+      expect(topicPostLink.linkThread).not.toHaveBeenCalled();
+      expect(mentions.notify).not.toHaveBeenCalled();
+      expect(mentions.forumThreadAudience).not.toHaveBeenCalled();
+      expect(notifications.create).not.toHaveBeenCalled();
+    };
+
+    const expectArchivedRefusal = async (
+      attempt: Promise<unknown>,
+    ): Promise<void> => {
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      });
+    };
+
+    describe('isThreadHeldByArchive', () => {
+      it('holds an unannounced thread scheduled after the archive, due now or still ahead', () => {
+        expect(isThreadHeldByArchive(heldThread(), archivedAt)).toBe(true);
+        expect(
+          isThreadHeldByArchive(
+            heldThread({ publishedAt: new Date(Date.now() + DAY_MS) }),
+            archivedAt,
+          ),
+        ).toBe(true);
+      });
+
+      it('holds nothing in a live community', () => {
+        expect(isThreadHeldByArchive(heldThread(), null)).toBe(false);
+        expect(isThreadHeldByArchive(heldThread(), undefined)).toBe(false);
+      });
+
+      it('leaves alone a thread that announced itself, or whose time came before the archive', () => {
+        expect(
+          isThreadHeldByArchive(
+            heldThread({ fannedOutAt: new Date(Date.now() - DAY_MS) }),
+            archivedAt,
+          ),
+        ).toBe(false);
+        expect(
+          isThreadHeldByArchive(
+            heldThread({ publishedAt: new Date(Date.now() - 20 * DAY_MS) }),
+            archivedAt,
+          ),
+        ).toBe(false);
+      });
+    });
+
+    it('pairs the frozen read gate with the hold in forumThreadLiveSql', () => {
+      expect(forumThreadLiveSql('t')).toBe(
+        `${FORUM_THREAD_VISIBLE_SQL} AND ${heldGateSql}`,
+      );
+      expect(heldGateSql).toContain('t."fanned_out_at" IS NOT NULL');
+      expect(heldGateSql).toContain('t."community_id" IS NULL');
+      expect(heldGateSql).toContain('"held_c"."archived_at" IS NOT NULL');
+      expect(heldGateSql).toContain(
+        't."published_at" > "held_c"."archived_at"',
+      );
+    });
+
+    it('hides a held thread from a member of the roster, and announces nothing', async () => {
+      threads.findOne.mockResolvedValue(heldThread());
+      communityArchivedAt(archivedAt);
+
+      await expect(
+        service.getBySlug('hello-world', 'member-1'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expectNoAnnouncement();
+    });
+
+    it('serves a held thread to its author and sends none of its announcements', async () => {
+      threads.findOne.mockResolvedValue(heldThread());
+      communityArchivedAt(archivedAt);
+
+      const dto = await service.getBySlug('hello-world', 'author-1');
+
+      expect(dto.slug).toBe('hello-world');
+      expectNoAnnouncement();
+    });
+
+    describe('the held state on the thread response (ENG-770)', () => {
+      it.each([
+        ['due now', -2 * DAY_MS],
+        ['still ahead', DAY_MS],
+      ])(
+        'tells the author a held thread %s is unpublished and held',
+        async (_label, offsetMs) => {
+          threads.findOne.mockResolvedValue(
+            heldThread({ publishedAt: new Date(Date.now() + offsetMs) }),
+          );
+          communityArchivedAt(archivedAt);
+
+          const dto = await service.getBySlug('hello-world', 'author-1');
+
+          expect(dto.isPublished).toBe(false);
+          expect(dto.isHeldByArchive).toBe(true);
+        },
+      );
+
+      it('tells the staff read a held thread is held too', async () => {
+        threads.findOne.mockResolvedValue(heldThread());
+        communityArchivedAt(archivedAt);
+
+        const dto = await service.getBySlug('hello-world', 'mod-1', true);
+
+        expect(dto.isPublished).toBe(false);
+        expect(dto.isHeldByArchive).toBe(true);
+      });
+
+      it('shows the author a live thread with no flag after an unarchive', async () => {
+        threads.findOne.mockResolvedValue(heldThread());
+        communityArchivedAt(null);
+        threads.createQueryBuilder.mockReturnValue(updateQbStub(1));
+
+        const dto = await service.getBySlug('hello-world', 'author-1');
+
+        expect(dto.isPublished).toBe(true);
+        expect(dto.isHeldByArchive).toBe(false);
+      });
+
+      it('leaves a thread scheduled in a live community as scheduled, with no flag', async () => {
+        threads.findOne.mockResolvedValue(
+          heldThread({ publishedAt: new Date(Date.now() + DAY_MS) }),
+        );
+        communityArchivedAt(null);
+
+        const dto = await service.getBySlug('hello-world', 'author-1');
+
+        expect(dto.isPublished).toBe(false);
+        expect(dto.isHeldByArchive).toBe(false);
+      });
+
+      it('flags a held thread on a staff list page from one batched community read', async () => {
+        threads.createQueryBuilder.mockReturnValue(
+          qbStub([
+            heldThread({ isPinned: true }),
+            baseThread({ id: 'thread-2', slug: 'live-one', isPinned: true }),
+          ]),
+        );
+        profiles.find.mockResolvedValue([baseProfile()]);
+        threads.manager.find.mockImplementation((entity: unknown) =>
+          Promise.resolve(
+            entity === Community ? [{ id: 'community-1', archivedAt }] : [],
+          ),
+        );
+
+        const [held, live] = await service.listPinned('mod-1', undefined, true);
+
+        expect(held?.isPublished).toBe(false);
+        expect(held?.isHeldByArchive).toBe(true);
+        expect(live?.isPublished).toBe(true);
+        expect(live?.isHeldByArchive).toBe(false);
+        const communityReads = threads.manager.find.mock.calls.filter(
+          (call: unknown[]) => call[0] === Community,
+        );
+        expect(communityReads).toHaveLength(1);
+      });
+
+      it('makes no community read for a page of announced threads', async () => {
+        threads.createQueryBuilder.mockReturnValue(
+          qbStub([baseThread({ communityId: 'community-1', isPinned: true })]),
+        );
+        profiles.find.mockResolvedValue([baseProfile()]);
+
+        const [thread] = await service.listPinned('viewer-1', undefined, false);
+
+        expect(thread?.isHeldByArchive).toBe(false);
+        expect(
+          threads.manager.find.mock.calls.filter(
+            (call: unknown[]) => call[0] === Community,
+          ),
+        ).toHaveLength(0);
+      });
+    });
+
+    it('serves a held thread on the staff read, still with no announcement', async () => {
+      threads.findOne.mockResolvedValue(heldThread());
+      communityArchivedAt(archivedAt);
+
+      const dto = await service.getBySlug('hello-world', 'mod-1', true);
+
+      expect(dto.slug).toBe('hello-world');
+      expectNoAnnouncement();
+    });
+
+    it('publishes once after an unarchive, with its co-author notice and mentions', async () => {
+      // One row object for both reads, as the database would hand back the
+      // claimed row: the first read marks it announced in memory.
+      threads.findOne.mockResolvedValue(heldThread());
+      communityArchivedAt(null);
+      threads.createQueryBuilder
+        .mockReturnValueOnce(updateQbStub(1))
+        .mockReturnValue(updateQbStub(0));
+
+      await service.getBySlug('hello-world', 'member-1');
+      await service.getBySlug('hello-world', 'member-2');
+
+      expect(threads.createQueryBuilder).toHaveBeenCalledTimes(1);
+      expect(mentions.notify).toHaveBeenCalledTimes(1);
+      expect(mentions.notify).toHaveBeenCalledWith(
+        'Come along, @ana',
+        'author-1',
+        expect.objectContaining({ threadSlug: 'hello-world' }),
+      );
+      expect(notifications.create).toHaveBeenCalledTimes(1);
+      expect(notifications.create).toHaveBeenCalledWith(
+        'co-1',
+        NotificationType.ForumCoAuthorCredit,
+        expect.objectContaining({ threadSlug: 'hello-world' }),
+      );
+    });
+
+    it('keeps a thread that went live before the archive readable, and sends nothing again', async () => {
+      threads.findOne.mockResolvedValue(
+        baseThread({
+          communityId: 'community-1',
+          publishedAt: new Date(Date.now() - 20 * DAY_MS),
+          fannedOutAt: new Date(Date.now() - 20 * DAY_MS),
+        }),
+      );
+      communityArchivedAt(archivedAt);
+
+      const dto = await service.getBySlug('hello-world', 'member-1');
+
+      expect(dto.slug).toBe('hello-world');
+      expectNoAnnouncement();
+    });
+
+    it('keeps a thread whose time came before the archive readable to the roster', async () => {
+      threads.findOne.mockResolvedValue(
+        heldThread({ publishedAt: new Date(Date.now() - 20 * DAY_MS) }),
+      );
+      communityArchivedAt(archivedAt);
+      threads.createQueryBuilder.mockReturnValue(updateQbStub(1));
+
+      const dto = await service.getBySlug('hello-world', 'member-1');
+
+      expect(dto.slug).toBe('hello-world');
+    });
+
+    it('opens no ask for a fundraiser approved before the archive while it is held', async () => {
+      threads.findOne.mockResolvedValue(
+        heldThread({ kind: 'ask', reviewState: 'approved' }),
+      );
+      communityArchivedAt(archivedAt);
+
+      await expect(
+        service.getBySlug('hello-world', 'member-1'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await service.getBySlug('hello-world', 'author-1');
+      expectNoAnnouncement();
+
+      const asksQb = qbStub([]);
+      threads.createQueryBuilder.mockReturnValue(asksQb);
+      await service.list(
+        'viewer-1',
+        'funding',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        { view: 'asks' },
+      );
+      expect(asksQb.andWhere).toHaveBeenCalledWith(heldGateSql);
+    });
+
+    it('carries the hold on the browse list, counts, the pinned bucket and search', async () => {
+      const listQb = qbStub([]);
+      threads.createQueryBuilder.mockReturnValue(listQb);
+      await service.list('viewer-1', undefined, undefined, undefined);
+      expect(listQb.andWhere).toHaveBeenCalledWith(heldGateSql);
+
+      const countsQb = qbStub();
+      threads.createQueryBuilder.mockReturnValue(countsQb);
+      await service.counts('viewer-1', undefined, undefined);
+      expect(countsQb.andWhere).toHaveBeenCalledWith(heldGateSql);
+
+      const pinnedQb = qbStub();
+      threads.createQueryBuilder.mockReturnValue(pinnedQb);
+      await service.listPinned('viewer-1', undefined, false);
+      expect(pinnedQb.andWhere).toHaveBeenCalledWith(heldGateSql);
+
+      const searchQb = qbStub();
+      threads.createQueryBuilder.mockReturnValue(searchQb);
+      await service.searchByText('viewer-1', 'hrt', 10);
+      expect(searchQb.andWhere).toHaveBeenCalledWith(heldGateSql);
+    });
+
+    it('leaves the hold off a moderator browse, as the scheduled gate is', async () => {
+      const staffQb = qbStub([]);
+      threads.createQueryBuilder.mockReturnValue(staffQb);
+
+      await service.list(
+        'mod-1',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      );
+
+      expect(staffQb.andWhere).not.toHaveBeenCalledWith(heldGateSql);
+    });
+
+    it.each([
+      ['due now', -2 * DAY_MS],
+      ['still ahead', DAY_MS],
+    ])(
+      'lets the author cancel a held thread scheduled %s',
+      async (_label: string, offsetMs: number) => {
+        threads.findOne.mockResolvedValue(
+          heldThread({ publishedAt: new Date(Date.now() + offsetMs) }),
+        );
+        communityArchivedAt(archivedAt);
+
+        const dto = await service.deleteThread(
+          'hello-world',
+          actor('author-1'),
+        );
+
+        expect(dto.isDeleted).toBe(true);
+        expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+        expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+        expectNoAnnouncement();
+      },
+    );
+
+    it('refuses a platform moderator cancelling a held thread, and writes nothing', async () => {
+      threads.findOne.mockResolvedValue(heldThread());
+      communityArchivedAt(archivedAt);
+
+      await expectArchivedRefusal(
+        service.deleteThread('hello-world', actor('mod-1', 'moderator')),
+      );
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
+    });
+
+    it('refuses the co-author cancelling a held thread, and writes nothing', async () => {
+      threads.findOne.mockResolvedValue(heldThread());
+      communityArchivedAt(archivedAt);
+
+      await expect(
+        service.deleteThread('hello-world', actor('co-1')),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('still refuses the author withdrawing a thread that went live before the archive', async () => {
+      threads.findOne.mockResolvedValue(
+        baseThread({
+          communityId: 'community-1',
+          publishedAt: new Date(Date.now() - 20 * DAY_MS),
+          fannedOutAt: new Date(Date.now() - 20 * DAY_MS),
+        }),
+      );
+      communityArchivedAt(archivedAt);
+
+      await expectArchivedRefusal(
+        service.deleteThread('hello-world', actor('author-1')),
+      );
+      expect(dataSource.transaction).not.toHaveBeenCalled();
     });
   });
 
@@ -3754,10 +5093,10 @@ describe('ForumThreadsService', () => {
     it('refuses a co-author off a gated community roster with the unknown-handle message', async () => {
       stubCoAuthorHandle();
       membership.assertMemberBySlug.mockResolvedValue('community-1');
-      // `isCommunityHiddenFrom`: the community is gated and the co-author is
-      // not on its roster.
-      threads.manager.createQueryBuilder.mockReturnValue(
-        communityAccessQbStub(true),
+      // `isCommunityThreadHiddenFrom`: the community is gated and the
+      // co-author holds no role in it.
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ accessTier: AccessTier.Private }),
       );
 
       const attempt = service.create('author-1', {
@@ -3778,8 +5117,8 @@ describe('ForumThreadsService', () => {
     it('accepts a co-author off the roster when the thread is cross-posted', async () => {
       stubCoAuthorHandle();
       membership.assertMemberBySlug.mockResolvedValue('community-1');
-      threads.manager.createQueryBuilder.mockReturnValue(
-        communityAccessQbStub(true),
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ accessTier: AccessTier.Private }),
       );
 
       await service.create('author-1', {
@@ -3797,6 +5136,10 @@ describe('ForumThreadsService', () => {
     it('accepts a co-author on the gated community roster', async () => {
       stubCoAuthorHandle();
       membership.assertMemberBySlug.mockResolvedValue('community-1');
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({ accessTier: AccessTier.Private }),
+      );
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
 
       await service.create('author-1', {
         title: 'A guide',

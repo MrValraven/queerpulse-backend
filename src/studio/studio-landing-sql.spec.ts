@@ -1,7 +1,3 @@
-import {
-  resetImageUrlBaseForTesting,
-  setImageUrlBase,
-} from '../common/image-url';
 import { STUDIO_ARTIST_KIND_LIST_SQL } from './studio-discovery-sql';
 import { personaMemberUserIdsSql } from './studio-persona-members';
 import { playableTrackSql } from './studio-playlist-visibility';
@@ -10,15 +6,14 @@ import {
   STUDIO_LANDING_EVENT_TIME_ZONE,
   STUDIO_LANDING_INELIGIBLE_REASONS,
   grantHoldingPersonaMembersSql,
+  isLandingImageShown,
   landingArtistPersonaSql,
-  landingImageUrl,
   landingLiveArtistSql,
   landingPreviewEligibleSql,
   landingPreviewIneligibleReasonSql,
   landingPreviewRulesSql,
 } from './studio-landing-sql';
 
-const API_BASE = 'https://api.example.test';
 const MEMBER_AVATAR_KEY =
   'avatars/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
 const PERSONA_KEY =
@@ -142,57 +137,34 @@ describe('Studio landing SQL', () => {
     expect(STUDIO_LANDING_EVENT_TIME_ZONE).toBe('Europe/Lisbon');
   });
 
-  describe('landingImageUrl', () => {
-    beforeEach(() => {
-      setImageUrlBase(API_BASE);
-    });
-
-    afterEach(() => {
-      resetImageUrlBaseForTesting();
-    });
-
-    it.each<[string, string | null, string, string | null]>([
+  describe('isLandingImageShown', () => {
+    it.each<[string, string | null, string, boolean]>([
       [
         'a member key on an unlinked persona',
         MEMBER_AVATAR_KEY,
         'unlinked',
-        null,
+        false,
       ],
-      [
-        'a member key on a linked persona',
-        MEMBER_AVATAR_KEY,
-        'linked',
-        `${API_BASE}/files/${MEMBER_AVATAR_KEY}`,
-      ],
+      ['a member key on a linked persona', MEMBER_AVATAR_KEY, 'linked', true],
       [
         'an owner-free member avatar key on an unlinked persona',
         OWNER_FREE_AVATAR_KEY,
         'unlinked',
-        null,
+        false,
       ],
       [
         'an owner-free member avatar key on a linked persona',
         OWNER_FREE_AVATAR_KEY,
         'linked',
-        `${API_BASE}/files/${OWNER_FREE_AVATAR_KEY}`,
+        true,
       ],
-      [
-        'a persona-scoped key',
-        PERSONA_KEY,
-        'unlinked',
-        `${API_BASE}/files/${PERSONA_KEY}`,
-      ],
-      [
-        'an https URL',
-        'https://images.example/avatar.jpg',
-        'unlinked',
-        'https://images.example/avatar.jpg',
-      ],
-      ['nothing', null, 'linked', null],
+      ['a persona-scoped key', PERSONA_KEY, 'unlinked', true],
+      ['an https URL', 'https://images.example/avatar.jpg', 'unlinked', true],
+      ['nothing', null, 'linked', false],
     ])(
-      'nulls a member key on an unlinked persona and serves it on a linked one: %s',
+      'keeps a member key on an unlinked persona off the landing and shows it on a linked one: %s',
       (_label, value, linkVisibility, expected) => {
-        expect(landingImageUrl(value, linkVisibility)).toBe(expected);
+        expect(isLandingImageShown(value, linkVisibility)).toBe(expected);
       },
     );
   });

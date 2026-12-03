@@ -12,6 +12,7 @@ import { HandlesModule } from '../handles/handles.module';
 import { IdentitiesModule } from '../identities/identities.module';
 import { MediaCropsModule } from '../media-crops/media-crops.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { SocialModule } from '../social/social.module';
 import { StorageModule } from '../storage/storage.module';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
@@ -112,6 +113,10 @@ import { SubprofilesService } from './subprofiles.service';
     // persona-scoped keys. `StorageModule` imports nothing persona-side, so
     // this edge is one-directional too.
     StorageModule,
+    // Members-only images: `PublicCopiesService` for the public copies a
+    // viewer who is not an active member sees on a persona page. It imports
+    // only `StorageModule`, so this edge is one-directional too.
+    PublicCopiesModule,
   ],
   controllers: [
     SubprofilesController,

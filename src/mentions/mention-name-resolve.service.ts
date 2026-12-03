@@ -1,19 +1,18 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
-import {
-  AccessTier,
-  Community,
-} from '../communities/entities/community.entity';
+import { Community } from '../communities/entities/community.entity';
 import {
   CommunityMember,
   RosterRole,
 } from '../communities/entities/community-member.entity';
+import { COMMUNITY_MODERATION_SUBJECT_TYPE } from '../communities/community-read-gate';
 import { Listing, ListingStatus } from '../listings/entities/listing.entity';
 import { Event, EventStatus } from '../events/entities/event.entity';
 import { EventCohost } from '../events/entities/event-cohost.entity';
 import { EventAudienceGateService } from '../events/event-audience-gate.service';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
+import { isThreadHeldByArchive } from '../forum/forum-community-closure';
 import { isThreadPublished } from '../forum/forum-threads.service';
 import { ConversationParticipant } from '../messaging/entities/conversation-participant.entity';
 import { Conversation } from '../messaging/entities/conversation.entity';
@@ -34,11 +33,14 @@ import {
   MENTION_NAME_KINDS,
   type MentionNameKind,
 } from './dto/resolve-mention-names.query';
+import { EVENT_MODERATION_SUBJECT_TYPE } from './mention-notification.service';
 import {
-  EVENT_MODERATION_SUBJECT_TYPE,
-  holdsEffectiveCommunityRole,
-  isThreadOpenToEveryMember,
-} from './mention-notification.service';
+  isCommunityNameReadable,
+  isCommunityThreadReadable,
+  isThreadClearOfAuthorBlocks,
+  MentionCommunityGate,
+  threadAuthorBlockSubject,
+} from './mention-source-gate';
 
 /**
  * Names the entities a body of text mentions, so a reader sees "Val Raven"
@@ -58,9 +60,19 @@ import {
  *    only chooses between the full and the limited card, and the limited card
  *    names the member. The viewer's own mention always resolves. A suspended
  *    or erased account keeps its raw `@slug`.
- *  - `community`: every tier except `private`, unless the viewer is on that
- *    private community's roster. Same predicate as `browseBaseQuery`'s
- *    `discover` filter, so a private community's existence stays unleaked.
+ *  - `community`: only a community whose own page
+ *    (`CommunitiesService.getBySlug`) the viewer could reach, by
+ *    `isCommunityNameReadable` (SEC-174). A moderator takedown names it to
+ *    its effective staff alone; an archive, or a space under a gone,
+ *    archived or taken-down parent, names it to its effective roster alone;
+ *    a `private` community names itself to its effective roster alone, so
+ *    its existence stays unleaked. The effective role is the page's own: a
+ *    space seat counts only under a parent seat, and parent staff hold a
+ *    role in every space (`effectiveCommunityRole`). A `request` or `invite`
+ *    community keeps its name past those closures, since its gate card
+ *    names it. Platform staff pass the whole community gate, as on the
+ *    `thread` path below. A closed community reads exactly like an unknown
+ *    slug.
  *  - `business`: `live` listings only; `review`/`question` are moderation
  *    states the public directory doesn't serve.
  *  - `event`: only a gathering the viewer could open by its page, under the
@@ -73,13 +85,27 @@ import {
  *    or members-only gathering names it only to the people its page admits.
  *  - `thread`: not deleted, past the forum's publish gate
  *    (`isThreadPublished`: a scheduled thread, or one pending or refused in
- *    review, names itself to its author alone), and readable by the viewer
- *    under the same community audience the mention fan-out uses
- *    (`isThreadOpenToEveryMember`): a global or cross-posted thread, or one in
- *    a top-level live public community, is open to everyone; any other
- *    community thread names itself to that community's effective roster
- *    (`holdsEffectiveCommunityRole`), so a title written inside a gated
- *    community or a space stays gated content.
+ *    review, names itself to its author alone), clear of its community
+ *    archive's hold (`isThreadHeldByArchive`, ENG-765: a thread scheduled
+ *    for after the archive names itself to its author alone, as a scheduled
+ *    one does, and platform staff get no bypass here), and readable by the
+ *    viewer under the thread page's community gate
+ *    (`isCommunityThreadReadable`, SEC-169). A community row that is gone
+ *    names the thread to no one. A
+ *    moderator takedown of the community names it to the community's
+ *    effective staff alone; an archive, or a space under a gone, archived or
+ *    taken-down parent, names it to the effective roster alone. These
+ *    closures hold for a cross-posted thread too. Past them a cross-posted
+ *    thread, or one in a top-level public community, is open to everyone
+ *    (`isThreadOpenToEveryMember`); any other community thread names itself
+ *    to that community's effective roster, so a title written inside a gated
+ *    community or a space stays gated content. Platform staff pass the whole
+ *    community gate, as `getBySlug` lets them (`bypassCommunityAccess`).
+ *    Then the page's author check (SEC-172): a viewer blocked either way
+ *    with the thread's author gets no title, staff included, exactly as an
+ *    unknown slug gets none. An anonymous, non-official thread and one whose
+ *    author erased their account are not block-gated, as on the page
+ *    (`threadAuthorBlockSubject`).
  *
  * Unresolvable refs are simply omitted: the client renders the raw
  * `sigil + slug` it already parsed, which is the pre-existing behaviour.
@@ -118,10 +144,16 @@ export class MentionNameResolveService {
     private readonly eventAudience: EventAudienceGateService,
   ) {}
 
+  /**
+   * `viewerIsPlatformStaff` is the thread page's own moderator answer
+   * (`isModeratorRole` over the session role), so a staff viewer resolves a
+   * thread title wherever `getBySlug` would open the thread for them.
+   */
   async resolve(
     viewerId: string,
     refs: string[],
     conversationId?: string,
+    viewerIsPlatformStaff = false,
   ): Promise<ResolvedMentionNameResponse[]> {
     const slugsByKind = groupSlugsByKind(refs);
     const memberSlugs = this.kindSlugs(slugsByKind, 'member');
@@ -167,32 +199,103 @@ export class MentionNameResolveService {
     const publishedThreadRows = threadRows.filter(
       (thread) => isThreadPublished(thread) || thread.authorId === viewerId,
     );
-    // A thread's community gate needs its community's tier, which the thread
+    // Both community gates (a mentioned community's name and a thread's
+    // community) read from one set of rows, keyed by id. Platform staff pass
+    // the whole community gate on both paths, so for them no community,
+    // roster or takedown read goes out at all.
+    const gateCommunityById = new Map<string, Community>(
+      viewerIsPlatformStaff
+        ? []
+        : communityRows.map((community) => [community.id, community]),
+    );
+    // A thread's community gate needs its community row, which the thread
     // row only points at by id, so those communities are read in this second
-    // step, after the thread rows are in. A thread open to every member
-    // without a community row (global, or cross-posted) reads none.
-    const threadCommunityIds = publishedThreadRows
-      .filter((thread) => !isThreadOpenToEveryMember(thread, undefined))
-      .map((thread) => thread.communityId)
-      .filter((id): id is string => id !== null);
+    // step, after the thread rows are in. Every community thread reads its
+    // row, a cross-posted one included: an archive or a takedown closes it
+    // with the rest of its community, as on the thread page (SEC-169). A
+    // global thread reads none, and a community the text also mentioned is
+    // loaded already.
+    //
+    // ENG-765: the archive hold needs the archive stamp of the community of
+    // every row it may hold (someone else's thread, in a community, that has
+    // not announced itself yet). Platform staff pass the community gate but
+    // not the hold, so for them exactly those communities ride in this read,
+    // kept out of the gate's rows so no roster or takedown read follows.
+    const mentionedCommunityIds = new Set(
+      communityRows.map((community) => community.id),
+    );
+    const threadCommunityIds = [
+      ...new Set(
+        publishedThreadRows
+          .filter(
+            (thread) =>
+              !viewerIsPlatformStaff ||
+              (thread.authorId !== viewerId && thread.fannedOutAt == null),
+          )
+          .map((thread) => thread.communityId)
+          .filter((id): id is string => id !== null),
+      ),
+    ].filter((id) => !mentionedCommunityIds.has(id));
+    // The page's author check needs the authors behind the published rows,
+    // read in one batch beside the roster and takedown reads below.
+    const threadAuthorIds = [
+      ...new Set(
+        publishedThreadRows
+          .map(threadAuthorBlockSubject)
+          .filter((id): id is string => id !== null && id !== viewerId),
+      ),
+    ];
     const threadCommunities = threadCommunityIds.length
       ? await this.communities.find({ where: { id: In(threadCommunityIds) } })
       : [];
-    const communityById = new Map(
+    const archivedAtByCommunityId = new Map<string, Date | null>(
       [...communityRows, ...threadCommunities].map((community) => [
         community.id,
-        community,
+        community.archivedAt,
       ]),
     );
-    // One roster lookup for both gates. A space's parent rides along, since a
-    // space seat counts only under a parent seat and parent staff read every
-    // space (`holdsEffectiveCommunityRole`).
-    const threadParentIds = threadCommunities
-      .map((community) => community.parentId)
-      .filter((id): id is string => !!id);
-    const viewerRoleByCommunityId = await this.rosterRolesOf(viewerId, [
-      ...new Set([...communityById.keys(), ...threadParentIds]),
-    ]);
+    if (!viewerIsPlatformStaff) {
+      for (const community of threadCommunities) {
+        gateCommunityById.set(community.id, community);
+      }
+    }
+    // A space's parent closes the space when it is gone, archived or taken
+    // down, for a mentioned space and a thread's space alike, so every
+    // parent row not loaded already is read in one third step.
+    const unloadedParentIds = [
+      ...new Set(
+        [...gateCommunityById.values()]
+          .map((community) => community.parentId)
+          .filter((id): id is string => !!id),
+      ),
+    ].filter((id) => !gateCommunityById.has(id));
+    const parentCommunities = unloadedParentIds.length
+      ? await this.communities.find({ where: { id: In(unloadedParentIds) } })
+      : [];
+    for (const parent of parentCommunities) {
+      gateCommunityById.set(parent.id, parent);
+    }
+    // One roster lookup and one takedown lookup for both gates, beside the
+    // block lookup. A space's parent rides along in both, since a space seat
+    // counts only under a parent seat, parent staff read every space
+    // (`effectiveCommunityRole`) and a parent's takedown closes its spaces.
+    const gateCommunities = [...gateCommunityById.values()];
+    const [viewerRoleByCommunityId, takenDownCommunityIds, blockedAuthorIds] =
+      await Promise.all([
+        this.rosterRolesOf(
+          viewerId,
+          gateCommunities.map((community) => community.id),
+        ),
+        this.takenDownCommunityIds(gateCommunities),
+        threadAuthorIds.length
+          ? this.blockFilter.blockedUserIds(viewerId, threadAuthorIds)
+          : Promise.resolve(new Set<string>()),
+      ]);
+    const communityGate: MentionCommunityGate = {
+      communityById: gateCommunityById,
+      takenDownCommunityIds,
+      viewerRoleByCommunityId,
+    };
 
     const named: ResolvedMentionNameResponse[] = [];
     // PRD-423 (opaque member keys): a member picked from a matched chat's `@`
@@ -214,11 +317,11 @@ export class MentionNameResolveService {
       if (name) named.push({ kind: 'member', slug: profile.slug, name });
     }
     for (const community of communityRows) {
-      // Browse-visibility: every tier but `private`, plus a private community
-      // the viewer is actually in.
+      // The community page's own gates (`isCommunityNameReadable`, SEC-174):
+      // a closed community reads exactly like an unknown slug.
       const isVisible =
-        community.accessTier !== AccessTier.Private ||
-        viewerRoleByCommunityId.has(community.id);
+        viewerIsPlatformStaff ||
+        isCommunityNameReadable(community, communityGate);
       if (isVisible && community.name) {
         named.push({
           kind: 'community',
@@ -243,25 +346,54 @@ export class MentionNameResolveService {
     }
     for (const thread of publishedThreadRows) {
       if (!thread.title) continue;
-      const community =
-        thread.communityId !== null
-          ? communityById.get(thread.communityId)
-          : undefined;
-      // Gated-content rule, stricter than the community's own name gate: a
-      // title written inside a gated community or a space reaches its
-      // effective roster only, unless its author cross-posted it. An
-      // unresolvable community fails CLOSED (`isThreadOpenToEveryMember`
-      // answers false and there is no roster to hold a seat in), since
-      // nothing here is time-critical and the safe answer is to leave the raw
-      // `t/slug` standing.
+      // ENG-765: a thread its community's archive holds names itself to its
+      // own author alone, exactly as the publish gate above treats a
+      // scheduled thread, so platform staff get no bypass here either.
+      const isHeldFromViewer =
+        thread.authorId !== viewerId &&
+        thread.communityId !== null &&
+        isThreadHeldByArchive(
+          thread,
+          archivedAtByCommunityId.get(thread.communityId),
+        );
+      if (isHeldFromViewer) continue;
+      // The page's author check (SEC-172), which staff pass no more than
+      // anyone else: a blocked pair reads exactly like an unknown slug.
+      if (!isThreadClearOfAuthorBlocks(thread, blockedAuthorIds)) continue;
+      // The thread page's community gate (`isCommunityThreadReadable`). An
+      // unresolvable community fails CLOSED, since nothing here is
+      // time-critical and the safe answer is to leave the raw `t/slug`
+      // standing.
       const isVisible =
-        isThreadOpenToEveryMember(thread, community) ||
-        (!!community &&
-          holdsEffectiveCommunityRole(community, viewerRoleByCommunityId));
+        viewerIsPlatformStaff ||
+        isCommunityThreadReadable(thread, communityGate);
       if (!isVisible) continue;
       named.push({ kind: 'thread', slug: thread.slug, name: thread.title });
     }
     return named;
+  }
+
+  /**
+   * The ids of the `communities` a moderator hid or removed, from one
+   * takedown read keyed by slug (the subject a community is filed under).
+   * No read for an empty list.
+   */
+  private async takenDownCommunityIds(
+    communities: Pick<Community, 'id' | 'slug'>[],
+  ): Promise<Set<string>> {
+    if (!communities.length) return new Set();
+    const takedownStates = await this.contentModeration.statesForAnyType(
+      [COMMUNITY_MODERATION_SUBJECT_TYPE],
+      communities.map((community) => community.slug),
+    );
+    return new Set(
+      communities
+        .filter((community) => {
+          const state = takedownStates.get(community.slug);
+          return !!state && (state.hidden || state.removed);
+        })
+        .map((community) => community.id),
+    );
   }
 
   /**

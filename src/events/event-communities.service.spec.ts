@@ -138,7 +138,7 @@ describe('EventCommunitiesService', () => {
     isMember: jest.Mock;
     hostingRefById: jest.Mock;
   };
-  let connectionsService: { mutualCountsByUserIds: jest.Mock };
+  let connectionsService: { visibleMutualCountsByUserIds: jest.Mock };
   let emitter: { emit: jest.Mock };
 
   beforeEach(async () => {
@@ -205,7 +205,7 @@ describe('EventCommunitiesService', () => {
       }),
     };
     connectionsService = {
-      mutualCountsByUserIds: jest.fn().mockResolvedValue(new Map()),
+      visibleMutualCountsByUserIds: jest.fn().mockResolvedValue(new Map()),
     };
     emitter = { emit: jest.fn() };
 

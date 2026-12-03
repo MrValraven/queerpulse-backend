@@ -50,7 +50,9 @@ export class PublicProfilesController {
    * scraper from ~172k to ~43k probes a day, while leaving real browsing
    * untouched — a person reading public profiles opens a handful a minute, and
    * the ceiling still absorbs a burst of tabs and their avatar/asset requests
-   * (which are served by object storage, not this API, so they do not count).
+   * (those go to `GET /files/*`, a separate route with its own limit, so they
+   * do not count; the page's images are public copies that route serves only
+   * while this page stays published).
    * It is deliberately not lower: shared NAT/CGNAT puts many unrelated people
    * behind one address, and a tight limit would lock out an entire office or
    * mobile carrier before it meaningfully inconvenienced an attacker with a

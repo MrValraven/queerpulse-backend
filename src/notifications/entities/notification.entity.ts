@@ -70,6 +70,13 @@ export enum NotificationType {
   // them. Carries the poster as `actorId`, so block and mute apply. See
   // migration `AddVolunteerTeamInviteNotificationType1841520100000`.
   VolunteerTeamInvite = 'volunteer_team_invite',
+  // ENG-740. Sent to the poster when a team invitee accepts, declines or
+  // leaves, the way lineup answers reach the organizer. Carries the invitee as
+  // `actorId`, so block and mute apply. In-app only, like every volunteering
+  // type. See migration `AddVolunteerTeamAnswerNotificationTypes1841740100000`.
+  VolunteerTeamAccepted = 'volunteer_team_accepted',
+  VolunteerTeamDeclined = 'volunteer_team_declined',
+  VolunteerTeamLeft = 'volunteer_team_left',
   // Sent to the member a moderation action lands on (warn/suspend/ban) so they
   // learn the outcome and why — the exact gap the audit named. Delivered with
   // no actor and no preference toggle: a moderation outcome is the platform's

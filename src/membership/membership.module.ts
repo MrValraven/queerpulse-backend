@@ -5,6 +5,7 @@ import { PlatformSettingsModule } from '../platform-settings/platform-settings.m
 import { AmbassadorStatusModule } from '../ambassadors/ambassador-status.module';
 import { RecognitionEntitlementsModule } from '../recognition/recognition-entitlements.module';
 import { AdminQueueNotificationsModule } from '../admin-queue-notifications/admin-queue-notifications.module';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { Invite } from './entities/invite.entity';
 import { PlatformJoinRequest } from './entities/join-request.entity';
 import { InvitesController } from './invites.controller';
@@ -30,6 +31,9 @@ import { WelcomeInviteService } from './welcome-invite.service';
     // The ambassador invite-quota bonus and the public inviter `isAmbassador`
     // flag (InvitesService).
     AmbassadorStatusModule,
+    // Members-only images: the signed-out invite link shows the inviter's
+    // photo as a public copy (`InvitesService.resolveInvite`).
+    PublicCopiesModule,
   ],
   controllers: [
     InvitesController,

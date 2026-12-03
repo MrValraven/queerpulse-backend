@@ -27,7 +27,17 @@ export type AssetState = {
   durationSeconds: number | null;
   aspectRatio: string | null;
   errorMessage: string | null;
+  /** True when the asset carries a picture, false when its track list has no
+   *  video track. Null when Mux sent no `tracks` list at all (an errored or
+   *  still preparing asset), so nothing is refused on missing data. */
+  hasVideoTrack: boolean | null;
 };
+
+/** True when a Mux track list holds a video track. Shared by `getAsset` and
+ *  the `video.asset.ready` webhook mapping. */
+export function hasVideoTrackIn(tracks: readonly { type?: string }[]): boolean {
+  return tracks.some((track) => track.type === 'video');
+}
 
 export type MuxTextTrackInput = {
   url: string;
@@ -112,6 +122,9 @@ export class MuxService {
       aspectRatio: asset.aspect_ratio ?? null,
       errorMessage: asset.errors?.messages?.length
         ? asset.errors.messages.join('; ')
+        : null,
+      hasVideoTrack: Array.isArray(asset.tracks)
+        ? hasVideoTrackIn(asset.tracks)
         : null,
     };
   }

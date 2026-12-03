@@ -1,12 +1,16 @@
+import { toImageUrl } from '../common/image-url';
 import { MemberLookup, MemberRef } from '../common/member-ref';
 import type { CropRect } from '../media-crops/crop-rect';
 import { cropFor } from '../media-crops/crop-response';
-import { StorageService } from '../storage/storage.service';
 import { EventPhoto } from './entities/event-photo.entity';
 
 export interface EventPhotoView {
   id: string;
-  /** Short-lived presigned GET URL — the browser renders this directly. */
+  /**
+   * The photo's own `GET /files/<key>` address. That route authorizes every
+   * load and streams the bytes with `private, no-store`, so the URL alone
+   * opens nothing for a caller the route refuses.
+   */
   url: string;
   /** Crop rect for the photo, when the uploader/organizer reframed it. */
   crop?: CropRect;
@@ -15,36 +19,35 @@ export interface EventPhotoView {
   createdAt: string;
 }
 
-// Presigns each photo's storage key (the caller has already authorized the
-// requester as a participant) and resolves uploaders to `MemberRef` in one
-// lookup. Mapped by hand — this codebase has no global serializer. `crops` is
+// Members-only images (S2): each photo is addressed through `toImageUrl`, the
+// authorizing `/files` route, so no bucket URL anyone could open for its
+// lifetime reaches the browser. Uploaders resolve to `MemberRef` in one
+// lookup. Mapped by hand: this codebase has no global serializer. `crops` is
 // a pre-loaded lookup (the caller batches ONE `MediaCropService.getMany`
-// before calling this — this function was already async for the presign
-// fan-out, so no NEW async work is introduced here).
+// before calling this).
 export async function toEventPhotoViews(
   photos: EventPhoto[],
-  storage: StorageService,
   memberLookup: MemberLookup,
   crops: Map<string, CropRect> = new Map(),
 ): Promise<EventPhotoView[]> {
   // `uploaderId` is nullable (an uploader who erased their account leaves the
-  // photo standing with a NULL uploader — FK is `ON DELETE SET NULL`), so drop
+  // photo standing with a NULL uploader: the FK is `ON DELETE SET NULL`), so drop
   // the NULLs before the lookup and render those photos with no uploader ref.
   const uploaderIds = photos
     .map((photo) => photo.uploaderId)
     .filter((uploaderId): uploaderId is string => uploaderId !== null);
   const uploaderRefs = await memberLookup.byUserIds(uploaderIds);
-  return Promise.all(
-    photos.map(async (photo) => ({
-      id: photo.id,
-      url: await storage.createPresignedDownload(photo.storageKey),
-      crop: cropFor(photo.storageKey, crops),
-      uploader:
-        photo.uploaderId !== null
-          ? (uploaderRefs.get(photo.uploaderId) ?? null)
-          : null,
-      caption: photo.caption,
-      createdAt: photo.createdAt.toISOString(),
-    })),
-  );
+  return photos.map((photo) => ({
+    id: photo.id,
+    // invariant: `storageKey` is a `gathering-photos/` storage key (the
+    // attach path refuses any other prefix), which `toImageUrl` always maps.
+    url: toImageUrl(photo.storageKey)!,
+    crop: cropFor(photo.storageKey, crops),
+    uploader:
+      photo.uploaderId !== null
+        ? (uploaderRefs.get(photo.uploaderId) ?? null)
+        : null,
+    caption: photo.caption,
+    createdAt: photo.createdAt.toISOString(),
+  }));
 }

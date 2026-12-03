@@ -5,6 +5,10 @@ import {
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, Repository } from 'typeorm';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
 import { CAPTIONED_MESSAGE_KINDS } from '../common/mentions';
 import { ContentModeration } from '../content-moderation/entities/content-moderation.entity';
 import { IdentityAttributionService } from '../identities/identity-attribution.service';
@@ -1020,6 +1024,50 @@ describe('MessageAnnotationsService.listStarredMessages (PRD-374)', () => {
       const result = await service.listStarredMessages(VIEWER_ID);
 
       expect(result.items[0]?.snippet).toBe('File');
+    });
+
+    it('members-only images: gives a starred personal photo its message reference, which names no uploader', async () => {
+      const starredPhotoId = 'eeeeeeee-0000-4000-8000-000000000001';
+      const uploaderId = 'ffffffff-0000-4000-8000-000000000001';
+      const photoKey = `message-images/${uploaderId}/aaaaaaaa-0000-4000-8000-000000000001.jpg`;
+      const rows = [
+        buildMessageRow({
+          id: starredPhotoId,
+          senderId: uploaderId,
+          kind: MessageKind.Image,
+          body: '',
+          attachment: {
+            url: photoKey,
+            previewUrl: photoKey,
+            width: 10,
+            height: 10,
+            provider: 'upload',
+          },
+        }),
+      ];
+      starredQuery.getRawAndEntities.mockResolvedValue({
+        entities: rows,
+        raw: [
+          {
+            m_id: starredPhotoId,
+            cursor_starred_at: '2026-06-01T00:00:00.000000Z',
+          },
+        ],
+      });
+      setImageUrlBase('https://api.test');
+      try {
+        const result = await service.listStarredMessages(VIEWER_ID);
+
+        expect(result.items[0]?.attachment).toMatchObject({
+          url: `https://api.test/files/messages/${starredPhotoId}/0`,
+          previewUrl: `https://api.test/files/messages/${starredPhotoId}/0`,
+        });
+        expect(JSON.stringify(result.items[0]?.attachment)).not.toContain(
+          uploaderId,
+        );
+      } finally {
+        resetImageUrlBaseForTesting();
+      }
     });
 
     it('reports no more pages and a null nextCursor when the page is not full', async () => {

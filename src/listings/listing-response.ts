@@ -75,7 +75,7 @@ import {
 // functions module with no Nest provider and no entity of its own, so importing
 // it here couples the two features by policy only, never by module graph.
 import { isDueForReReview } from '../safe-space-nominations/safe-space-policy';
-import type { ListingTeamMemberPublic } from './listing-team-response';
+import type { ListingTeamMemberView } from './listing-team-response';
 
 /**
  * One photo of a listing's ordered gallery as every response carries it.
@@ -122,9 +122,11 @@ export interface ListingGalleryPhotoView {
 export type ListingPhotoAddressing = 'storage-key' | 'opaque-reference';
 
 /**
- * A stored photo value as a public read renders it: a member storage key
- * becomes `reference` (dropped to `null` when the row id cannot form one),
- * and an external URL or a key that names nobody passes through `toImageUrl`
+ * A stored photo value as a read served to other people renders it (the
+ * members-only directory, and a persona's page that signed-out visitors also
+ * reach through `toListingTeamListing`): a member storage key becomes
+ * `reference` (dropped to `null` when the row id cannot form one), and an
+ * external URL or a key that names nobody passes through `toImageUrl`
  * unchanged, since it identifies no one.
  */
 function toPublicPhotoUrl(
@@ -945,11 +947,11 @@ function nearTermHoursExceptions(
  * it to show the "run by a member" line.
  */
 export interface DirectoryCardDTO {
-  /** The listing's real DB uuid — distinct from `ref` (the human-readable
+  /** The listing's real DB uuid. It differs from `ref` (the human-readable
    * mutation-path id) and `slug` (the cosmetic public URL id). Exposed so a
    * cross-entity FK (e.g. a gathering's `Event.listingId`) can target a real
-   * listing picked from this public card grid — mirrors `UpcomingEventDTO.id`
-   * already exposed on this same detail payload. */
+   * listing picked from this members' card grid. It mirrors
+   * `UpcomingEventDTO.id`, already exposed on this same detail payload. */
   id: string;
   slug: string;
   name: string;
@@ -1109,13 +1111,12 @@ export interface DirectoryCardDTO {
    * "hours unknown" rather than as closed.
    *
    * Deliberately the RAW grid rather than a server-computed `openState` string.
-   * This response is CDN-cacheable for 60 seconds and the client renders it for
-   * far longer than that, so a precomputed "open now" / "closing soon" would be
-   * stale the moment it was stored: "closing soon" is true for a matter of
-   * minutes, and one cached copy is handed to every reader of that minute and
-   * the next. The raw grid is evaluated against the reader's live clock, so it
-   * cannot go stale in cache, and it is also what lets an "open now" chip
-   * filter the loaded grid with no second request.
+   * The client keeps this response and renders it for minutes after the fetch,
+   * so a precomputed "open now" / "closing soon" would be stale the moment it
+   * was stored: "closing soon" is true for a matter of minutes. The raw grid is
+   * evaluated against the reader's live clock, so it cannot go stale in the
+   * client's cache, and it is also what lets an "open now" chip filter the
+   * loaded grid with no second request.
    */
   hours: Record<string, ListingDayHours>;
   /**
@@ -1147,7 +1148,7 @@ export interface DirectoryCardDTO {
 
 /**
  * The single place a `listings.safe_space_status` column value becomes the
- * badge state a public card serialises.
+ * badge state a directory card serialises.
  *
  * The whole rule is one line: a granted badge with an open suspension against
  * it reads `suspended`, never `verified`. It lives in a named function rather
@@ -1271,7 +1272,7 @@ export function toDirectoryCard(
       safeSpaceStatus === 'verified' &&
       isDueForReReview(listing.safeSpaceReVerifiedAt ?? null, now),
     operatingState: operatingStateView(listing),
-    // SEC-04: a public read, so the cover is addressed by reference.
+    // SEC-04: served to other members, so the cover is addressed by reference.
     coverPhoto: toCoverPhoto(listing, crops, 'opaque-reference'),
     // Empty column reads as "unset", same `|| null` idiom the detail uses; the
     // client then defaults to Europe/Lisbon.
@@ -1361,13 +1362,12 @@ export interface UpcomingEventDTO {
   /**
    * Whether this venue's owner has agreed to carry this gathering (LOC-16).
    *
-   * Always `true` in the anonymous variant of the detail response: that
-   * variant is CDN-cached and search-indexable, so it carries confirmed
-   * attachments only. A signed-in member also sees pending ones, and this flag
-   * is what lets the card say a member listed it and the venue has not
-   * confirmed it, instead of presenting one member's claim as the business's
-   * own programme. See `DirectoryService.getDirectoryBySlug` for the full
-   * reasoning behind the split.
+   * `true` once the owner confirmed the attachment, `false` while it is still
+   * pending. The detail page is served to signed-in active members only, and
+   * it carries pending attachments too, so this flag is what lets the card say
+   * a member listed it and the venue has yet to confirm it. One member's claim
+   * then reads as exactly that. See `DirectoryService.getDirectoryBySlug` for
+   * why pending attachments are shown at all.
    */
   venueConfirmed: boolean;
   /**
@@ -1498,10 +1498,10 @@ export function toReviewDTO(
     editedAt: review.editedAt ? review.editedAt.toISOString() : null,
     isEditedAfterOwnerReply: isEditedAfterOwnerReply(review),
     helpful: review.helpful,
-    // SEC-04: every review read is public (and CDN-cached for everyone), so a
-    // member's photo is addressed by the review's opaque reference. The
-    // reviewer's edit form re-sends it, and `StorageKeyOwnershipInterceptor`
-    // resolves it back to the stored key.
+    // SEC-04: every active member reads every review, so a member's photo is
+    // addressed by the review's opaque reference and its storage key stays
+    // server-side. The reviewer's edit form re-sends it, and
+    // `StorageKeyOwnershipInterceptor` resolves it back to the stored key.
     photoUrl: toPublicPhotoUrl(
       review.photo,
       listingReviewPhotoReference(review.id),
@@ -1518,15 +1518,25 @@ export function toReviewDTO(
 }
 
 /**
+ * One review as the directory review reads serve it (`GET /directory/:slug`
+ * and `GET /directory/:slug/reviews`): the shared `ReviewDTO` plus the reading
+ * member's own vote state. The review write paths keep answering with the
+ * plain `ReviewDTO`.
+ */
+export interface DirectoryReviewDTO extends ReviewDTO {
+  /** True when the reading member has marked this review helpful (a row in
+   * `listing_review_helpful_votes` with them as `voter_id`). Both reads are
+   * members only and sent `private, no-store`, so this per-member answer never
+   * reaches a shared cache. */
+  hasVoted: boolean;
+}
+
+/**
  * What a helpful-vote write answers with: the review it was cast on, the
  * refreshed count, and whether THIS caller's vote now stands.
  *
- * `hasVoted` is deliberately absent from every public read. `GET /directory/:slug`
- * and `GET /directory/:slug/reviews` are `@Public()` and carry
- * `Cache-Control: public, s-maxage=60`, so a CDN answers them for everyone from
- * one stored copy. A per-caller field on those responses would be served to the
- * next reader as if it were theirs. The vote write is the only place the answer
- * is caller-specific, so it is the only place the answer is returned.
+ * The review reads carry the same `hasVoted` on each review for the reading
+ * member (`DirectoryReviewDTO`), so a page load and a vote write agree on it.
  */
 export interface ReviewHelpfulDTO {
   reviewId: string;
@@ -1671,7 +1681,7 @@ export interface DirectoryDetailDTO extends DirectoryCardDTO {
   social: ListingSocial;
   address: string;
   rating: { score: string; count: number };
-  reviews: ReviewDTO[];
+  reviews: DirectoryReviewDTO[];
   upcoming: UpcomingEventDTO[];
   /** Count of `saved_item` rows bookmarking this listing (`SavedKind.Listing`,
    * keyed by slug) — the public "N members saved this" trust signal. */
@@ -1700,12 +1710,12 @@ export interface DirectoryDetailDTO extends DirectoryCardDTO {
    * a listing whose owner has never confirmed and never edited it. */
   detailsConfirmedAt: string | null;
   /** "Meet the team": the accepted personas and members in the order the
-   * business set, at most 40, always present (`[]` when empty). The anonymous
-   * variant carries open, unlinked personas and members who turned their public
-   * profile on; an active member also sees network and linked personas; every
-   * signed-in viewer loses personas and members that have a block with them
-   * either way, and members who hid their profile from them. */
-  team: ListingTeamMemberPublic[];
+   * business set, at most 40, always present (`[]` when empty). The page is
+   * served to signed-in active members only, so it carries every eligible
+   * persona and member, minus a linked persona whose owner has a block with the
+   * viewer either way, a member with such a block, and a member who hid their
+   * profile from the viewer. */
+  team: ListingTeamMemberView[];
 }
 
 export function toDirectoryDetail(
@@ -1713,6 +1723,12 @@ export function toDirectoryDetail(
   reviews: ListingReview[],
   upcomingEvents: Event[],
   savedCount: number,
+  /** The ids of the reviews the reading member marked helpful, resolved by
+   * `DirectoryService` in one batched query. Each embedded review's
+   * `hasVoted` reads it. Required, and placed ahead of the defaulted
+   * parameters, so a caller that forgets it fails to compile and every
+   * review's `hasVoted` comes from a real lookup. */
+  votedReviewIds: ReadonlySet<string>,
   /** Reviewer identities keyed by `reviewerId`, so member-authored reviews can
    * carry a profile avatar + link. Missing keys (seeded/non-member reviews)
    * render with initials only — see `toReviewDTO`. */
@@ -1742,13 +1758,13 @@ export function toDirectoryDetail(
   /** Whether the listing hosts gatherings, resolved by `DirectoryService`
    * with the same one-query lookup the grid uses. */
   hasHostedGatherings = false,
-  /** The public team, already filtered for the viewer and shaped by
-   * `loadPublicTeam`. Defaulted to `[]` so callers that pass no team keep
+  /** The team, already filtered for the reading member and shaped by
+   * `loadMemberViewTeam`. Defaulted to `[]` so callers that pass no team keep
    * rendering an empty block. */
-  team: ListingTeamMemberPublic[] = [],
+  team: ListingTeamMemberView[] = [],
 ): DirectoryDetailDTO {
   const tint = tintForSlug(listing.slug);
-  // SEC-04: a public read, so every photo is addressed by reference.
+  // SEC-04: served to other members, so every photo is addressed by reference.
   const galleryPhotos = toGalleryView(listing, crops, 'opaque-reference');
   const legacyPhotos = legacyPhotoSets(listing);
   return {
@@ -1799,7 +1815,8 @@ export function toDirectoryDetail(
     services: listing.services ?? [],
     pricingMode: listing.pricingMode ?? 'services',
     // SEC-04: the menu file and shop item photos are member uploads too, so
-    // this public read addresses them by the listing's references.
+    // this read, served to other members, addresses them by the listing's
+    // references.
     menu: toListingMenuView(listing.menu, listing.id),
     onlineDetails: toListingPublicOnlineDetails(listing),
     shopItems: toListingShopItemViews(listing.shopItems, crops, listing.id),
@@ -1832,14 +1849,15 @@ export function toDirectoryDetail(
     social: listing.social,
     address: listing.address,
     rating: ratingFromReviews(reviews),
-    reviews: reviews.map((review) =>
-      toReviewDTO(
+    reviews: reviews.map((review) => ({
+      ...toReviewDTO(
         review,
         review.reviewerId
           ? (reviewAuthors.get(review.reviewerId) ?? null)
           : null,
       ),
-    ),
+      hasVoted: votedReviewIds.has(review.id),
+    })),
     upcoming: upcomingEvents.map((event) =>
       toListingUpcomingEvent(event, listing.id),
     ),
@@ -2013,6 +2031,32 @@ export function toManagedListingItem(
             longitude,
           }
         : null,
+  };
+}
+
+/**
+ * One row of `GET /listings/:ref/moved-to-candidates` (ENG-742): a listing a
+ * moved business may name as its new home. `id` is the value the
+ * operating-state body's `movedToListingId` takes; `address` lets the owner
+ * tell two branches of the same name apart, and is `null` for a listing with
+ * no street address (online, or out and about).
+ */
+export interface MovedToCandidateItem {
+  id: string;
+  slug: string;
+  name: string;
+  address: string | null;
+}
+
+export function toMovedToCandidateItem(
+  listing: Pick<Listing, 'id' | 'slug' | 'name' | 'address'>,
+): MovedToCandidateItem {
+  const address = (listing.address ?? '').trim();
+  return {
+    id: listing.id,
+    slug: listing.slug,
+    name: listing.name,
+    address: address === '' ? null : address,
   };
 }
 

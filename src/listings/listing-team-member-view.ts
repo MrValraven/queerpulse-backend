@@ -11,16 +11,14 @@ import {
   ownerNameOf,
   personaAvatarKeys,
   toListingTeamMemberProfile,
-  toListingTeamMemberPublic,
+  toListingTeamMemberView,
   toListingTeamPersona,
-  toListingTeamPersonaPublic,
+  toListingTeamPersonaView,
   type ListingTeamMemberColumns,
-  type ListingTeamMemberPublic,
+  type ListingTeamMemberView,
 } from './listing-team-response';
 import { LISTING_TEAM_LIMITS } from './listing-team.constants';
 import {
-  anonymousVisibleMemberSql,
-  anonymousVisiblePersonaSql,
   eligibleMemberSql,
   eligiblePersonaSql,
   notBlockedEitherWaySql,
@@ -29,32 +27,27 @@ import {
 import { unlinkedPersonaSql } from '../subprofiles/persona-creator-gates';
 
 /**
- * Who reads the team on a public listing page.
- *
- * - `isActiveMember` widens the persona side from open, unlinked personas to
- *   every eligible persona, the way `assertPublicViewVisible` widens a persona
- *   read. It also widens the member side from members who turned
- *   `public_profile_enabled` on to every eligible member.
- * - `userId` is set for any signed-in caller and drops each persona or member
- *   who has a block with that caller in either direction, plus each member who
- *   hid their profile from that caller. An anonymous caller carries `null`, so
- *   its query names no viewer parameter and the answer stays the same for every
- *   anonymous caller (the CDN keeps it).
+ * Who reads the team on a listing page. The business directory is members
+ * only (`DirectoryController` carries `ActiveMemberGuard`), so every reader is
+ * a signed-in active member. `userId` drops each persona or member who has a
+ * block with that member in either direction, plus each member who hid their
+ * profile from them.
  */
 export interface ListingTeamViewer {
-  isActiveMember: boolean;
-  userId: string | null;
+  userId: string;
 }
 
 /** Exactly one of `subprofile_id` and `user_id` is set (the table's CHECK). */
-interface PublicTeamRow {
+interface MemberViewTeamRow {
   subprofile_id: string | null;
   user_id: string | null;
   role_label: string | null;
 }
 
 /** The profile columns the member entries need, plus the key to match a row. */
-type PublicTeamMemberProfile = ListingTeamMemberColumns & { userId: string };
+type MemberViewTeamMemberProfile = ListingTeamMemberColumns & {
+  userId: string;
+};
 
 /**
  * The accepted team of one listing, persona and member entries in one array in
@@ -66,55 +59,37 @@ type PublicTeamMemberProfile = ListingTeamMemberColumns & { userId: string };
  * when no member is on the team) and one `MediaCropService.getMany` loads the
  * avatar crops. An empty team stops after the first query.
  *
- * The member rules: an anonymous caller, and a signed-in caller who is not an
- * active member, see an eligible member who turned `public_profile_enabled`
- * on. An active member sees every eligible member. A signed-in caller never
- * sees a member who has a block with them in either direction or who hid their
- * profile from them. No user id reaches the result.
+ * Members-only read: the reading member sees every eligible persona and every
+ * eligible member, minus a linked persona whose owner has a block with the
+ * reader in either direction, a member who has such a block, and a member who
+ * hid their profile from the reader. No user id reaches the result.
  */
-export async function loadPublicTeam(
+export async function loadMemberViewTeam(
   manager: EntityManager,
   mediaCropService: MediaCropService,
   listingId: string,
   viewer: ListingTeamViewer,
-): Promise<ListingTeamMemberPublic[]> {
-  const parameters: string[] = [listingId];
-  let viewerParameter: string | null = null;
-  if (viewer.userId !== null) {
-    parameters.push(viewer.userId);
-    viewerParameter = `$${parameters.length}`;
-  }
+): Promise<ListingTeamMemberView[]> {
+  const parameters: string[] = [listingId, viewer.userId];
+  const viewerParameter = '$2';
   const personaConditions = [
     `"member"."subprofile_id" IS NOT NULL`,
     eligiblePersonaSql('persona'),
-  ];
-  if (!viewer.isActiveMember) {
-    personaConditions.push(anonymousVisiblePersonaSql('persona'));
-  }
-  if (viewerParameter !== null) {
     // SEC-02: a block with the creator withholds a LINKED persona alone. An
     // unlinked one answers every viewer alike, so a block cannot test who
     // runs it.
-    personaConditions.push(
-      `(${unlinkedPersonaSql('persona')} OR ${notBlockedEitherWaySql(
-        viewerParameter,
-        '"persona"."user_id"',
-      )})`,
-    );
-  }
+    `(${unlinkedPersonaSql('persona')} OR ${notBlockedEitherWaySql(
+      viewerParameter,
+      '"persona"."user_id"',
+    )})`,
+  ];
   const memberConditions = [
     `"member"."user_id" IS NOT NULL`,
-    viewer.isActiveMember && viewerParameter !== null
-      ? eligibleMemberSql('member_profile', 'member_user')
-      : anonymousVisibleMemberSql('member_profile', 'member_user'),
+    eligibleMemberSql('member_profile', 'member_user'),
+    notBlockedEitherWaySql(viewerParameter, '"member"."user_id"'),
+    notHiddenFromViewerSql(viewerParameter, '"member"."user_id"'),
   ];
-  if (viewerParameter !== null) {
-    memberConditions.push(
-      notBlockedEitherWaySql(viewerParameter, '"member"."user_id"'),
-      notHiddenFromViewerSql(viewerParameter, '"member"."user_id"'),
-    );
-  }
-  const rows = await manager.query<PublicTeamRow[]>(
+  const rows = await manager.query<MemberViewTeamRow[]>(
     `SELECT "member"."subprofile_id", "member"."user_id", "member"."role_label"
        FROM "listing_team_members" "member"
        LEFT JOIN "subprofiles" "persona" ON "persona"."id" = "member"."subprofile_id"
@@ -198,10 +173,10 @@ export async function loadPublicTeam(
     ]),
   );
   const personaById = new Map(personas.map((persona) => [persona.id, persona]));
-  const memberProfileByUserId = new Map<string, PublicTeamMemberProfile>(
+  const memberProfileByUserId = new Map<string, MemberViewTeamMemberProfile>(
     memberProfiles.map((profile) => [profile.userId, profile]),
   );
-  const team: ListingTeamMemberPublic[] = [];
+  const team: ListingTeamMemberView[] = [];
   for (const row of rows) {
     if (row.subprofile_id !== null) {
       const persona = personaById.get(row.subprofile_id);
@@ -216,7 +191,7 @@ export async function loadPublicTeam(
       if (shapedPersona === null) {
         continue;
       }
-      team.push(toListingTeamPersonaPublic(shapedPersona, row.role_label));
+      team.push(toListingTeamPersonaView(shapedPersona, row.role_label));
       continue;
     }
     const memberProfile =
@@ -225,7 +200,7 @@ export async function loadPublicTeam(
       continue;
     }
     team.push(
-      toListingTeamMemberPublic(
+      toListingTeamMemberView(
         toListingTeamMemberProfile(memberProfile, crops),
         row.role_label,
       ),

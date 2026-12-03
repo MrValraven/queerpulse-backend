@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { FindOperator, IsNull } from 'typeorm';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Community } from '../communities/entities/community.entity';
+import { forumThreadNotHeldByArchiveSql } from '../forum/forum-community-closure';
 import { Connection } from '../connections/entities/connection.entity';
 import { Event as GatheringEvent } from '../events/entities/event.entity';
 import { EventRsvp } from '../events/entities/event-rsvp.entity';
@@ -525,6 +526,34 @@ describe('ActivityVisibilityService.filterVisible', () => {
       throw new Error('expected a purge, none was issued');
     }
     expect(firstCall[0].id.value).toEqual(['row-1', 'row-2', 'row-3', 'row-4']);
+  });
+
+  it('filterVisible drops a cross-posted thread row its community archive holds and purges it (ENG-765)', async () => {
+    const { service, repos } = await buildService();
+    // The held thread fails the hold conjunct in SQL, so the lookup returns
+    // nothing for it.
+    repos.activities.forumThreadQueryBuilder.getRawMany.mockResolvedValue([]);
+    const heldRow = row({
+      id: 'row-held',
+      kind: ActivityKind.Post,
+      subjectKind: ActivitySubjectKind.ForumThread,
+      subjectId: 'held-thread',
+      toLink: '/thread/held-thread',
+    });
+
+    const visible = await service.filterVisible([heldRow]);
+    await flush();
+
+    expect(visible).toEqual([]);
+    const gateSql = (
+      repos.activities.forumThreadQueryBuilder.andWhere.mock
+        .calls as unknown as Array<[string]>
+    ).map(([sql]) => sql);
+    expect(gateSql.join(' ')).toContain(forumThreadNotHeldByArchiveSql('t'));
+    const deleteCalls = repos.activities.delete.mock.calls as unknown as Array<
+      [{ id: FindOperator<string> }]
+    >;
+    expect(deleteCalls[0]?.[0].id.value).toEqual(['row-held']);
   });
 
   it('runs no subject lookups at all when nothing needs verifying', async () => {

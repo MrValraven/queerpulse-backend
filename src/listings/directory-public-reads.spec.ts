@@ -3,6 +3,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, FindOperator } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import {
   Event,
   EventStatus,
@@ -38,8 +39,8 @@ import { LISTING_ATTRIBUTE_GROUPS } from './listing-attributes';
  * The public directory reads that changed with the 2026-08-25 "Local" build:
  *
  * - LOC-02: the venue detail's `upcoming` block must never carry a gathering
- *   scoped tighter than its viewer. The endpoint is `@Public()` and the
- *   anonymous variant is CDN-cached, so a leak here reaches the open web.
+ *   scoped tighter than its viewer. Members only since 2026-12-02, so the
+ *   viewer is always a signed-in active member (`MEMBER_VIEWER_ID`).
  * - LOC-11/LOC-12: the card now carries opening hours and the six accessibility
  *   answers, and `access=` filters on the latter with `unknown` NEVER counting
  *   as a match.
@@ -121,6 +122,9 @@ function makeEvent(overrides: Partial<Event> = {}): Event {
   } as unknown as Event;
 }
 
+/** The signed-in active member every detail read is made for. */
+const MEMBER_VIEWER_ID = 'viewer-1';
+
 describe('DirectoryService public reads', () => {
   let service: DirectoryService;
   let listings: {
@@ -130,7 +134,7 @@ describe('DirectoryService public reads', () => {
   };
   let events: { find: jest.Mock };
   let queryBuilder: Record<string, jest.Mock>;
-  /** The manager `loadPublicTeam` reads the team through. */
+  /** The manager `loadMemberViewTeam` reads the team through. */
   let dataSourceManager: { query: jest.Mock; find: jest.Mock };
 
   /** The chain `buildDirectoryQuery` builds, every link returning itself. */
@@ -203,6 +207,20 @@ describe('DirectoryService public reads', () => {
           provide: getRepositoryToken(SafeSpaceMemberVouch),
           useValue: { find: jest.fn().mockResolvedValue([]) },
         },
+        // SEC-160: copy on write hands every photo back as it is here.
+        {
+          provide: SlotPhotoKeysService,
+          useValue: {
+            adoptPhotoKeyForSlot: jest.fn((value: string) =>
+              Promise.resolve(value),
+            ),
+            // ENG-743: nothing else references a replaced photo here.
+            replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
+              Promise.resolve(values),
+            ),
+            discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
+          },
+        },
         {
           provide: ContentModerationService,
           useValue: {
@@ -247,24 +265,8 @@ describe('DirectoryService public reads', () => {
       return Array.isArray(where) ? (where[0] ?? {}) : where;
     };
 
-    it('asks for public events only when the viewer is anonymous', async () => {
-      await service.getDirectoryBySlug('casa-t');
-
-      expect(eventsWhere()['visibility']).toBe(EventVisibility.Public);
-    });
-
-    it('defaults to the anonymous filter when no viewer flag is passed at all', async () => {
-      // The parameter is optional, so the SAFE answer has to be the default: a
-      // future caller that forgets it must under-share, never over-share.
-      await service.getDirectoryBySlug('casa-t');
-
-      expect(eventsWhere()['visibility']).not.toEqual(
-        expect.arrayContaining([EventVisibility.Members]),
-      );
-    });
-
-    it('never asks for invite-only, network or community gatherings, signed in or not', async () => {
-      await service.getDirectoryBySlug('casa-t', true);
+    it('asks for public and members gatherings, and never invite-only, network or community ones', async () => {
+      await service.getDirectoryBySlug('casa-t', MEMBER_VIEWER_ID);
 
       // `In([...])` keeps the requested values on `_value`; a bare enum member
       // is compared directly. Flatten both shapes to one array of strings.
@@ -288,62 +290,22 @@ describe('DirectoryService public reads', () => {
     });
 
     it('still restricts to published events at this listing', async () => {
-      await service.getDirectoryBySlug('casa-t');
+      await service.getDirectoryBySlug('casa-t', MEMBER_VIEWER_ID);
 
       expect(eventsWhere()['listingId']).toBe('listing-1');
       expect(eventsWhere()['status']).toBe(EventStatus.Published);
     });
-
-    it('keeps an invite-only gathering at a listed venue out of the anonymous payload', async () => {
-      // The repository is filtered in-query, so an anonymous read simply never
-      // sees the row. Prove the whole path: the only rows the repository would
-      // return for the anonymous filter are public ones, and the detail carries
-      // exactly those.
-      events.find.mockImplementation(
-        (options: { where: { visibility: unknown }[] }) => {
-          const publicOnly =
-            options.where[0]?.visibility === EventVisibility.Public;
-          return Promise.resolve(
-            publicOnly
-              ? [makeEvent({ id: 'event-open', slug: 'open-mic' })]
-              : [
-                  makeEvent({ id: 'event-open', slug: 'open-mic' }),
-                  makeEvent({
-                    id: 'event-private',
-                    slug: 'trans-peer-support',
-                  }),
-                ],
-          );
-        },
-      );
-
-      const anonymous = await service.getDirectoryBySlug('casa-t');
-      expect(anonymous.upcoming.map((event) => event.slug)).toEqual([
-        'open-mic',
-      ]);
-      expect(JSON.stringify(anonymous)).not.toContain('trans-peer-support');
-    });
   });
 
-  // --- LOC-16: what a PENDING venue attachment does on the public page -----
+  // --- LOC-16: what a PENDING venue attachment does on the member page -----
   //
   // A gathering attaches itself to a business by picking it out of the
   // directory. The owner is asked, and until they answer the attachment is
-  // `pending`. The decision this block pins down is where a pending
-  // attachment is allowed to appear:
-  //
-  //  - NOT on the anonymous, CDN-cached, search-indexable variant. To a
-  //    stranger that page reads as the business speaking about itself, and a
-  //    party the owner never agreed to appearing there is the whole harm.
-  //  - YES to a signed-in member, carrying `venueConfirmed: false`. Most
-  //    listings are unclaimed or belong to somebody who may never sign in, so
-  //    hiding every pending attachment until an owner acts would make real
-  //    gatherings undiscoverable indefinitely. Inside the community, flagged,
-  //    an unconfirmed attachment is legible as one member's claim.
-  //
-  // The anonymous variant therefore stays STRICTLY the narrowest one on BOTH
-  // axes (public-only visibility AND confirmed-only attachments), which is
-  // what makes it the safe one to hand a shared cache.
+  // `pending`. Most listings are unclaimed or belong to somebody who may
+  // never sign in, so hiding every pending attachment until an owner acts
+  // would make real gatherings undiscoverable indefinitely. The member page
+  // carries it with `venueConfirmed: false`: inside the community, flagged,
+  // an unconfirmed attachment is legible as one member's claim.
   describe('getDirectoryBySlug pending venue attachments', () => {
     const eventsWhere = (): Record<string, unknown> => {
       const [firstCall] = events.find.mock.calls as [
@@ -356,29 +318,13 @@ describe('DirectoryService public reads', () => {
       return Array.isArray(where) ? (where[0] ?? {}) : where;
     };
 
-    it('asks for confirmed attachments only when the viewer is anonymous', async () => {
-      await service.getDirectoryBySlug('casa-t');
-
-      expect(eventsWhere()['venueConfirmation']).toBe(
-        EventVenueConfirmation.Confirmed,
-      );
-    });
-
-    it('defaults to the confirmed-only filter when no viewer flag is passed', async () => {
-      // Same safe-by-default rule the visibility filter follows: a future
-      // caller that forgets the flag must under-share.
-      await service.getDirectoryBySlug('casa-t');
-
-      expect(eventsWhere()['venueConfirmation']).not.toBeUndefined();
-    });
-
-    it('lets a signed-in member see pending attachments too', async () => {
-      await service.getDirectoryBySlug('casa-t', true);
+    it('lets a member see pending attachments too', async () => {
+      await service.getDirectoryBySlug('casa-t', MEMBER_VIEWER_ID);
 
       expect(eventsWhere()['venueConfirmation']).toBeUndefined();
     });
 
-    it('flags a pending attachment on the member payload rather than passing it off as the venue’s own programme', async () => {
+    it('flags a pending attachment on the member payload as unconfirmed by the venue', async () => {
       events.find.mockResolvedValue([
         makeEvent({
           id: 'event-confirmed',
@@ -392,7 +338,10 @@ describe('DirectoryService public reads', () => {
         }),
       ]);
 
-      const member = await service.getDirectoryBySlug('casa-t', true);
+      const member = await service.getDirectoryBySlug(
+        'casa-t',
+        MEMBER_VIEWER_ID,
+      );
 
       expect(
         member.upcoming.map((event) => [event.slug, event.venueConfirmed]),
@@ -400,47 +349,6 @@ describe('DirectoryService public reads', () => {
         ['open-mic', true],
         ['basement-party', false],
       ]);
-    });
-
-    it('keeps an unconfirmed gathering out of the anonymous payload entirely', async () => {
-      // The repository is filtered in-query, so the anonymous read never sees
-      // the row. Prove the whole path the way the LOC-02 case does.
-      events.find.mockImplementation(
-        (options: { where: { venueConfirmation?: unknown }[] }) => {
-          const confirmedOnly =
-            options.where[0]?.venueConfirmation ===
-            EventVenueConfirmation.Confirmed;
-          return Promise.resolve(
-            confirmedOnly
-              ? [
-                  makeEvent({
-                    id: 'event-confirmed',
-                    slug: 'open-mic',
-                    venueConfirmation: EventVenueConfirmation.Confirmed,
-                  }),
-                ]
-              : [
-                  makeEvent({
-                    id: 'event-confirmed',
-                    slug: 'open-mic',
-                    venueConfirmation: EventVenueConfirmation.Confirmed,
-                  }),
-                  makeEvent({
-                    id: 'event-pending',
-                    slug: 'basement-party',
-                    venueConfirmation: EventVenueConfirmation.Pending,
-                  }),
-                ],
-          );
-        },
-      );
-
-      const anonymous = await service.getDirectoryBySlug('casa-t');
-
-      expect(anonymous.upcoming.map((event) => event.slug)).toEqual([
-        'open-mic',
-      ]);
-      expect(JSON.stringify(anonymous)).not.toContain('basement-party');
     });
   });
 
@@ -454,15 +362,15 @@ describe('DirectoryService public reads', () => {
       return firstCall === undefined ? [] : firstCall[0].where;
     };
 
-    it('adds a run-by pair carrying published and the anonymous tier, with no venue condition', async () => {
-      await service.getDirectoryBySlug('casa-t');
+    it('adds a run-by pair carrying published and the venue pair tier, with no venue condition', async () => {
+      await service.getDirectoryBySlug('casa-t', MEMBER_VIEWER_ID);
 
       const arms = upcomingArms();
       expect(arms).toHaveLength(4);
       for (const runByArm of arms.slice(2)) {
         expect(runByArm['runByListingId']).toBe('listing-1');
         expect(runByArm['status']).toBe(EventStatus.Published);
-        expect(runByArm['visibility']).toBe(EventVisibility.Public);
+        expect(runByArm['visibility']).toEqual(arms[0]?.['visibility']);
         expect(runByArm).not.toHaveProperty('listingId');
         expect(runByArm).not.toHaveProperty('venueConfirmation');
       }
@@ -470,59 +378,46 @@ describe('DirectoryService public reads', () => {
       expect(arms[3]).toHaveProperty('endAt');
     });
 
-    it('widens the run-by pair for a member exactly as far as the venue pair', async () => {
-      await service.getDirectoryBySlug('casa-t', true);
+    it('keeps the venue pair on this listing with pending attachments admitted', async () => {
+      await service.getDirectoryBySlug('casa-t', MEMBER_VIEWER_ID);
 
       const arms = upcomingArms();
-      expect(arms[2]?.['visibility']).toEqual(arms[0]?.['visibility']);
-      expect(arms[3]?.['visibility']).toEqual(arms[0]?.['visibility']);
-    });
-
-    it('keeps the confirmed-venue rule on the anonymous venue pair', async () => {
-      await service.getDirectoryBySlug('casa-t');
-
-      const arms = upcomingArms();
-      expect(arms[0]?.['venueConfirmation']).toBe(
-        EventVenueConfirmation.Confirmed,
-      );
-      expect(arms[1]?.['venueConfirmation']).toBe(
-        EventVenueConfirmation.Confirmed,
-      );
+      expect(arms[0]).not.toHaveProperty('venueConfirmation');
+      expect(arms[1]).not.toHaveProperty('venueConfirmation');
       expect(arms[0]?.['listingId']).toBe('listing-1');
+      expect(arms[1]?.['listingId']).toBe('listing-1');
     });
 
-    it('drops taken-down gatherings in-query on every arm, signed in or not', async () => {
+    it('drops taken-down gatherings in-query on every arm', async () => {
       // A post-filter would let `take: 4` come back short, so the exclusion
       // has to ride on each OR arm as a Raw operator on `id`.
-      for (const isActiveMemberViewer of [false, true]) {
-        events.find.mockClear();
-        await service.getDirectoryBySlug('casa-t', isActiveMemberViewer);
+      await service.getDirectoryBySlug('casa-t', MEMBER_VIEWER_ID);
 
-        const arms = upcomingArms();
-        expect(arms).toHaveLength(4);
-        for (const arm of arms) {
-          const idFilter = arm['id'] as FindOperator<unknown>;
-          expect(idFilter).toBeInstanceOf(FindOperator);
-          expect(idFilter.type).toBe('raw');
-          expect(idFilter.objectLiteralParameters).toEqual({
-            eventSubjectType: 'event',
-          });
-          const sql = idFilter.getSql?.('"Event"."id"') ?? '';
-          expect(sql).toContain('NOT EXISTS');
-          expect(sql).toContain('"content_moderation"');
-          // `CAST(... AS text)`, never `::text`: TypeORM only quotes the
-          // `Event.id` path inside a `find()` when a space, `=`, `)` or `,`
-          // follows it, so `::text` reached Postgres raw and 500'd the page.
-          expect(sql).toContain('= CAST("Event"."id" AS text)');
-          expect(sql).not.toContain('::text');
-          expect(sql).toContain('"hidden_at" IS NOT NULL');
-          expect(sql).toContain('"removed_at" IS NOT NULL');
-        }
+      const arms = upcomingArms();
+      expect(arms).toHaveLength(4);
+      for (const arm of arms) {
+        const idFilter = arm['id'] as FindOperator<unknown>;
+        expect(idFilter).toBeInstanceOf(FindOperator);
+        expect(idFilter.type).toBe('raw');
+        expect(idFilter.objectLiteralParameters).toEqual({
+          eventSubjectType: 'event',
+        });
+        const sql = idFilter.getSql?.('"Event"."id"') ?? '';
+        expect(sql).toContain('NOT EXISTS');
+        expect(sql).toContain('"content_moderation"');
+        // `CAST(... AS text)` is required: TypeORM only quotes the
+        // `Event.id` path inside a `find()` when a space, `=`, `)` or `,`
+        // follows it, so a `::text` cast reached Postgres raw and 500'd the
+        // page.
+        expect(sql).toContain('= CAST("Event"."id" AS text)');
+        expect(sql).not.toContain('::text');
+        expect(sql).toContain('"hidden_at" IS NOT NULL');
+        expect(sql).toContain('"removed_at" IS NOT NULL');
       }
     });
 
     it('still takes four, soonest first', async () => {
-      await service.getDirectoryBySlug('casa-t');
+      await service.getDirectoryBySlug('casa-t', MEMBER_VIEWER_ID);
 
       const [firstCall] = events.find.mock.calls as [
         { order: unknown; take: number },
@@ -542,10 +437,13 @@ describe('DirectoryService public reads', () => {
         }),
       ]);
 
-      const anonymous = await service.getDirectoryBySlug('casa-t');
+      const detail = await service.getDirectoryBySlug(
+        'casa-t',
+        MEMBER_VIEWER_ID,
+      );
 
-      expect(anonymous.upcoming).toHaveLength(1);
-      expect(anonymous.upcoming[0]).toMatchObject({
+      expect(detail.upcoming).toHaveLength(1);
+      expect(detail.upcoming[0]).toMatchObject({
         slug: 'queer-history-walk',
         role: 'runBy',
       });
@@ -560,7 +458,10 @@ describe('DirectoryService public reads', () => {
         }),
       ]);
 
-      const detail = await service.getDirectoryBySlug('casa-t');
+      const detail = await service.getDirectoryBySlug(
+        'casa-t',
+        MEMBER_VIEWER_ID,
+      );
 
       expect(detail.upcoming[0]?.role).toBe('venue');
     });
@@ -878,7 +779,10 @@ describe('DirectoryService public reads', () => {
     it('carries hostsGatherings on the detail', async () => {
       listings.query.mockResolvedValue([{ listingId: 'listing-1' }]);
 
-      const detail = await service.getDirectoryBySlug('casa-t');
+      const detail = await service.getDirectoryBySlug(
+        'casa-t',
+        MEMBER_VIEWER_ID,
+      );
 
       expect(detail.hostsGatherings).toBe(true);
       expect(listings.query).toHaveBeenCalledWith(expect.any(String), [
@@ -933,34 +837,17 @@ describe('DirectoryService public reads', () => {
       expect(ADULT_DIRECTORY_LIMIT).toBe(100);
     });
 
-    it('answers an anonymous caller with the 404 a missing slug gets', async () => {
+    it('shows a member the 18+ detail page', async () => {
       listings.findOne.mockResolvedValue(
         makeListing({ cats: ['intimacy'], online: true }),
       );
 
-      await expect(service.getDirectoryBySlug('casa-t')).rejects.toThrow(
-        new NotFoundException('Listing not found'),
+      const detail = await service.getDirectoryBySlug(
+        'casa-t',
+        MEMBER_VIEWER_ID,
       );
-    });
-
-    it('shows a signed-in active member the 18+ detail page', async () => {
-      listings.findOne.mockResolvedValue(
-        makeListing({ cats: ['intimacy'], online: true }),
-      );
-
-      const detail = await service.getDirectoryBySlug('casa-t', true);
 
       expect(detail.isAdultsOnly).toBe(true);
-    });
-
-    it('404s the reviews of an 18+ listing for an anonymous caller', async () => {
-      listings.findOne.mockResolvedValue(
-        makeListing({ cats: ['intimacy'], online: true }),
-      );
-
-      await expect(service.listReviews('casa-t')).rejects.toThrow(
-        NotFoundException,
-      );
     });
 
     it('never serves an 18+ listing as a safe space', async () => {
@@ -980,31 +867,23 @@ describe('DirectoryService public reads', () => {
 
   describe('getDirectoryBySlug team', () => {
     it('carries an empty team on a listing with no members', async () => {
-      const detail = await service.getDirectoryBySlug('casa-t');
+      const detail = await service.getDirectoryBySlug(
+        'casa-t',
+        MEMBER_VIEWER_ID,
+      );
 
       expect(detail.team).toEqual([]);
       expect(dataSourceManager.find).not.toHaveBeenCalled();
     });
 
-    it('reads the anonymous team for a call that names no viewer', async () => {
-      await service.getDirectoryBySlug('casa-t');
+    it('passes the member viewer to the team read as its second parameter', async () => {
+      await service.getDirectoryBySlug('casa-t', MEMBER_VIEWER_ID);
 
       const teamCalls = dataSourceManager.query.mock.calls as [
         string,
         unknown[],
       ][];
-      expect(teamCalls).toHaveLength(1);
-      expect(teamCalls[0]?.[1]).toEqual(['listing-1']);
-    });
-
-    it('passes a signed-in viewer to the team read as its second parameter', async () => {
-      await service.getDirectoryBySlug('casa-t', true, 'viewer-1');
-
-      const teamCalls = dataSourceManager.query.mock.calls as [
-        string,
-        unknown[],
-      ][];
-      expect(teamCalls[0]?.[1]).toEqual(['listing-1', 'viewer-1']);
+      expect(teamCalls[0]?.[1]).toEqual(['listing-1', MEMBER_VIEWER_ID]);
     });
   });
 });

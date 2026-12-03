@@ -4,6 +4,7 @@ import { ConnectionsModule } from '../connections/connections.module';
 import { ModerationModule } from '../moderation/moderation.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PreferencesModule } from '../preferences/preferences.module';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { SavedItem } from '../saved/entities/saved-item.entity';
 import { SavedModule } from '../saved/saved.module';
 import { SocialModule } from '../social/social.module';
@@ -273,7 +274,10 @@ for (const controller of STUDIO_CONTROLLERS) {
  * existing imports (`StorageModule` brings the download signing and the
  * copies). Studio landing v2 (the 2026-10-28 contract) adds the public
  * Studio page reads, its staff curation, owner preview approvals, founding
- * artists and Studio access requests on the existing imports.
+ * artists and Studio access requests on the existing imports. Members-only
+ * images add `PublicCopiesModule`, whose copies the public landing shows for
+ * persona avatars and preview covers; it imports only `StorageModule`, so
+ * the graph stays acyclic.
  */
 @Module({
   imports: [
@@ -332,6 +336,7 @@ for (const controller of STUDIO_CONTROLLERS) {
     // Studio v3: `SavedService` for the Notify me pre-save. `SavedModule`
     // imports only `SocialModule`, so the graph stays acyclic.
     SavedModule,
+    PublicCopiesModule,
   ],
   controllers: STUDIO_CONTROLLERS,
   providers: [

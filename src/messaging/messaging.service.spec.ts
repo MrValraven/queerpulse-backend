@@ -213,7 +213,10 @@ describe('MessagingService', () => {
     find: jest.Mock;
     create: jest.Mock;
     update: jest.Mock;
+    exist: jest.Mock;
   };
+  // ENG-763: kept so a case can answer one identity as a removed persona.
+  let identities: ReturnType<typeof identitiesStub>;
   let participants: {
     find: jest.Mock;
     findOne: jest.Mock;
@@ -290,7 +293,11 @@ describe('MessagingService', () => {
       // non-initiator's first reply; `ConversationsService`'s `MEMBER_BLOCKED`
       // handler resets it. Mirrors `participants.update` above.
       update: jest.fn().mockResolvedValue({ affected: 1 }),
+      // ENG-762: `requireActiveParticipant` asks whether a stamped seat sits
+      // in a group. Default: it does not.
+      exist: jest.fn().mockResolvedValue(false),
     };
+    identities = identitiesStub();
     participants = {
       find: jest.fn().mockResolvedValue([]),
       findOne: jest.fn(),
@@ -524,7 +531,7 @@ describe('MessagingService', () => {
           provide: getRepositoryToken(Sticker),
           useValue: { findOne: jest.fn().mockResolvedValue(null) },
         },
-        { provide: IdentitiesService, useValue: identitiesStub() },
+        { provide: IdentitiesService, useValue: identities },
         // Task 11: every sender here is a profile identity, so no message
         // carries a staff first name.
         {
@@ -1703,6 +1710,116 @@ describe('MessagingService', () => {
         '"m"."sender_id"',
         { unless: `"m"."kind" = 'system'` },
       );
+    });
+  });
+
+  describe('requireActiveParticipant (ENG-762)', () => {
+    it('refuses a member who left a group with GROUP_MEMBERSHIP_ENDED', async () => {
+      participants.findOne.mockResolvedValueOnce({
+        conversationId: 'g1',
+        userId: 'me',
+        leftAt: new Date('2026-01-01T00:00:00.000Z'),
+      });
+      conversations.exist.mockResolvedValueOnce(true);
+
+      const refusal = await core
+        .requireActiveParticipant('g1', 'me')
+        .catch((error: unknown) => error);
+
+      expect(refusal).toBeInstanceOf(ForbiddenException);
+      expect((refusal as ForbiddenException).getResponse()).toMatchObject({
+        code: 'GROUP_MEMBERSHIP_ENDED',
+      });
+      expect(conversations.exist).toHaveBeenCalledWith({
+        where: { id: 'g1', kind: ConversationKind.Group },
+      });
+    });
+
+    it('refuses a stamped personal seat outside a group with the plain uncoded answer (ENG-768)', async () => {
+      participants.findOne.mockResolvedValueOnce({
+        conversationId: 'c1',
+        userId: 'me',
+        leftAt: new Date('2026-01-01T00:00:00.000Z'),
+      });
+
+      const refusal = await core
+        .requireActiveParticipant('c1', 'me')
+        .catch((error: unknown) => error);
+
+      expect(refusal).toBeInstanceOf(ForbiddenException);
+      expect((refusal as ForbiddenException).getResponse()).not.toHaveProperty(
+        'code',
+      );
+      expect((refusal as ForbiddenException).message).toBe(
+        'You are not a participant',
+      );
+    });
+
+    it('asks nothing about the thread kind for a member still seated', async () => {
+      participants.findOne.mockResolvedValueOnce({
+        conversationId: 'g1',
+        userId: 'me',
+        leftAt: null,
+      });
+
+      await core.requireActiveParticipant('g1', 'me');
+
+      expect(conversations.exist).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('canPin on a removed persona seat (ENG-763)', () => {
+    const PERSONA_IDENTITY_ID = 'persona-identity';
+
+    function stubPersonaSeatPage(): void {
+      participants.findOne.mockResolvedValue({
+        conversationId: 'c1',
+        userId: 'me',
+        identityId: PERSONA_IDENTITY_ID,
+      });
+      participants.find.mockResolvedValue([
+        { conversationId: 'c1', userId: 'me', identityId: PERSONA_IDENTITY_ID },
+      ]);
+      const queryBuilder = makeQb();
+      queryBuilder.getMany.mockResolvedValue([
+        {
+          id: 'm1',
+          conversationId: 'c1',
+          senderId: 'them',
+          body: 'is the zine still in print',
+          createdAt: new Date('2026-01-02T00:00:00Z'),
+          editedAt: null,
+        },
+      ]);
+      messages.createQueryBuilder.mockReturnValueOnce(queryBuilder);
+      identities.getById.mockImplementation((identityId: string) =>
+        Promise.resolve(
+          identityId === PERSONA_IDENTITY_ID
+            ? {
+                ...profileIdentityFor(identityId),
+                kind: IdentityKind.Subprofile,
+                subprofileId: 'persona-subprofile',
+              }
+            : profileIdentityFor(identityId),
+        ),
+      );
+    }
+
+    it('withholds Pin when moderation removed the persona the viewer answers as', async () => {
+      stubPersonaSeatPage();
+      identities.isRemovedPersona.mockResolvedValue(true);
+
+      const result = await service.getMessages('c1', 'me', {});
+
+      expect(result.data[0]?.canPin).toBe(false);
+    });
+
+    it('keeps Pin on offer for a persona still standing', async () => {
+      stubPersonaSeatPage();
+
+      const result = await service.getMessages('c1', 'me', {});
+
+      expect(result.data[0]?.canPin).toBe(true);
     });
   });
 

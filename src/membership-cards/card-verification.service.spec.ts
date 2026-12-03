@@ -1,10 +1,20 @@
-import { UserStatus } from '../users/entities/user.entity';
+import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import { UserRole, UserStatus } from '../users/entities/user.entity';
 import { CardVerificationService } from './card-verification.service';
 import { MembershipCardStatus } from './entities/membership-card.entity';
 
 // An external https avatar, which `toImageUrl` passes through untouched, so
 // these specs need no image base URL wired up.
 const HOLDER_AVATAR = 'https://images.test/rita.jpg';
+
+// The scanner, when signed in. Only a caller who may load a member-only image
+// (an active member, or platform staff) is handed the holder's photo URL.
+const MEMBER_VIEWER: CurrentUserData = {
+  userId: 'scanner-1',
+  email: 'scanner@example.test',
+  status: UserStatus.Active,
+  role: UserRole.Member,
+};
 
 function makeService() {
   const tokens = {
@@ -263,7 +273,9 @@ describe('CardVerificationService.verify', () => {
       photoVisible: true,
       user: { status: UserStatus.Suspended },
     });
-    expect((await service.verify('good.token'))?.holderPhotoUrl).toBeNull();
+    expect(
+      (await service.verify('good.token', MEMBER_VIEWER))?.holderPhotoUrl,
+    ).toBeNull();
   });
 
   // The generation check behind "replace a lost card". The row is untouched;
@@ -328,9 +340,79 @@ describe('CardVerificationService.verify', () => {
       allowsMemberPhoto: true,
       photoStyle: 'color',
     });
-    const result = await service.verify('good.token');
+    const result = await service.verify('good.token', MEMBER_VIEWER);
     expect(result?.hasPhoto).toBe(true);
     expect(result?.holderPhotoUrl).toBe(HOLDER_AVATAR);
+  });
+
+  describe('who receives the holder photo', () => {
+    function makePhotoCardService() {
+      const built = makeService();
+      built.programs.findOne.mockResolvedValue({
+        id: 'prog-1',
+        issuerId: 'com-1',
+        isEnabled: true,
+        allowsMemberPhoto: true,
+        photoStyle: 'color',
+      });
+      return built;
+    }
+
+    it('sends a signed-out scanner the name and validity with no photo URL', async () => {
+      const { service } = makePhotoCardService();
+      const result = await service.verify('good.token', null);
+      expect(result?.status).toBe('active');
+      expect(result?.holderName).toBe('Rita V');
+      // The card still says it carries a face, so the door compares the
+      // person against the printed one.
+      expect(result?.hasPhoto).toBe(true);
+      expect(result?.holderPhotoUrl).toBeNull();
+    });
+
+    it('defaults to the signed-out answer when no viewer is passed', async () => {
+      const { service } = makePhotoCardService();
+      expect((await service.verify('good.token'))?.holderPhotoUrl).toBeNull();
+    });
+
+    it('sends no photo URL to a signed-in scanner whose account is suspended', async () => {
+      const { service } = makePhotoCardService();
+      const result = await service.verify('good.token', {
+        ...MEMBER_VIEWER,
+        status: UserStatus.Suspended,
+      });
+      expect(result?.holderName).toBe('Rita V');
+      expect(result?.holderPhotoUrl).toBeNull();
+    });
+
+    it('sends the photo URL to platform staff whatever their account state', async () => {
+      const { service } = makePhotoCardService();
+      const result = await service.verify('good.token', {
+        ...MEMBER_VIEWER,
+        status: UserStatus.Suspended,
+        role: UserRole.Moderator,
+      });
+      expect(result?.holderPhotoUrl).toBe(HOLDER_AVATAR);
+    });
+
+    it('answers mayViewerSeeHolderPhoto for each kind of caller', () => {
+      expect(CardVerificationService.mayViewerSeeHolderPhoto(null)).toBe(false);
+      expect(
+        CardVerificationService.mayViewerSeeHolderPhoto(MEMBER_VIEWER),
+      ).toBe(true);
+      expect(
+        CardVerificationService.mayViewerSeeHolderPhoto({
+          ...MEMBER_VIEWER,
+          status: UserStatus.Suspended,
+        }),
+      ).toBe(false);
+      expect(
+        CardVerificationService.mayViewerSeeHolderPhoto({
+          ...MEMBER_VIEWER,
+          status: UserStatus.Suspended,
+          role: UserRole.Admin,
+        }),
+      ).toBe(true);
+    });
   });
 
   // The profile-wide "Show your photo" switch, the same gate the issuer
@@ -351,7 +433,7 @@ describe('CardVerificationService.verify', () => {
       photoVisible: false,
       user: { status: UserStatus.Active },
     });
-    const result = await service.verify('good.token');
+    const result = await service.verify('good.token', MEMBER_VIEWER);
     expect(result?.hasPhoto).toBe(false);
     expect(result?.holderPhotoUrl).toBeNull();
   });

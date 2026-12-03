@@ -27,7 +27,7 @@ import { MemberSuggestionsService } from './member-suggestions.service';
  *    re-derived so a suggestion can never surface someone the directory hides.
  *  - `ConnectionsModule` supplies `ConnectionsService` for the platform's
  *    single definition of "mutual connection"
- *    (`mutualCountsByUserIds`, already batched).
+ *    (`visibleMutualCountsByUserIds`, already batched and shielded).
  *  - `ContentModerationModule` supplies the takedown state, so a member a
  *    moderator has hidden is never pushed into anyone's feed.
  *  - `VouchModule` supplies the block-aware vouch count the card prints, the

@@ -72,6 +72,7 @@ function entry(
     userId: `user-${name}`,
     pairPartnerId: null,
     pairStatus: 'none',
+    pairInviteNotifiedAt: null,
     hostAnswers: {},
     lens: null,
     lensConsentedAt: null,

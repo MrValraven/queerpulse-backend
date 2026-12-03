@@ -144,6 +144,16 @@ function buildService(
       ),
   };
   const identities = {
+    // ENG-763: `canPin` reads the viewer's seat identity and asks whether
+    // moderation removed it as a persona. None is here.
+    getById: jest.fn((identityId: string) =>
+      Promise.resolve(
+        IDENTITY_KINDS.has(identityId)
+          ? { id: identityId, kind: IDENTITY_KINDS.get(identityId) }
+          : null,
+      ),
+    ),
+    isRemovedPersona: jest.fn().mockResolvedValue(false),
     getByIds: jest.fn((identityIds: string[]) =>
       Promise.resolve(
         identityIds

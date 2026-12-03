@@ -57,15 +57,19 @@ describe('ConnectionsService', () => {
     upsert: jest.Mock;
   };
   let connectionDeclines: { findOne: jest.Mock };
-  let profiles: { findOne: jest.Mock; find: jest.Mock };
+  let profiles: {
+    findOne: jest.Mock;
+    find: jest.Mock;
+    createQueryBuilder: jest.Mock;
+  };
   let vouchService: {
     getActiveVoucheeIds: jest.Mock;
     getVouchDirections: jest.Mock;
   };
   let emitter: { emit: jest.Mock };
-  let blockFilter: { isBlockedEitherWay: jest.Mock };
+  let blockFilter: { isBlockedEitherWay: jest.Mock; excludeBlocked: jest.Mock };
   let blocks: { exist: jest.Mock; findOne: jest.Mock };
-  let hiddenFrom: { isHiddenFrom: jest.Mock };
+  let hiddenFrom: { isHiddenFrom: jest.Mock; excludeHiddenFrom: jest.Mock };
   let contentModeration: { statesFor: jest.Mock };
   let notifications: { find: jest.Mock };
   let memberPreferences: { find: jest.Mock };
@@ -129,6 +133,34 @@ describe('ConnectionsService', () => {
     return qb;
   };
 
+  // SEC-164: chainable stub for the member-visibility read behind the shielded
+  // mutual count (`profiles.createQueryBuilder('p')...getRawMany()`). By
+  // default every candidate id the service binds comes back visible; pass
+  // `hiddenUserIds` to drop some, as the real boundary would.
+  const visibilityQbStub = (
+    hiddenUserIds: string[] = [],
+  ): Record<string, jest.Mock> => {
+    const qb: Record<string, jest.Mock> = {};
+    let candidateIds: string[] = [];
+    for (const method of ['innerJoin', 'select', 'andWhere']) {
+      qb[method] = jest.fn().mockReturnValue(qb);
+    }
+    qb.where = jest.fn(
+      (_sql: string, params?: { visibleCandidateIds?: string[] }) => {
+        candidateIds = params?.visibleCandidateIds ?? [];
+        return qb;
+      },
+    );
+    qb.getRawMany = jest.fn(() =>
+      Promise.resolve(
+        candidateIds
+          .filter((userId) => !hiddenUserIds.includes(userId))
+          .map((userId) => ({ user_id: userId })),
+      ),
+    );
+    return qb;
+  };
+
   /** Every SQL fragment the service handed to `andWhere`, joined for matching. */
   const whereFragments = (qb: Record<string, jest.Mock>): string =>
     [...qb.where!.mock.calls, ...qb.andWhere!.mock.calls]
@@ -174,7 +206,11 @@ describe('ConnectionsService', () => {
       upsert: jest.fn().mockResolvedValue({ identifiers: [] }),
     };
     connectionDeclines = { findOne: jest.fn().mockResolvedValue(null) };
-    profiles = { findOne: jest.fn(), find: jest.fn().mockResolvedValue([]) };
+    profiles = {
+      findOne: jest.fn(),
+      find: jest.fn().mockResolvedValue([]),
+      createQueryBuilder: jest.fn(() => visibilityQbStub()),
+    };
     vouchService = {
       getActiveVoucheeIds: jest.fn().mockResolvedValue([]),
       getVouchDirections: jest.fn().mockResolvedValue({
@@ -183,14 +219,21 @@ describe('ConnectionsService', () => {
       }),
     };
     emitter = { emit: jest.fn() };
-    blockFilter = { isBlockedEitherWay: jest.fn().mockResolvedValue(false) };
+    blockFilter = {
+      isBlockedEitherWay: jest.fn().mockResolvedValue(false),
+      // The SQL gate is exercised by the visibility stub's hidden ids.
+      excludeBlocked: jest.fn((qb: unknown) => qb),
+    };
     // `findOne` is the unblock's "does this actor hold a block" read; no
     // block row unless a test seeds one.
     blocks = {
       exist: jest.fn().mockResolvedValue(false),
       findOne: jest.fn().mockResolvedValue(null),
     };
-    hiddenFrom = { isHiddenFrom: jest.fn().mockResolvedValue(false) };
+    hiddenFrom = {
+      isHiddenFrom: jest.fn().mockResolvedValue(false),
+      excludeHiddenFrom: jest.fn((qb: unknown) => qb),
+    };
     // An empty map = no takedown on file for anyone.
     contentModeration = { statesFor: jest.fn().mockResolvedValue(new Map()) };
     notifications = { find: jest.fn().mockResolvedValue([]) };
@@ -271,6 +314,17 @@ describe('ConnectionsService', () => {
         status: 429,
         code: 'CONNECTION_REQUEST_DAILY_LIMIT',
       });
+    });
+
+    it("counts only stashed requests the requester's own block holds toward the open cap", async () => {
+      await service.requestConnection('me', 'them');
+      const [capSql, capParams] = dataSource.query.mock.calls[0] as [
+        string,
+        unknown[],
+      ];
+      // SEC-165: a request the addressee's block stashed takes no slot.
+      expect(capSql).toContain('outgoing."blocked_by" = $1');
+      expect(capParams[0]).toBe('me');
     });
 
     it('refuses a request past 40 open pending requests with a 429', async () => {
@@ -1978,6 +2032,13 @@ describe('ConnectionsService', () => {
     // and is never reshuffled by (2) since acceptedConnectionsAmong only
     // narrows a Set (membership test), the final list is filtered from (1)'s
     // ordered array, not rebuilt from the Set.
+    //
+    // SEC-161: between the two, every mutual passes the viewer's visibility
+    // resolver and a `privateNetwork` flag read on `profiles.find`. The
+    // resolver here sees everyone; the shield tests below narrow it.
+    const everyoneVisible = jest.fn((userIds: string[]) =>
+      Promise.resolve(new Set(userIds)),
+    );
 
     it('orders mutuals by how long `them` has known each one, oldest first, and is unaffected by the profiles lookup row order', async () => {
       connections.find
@@ -2015,7 +2076,7 @@ describe('ConnectionsService', () => {
         },
       ]);
 
-      const result = await service.mutualMembers('me', 'them');
+      const result = await service.mutualMembers('me', 'them', everyoneVisible);
 
       expect(result).toEqual({
         count: 2,
@@ -2057,21 +2118,30 @@ describe('ConnectionsService', () => {
         { userId: 'b', slug: 'bo', firstName: 'Bo', lastName: 'Byrne' },
       ]);
 
-      const result = await service.mutualMembers('me', 'them', 2);
+      const result = await service.mutualMembers(
+        'me',
+        'them',
+        everyoneVisible,
+        2,
+      );
 
       expect(result.count).toBe(3);
       expect(result.members).toHaveLength(2);
-      // Only the top-2 ids (a, b) are ever looked up — c's profile is never
-      // fetched.
+      // Only the top-2 ids (a, b) have their names looked up. c is read for
+      // the `privateNetwork` flag alone.
       expect(profiles.find).toHaveBeenCalledWith(
         expect.objectContaining({ where: { userId: In(['a', 'b']) } }),
       );
+      expect(profiles.find).toHaveBeenCalledWith({
+        where: { userId: In(['a', 'b', 'c']) },
+        select: { userId: true, privateNetwork: true },
+      });
     });
 
     it('short-circuits to {count: 0, members: []} when `them` has no accepted connections, skipping the profile lookup', async () => {
       connections.find.mockResolvedValueOnce([]);
 
-      const result = await service.mutualMembers('me', 'them');
+      const result = await service.mutualMembers('me', 'them', everyoneVisible);
 
       expect(result).toEqual({ count: 0, members: [] });
       expect(profiles.find).not.toHaveBeenCalled();
@@ -2086,9 +2156,235 @@ describe('ConnectionsService', () => {
           { requesterId: 'them', addresseeId: 'a', status: 'accepted' },
         ])
         .mockResolvedValueOnce([]); // viewer shares none of them
-      const result = await service.mutualMembers('me', 'them');
+      const result = await service.mutualMembers('me', 'them', everyoneVisible);
       expect(result).toEqual({ count: 0, members: [] });
       expect(profiles.find).not.toHaveBeenCalled();
+    });
+
+    // SEC-161: a mutual the viewer may not see (inactive, blocked either way,
+    // hidden from the viewer, hidden for 24 hours, taken down) leaves the
+    // names AND the count, so "1 mutual" with no name never points at them.
+    it('drops a mutual outside the viewer visibility boundary from the names and the count', async () => {
+      connections.find
+        .mockResolvedValueOnce([
+          { requesterId: 'them', addresseeId: 'a', status: 'accepted' },
+          { requesterId: 'them', addresseeId: 'b', status: 'accepted' },
+        ])
+        .mockResolvedValueOnce([
+          { requesterId: 'me', addresseeId: 'a', status: 'accepted' },
+          { requesterId: 'me', addresseeId: 'b', status: 'accepted' },
+        ]);
+      const onlyBVisible = jest.fn(() => Promise.resolve(new Set(['b'])));
+      profiles.find.mockResolvedValue([
+        { userId: 'b', slug: 'bo', firstName: 'Bo', lastName: 'Byrne' },
+      ]);
+
+      const result = await service.mutualMembers('me', 'them', onlyBVisible);
+
+      expect(onlyBVisible).toHaveBeenCalledWith(['a', 'b']);
+      expect(result).toEqual({
+        count: 1,
+        members: [
+          { slug: 'bo', firstName: 'Bo', lastName: 'Byrne', avatarUrl: null },
+        ],
+      });
+      expect(profiles.find).not.toHaveBeenCalledWith(
+        expect.objectContaining({ where: { userId: In(['a']) } }),
+      );
+    });
+
+    // SEC-161: a mutual who keeps their own trust network private is never
+    // shown as connected to the member, by name or by count.
+    it('drops a mutual who keeps their own trust network private from the names and the count', async () => {
+      connections.find
+        .mockResolvedValueOnce([
+          { requesterId: 'them', addresseeId: 'a', status: 'accepted' },
+          { requesterId: 'them', addresseeId: 'b', status: 'accepted' },
+        ])
+        .mockResolvedValueOnce([
+          { requesterId: 'me', addresseeId: 'a', status: 'accepted' },
+          { requesterId: 'me', addresseeId: 'b', status: 'accepted' },
+        ]);
+      profiles.find
+        // The flag read over every visible mutual: a keeps theirs private.
+        .mockResolvedValueOnce([
+          { userId: 'a', privateNetwork: true },
+          { userId: 'b', privateNetwork: false },
+        ])
+        // The name read over the top slice, which is b alone.
+        .mockResolvedValueOnce([
+          { userId: 'b', slug: 'bo', firstName: 'Bo', lastName: 'Byrne' },
+        ]);
+
+      const result = await service.mutualMembers('me', 'them', everyoneVisible);
+
+      expect(result).toEqual({
+        count: 1,
+        members: [
+          { slug: 'bo', firstName: 'Bo', lastName: 'Byrne', avatarUrl: null },
+        ],
+      });
+      expect(profiles.find).toHaveBeenLastCalledWith(
+        expect.objectContaining({ where: { userId: In(['b']) } }),
+      );
+    });
+
+    it('answers zero without a profile read when every mutual is outside the boundary', async () => {
+      connections.find
+        .mockResolvedValueOnce([
+          { requesterId: 'them', addresseeId: 'a', status: 'accepted' },
+        ])
+        .mockResolvedValueOnce([
+          { requesterId: 'me', addresseeId: 'a', status: 'accepted' },
+        ]);
+      const nobodyVisible = jest.fn(() => Promise.resolve(new Set<string>()));
+
+      const result = await service.mutualMembers('me', 'them', nobodyVisible);
+
+      expect(result).toEqual({ count: 0, members: [] });
+      expect(profiles.find).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('visibleMutualCountsByUserIds (SEC-164)', () => {
+    // `a` shares x and y with the viewer, `b` shares x and z.
+    const seedSharedConnections = (): void => {
+      connections.find
+        .mockResolvedValueOnce([
+          { requesterId: 'a', addresseeId: 'x', status: 'accepted' },
+          { requesterId: 'a', addresseeId: 'y', status: 'accepted' },
+          { requesterId: 'b', addresseeId: 'x', status: 'accepted' },
+          { requesterId: 'z', addresseeId: 'b', status: 'accepted' },
+        ])
+        .mockResolvedValueOnce([
+          { requesterId: 'me', addresseeId: 'x', status: 'accepted' },
+          { requesterId: 'me', addresseeId: 'y', status: 'accepted' },
+          { requesterId: 'z', addresseeId: 'me', status: 'accepted' },
+        ]);
+    };
+
+    it('counts every shared connection when no mutual is shielded', async () => {
+      seedSharedConnections();
+
+      const counts = await service.visibleMutualCountsByUserIds('me', [
+        'a',
+        'b',
+      ]);
+
+      expect(counts).toEqual(
+        new Map([
+          ['a', 2],
+          ['b', 2],
+        ]),
+      );
+    });
+
+    it('leaves out mutuals hidden from the viewer and mutuals with a private network, in two batched reads', async () => {
+      seedSharedConnections();
+      const visibilityQb = visibilityQbStub(['y']);
+      profiles.createQueryBuilder.mockReturnValue(visibilityQb);
+      profiles.find.mockResolvedValue([
+        { userId: 'x', privateNetwork: false },
+        { userId: 'z', privateNetwork: true },
+      ]);
+
+      const counts = await service.visibleMutualCountsByUserIds('me', [
+        'a',
+        'b',
+      ]);
+
+      // `a` keeps x (y is hidden from the viewer); `b` keeps x (z keeps a
+      // private network), so neither card shows more than the chip names.
+      expect(counts).toEqual(
+        new Map([
+          ['a', 1],
+          ['b', 1],
+        ]),
+      );
+      expect(profiles.createQueryBuilder).toHaveBeenCalledTimes(1);
+      expect(visibilityQb.where).toHaveBeenCalledWith(expect.any(String), {
+        visibleCandidateIds: ['x', 'y', 'z'],
+      });
+      expect(blockFilter.excludeBlocked).toHaveBeenCalledWith(
+        visibilityQb,
+        'me',
+        '"p"."user_id"',
+      );
+      expect(hiddenFrom.excludeHiddenFrom).toHaveBeenCalledWith(
+        visibilityQb,
+        'me',
+        '"p"."user_id"',
+      );
+      expect(whereFragments(visibilityQb)).toContain('member_takedown');
+      expect(whereFragments(visibilityQb)).toContain('hidden_until');
+      expect(profiles.find).toHaveBeenCalledTimes(1);
+      expect(profiles.find).toHaveBeenCalledWith({
+        where: { userId: In(['x', 'z']) },
+        select: { userId: true, privateNetwork: true },
+      });
+    });
+
+    it('drops a member from the map once every shared connection is shielded', async () => {
+      seedSharedConnections();
+      profiles.createQueryBuilder.mockReturnValue(visibilityQbStub(['x', 'y']));
+
+      const counts = await service.visibleMutualCountsByUserIds('me', [
+        'a',
+        'b',
+      ]);
+
+      expect(counts).toEqual(new Map([['b', 1]]));
+    });
+
+    it('keeps the raw count for the access gate', async () => {
+      seedSharedConnections();
+      profiles.createQueryBuilder.mockReturnValue(
+        visibilityQbStub(['x', 'y', 'z']),
+      );
+
+      const counts = await service.mutualCountsByUserIds('me', ['a', 'b']);
+
+      expect(counts).toEqual(
+        new Map([
+          ['a', 2],
+          ['b', 2],
+        ]),
+      );
+      expect(profiles.createQueryBuilder).not.toHaveBeenCalled();
+    });
+
+    it('feeds the shielded count to connection cards', async () => {
+      connections.findAndCount.mockResolvedValue([
+        [
+          {
+            id: 'c1',
+            status: ConnectionStatus.Accepted,
+            requesterId: 'me',
+            addresseeId: 'a',
+            introducedBy: null,
+            createdAt: new Date(),
+            respondedAt: new Date(),
+            requestMessage: null,
+            requestReason: null,
+          },
+        ],
+        1,
+      ]);
+      connections.find
+        .mockResolvedValueOnce([
+          { requesterId: 'a', addresseeId: 'x', status: 'accepted' },
+        ])
+        .mockResolvedValueOnce([
+          { requesterId: 'me', addresseeId: 'x', status: 'accepted' },
+        ]);
+      profiles.createQueryBuilder.mockReturnValue(visibilityQbStub(['x']));
+      profiles.find.mockResolvedValue([
+        { userId: 'a', slug: 'a', firstName: 'A', lastName: 'Ok' },
+      ]);
+
+      const { items } = await service.list('me', 'all');
+
+      expect(items[0]?.mutuals).toBe(0);
     });
   });
 });

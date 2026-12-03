@@ -430,6 +430,10 @@ export class ForumFundingService {
    * reached or the fundraiser is closed. Author only. A second call keeps the
    * first ending, so a double tap cannot rewrite the reason.
    *
+   * Stays open in an archived community (ENG-764): ending an ask is one of
+   * the exits `FORUM_COMMUNITY_ARCHIVED_CODE` lists, so an archived community
+   * stops asking for money once its author says so.
+   *
    * The write is conditional (`ended_at IS NULL`) and the row is read back
    * after it, so two ends racing past the first read still settle on one
    * reason: whichever UPDATE lands first wins, the other matches no row, and

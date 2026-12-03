@@ -420,7 +420,9 @@ export class EventCommunitiesService {
           })
         : Promise.resolve(0),
       inviterId
-        ? this.connectionsService.mutualCountsByUserIds(viewerId, [inviterId])
+        ? this.connectionsService.visibleMutualCountsByUserIds(viewerId, [
+            inviterId,
+          ])
         : Promise.resolve(new Map<string, number>()),
     ]);
     const isCancelled = event.status === EventStatus.Cancelled;

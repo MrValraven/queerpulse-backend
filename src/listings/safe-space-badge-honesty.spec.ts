@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { Event } from '../events/entities/event.entity';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -247,6 +248,20 @@ describe('DirectoryService safe-space badge suspension', () => {
         {
           provide: getRepositoryToken(SafeSpaceMemberVouch),
           useValue: { find: jest.fn().mockResolvedValue([]) },
+        },
+        // SEC-160: copy on write hands every photo back as it is here.
+        {
+          provide: SlotPhotoKeysService,
+          useValue: {
+            adoptPhotoKeyForSlot: jest.fn((value: string) =>
+              Promise.resolve(value),
+            ),
+            // ENG-743: nothing else references a replaced photo here.
+            replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
+              Promise.resolve(values),
+            ),
+            discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
+          },
         },
         {
           provide: ContentModerationService,

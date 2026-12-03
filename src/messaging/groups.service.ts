@@ -62,6 +62,8 @@ import {
   MessageCreatedEvent,
 } from './messaging.events';
 import { MessagingCoreService } from './messaging-core.service';
+import { GROUP_MEMBERSHIP_ENDED_CODE } from './messages.service';
+import { GROUP_ROLE_REQUIRED_CODE } from './message-annotations.service';
 
 /** Messaging scan section 8 (Groups) coded errors, mirroring
  *  `PIN_LIMIT_REACHED_CODE`'s convention (`message-annotations.service.ts`)
@@ -79,6 +81,52 @@ export const GROUP_ADD_REFUSED_CODE = 'GROUP_ADD_REFUSED';
  *  (`Conversation.eventMatchGroupId` set). Nobody can add, invite, rename,
  *  change roles, transfer or dissolve it; leaving stays open. */
 export const MATCHED_GROUP_LOCKED_CODE = 'MATCHED_GROUP_LOCKED';
+/** ENG-748: member management refusals, one code per cause so the frontend
+ *  names the real reason. `removeMember` targeting the caller themself: a
+ *  member steps out through leave. */
+export const GROUP_REMOVE_SELF_CODE = 'GROUP_REMOVE_SELF';
+/** ENG-748: the target of a remove, role change or owner transfer has no
+ *  active seat in the group (never joined, or already gone). */
+export const GROUP_MEMBER_NOT_FOUND_CODE = 'GROUP_MEMBER_NOT_FOUND';
+/** ENG-748: `removeMember` aimed at the owner, who can only leave or hand
+ *  the group over. */
+export const GROUP_OWNER_NOT_REMOVABLE_CODE = 'GROUP_OWNER_NOT_REMOVABLE';
+/** ENG-748: an admin tried to remove another admin; only the owner can. */
+export const GROUP_ADMIN_REMOVAL_NEEDS_OWNER_CODE =
+  'GROUP_ADMIN_REMOVAL_NEEDS_OWNER';
+/** ENG-748: `changeMemberRole` aimed at the caller's own seat. */
+export const GROUP_ROLE_SELF_CODE = 'GROUP_ROLE_SELF';
+/** ENG-748: `changeMemberRole` aimed at the owner; ownership moves only
+ *  through `transferOwnership`. */
+export const GROUP_OWNER_ROLE_LOCKED_CODE = 'GROUP_OWNER_ROLE_LOCKED';
+/** ENG-754: `transferOwnership` aimed at the caller, who already owns the
+ *  group. */
+export const GROUP_TRANSFER_SELF_CODE = 'GROUP_TRANSFER_SELF';
+/** ENG-754: a group route reached a conversation that is no group (a direct
+ *  thread, or no conversation at all). */
+export const NOT_GROUP_CONVERSATION_CODE = 'NOT_GROUP_CONVERSATION';
+/** ENG-754: an owner only action (role change, owner transfer, ending the
+ *  group, Go together's own seat and end calls) from a caller without the
+ *  owner seat. Admin level actions refuse with `GROUP_ROLE_REQUIRED_CODE`
+ *  (`message-annotations.service.ts`), the code pins already use. */
+export const GROUP_OWNER_REQUIRED_CODE = 'GROUP_OWNER_REQUIRED';
+/** ENG-754: Go together's own seat and end calls reached a group it did not
+ *  form. */
+export const NOT_MATCHED_GROUP_CODE = 'NOT_MATCHED_GROUP';
+/** ENG-754: a create or rename left the group name empty. */
+export const GROUP_NAME_REQUIRED_CODE = 'GROUP_NAME_REQUIRED';
+/** ENG-754: a create or add named nobody besides the caller. */
+export const GROUP_MEMBERS_REQUIRED_CODE = 'GROUP_MEMBERS_REQUIRED';
+/** ENG-754: a picked handle matches no member profile. */
+export const GROUP_CANDIDATE_NOT_FOUND_CODE = 'GROUP_CANDIDATE_NOT_FOUND';
+/** ENG-754: everyone picked for an add already holds an active seat. */
+export const GROUP_NO_NEW_MEMBERS_CODE = 'GROUP_NO_NEW_MEMBERS';
+/** ENG-754: a role change asked for a role other than admin or member. */
+export const GROUP_ROLE_INVALID_CODE = 'GROUP_ROLE_INVALID';
+/** ENG-754: a candidate who is no accepted connection of the adder. A block
+ *  either way is checked first and answers `GROUP_ADD_REFUSED_CODE`, so this
+ *  code never stands in for a block. */
+export const GROUP_ADD_NOT_CONNECTED_CODE = 'GROUP_ADD_NOT_CONNECTED';
 
 /**
  * Plain-text `body` for each kind of system message. This is only a FALLBACK for
@@ -183,13 +231,21 @@ export class GroupsService {
     await this.core.assertInitiatorIsProfile(initiatorIdentityId);
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
-      throw new BadRequestException('A group needs a name');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'A group needs a name',
+        code: GROUP_NAME_REQUIRED_CODE,
+      });
     }
     const uniqueHandles = [
       ...new Set(memberHandles.map((handle) => handle.trim()).filter(Boolean)),
     ];
     if (!uniqueHandles.length) {
-      throw new BadRequestException('A group needs at least one other member');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'A group needs at least one other member',
+        code: GROUP_MEMBERS_REQUIRED_CODE,
+      });
     }
     const profiles = await this.profiles.find({
       where: { slug: In(uniqueHandles) },
@@ -202,7 +258,11 @@ export class GroupsService {
     for (const handle of uniqueHandles) {
       const profile = profileByHandle.get(handle);
       if (!profile) {
-        throw new NotFoundException(`Member not found: ${handle}`);
+        throw new NotFoundException({
+          statusCode: 404,
+          message: `Member not found: ${handle}`,
+          code: GROUP_CANDIDATE_NOT_FOUND_CODE,
+        });
       }
       if (profile.userId === userId) {
         continue;
@@ -212,7 +272,11 @@ export class GroupsService {
       }
     }
     if (!memberUserIds.length) {
-      throw new BadRequestException('A group needs at least one other member');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'A group needs at least one other member',
+        code: GROUP_MEMBERS_REQUIRED_CODE,
+      });
     }
     // PRD-353: seat-or-invite split. A brand-new group has no prior
     // participant rows to check (nobody could have left/been removed from a
@@ -363,7 +427,11 @@ export class GroupsService {
   }): Promise<{ conversationId: string }> {
     const trimmedTitle = input.title.trim();
     if (!trimmedTitle) {
-      throw new BadRequestException('A group needs a name');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'A group needs a name',
+        code: GROUP_NAME_REQUIRED_CODE,
+      });
     }
     const ownerIdentityId = await this.identities.resolveProfileIdentityId(
       input.ownerUserId,
@@ -447,7 +515,11 @@ export class GroupsService {
       ownerUserId,
     );
     if (convo.dissolvedAt) {
-      throw new BadRequestException('This Go together group has ended');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'This Go together group has ended',
+        code: GROUP_DISSOLVED_CODE,
+      });
     }
     const candidateUserIds = [...new Set(memberUserIds)].filter(
       (memberUserId) => memberUserId !== ownerUserId,
@@ -547,7 +619,11 @@ export class GroupsService {
       where: { id: conversationId },
     });
     if (!convo || convo.kind !== ConversationKind.Group) {
-      throw new BadRequestException('This is not a group conversation');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'This is not a group conversation',
+        code: NOT_GROUP_CONVERSATION_CODE,
+      });
     }
     if (participant.leftAt) {
       return { ok: true };
@@ -687,7 +763,11 @@ export class GroupsService {
       ...new Set(memberHandles.map((handle) => handle.trim()).filter(Boolean)),
     ];
     if (!uniqueHandles.length) {
-      throw new BadRequestException('Pick at least one member to add');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'Pick at least one member to add',
+        code: GROUP_MEMBERS_REQUIRED_CODE,
+      });
     }
     const profiles = await this.profiles.find({
       where: { slug: In(uniqueHandles) },
@@ -726,7 +806,11 @@ export class GroupsService {
     for (const handle of uniqueHandles) {
       const profile = profileByHandle.get(handle);
       if (!profile) {
-        throw new NotFoundException(`Member not found: ${handle}`);
+        throw new NotFoundException({
+          statusCode: 404,
+          message: `Member not found: ${handle}`,
+          code: GROUP_CANDIDATE_NOT_FOUND_CODE,
+        });
       }
       if (profile.userId === actorUserId) {
         continue;
@@ -742,7 +826,11 @@ export class GroupsService {
       addedUserIds.push(profile.userId);
     }
     if (!addedUserIds.length) {
-      throw new BadRequestException('No new members to add');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'No new members to add',
+        code: GROUP_NO_NEW_MEMBERS_CODE,
+      });
     }
     // PRD-353: seat-or-invite split. A candidate with a PRIOR row here always
     // has `existing.leftAt` set (an active one was already skipped above), so
@@ -899,24 +987,49 @@ export class GroupsService {
       ConversationRole.Admin,
     );
     if (targetUserId === actorUserId) {
-      throw new BadRequestException('Use leave to remove yourself');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'Use leave to remove yourself',
+        code: GROUP_REMOVE_SELF_CODE,
+      });
     }
     const target = await this.participants.findOne({
       where: { conversationId, userId: targetUserId },
       select: { id: true, role: true, leftAt: true },
     });
-    if (!target || target.leftAt) {
-      throw new NotFoundException('That member is not in this group');
+    if (!target) {
+      throw new NotFoundException({
+        statusCode: 404,
+        message: 'That member is not in this group',
+        code: GROUP_MEMBER_NOT_FOUND_CODE,
+      });
+    }
+    if (target.leftAt) {
+      // ENG-737: the seat is already empty (a retried or double-tapped
+      // remove, or the member left first), so answer exactly like the
+      // in-transaction path below does when its conditional write matches no
+      // row: the group as it stands, with no pill and no events. This runs
+      // ahead of the role checks because a left row is no longer a member
+      // and nothing is written either way.
+      return this.toGroupConversationResponse(convo, actorUserId);
     }
     if (target.role === ConversationRole.Owner) {
-      throw new ForbiddenException('The group owner cannot be removed');
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'The group owner cannot be removed',
+        code: GROUP_OWNER_NOT_REMOVABLE_CODE,
+      });
     }
     // Admins manage members; only the owner acts on other admins.
     if (
       target.role === ConversationRole.Admin &&
       actor.role !== ConversationRole.Owner
     ) {
-      throw new ForbiddenException('Only the owner can remove an admin');
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'Only the owner can remove an admin',
+        code: GROUP_ADMIN_REMOVAL_NEEDS_OWNER_CODE,
+      });
     }
     const systemMessage = await this.dataSource.transaction(async (manager) => {
       const removedAt = new Date();
@@ -986,20 +1099,36 @@ export class GroupsService {
       ConversationRole.Owner,
     );
     if (role !== ConversationRole.Admin && role !== ConversationRole.Member) {
-      throw new BadRequestException('Role must be admin or member');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'Role must be admin or member',
+        code: GROUP_ROLE_INVALID_CODE,
+      });
     }
     if (targetUserId === actorUserId) {
-      throw new BadRequestException('You cannot change your own role');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'You cannot change your own role',
+        code: GROUP_ROLE_SELF_CODE,
+      });
     }
     const target = await this.participants.findOne({
       where: { conversationId, userId: targetUserId },
       select: { id: true, role: true, leftAt: true },
     });
     if (!target || target.leftAt) {
-      throw new NotFoundException('That member is not in this group');
+      throw new NotFoundException({
+        statusCode: 404,
+        message: 'That member is not in this group',
+        code: GROUP_MEMBER_NOT_FOUND_CODE,
+      });
     }
     if (target.role === ConversationRole.Owner) {
-      throw new ForbiddenException('The owner role cannot be changed here');
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'The owner role cannot be changed here',
+        code: GROUP_OWNER_ROLE_LOCKED_CODE,
+      });
     }
     if (target.role !== role) {
       const systemMessage = await this.dataSource.transaction(
@@ -1063,7 +1192,11 @@ export class GroupsService {
     if (changes.title !== undefined) {
       const trimmed = changes.title.trim();
       if (!trimmed) {
-        throw new BadRequestException('A group needs a name');
+        throw new BadRequestException({
+          statusCode: 400,
+          message: 'A group needs a name',
+          code: GROUP_NAME_REQUIRED_CODE,
+        });
       }
       if (trimmed !== convo.title) {
         convo.title = trimmed;
@@ -1160,14 +1293,22 @@ export class GroupsService {
       ConversationRole.Owner,
     );
     if (targetUserId === actorUserId) {
-      throw new BadRequestException('You are already the owner');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'You are already the owner',
+        code: GROUP_TRANSFER_SELF_CODE,
+      });
     }
     const target = await this.participants.findOne({
       where: { conversationId, userId: targetUserId },
       select: { id: true, leftAt: true },
     });
     if (!target || target.leftAt) {
-      throw new NotFoundException('That member is not in this group');
+      throw new NotFoundException({
+        statusCode: 404,
+        message: 'That member is not in this group',
+        code: GROUP_MEMBER_NOT_FOUND_CODE,
+      });
     }
     const systemMessage = await this.dataSource.transaction(async (manager) => {
       await manager.update(
@@ -1498,7 +1639,11 @@ export class GroupsService {
       where: { id: conversationId },
     });
     if (!convo || convo.kind !== ConversationKind.Group) {
-      throw new BadRequestException('This is not a group conversation');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'This is not a group conversation',
+        code: NOT_GROUP_CONVERSATION_CODE,
+      });
     }
     // PRD-357: a dissolved group is read-only for every write past this gate
     // (add, remove, role, owner transfer, rename/photo/description, and a
@@ -1524,10 +1669,28 @@ export class GroupsService {
       });
     }
     if (participant.leftAt) {
-      throw new ForbiddenException('You have left this group');
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'You have left this group',
+        code: GROUP_MEMBERSHIP_ENDED_CODE,
+      });
     }
     if (ROLE_RANK[participant.role] > ROLE_RANK[minRole]) {
-      throw new ForbiddenException('You do not have permission to do that');
+      // ENG-754: the code names which seat the action needs, so the member
+      // reads "only the owner" or "only the owner or an admin".
+      throw new ForbiddenException(
+        minRole === ConversationRole.Owner
+          ? {
+              statusCode: 403,
+              message: 'Only the group owner can do that',
+              code: GROUP_OWNER_REQUIRED_CODE,
+            }
+          : {
+              statusCode: 403,
+              message: 'Only the group owner or an admin can do that',
+              code: GROUP_ROLE_REQUIRED_CODE,
+            },
+      );
     }
     return { participant, convo };
   }
@@ -1552,7 +1715,11 @@ export class GroupsService {
       convo.kind !== ConversationKind.Group ||
       !convo.eventMatchGroupId
     ) {
-      throw new BadRequestException('This is not a Go together group');
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'This is not a Go together group',
+        code: NOT_MATCHED_GROUP_CODE,
+      });
     }
     const participant = await this.core.requireParticipant(
       conversationId,
@@ -1562,7 +1729,11 @@ export class GroupsService {
       participant.role !== ConversationRole.Owner ||
       (participant.leftAt != null && !convo.dissolvedAt)
     ) {
-      throw new ForbiddenException('Only the group owner can do that');
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'Only the group owner can do that',
+        code: GROUP_OWNER_REQUIRED_CODE,
+      });
     }
     return { participant, convo };
   }
@@ -1870,9 +2041,11 @@ export class GroupsService {
         });
       }
       if (!connectedUserIds.has(candidateUserId)) {
-        throw new ForbiddenException(
-          'You can only add accepted connections to a group',
-        );
+        throw new ForbiddenException({
+          statusCode: 403,
+          message: 'You can only add accepted connections to a group',
+          code: GROUP_ADD_NOT_CONNECTED_CODE,
+        });
       }
     }
   }
@@ -1919,6 +2092,9 @@ export class GroupsService {
     // stays accurate (a bare number leaks nothing) and is computed
     // independently rather than derived from `members.length`.
     const hasCallerLeft = callerRow?.leftAt != null;
+    // ENG-755: mirrors `requireGroupRole`'s MATCHED_GROUP_LOCKED check, so a
+    // control shows only when its action can succeed.
+    const isLockedByGoTogether = Boolean(convo.eventMatchGroupId);
     const activeMemberCount = participantRows.filter(
       (row) => row.leftAt == null,
     ).length;
@@ -2004,6 +2180,9 @@ export class GroupsService {
       id: convo.id,
       type: 'group',
       otherParticipant: null,
+      // Members-only images: the preview renders an image or document by its
+      // message reference on its own (`buildLastMessagePreview`), so this
+      // caller, which passes no identity context, hands out no storage key.
       lastMessage: clearedLastMessage
         ? this.core.buildLastMessagePreview(
             clearedLastMessage,
@@ -2102,17 +2281,22 @@ export class GroupsService {
       ),
       // Owner/admin only, active, not dissolved (`canDissolve`/
       // `canTransferOwnership` are OWNER only: an admin can manage the
-      // invite link but never end or hand off the group).
+      // invite link but never end or hand off the group). ENG-755: all
+      // three are false on a Go together matched group, where
+      // `requireGroupRole` refuses each action with MATCHED_GROUP_LOCKED.
       canManageInviteLink:
+        !isLockedByGoTogether &&
         !hasCallerLeft &&
         !convo.dissolvedAt &&
         (callerRow?.role === ConversationRole.Owner ||
           callerRow?.role === ConversationRole.Admin),
       canTransferOwnership:
+        !isLockedByGoTogether &&
         !hasCallerLeft &&
         !convo.dissolvedAt &&
         callerRow?.role === ConversationRole.Owner,
       canDissolve:
+        !isLockedByGoTogether &&
         !hasCallerLeft &&
         !convo.dissolvedAt &&
         callerRow?.role === ConversationRole.Owner,

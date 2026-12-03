@@ -13,6 +13,7 @@ import {
   CurrentUserData,
 } from '../auth/decorators/current-user.decorator';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
+import { isModeratorRole } from '../forum/forum-threads.service';
 import { ListMentionsQuery } from './dto/list-mentions.query';
 import { ResolveMentionNamesQuery } from './dto/resolve-mention-names.query';
 import { MentionNameResolveService } from './mention-name-resolve.service';
@@ -70,10 +71,14 @@ export class MentionsController {
     @CurrentUser() user: CurrentUserData,
     @Query() query: ResolveMentionNamesQuery,
   ) {
+    // The thread page's own staff answer (`ForumController` passes the same
+    // `isModeratorRole(user.role)` to `getBySlug`), so a thread title
+    // resolves for staff wherever that page opens the thread for them.
     return this.mentionNames.resolve(
       user.userId,
       query.refs,
       query.conversationId,
+      isModeratorRole(user.role),
     );
   }
 

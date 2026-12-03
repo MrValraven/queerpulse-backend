@@ -76,7 +76,7 @@ export class CinemaSubmissionsController {
   @ApiCreatedResponse({ description: '`CinemaSubmissionMine`.' })
   @ApiUnprocessableEntityResponse({
     description:
-      '`cinema_rights_not_confirmed`, `cinema_screener_url_required`, `cinema_upload_wrong_kind` or `cinema_submission_persona_kind`.',
+      '`cinema_rights_not_confirmed`, `cinema_screener_url_required`, `cinema_upload_wrong_kind`, `cinema_submission_persona_required` or `cinema_submission_persona_kind`.',
   })
   @ApiConflictResponse({
     description:

@@ -185,9 +185,11 @@ export class CinemaSubmissionsService {
       assertHttpsScreener(screenerUrl);
     }
     const isUploadDelivery = filmDelivery === 'upload';
-    if (dto.personaId) {
-      await this.assertPersonaOwner(dto.personaId, userId);
+    const personaId = dto.personaId;
+    if (!personaId) {
+      throw cinemaError('cinema_submission_persona_required');
     }
+    await this.assertPersonaOwner(personaId, userId);
     if (dto.openCallId) {
       await this.assertOpenCallAcceptsSubmissions(dto.openCallId, now);
     }
@@ -205,7 +207,7 @@ export class CinemaSubmissionsService {
       }
       const submission = manager.create(CinemaSubmission, {
         submitterUserId: userId,
-        personaId: dto.personaId ?? null,
+        personaId,
         openCallId: dto.openCallId ?? null,
         status: 'received',
         title: dto.title,

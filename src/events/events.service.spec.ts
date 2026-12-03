@@ -271,6 +271,8 @@ describe('EventsService', () => {
     id: 'e1',
     slug: 'x',
     title: 'X',
+    // The column is NOT NULL, so a stored row always carries a description.
+    description: '',
     hostId: 'u1',
     status: EventStatus.Published,
     cost: null,

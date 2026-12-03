@@ -1,10 +1,13 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { EventEmitter } from 'events';
 import type { Response } from 'express';
+import { PassThrough, Readable } from 'stream';
 import { StorageService } from '../storage/storage.service';
 import { Report, ReportSubjectType } from './entities/report.entity';
 import { ReportPhotoEvidenceController } from './report-photo-evidence.controller';
+import { REPORT_EVIDENCE_BYTES_REFUSED_CODE } from './report-message-attachment.controller';
 import { REPORT_ABOUT_ACTOR_CODE } from '../moderation/report-about-actor';
 
 const REPORT_ID = '3d2f8a10-9c4b-4d6e-8f01-2a3b4c5d6e7f';
@@ -32,14 +35,39 @@ function photoSnapshot(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function streamingResponse(method = 'GET') {
+  const sink = new PassThrough();
+  const chunks: Buffer[] = [];
+  sink.on('data', (chunk: Buffer) => chunks.push(chunk));
+  const headers: Record<string, string> = {};
+  // `pipeline` detaches listeners from `response.req`, so the stand-in
+  // request is an emitter.
+  const response = Object.assign(sink, {
+    req: Object.assign(new EventEmitter(), { method }),
+    setHeader: jest.fn((name: string, value: string) => {
+      headers[name] = value;
+    }),
+    status: jest.fn(),
+    redirect: jest.fn(),
+  });
+  response.status.mockReturnValue(response);
+  // A HEAD answer ends without a body; a GET's end comes from `pipeline`.
+  if (method === 'HEAD') {
+    Object.assign(response, { end: jest.fn() });
+  }
+  return { response, headers, body: () => Buffer.concat(chunks) };
+}
+
 describe('ReportPhotoEvidenceController', () => {
   let controller: ReportPhotoEvidenceController;
   let reports: { findOne: jest.Mock };
-  let storage: { headObject: jest.Mock; createPresignedDownload: jest.Mock };
-  let response: {
-    setHeader: jest.Mock;
-    redirect: jest.Mock;
+  let storage: {
+    headObject: jest.Mock;
+    validateImageMagicBytes: jest.Mock;
+    openObjectStream: jest.Mock;
+    createPresignedDownload: jest.Mock;
   };
+  let streamed: ReturnType<typeof streamingResponse>;
 
   beforeEach(async () => {
     reports = { findOne: jest.fn().mockResolvedValue(null) };
@@ -47,11 +75,17 @@ describe('ReportPhotoEvidenceController', () => {
       headObject: jest
         .fn()
         .mockResolvedValue({ contentType: 'image/jpeg', contentLength: 1024 }),
+      validateImageMagicBytes: jest.fn().mockResolvedValue('valid'),
+      openObjectStream: jest
+        .fn()
+        .mockImplementation(() =>
+          Promise.resolve(Readable.from([Buffer.from('reported-photo')])),
+        ),
       createPresignedDownload: jest
         .fn()
         .mockResolvedValue('https://bucket.example/signed'),
     };
-    response = { setHeader: jest.fn(), redirect: jest.fn() };
+    streamed = streamingResponse();
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [ReportPhotoEvidenceController],
@@ -63,10 +97,13 @@ describe('ReportPhotoEvidenceController', () => {
     controller = module.get(ReportPhotoEvidenceController);
   });
 
-  const serve = (viewer: typeof MODERATOR = MODERATOR) =>
-    controller.serve(REPORT_ID, viewer, response as unknown as Response);
+  const serve = (
+    viewer: typeof MODERATOR = MODERATOR,
+    target: ReturnType<typeof streamingResponse> = streamed,
+  ) =>
+    controller.serve(REPORT_ID, viewer, target.response as unknown as Response);
 
-  it('redirects a moderator to a short-lived presigned URL for the reported photo', async () => {
+  it('streams the reported photo to a moderator with no redirect to the bucket', async () => {
     reports.findOne.mockResolvedValue({
       id: REPORT_ID,
       subjectType: ReportSubjectType.EventPhoto,
@@ -78,16 +115,37 @@ describe('ReportPhotoEvidenceController', () => {
 
     await serve();
 
-    expect(storage.createPresignedDownload).toHaveBeenCalledWith(PHOTO_KEY);
-    expect(response.redirect).toHaveBeenCalledWith(
-      302,
-      'https://bucket.example/signed',
-    );
-    // Specific to who is asking, so no shared or browser cache may keep it.
-    expect(response.setHeader).toHaveBeenCalledWith(
-      'Cache-Control',
-      'private, no-store',
-    );
+    expect(storage.openObjectStream).toHaveBeenCalledWith(PHOTO_KEY);
+    expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    expect(streamed.response.redirect).not.toHaveBeenCalled();
+    expect(streamed.response.status).toHaveBeenCalledWith(200);
+    expect(streamed.body().toString()).toBe('reported-photo');
+    expect(streamed.headers).toEqual({
+      'Content-Type': 'image/jpeg',
+      // A constant name: the object's uuid stays on the server.
+      'Content-Disposition': 'inline; filename="photo.jpg"',
+      // Specific to who is asking, so no shared or browser cache may keep it.
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    // No header names the uploader or the bucket key.
+    expect(JSON.stringify(streamed.headers)).not.toContain(UPLOADER_ID);
+  });
+
+  it('answers HEAD from HeadObject without opening the body', async () => {
+    reports.findOne.mockResolvedValue({
+      id: REPORT_ID,
+      subjectType: ReportSubjectType.EventPhoto,
+      evidence: [photoSnapshot()],
+    });
+    const headRequest = streamingResponse('HEAD');
+
+    await serve(MODERATOR, headRequest);
+
+    expect(storage.openObjectStream).not.toHaveBeenCalled();
+    expect(headRequest.headers['Content-Length']).toBe('1024');
+    expect(headRequest.headers['Cache-Control']).toBe('private, no-store');
+    expect(headRequest.response.status).toHaveBeenCalledWith(200);
   });
 
   // The whole point of the report-scoped route: the key is resolved from the
@@ -101,7 +159,7 @@ describe('ReportPhotoEvidenceController', () => {
     });
 
     await expect(serve()).rejects.toThrow(NotFoundException);
-    expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    expect(storage.openObjectStream).not.toHaveBeenCalled();
   });
 
   it('refuses a report filed before the snapshot existed', async () => {
@@ -112,7 +170,7 @@ describe('ReportPhotoEvidenceController', () => {
     });
 
     await expect(serve()).rejects.toThrow(NotFoundException);
-    expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    expect(storage.openObjectStream).not.toHaveBeenCalled();
   });
 
   // A `jsonb` value is not a promise. A snapshot naming some other kind's key
@@ -130,14 +188,14 @@ describe('ReportPhotoEvidenceController', () => {
     });
 
     await expect(serve()).rejects.toThrow(NotFoundException);
-    expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    expect(storage.openObjectStream).not.toHaveBeenCalled();
   });
 
   // The photo is held by reference, so the uploader can delete it out from
-  // under an open report. The moderator must get an honest "gone" rather than a
-  // presigned URL that renders as a broken image they cannot tell from an
-  // outage. The report itself stays actionable on the snapshot's facts.
-  it('answers 404 rather than a broken image when the photo has been deleted', async () => {
+  // under an open report. The moderator gets an honest "gone": a stream of
+  // a missing object would render as a broken image they cannot tell from
+  // an outage. The report itself stays actionable on the snapshot's facts.
+  it('answers 404 when the photo has been deleted', async () => {
     reports.findOne.mockResolvedValue({
       id: REPORT_ID,
       subjectType: ReportSubjectType.EventPhoto,
@@ -146,7 +204,34 @@ describe('ReportPhotoEvidenceController', () => {
     storage.headObject.mockRejectedValue(new Error('NoSuchKey'));
 
     await expect(serve()).rejects.toThrow(NotFoundException);
-    expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    expect(storage.openObjectStream).not.toHaveBeenCalled();
+  });
+
+  it('refuses with the coded 404 when the bytes fail the magic-byte check', async () => {
+    reports.findOne.mockResolvedValue({
+      id: REPORT_ID,
+      subjectType: ReportSubjectType.EventPhoto,
+      evidence: [photoSnapshot()],
+    });
+    storage.validateImageMagicBytes.mockResolvedValue('mismatch');
+
+    const outcome = await serve().then(
+      () => null,
+      (error: unknown) => error,
+    );
+
+    expect(outcome).toBeInstanceOf(NotFoundException);
+    if (outcome instanceof NotFoundException) {
+      expect(outcome.getResponse()).toMatchObject({
+        statusCode: 404,
+        code: 'REPORT_EVIDENCE_BYTES_REFUSED',
+      });
+    }
+    expect(REPORT_EVIDENCE_BYTES_REFUSED_CODE).toBe(
+      'REPORT_EVIDENCE_BYTES_REFUSED',
+    );
+    expect(storage.validateImageMagicBytes).toHaveBeenCalledWith(PHOTO_KEY);
+    expect(storage.openObjectStream).not.toHaveBeenCalled();
   });
 
   it('answers 404 for a report id that does not exist', async () => {
@@ -174,6 +259,6 @@ describe('ReportPhotoEvidenceController', () => {
         code: REPORT_ABOUT_ACTOR_CODE,
       });
     }
-    expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    expect(storage.openObjectStream).not.toHaveBeenCalled();
   });
 });

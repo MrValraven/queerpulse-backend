@@ -415,6 +415,7 @@ describe('CinemaService', () => {
         playbackId: 'pb-1',
         durationSeconds: 7200,
         aspectRatio: '16:9',
+        hasVideoTrack: null,
       });
     });
 
@@ -430,7 +431,41 @@ describe('CinemaService', () => {
         playbackId: null,
         durationSeconds: null,
         aspectRatio: null,
+        hasVideoTrack: null,
       });
+    });
+
+    it('reads hasVideoTrack from the video.asset.ready track list', async () => {
+      const onAssetReady = jest
+        .spyOn(service, 'onAssetReady')
+        .mockResolvedValue(undefined);
+      await service.handleWebhookEvent({
+        type: 'video.asset.ready',
+        data: {
+          id: 'as-1',
+          tracks: [{ type: 'video' }, { type: 'audio' }],
+        },
+      });
+      expect(onAssetReady).toHaveBeenLastCalledWith(
+        'as-1',
+        expect.objectContaining({ hasVideoTrack: true }),
+      );
+      await service.handleWebhookEvent({
+        type: 'video.asset.ready',
+        data: { id: 'as-2', tracks: [{ type: 'audio' }] },
+      });
+      expect(onAssetReady).toHaveBeenLastCalledWith(
+        'as-2',
+        expect.objectContaining({ hasVideoTrack: false }),
+      );
+      await service.handleWebhookEvent({
+        type: 'video.asset.ready',
+        data: { id: 'as-3', tracks: [] },
+      });
+      expect(onAssetReady).toHaveBeenLastCalledWith(
+        'as-3',
+        expect.objectContaining({ hasVideoTrack: false }),
+      );
     });
 
     it('dispatches video.asset.errored with joined messages', async () => {
@@ -600,6 +635,7 @@ describe('CinemaService', () => {
         playbackId: 'pb-new',
         durationSeconds: 5400,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(updateCriteria()).toEqual({
         id: 'title-1',
@@ -626,6 +662,7 @@ describe('CinemaService', () => {
         playbackId: 'pb-new',
         durationSeconds: 5400,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(captions.attachAllForReadyAsset).toHaveBeenCalledWith(
         'title-1',
@@ -654,6 +691,7 @@ describe('CinemaService', () => {
         playbackId: 'pb-new',
         durationSeconds: 5400,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(captions.attachAllForReadyAsset).not.toHaveBeenCalled();
     });
@@ -673,6 +711,7 @@ describe('CinemaService', () => {
           playbackId: 'pb-new',
           durationSeconds: 5400,
           aspectRatio: '16:9',
+          hasVideoTrack: true,
         }),
       ).rejects.toThrow('db down');
       expect(titles.update).not.toHaveBeenCalled();
@@ -685,6 +724,7 @@ describe('CinemaService', () => {
         playbackId: 'pb-1',
         durationSeconds: 7200,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(titles.save).not.toHaveBeenCalled();
       expect(titles.update).not.toHaveBeenCalled();
@@ -704,6 +744,7 @@ describe('CinemaService', () => {
         playbackId: 'pb-2',
         durationSeconds: 6000,
         aspectRatio: '4:3',
+        hasVideoTrack: true,
       });
       expect(updateCriteria()).toEqual({
         id: 'title-1',
@@ -734,6 +775,7 @@ describe('CinemaService', () => {
         playbackId: 'pb-2',
         durationSeconds: 6000,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(captions.attachAllForReadyAsset).toHaveBeenCalledWith(
         'title-1',
@@ -762,6 +804,7 @@ describe('CinemaService', () => {
         playbackId: 'pb-2',
         durationSeconds: 6000,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(captions.attachAllForReadyAsset).not.toHaveBeenCalled();
       expect(mux.deleteAsset).not.toHaveBeenCalled();
@@ -781,6 +824,7 @@ describe('CinemaService', () => {
           playbackId: 'pb-2',
           durationSeconds: 6000,
           aspectRatio: '16:9',
+          hasVideoTrack: true,
         }),
       ).rejects.toThrow('db down');
       expect(titles.update).not.toHaveBeenCalled();
@@ -841,6 +885,7 @@ describe('CinemaService', () => {
           playbackId: 'pb',
           durationSeconds: 1,
           aspectRatio: null,
+          hasVideoTrack: true,
         }),
       ).rejects.toBeInstanceOf(BadRequestException);
       expect(titles.findOne).not.toHaveBeenCalled();
@@ -880,6 +925,7 @@ describe('CinemaService', () => {
         durationSeconds: 4800,
         aspectRatio: '16:9',
         errorMessage: null,
+        hasVideoTrack: true,
       });
       await service.syncAssetState('as-1');
       expect(mux.getAsset).toHaveBeenCalledWith('as-1');
@@ -904,6 +950,7 @@ describe('CinemaService', () => {
         durationSeconds: null,
         aspectRatio: null,
         errorMessage: 'bad codec',
+        hasVideoTrack: false,
       });
       await service.syncAssetState('as-1');
       const saved = savedTitle();
@@ -942,6 +989,7 @@ describe('CinemaService', () => {
         durationSeconds: null,
         aspectRatio: null,
         errorMessage: null,
+        hasVideoTrack: false,
       });
       await service.handleWebhookEvent({
         type: 'video.upload.asset_created',
@@ -1010,6 +1058,7 @@ describe('CinemaService', () => {
         playbackId: 'playback-9',
         durationSeconds: 600,
         aspectRatio: '16:9',
+        hasVideoTrack: null,
       });
       await service.handleWebhookEvent({
         type: 'video.asset.errored',

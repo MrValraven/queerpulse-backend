@@ -59,6 +59,13 @@ const FRESH_LANDING_KEY =
 const PROFILE_AVATAR_KEY =
   'avatars/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/cccccccc-cccc-4ccc-8ccc-cccccccccccc.webp';
 const STORED_FRAMING = { focusX: 0.2, focusY: 0.3, zoom: 2 };
+/** A gathering's own cover key: it names its uploader. */
+const EVENT_COVER_KEY = `event-covers/${OTHER_USER_ID}/dddddddd-dddd-4ddd-8ddd-dddddddddddd.webp`;
+/** A community's own cover key: it names its uploader. */
+const COMMUNITY_COVER_KEY = `community-covers/${OTHER_USER_ID}/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.webp`;
+/** A Google account photo: an external URL the homepage emits as it is. */
+const GOOGLE_AVATAR_URL =
+  'https://lh3.googleusercontent.com/a/member-photo=s96-c';
 
 /** Awaits `promise`, expects it to reject with `exceptionClass`, and returns
  *  the reason code its body carries. */
@@ -132,6 +139,8 @@ function makeCommunity(overrides: Partial<Community>): Community {
     accessTier: AccessTier.Public,
     archivedAt: null,
     frozenAt: null,
+    // Listed by default; a test that wants an unlisted community passes it.
+    isPubliclyListed: true,
     // Top-level by default; a test that wants a space passes `parentId`.
     parentId: null,
     // A community by default; a test that wants a book club passes `kind`.
@@ -563,6 +572,53 @@ describe('LandingService', () => {
       ]);
     });
 
+    it('drops a featured community that is unlisted or taken down by slug or id', async () => {
+      landingFeatures.find.mockImplementation(
+        ({ where }: { where: { section: LandingSection } }) => {
+          if (where.section !== LandingSection.Community) return [];
+          return ['c-listed', 'c-unlisted', 'c-slug-down', 'c-id-down'].map(
+            (targetId, position) =>
+              makeFeature({
+                id: `f-${targetId}`,
+                section: LandingSection.Community,
+                targetId,
+                position,
+                copy: { blurb: 'a community' },
+              }),
+          );
+        },
+      );
+      communities.find.mockResolvedValue([
+        makeCommunity({ id: 'c-listed', slug: 'listed-community' }),
+        makeCommunity({
+          id: 'c-unlisted',
+          slug: 'unlisted-community',
+          isPubliclyListed: false,
+        }),
+        makeCommunity({ id: 'c-slug-down', slug: 'slug-down-community' }),
+        makeCommunity({ id: 'c-id-down', slug: 'id-down-community' }),
+      ]);
+      contentModeration.find.mockResolvedValue([
+        {
+          subjectId: 'slug-down-community',
+          hiddenAt: new Date(),
+          removedAt: null,
+        },
+        { subjectId: 'c-id-down', hiddenAt: null, removedAt: new Date() },
+      ]);
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.communities.map((community) => community.slug)).toEqual([
+        'listed-community',
+      ]);
+      expect(contentModeration.find).toHaveBeenCalledTimes(1);
+      const [moderationQuery] = contentModeration.find.mock.calls[0] as [
+        { where: { subjectType: string } },
+      ];
+      expect(moderationQuery.where.subjectType).toBe('community');
+    });
+
     it('drops a changemaker that is not Published', async () => {
       landingFeatures.find.mockImplementation(
         ({ where }: { where: { section: LandingSection } }) => {
@@ -739,10 +795,11 @@ describe('LandingService', () => {
       expect(community.owner).toBeNull();
     });
 
-    it('a public, active owner with their photo visible renders name and avatar', async () => {
+    it('a public, active owner renders by name with no avatar, even with the photo visible', async () => {
       // Guards the positive path against a regression in `isPublicFace` (or
       // its wiring in `getPublicFeatures`) that would drop every owner
-      // indiscriminately, well past the ones the gate is meant to catch.
+      // indiscriminately, well past the ones the gate is meant to catch. The
+      // owner never agreed to the homepage, so the card shows initials.
       landingFeatures.find.mockImplementation(
         ({ where }: { where: { section: LandingSection } }) => {
           if (where.section !== LandingSection.Community) return [];
@@ -777,8 +834,83 @@ describe('LandingService', () => {
       if (!community) throw new Error('expected a featured community');
       expect(community.owner).toEqual({
         name: 'Open Owner',
-        avatarUrl: 'https://example.com/owner-avatar.jpg',
+        avatarUrl: null,
       });
+    });
+
+    it('roster faces carry no avatar, even for a member who shows their photo', async () => {
+      landingFeatures.find.mockImplementation(
+        ({ where }: { where: { section: LandingSection } }) => {
+          if (where.section !== LandingSection.Community) return [];
+          return [
+            makeFeature({
+              id: 'f-c',
+              section: LandingSection.Community,
+              targetId: 'c-1',
+              copy: { blurb: 'a community' },
+            }),
+          ];
+        },
+      );
+      communities.find.mockResolvedValue([
+        makeCommunity({ id: 'c-1', rosterVisible: true }),
+      ]);
+      dataSource.query.mockResolvedValue([
+        { communityId: 'c-1', firstName: 'Shown', lastName: 'Photo' },
+      ]);
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.communities[0]?.faces).toEqual([
+        { name: 'Shown Photo', avatarUrl: null },
+      ]);
+      const [sql] = dataSource.query.mock.calls[0] as [string];
+      expect(sql).not.toContain('avatar_url');
+    });
+
+    it('a community card shows its homepage copy of the cover while the cover is unchanged', async () => {
+      landingFeatures.find.mockImplementation(
+        ({ where }: { where: { section: LandingSection } }) => {
+          if (where.section !== LandingSection.Community) return [];
+          return [
+            makeFeature({
+              id: 'f-c',
+              section: LandingSection.Community,
+              targetId: 'c-1',
+              copy: {
+                blurb: 'a community',
+                imageKey: STORED_LANDING_KEY,
+                imageSourceKey: COMMUNITY_COVER_KEY,
+              },
+            }),
+            makeFeature({
+              id: 'f-c-stale',
+              section: LandingSection.Community,
+              targetId: 'c-2',
+              position: 1,
+              copy: {
+                imageKey: STORED_LANDING_KEY,
+                imageSourceKey: 'community-covers/old.webp',
+              },
+            }),
+          ];
+        },
+      );
+      communities.find.mockResolvedValue([
+        makeCommunity({ id: 'c-1', coverImageUrl: COMMUNITY_COVER_KEY }),
+        makeCommunity({
+          id: 'c-2',
+          slug: 'changed-cover',
+          coverImageUrl: COMMUNITY_COVER_KEY,
+        }),
+      ]);
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.communities.map((card) => card.coverImageUrl)).toEqual([
+        `${API_BASE_URL}/files/${STORED_LANDING_KEY}`,
+        null,
+      ]);
     });
 
     it('a featured member with the photo off ships a null avatar', async () => {
@@ -964,6 +1096,43 @@ describe('LandingService', () => {
       ]);
     });
 
+    it("a gathering card never emits the gathering's own cover key", async () => {
+      landingFeatures.find.mockImplementation(
+        ({ where }: { where: { section: LandingSection } }) => {
+          if (where.section !== LandingSection.Gathering) return [];
+          return [
+            makeFeature({
+              id: 'f-no-copy',
+              section: LandingSection.Gathering,
+              targetId: 'e-1',
+              copy: {},
+            }),
+            makeFeature({
+              id: 'f-copy',
+              section: LandingSection.Gathering,
+              targetId: 'e-2',
+              position: 1,
+              copy: {
+                imageKey: STORED_LANDING_KEY,
+                imageSourceKey: EVENT_COVER_KEY,
+              },
+            }),
+          ];
+        },
+      );
+      events.find.mockResolvedValue([
+        makeEvent({ id: 'e-1', coverImageUrl: EVENT_COVER_KEY }),
+        makeEvent({ id: 'e-2', coverImageUrl: EVENT_COVER_KEY }),
+      ]);
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.gatherings.map((card) => card.coverImageUrl)).toEqual([
+        null,
+        `${API_BASE_URL}/files/${STORED_LANDING_KEY}`,
+      ]);
+    });
+
     it('keeps only published stories and credits the byline as printed', async () => {
       landingFeatures.find.mockImplementation(
         ({ where }: { where: { section: LandingSection } }) => {
@@ -1057,6 +1226,52 @@ describe('LandingService', () => {
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
+    it('rejects a community a moderator took down', async () => {
+      communities.findOne.mockResolvedValue(
+        makeCommunity({ id: 'c-1', slug: 'taken-down-community' }),
+      );
+      contentModeration.find.mockResolvedValue([
+        {
+          subjectId: 'taken-down-community',
+          hiddenAt: new Date(),
+          removedAt: null,
+        },
+      ]);
+
+      const refusal = await refusalOf(
+        service.createFeature('admin-1', {
+          section: LandingSection.Community,
+          targetId: 'c-1',
+          copy: {},
+        }),
+        BadRequestException,
+      );
+      expect(refusal).toMatchObject({
+        code: 'landing_target_ineligible',
+        hiddenReason: 'not_public',
+      });
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects an unlisted community', async () => {
+      communities.findOne.mockResolvedValue(
+        makeCommunity({ id: 'c-1', isPubliclyListed: false }),
+      );
+
+      const refusal = await refusalOf(
+        service.createFeature('admin-1', {
+          section: LandingSection.Community,
+          targetId: 'c-1',
+          copy: {},
+        }),
+        BadRequestException,
+      );
+      expect(refusal).toMatchObject({
+        code: 'landing_target_ineligible',
+        hiddenReason: 'not_public',
+      });
+    });
+
     it('rejects a duplicate (section, target) as a ConflictException', async () => {
       profiles.findOne.mockResolvedValue(makeProfile({ userId: 'p-1' }));
       const uniqueViolation = Object.assign(new Error('duplicate key'), {
@@ -1108,6 +1323,131 @@ describe('LandingService', () => {
           targetUserId: 'p-1',
         }),
       );
+    });
+
+    it("copies the member's avatar to a homepage photo when the slot is created", async () => {
+      profiles.findOne.mockResolvedValue(
+        makeProfile({
+          userId: 'p-1',
+          avatarUrl: PROFILE_AVATAR_KEY,
+          photoFraming: STORED_FRAMING,
+        }),
+      );
+
+      const created = await service.createFeature('admin-1', {
+        section: LandingSection.Member,
+        targetId: 'p-1',
+        copy: { quote: 'Hello' },
+      });
+
+      expect(storage.copyObjectToHomepageLandingScope).toHaveBeenCalledWith(
+        PROFILE_AVATAR_KEY,
+      );
+      const [savedFeature] = manager.save.mock.calls.at(-1) as [LandingFeature];
+      const savedCopy = savedFeature.copy as LandingMemberCopy;
+      expect(savedCopy).toEqual({
+        quote: 'Hello',
+        photoKey: FRESH_LANDING_KEY,
+        photoSource: 'avatar',
+        photoSourceKey: PROFILE_AVATAR_KEY,
+        photoConsentedAt: savedCopy.photoConsentedAt,
+        photoConsentedBy: 'admin-1',
+        photoFraming: STORED_FRAMING,
+        photoFramedKey: FRESH_LANDING_KEY,
+      });
+      expect(created.copy).toEqual({ quote: 'Hello' });
+      expect(created.memberOverrides).toMatchObject({
+        hasLandingPhoto: true,
+        photoSource: 'avatar',
+        landingPhotoUrl: `${API_BASE_URL}/files/${FRESH_LANDING_KEY}`,
+        photoFraming: STORED_FRAMING,
+      });
+    });
+
+    it('records an external avatar with no copy, and the slot shows that URL', async () => {
+      profiles.findOne.mockResolvedValue(
+        makeProfile({ userId: 'p-1', avatarUrl: GOOGLE_AVATAR_URL }),
+      );
+
+      const created = await service.createFeature('admin-1', {
+        section: LandingSection.Member,
+        targetId: 'p-1',
+        copy: { quote: 'Hello' },
+      });
+
+      expect(storage.copyObjectToHomepageLandingScope).not.toHaveBeenCalled();
+      const [savedFeature] = manager.save.mock.calls.at(-1) as [LandingFeature];
+      expect(savedFeature.copy).toEqual({
+        quote: 'Hello',
+        photoSource: 'avatar',
+        photoSourceKey: GOOGLE_AVATAR_URL,
+      });
+      expect(created.memberOverrides?.landingPhotoUrl).toBe(GOOGLE_AVATAR_URL);
+    });
+
+    it('records the avatar with no copy when its object is missing', async () => {
+      profiles.findOne.mockResolvedValue(
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      );
+      storage.copyObjectToHomepageLandingScope.mockRejectedValue(
+        Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' }),
+      );
+
+      await service.createFeature('admin-1', {
+        section: LandingSection.Member,
+        targetId: 'p-1',
+        copy: { quote: 'Hello' },
+      });
+
+      const [savedFeature] = manager.save.mock.calls.at(-1) as [LandingFeature];
+      expect(savedFeature.copy).toEqual({
+        quote: 'Hello',
+        photoSource: 'avatar',
+        photoSourceKey: PROFILE_AVATAR_KEY,
+      });
+    });
+
+    it('saves the slot with no photo fields when the avatar copy fails for a passing reason', async () => {
+      profiles.findOne.mockResolvedValue(
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      );
+      storage.copyObjectToHomepageLandingScope.mockRejectedValue(
+        Object.assign(new Error('socket hang up'), { name: 'TimeoutError' }),
+      );
+
+      await service.createFeature('admin-1', {
+        section: LandingSection.Member,
+        targetId: 'p-1',
+        copy: { quote: 'Hello' },
+      });
+
+      const [savedFeature] = manager.save.mock.calls.at(-1) as [LandingFeature];
+      expect(savedFeature.copy).toEqual({ quote: 'Hello' });
+    });
+
+    it('a duplicate create deletes the avatar copy it minted', async () => {
+      profiles.findOne.mockResolvedValue(
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      );
+      manager.save.mockRejectedValue(
+        Object.assign(new Error('duplicate key'), {
+          driverError: {
+            code: '23505',
+            constraint: 'UQ_landing_feature_section_target',
+          },
+        }),
+      );
+
+      await refusalOf(
+        service.createFeature('admin-1', {
+          section: LandingSection.Member,
+          targetId: 'p-1',
+          copy: { quote: 'Hello' },
+        }),
+        ConflictException,
+      );
+
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith(FRESH_LANDING_KEY);
     });
   });
 
@@ -1178,6 +1518,29 @@ describe('LandingService', () => {
 
       expect(created.eligible).toBe(true);
       expect(created.target?.slug).toBe('supper-club');
+    });
+
+    it("copies a gathering's cover to a homepage image when the slot is created", async () => {
+      events.findOne.mockResolvedValue(
+        makeEvent({ id: 'e-1', coverImageUrl: EVENT_COVER_KEY }),
+      );
+
+      const created = await service.createFeature('admin-1', {
+        section: LandingSection.Gathering,
+        targetId: 'e-1',
+        copy: { blurb: 'Editor pick' },
+      });
+
+      expect(storage.copyObjectToHomepageLandingScope).toHaveBeenCalledWith(
+        EVENT_COVER_KEY,
+      );
+      const [savedFeature] = manager.save.mock.calls.at(-1) as [LandingFeature];
+      expect(savedFeature.copy).toEqual({
+        blurb: 'Editor pick',
+        imageKey: FRESH_LANDING_KEY,
+        imageSourceKey: EVENT_COVER_KEY,
+      });
+      expect(created.copy).toEqual({ blurb: 'Editor pick' });
     });
 
     it('rejects a story that is not published yet', async () => {
@@ -1280,6 +1643,23 @@ describe('LandingService', () => {
       expect(communityQuery.andWhere).toHaveBeenCalledWith(
         'community.kind = :communityKindFilter',
         { communityKindFilter: 'community' },
+      );
+    });
+
+    it('offers only listed communities clear of a takedown in the homepage community picker', async () => {
+      const communityQuery = qbStub();
+      communities.createQueryBuilder.mockReturnValue(communityQuery);
+
+      await service.listEligible(LandingSection.Community);
+
+      expect(communityQuery.andWhere).toHaveBeenCalledWith(
+        '"community"."is_publicly_listed" = true',
+      );
+      expect(communityQuery.andWhere).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `"community_moderation"."subject_id" IN ("community"."slug", "community"."id"::text)`,
+        ),
+        { communitySubjectType: 'community' },
       );
     });
 
@@ -1553,13 +1933,33 @@ describe('LandingService', () => {
       expect(result.members[0]?.photoFraming).toBeNull();
     });
 
-    it('getPublicFeatures drops a framing whose photoFramedKey no longer matches the profile avatar', async () => {
+    it("getPublicFeatures never falls back to the profile's private avatar key", async () => {
       featureMember(
         {
           quote: 'Real words',
           photoFraming: STORED_FRAMING,
-          photoFramedKey:
-            'avatars/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/dddddddd-dddd-4ddd-8ddd-dddddddddddd.webp',
+          photoFramedKey: PROFILE_AVATAR_KEY,
+        },
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      );
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.members).toHaveLength(1);
+      expect(result.members[0]?.avatarUrl).toBeNull();
+      expect(result.members[0]?.photoFraming).toBeNull();
+      expect(JSON.stringify(result)).not.toContain(PROFILE_AVATAR_KEY);
+    });
+
+    it('getPublicFeatures shows the avatar copy while the profile still stores the avatar it was made from', async () => {
+      featureMember(
+        {
+          quote: 'Real words',
+          photoKey: STORED_LANDING_KEY,
+          photoSource: 'avatar',
+          photoSourceKey: PROFILE_AVATAR_KEY,
+          photoFraming: STORED_FRAMING,
+          photoFramedKey: STORED_LANDING_KEY,
         },
         makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
       );
@@ -1567,9 +1967,40 @@ describe('LandingService', () => {
       const result = await service.getPublicFeatures();
 
       expect(result.members[0]?.avatarUrl).toBe(
-        `${API_BASE_URL}/files/${PROFILE_AVATAR_KEY}`,
+        `${API_BASE_URL}/files/${STORED_LANDING_KEY}`,
       );
-      expect(result.members[0]?.photoFraming).toBeNull();
+      expect(result.members[0]?.photoFraming).toEqual(STORED_FRAMING);
+    });
+
+    it('getPublicFeatures shows no photo once the member changed the avatar the copy was made from', async () => {
+      featureMember(
+        {
+          quote: 'Real words',
+          photoKey: STORED_LANDING_KEY,
+          photoSource: 'avatar',
+          photoSourceKey: PROFILE_AVATAR_KEY,
+        },
+        makeProfile({
+          userId: 'p-1',
+          avatarUrl:
+            'avatars/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/dddddddd-dddd-4ddd-8ddd-dddddddddddd.webp',
+        }),
+      );
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.members[0]?.avatarUrl).toBeNull();
+    });
+
+    it('getPublicFeatures emits an external Google avatar as it is', async () => {
+      featureMember(
+        { quote: 'Real words' },
+        makeProfile({ userId: 'p-1', avatarUrl: GOOGLE_AVATAR_URL }),
+      );
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.members[0]?.avatarUrl).toBe(GOOGLE_AVATAR_URL);
     });
   });
 
@@ -1608,9 +2039,57 @@ describe('LandingService', () => {
       expect(row?.memberOverrides).toMatchObject({
         subtitle: 'Poet and dinner host',
         hasLandingPhoto: true,
+        photoSource: 'staff',
         landingPhotoUrl: `${API_BASE_URL}/files/${STORED_LANDING_KEY}`,
         photoFraming: STORED_FRAMING,
       });
+    });
+
+    it('listAdminFeatures names an avatar copy as the profile photo source', async () => {
+      landingFeatures.find.mockResolvedValue([
+        makeFeature({
+          id: 'f-1',
+          targetId: 'p-1',
+          copy: {
+            quote: 'Real words',
+            photoKey: STORED_LANDING_KEY,
+            photoSource: 'avatar',
+            photoSourceKey: PROFILE_AVATAR_KEY,
+          },
+        }),
+      ]);
+      profiles.find.mockResolvedValue([
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      ]);
+
+      const [row] = await service.listAdminFeatures(LandingSection.Member);
+
+      expect(row?.copy).toEqual({ quote: 'Real words' });
+      expect(row?.memberOverrides).toMatchObject({
+        hasLandingPhoto: true,
+        photoSource: 'avatar',
+        landingPhotoUrl: `${API_BASE_URL}/files/${STORED_LANDING_KEY}`,
+      });
+    });
+
+    it('listAdminFeatures keeps the server image fields of a community slot out of its copy', async () => {
+      landingFeatures.find.mockResolvedValue([
+        makeFeature({
+          id: 'f-c',
+          section: LandingSection.Community,
+          targetId: 'c-1',
+          copy: {
+            blurb: 'a community',
+            imageKey: STORED_LANDING_KEY,
+            imageSourceKey: COMMUNITY_COVER_KEY,
+          },
+        }),
+      ]);
+      communities.find.mockResolvedValue([makeCommunity({ id: 'c-1' })]);
+
+      const [row] = await service.listAdminFeatures(LandingSection.Community);
+
+      expect(row?.copy).toEqual({ blurb: 'a community' });
     });
 
     it('listAdminFeatures fills memberOverrides with isProfilePhotoHidden and a null landingPhotoUrl for a hidden photo', async () => {
@@ -1634,6 +2113,7 @@ describe('LandingService', () => {
         isProfilePhotoHidden: true,
         subtitle: 'Poet and dinner host',
         hasLandingPhoto: true,
+        photoSource: 'staff',
         landingPhotoUrl: null,
         photoFraming: null,
       });
@@ -1847,6 +2327,7 @@ describe('LandingService', () => {
       expect(copy).toEqual({
         quote: 'Real words',
         photoKey: FRESH_LANDING_KEY,
+        photoSource: 'staff',
         photoConsentedAt: copy.photoConsentedAt,
         photoConsentedBy: STAFF_USER_ID,
       });
@@ -1913,15 +2394,133 @@ describe('LandingService', () => {
       expect(storage.deleteObjectByKey).toHaveBeenCalledWith(FRESH_LANDING_KEY);
     });
 
-    it('photo: null clears the photo and deletes the stored copy', async () => {
+    it('photo: null with no profile avatar leaves no photo and deletes the stored copy', async () => {
       storeSlot(makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }));
 
       await service.updateFeature('f-1', { photo: null }, STAFF_USER_ID);
 
       expect(savedCopy()).toEqual({ quote: 'Real words' });
+      expect(storage.copyObjectToHomepageLandingScope).not.toHaveBeenCalled();
       expect(storage.deleteObjectByKey).toHaveBeenCalledWith(
         STORED_LANDING_KEY,
       );
+    });
+
+    it('photo: null replaces the staff upload with a fresh copy of the profile avatar', async () => {
+      storeSlot(
+        makeFeature({ id: 'f-1', targetId: 'p-1', copy: storedCopy }),
+        makeProfile({
+          userId: 'p-1',
+          avatarUrl: PROFILE_AVATAR_KEY,
+          photoFraming: STORED_FRAMING,
+        }),
+      );
+
+      const updated = await service.updateFeature(
+        'f-1',
+        { photo: null },
+        STAFF_USER_ID,
+      );
+
+      expect(storage.copyObjectToHomepageLandingScope).toHaveBeenCalledWith(
+        PROFILE_AVATAR_KEY,
+      );
+      const copy = savedCopy();
+      expect(copy).toEqual({
+        quote: 'Real words',
+        photoKey: FRESH_LANDING_KEY,
+        photoSource: 'avatar',
+        photoSourceKey: PROFILE_AVATAR_KEY,
+        photoConsentedAt: copy.photoConsentedAt,
+        photoConsentedBy: STAFF_USER_ID,
+        photoFraming: STORED_FRAMING,
+        photoFramedKey: FRESH_LANDING_KEY,
+      });
+      expect(storage.deleteObjectByKey).toHaveBeenCalledTimes(1);
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith(
+        STORED_LANDING_KEY,
+      );
+      expect(updated.memberOverrides).toMatchObject({
+        photoSource: 'avatar',
+        landingPhotoUrl: `${API_BASE_URL}/files/${FRESH_LANDING_KEY}`,
+      });
+    });
+
+    it('activating a member slot with no photo copies the profile avatar', async () => {
+      storeSlot(
+        makeFeature({
+          id: 'f-1',
+          targetId: 'p-1',
+          active: false,
+          copy: { quote: 'Real words' },
+        }),
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      );
+
+      await service.updateFeature('f-1', { active: true }, STAFF_USER_ID);
+
+      expect(storage.copyObjectToHomepageLandingScope).toHaveBeenCalledWith(
+        PROFILE_AVATAR_KEY,
+      );
+      expect(savedCopy()).toMatchObject({
+        photoKey: FRESH_LANDING_KEY,
+        photoSource: 'avatar',
+        photoSourceKey: PROFILE_AVATAR_KEY,
+      });
+      expect(storage.deleteObjectByKey).not.toHaveBeenCalled();
+    });
+
+    it('activating a member slot with a staff photo copies nothing', async () => {
+      storeSlot(
+        makeFeature({
+          id: 'f-1',
+          targetId: 'p-1',
+          active: false,
+          copy: storedCopy,
+        }),
+        makeProfile({ userId: 'p-1', avatarUrl: PROFILE_AVATAR_KEY }),
+      );
+
+      await service.updateFeature('f-1', { active: true }, STAFF_USER_ID);
+
+      expect(storage.copyObjectToHomepageLandingScope).not.toHaveBeenCalled();
+      expect(savedCopy()).toEqual(storedCopy);
+    });
+
+    it('a text save on a community slot keeps its homepage image fields', async () => {
+      const communityCopy = {
+        blurb: 'old blurb',
+        imageKey: STORED_LANDING_KEY,
+        imageSourceKey: COMMUNITY_COVER_KEY,
+      };
+      storeSlot(
+        makeFeature({
+          id: 'f-c',
+          section: LandingSection.Community,
+          targetId: 'c-1',
+          copy: communityCopy,
+        }),
+      );
+      communities.findOne.mockResolvedValue(makeCommunity({ id: 'c-1' }));
+
+      const updated = await service.updateFeature(
+        'f-c',
+        {
+          copy: {
+            blurb: 'new blurb',
+            imageKey: 'homepage-landing/forged.webp',
+          },
+        },
+        STAFF_USER_ID,
+      );
+
+      const [savedFeature] = manager.save.mock.calls.at(-1) as [LandingFeature];
+      expect(savedFeature.copy).toEqual({
+        blurb: 'new blurb',
+        imageKey: STORED_LANDING_KEY,
+        imageSourceKey: COMMUNITY_COVER_KEY,
+      });
+      expect(updated.copy).toEqual({ blurb: 'new blurb' });
     });
 
     it('photoFraming on a community slot is landing_override_member_only', async () => {
@@ -1980,6 +2579,28 @@ describe('LandingService', () => {
       const [commitOrder] = transactionCommitted.mock.invocationCallOrder;
       const [deleteOrder] = storage.deleteObjectByKey.mock.invocationCallOrder;
       expect(deleteOrder).toBeGreaterThan(commitOrder ?? Infinity);
+    });
+
+    it("deleteFeature deletes a gathering slot's cover copy", async () => {
+      const lockQuery = qbStub();
+      lockQuery.getOne = jest.fn().mockResolvedValue(
+        makeFeature({
+          id: 'f-g',
+          section: LandingSection.Gathering,
+          targetId: 'e-1',
+          copy: {
+            imageKey: STORED_LANDING_KEY,
+            imageSourceKey: EVENT_COVER_KEY,
+          },
+        }),
+      );
+      manager.createQueryBuilder.mockReturnValue(lockQuery);
+
+      await service.deleteFeature('f-g', STAFF_USER_ID);
+
+      expect(storage.deleteObjectByKey).toHaveBeenCalledWith(
+        STORED_LANDING_KEY,
+      );
     });
 
     it('answers landing_feature_not_found for a missing slot', async () => {

@@ -1445,11 +1445,15 @@ export class EventsService {
     // (title already changed, slug still the old words) moves on its next
     // save that sends the title. Under `scope: 'future'` every occurrence
     // runs this on its own, so each one gets its own unique slug, exactly as
-    // `create()` gives a new series one per occurrence.
-    const nextSlugBase = EventsService.slugBaseFor(event.title);
+    // `create()` gives a new series one per occurrence. The slug base is
+    // built only when the patch sends a title, so an edit that leaves the
+    // title alone never touches the slug.
     const shouldGiveNewSlug =
       dto.title !== undefined &&
-      !EventsService.isSlugBuiltFrom(oldSlug, nextSlugBase);
+      !EventsService.isSlugBuiltFrom(
+        oldSlug,
+        EventsService.slugBaseFor(event.title),
+      );
 
     let saved: Event;
     if (shouldGiveNewSlug) {

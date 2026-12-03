@@ -117,7 +117,13 @@ function makeDirectoryListing(overrides: Partial<Listing> = {}): Listing {
 
 describe('directory owner visibility', () => {
   it('exposes the full owner identity when visibility is public', () => {
-    const detail = toDirectoryDetail(makeDirectoryListing(), [], [], 0);
+    const detail = toDirectoryDetail(
+      makeDirectoryListing(),
+      [],
+      [],
+      0,
+      new Set(),
+    );
     expect(detail.owner.name).toBe('Inês Marques');
     expect(detail.owner.role).toBe('Ceramicist');
     expect(detail.owner.bio).toBe('Runs the studio since 2019.');
@@ -132,6 +138,7 @@ describe('directory owner visibility', () => {
       [],
       [],
       0,
+      new Set(),
     );
     expect(detail.owner.name).toBe('Ceramicist');
     expect(detail.owner.name).not.toContain('Inês');
@@ -147,6 +154,7 @@ describe('directory owner visibility', () => {
       [],
       [],
       0,
+      new Set(),
     );
     expect(detail.owner.name).toBe('');
     expect(detail.owner.initials).toBe('');
@@ -219,7 +227,7 @@ describe('toDirectoryDetail', () => {
     };
     listing.langs = ['pt', 'en'];
 
-    const detail = toDirectoryDetail(listing, [], [], 0);
+    const detail = toDirectoryDetail(listing, [], [], 0, new Set());
 
     // The ordered gallery is the shape the frontend builds against.
     expect(detail.photoGallery.map((photo) => photo.image)).toEqual([
@@ -254,7 +262,8 @@ describe('toDirectoryDetail', () => {
         photoGallery: [{ image: galleryKey, alt: 'Bar', caption: '', framing }],
       });
       expect(
-        toDirectoryDetail(listing, [], [], 0).photoGallery[0]?.framing,
+        toDirectoryDetail(listing, [], [], 0, new Set()).photoGallery[0]
+          ?.framing,
       ).toEqual(framing);
     } finally {
       resetImageUrlBaseForTesting();
@@ -262,10 +271,22 @@ describe('toDirectoryDetail', () => {
   });
 
   it('passes the saved-item count straight through as savedCount', () => {
-    const withNone = toDirectoryDetail(makeDirectoryListing(), [], [], 0);
+    const withNone = toDirectoryDetail(
+      makeDirectoryListing(),
+      [],
+      [],
+      0,
+      new Set(),
+    );
     expect(withNone.savedCount).toBe(0);
 
-    const withSome = toDirectoryDetail(makeDirectoryListing(), [], [], 7);
+    const withSome = toDirectoryDetail(
+      makeDirectoryListing(),
+      [],
+      [],
+      7,
+      new Set(),
+    );
     expect(withSome.savedCount).toBe(7);
   });
 
@@ -276,6 +297,7 @@ describe('toDirectoryDetail', () => {
         [],
         [],
         0,
+        new Set(),
       );
       expect(detail.isUnclaimed).toBe(true);
     });
@@ -286,6 +308,7 @@ describe('toDirectoryDetail', () => {
         [],
         [],
         0,
+        new Set(),
       );
       expect(detail.isUnclaimed).toBe(false);
     });
@@ -303,6 +326,7 @@ describe('toDirectoryDetail', () => {
         [],
         [],
         0,
+        new Set(),
       );
       expect(detail.isUnclaimed).toBe(false);
       expect(detail.owner.name).toBe('');
@@ -519,7 +543,7 @@ describe('listing photo gallery on the response DTOs', () => {
     });
 
   it('keeps alt text and caption as separate per-photo fields', () => {
-    const detail = toDirectoryDetail(galleryListing(), [], [], 0);
+    const detail = toDirectoryDetail(galleryListing(), [], [], 0, new Set());
     const cover = detail.photoGallery[0];
     expect(cover?.alt).toBe('The shopfront');
     expect(cover?.caption).toBe('Since 2019');
@@ -529,7 +553,7 @@ describe('listing photo gallery on the response DTOs', () => {
   });
 
   it('serves every photo past the fourth, which the old slots could not hold', () => {
-    const detail = toDirectoryDetail(galleryListing(), [], [], 0);
+    const detail = toDirectoryDetail(galleryListing(), [], [], 0, new Set());
     expect(detail.photoGallery).toHaveLength(5);
     expect(detail.photoGallery[4]?.alt).toBe('Open studio night');
   });
@@ -543,12 +567,18 @@ describe('listing photo gallery on the response DTOs', () => {
   it('gives a photoless listing a null cover and an empty gallery', () => {
     const card = toDirectoryCard(makeDirectoryListing());
     expect(card.coverPhoto).toBeNull();
-    const detail = toDirectoryDetail(makeDirectoryListing(), [], [], 0);
+    const detail = toDirectoryDetail(
+      makeDirectoryListing(),
+      [],
+      [],
+      0,
+      new Set(),
+    );
     expect(detail.photoGallery).toEqual([]);
   });
 
   it('falls back to alt text for the legacy caption strip, preferring a real caption', () => {
-    const detail = toDirectoryDetail(galleryListing(), [], [], 0);
+    const detail = toDirectoryDetail(galleryListing(), [], [], 0, new Set());
     expect(detail.gallery).toEqual([
       'Since 2019',
       'The wheel room',
@@ -586,14 +616,14 @@ describe('the menu and pricing mode on the response DTOs', () => {
     });
 
   it('carries the pricing mode and the menu on the detail response', () => {
-    const detail = toDirectoryDetail(menuListing(), [], [], 0);
+    const detail = toDirectoryDetail(menuListing(), [], [], 0, new Set());
     expect(detail.pricingMode).toBe('menu');
     expect(detail.menu.sections[0]?.items[0]?.name).toBe('Bica');
     expect(detail.menu.currency).toBe('GBP');
   });
 
   it('answers an empty subsections list on a section stored before sub-sections', () => {
-    const detail = toDirectoryDetail(menuListing(), [], [], 0);
+    const detail = toDirectoryDetail(menuListing(), [], [], 0, new Set());
     expect(detail.menu.sections[0]?.subsections).toEqual([]);
   });
 
@@ -623,6 +653,7 @@ describe('the menu and pricing mode on the response DTOs', () => {
       [],
       [],
       0,
+      new Set(),
     );
     expect(detail.menu.sections[0]?.subsections).toEqual([
       {
@@ -652,7 +683,7 @@ describe('ownedBy on the public directory responses', () => {
   it('is on the card and the detail, and the two agree', () => {
     const listing = makeDirectoryListing({ ownedBy: ['women', 'nonbinary'] });
     expect(toDirectoryCard(listing).ownedBy).toEqual(['women', 'nonbinary']);
-    expect(toDirectoryDetail(listing, [], [], 0).ownedBy).toEqual([
+    expect(toDirectoryDetail(listing, [], [], 0, new Set()).ownedBy).toEqual([
       'women',
       'nonbinary',
     ]);
@@ -661,7 +692,10 @@ describe('ownedBy on the public directory responses', () => {
   it('is a real empty array on a listing that never declared any, not undefined', () => {
     const listing = makeDirectoryListing();
     expect(toDirectoryCard(listing)).toHaveProperty('ownedBy', []);
-    expect(toDirectoryDetail(listing, [], [], 0)).toHaveProperty('ownedBy', []);
+    expect(toDirectoryDetail(listing, [], [], 0, new Set())).toHaveProperty(
+      'ownedBy',
+      [],
+    );
   });
 
   it('serves stored values in canonical order and drops anything unknown', () => {
@@ -1090,7 +1124,7 @@ describe('online listings on the public directory responses', () => {
   it('gives a place that does not sell online no summary, no ordering block and no shop', () => {
     const place = makeDirectoryListing();
     expect(toDirectoryCard(place).onlineSummary).toBeNull();
-    const detail = toDirectoryDetail(place, [], [], 0);
+    const detail = toDirectoryDetail(place, [], [], 0, new Set());
     expect(detail.onlineDetails).toBeNull();
     expect(detail.shopItems).toEqual([]);
   });
@@ -1105,7 +1139,8 @@ describe('online listings on the public directory responses', () => {
     });
     expect(toDirectoryCard(place).hasOnlineShop).toBe(true);
     expect(
-      toDirectoryDetail(place, [], [], 0).onlineDetails?.mainLink?.url,
+      toDirectoryDetail(place, [], [], 0, new Set()).onlineDetails?.mainLink
+        ?.url,
     ).toBe('https://casa.example.pt');
   });
 
@@ -1116,7 +1151,7 @@ describe('online listings on the public directory responses', () => {
   });
 
   it('keeps the 18+ acceptance stamp off the public detail', () => {
-    const detail = toDirectoryDetail(onlineShop(), [], [], 0);
+    const detail = toDirectoryDetail(onlineShop(), [], [], 0, new Set());
     expect(detail.onlineDetails).not.toHaveProperty('adultTermsAcceptedAt');
     expect(JSON.stringify(detail)).not.toContain('2026-10-07T10:00:00.000Z');
   });
@@ -1137,6 +1172,7 @@ describe('online listings on the public directory responses', () => {
       [],
       [],
       0,
+      new Set(),
     );
     const { adultTermsAcceptedAt: _adultTermsAcceptedAt, ...emptyPublic } =
       emptyListingOnlineDetails();
@@ -1146,7 +1182,9 @@ describe('online listings on the public directory responses', () => {
   });
 
   it('resolves shop item photos like gallery photos, alt text kept', () => {
-    expect(toDirectoryDetail(onlineShop(), [], [], 0).shopItems).toEqual([
+    expect(
+      toDirectoryDetail(onlineShop(), [], [], 0, new Set()).shopItems,
+    ).toEqual([
       {
         id: 'item-1',
         name: 'Zine',
@@ -1218,7 +1256,7 @@ describe('mobile listings on the public directory responses', () => {
     expect(card.mobile).toBe(true);
     expect(card.mobileDetails).toEqual(movingDetails);
 
-    const detail = toDirectoryDetail(listing, [], [], 0);
+    const detail = toDirectoryDetail(listing, [], [], 0, new Set());
     expect(detail.mobile).toBe(true);
     expect(detail.mobileDetails).toEqual(movingDetails);
   });
@@ -1270,8 +1308,13 @@ describe('the Upcoming block on a listing detail', () => {
     }) as unknown as Event;
 
   const upcomingOf = (events: Event[]) =>
-    toDirectoryDetail(makeDirectoryListing({ id: LISTING_ID }), [], events, 0)
-      .upcoming;
+    toDirectoryDetail(
+      makeDirectoryListing({ id: LISTING_ID }),
+      [],
+      events,
+      0,
+      new Set(),
+    ).upcoming;
 
   it('reads a gathering held at the listing as a venue item', () => {
     expect(
@@ -1456,7 +1499,7 @@ describe('toCoverPhoto', () => {
         { image: 'https://cdn.example.com/seeded.jpg', alt: '', caption: '' },
       ],
     });
-    const detail = toDirectoryDetail(listing, [], [], 0);
+    const detail = toDirectoryDetail(listing, [], [], 0, new Set());
     expect(detail.coverPhoto?.image).toBe(
       `https://api.test/files/listings/${LISTING_UUID}/photos/0?v=${mediaReferenceVersion(galleryKey, `listings/${LISTING_UUID}/photos/0`)}`,
     );
@@ -1521,7 +1564,7 @@ describe('toCoverPhoto', () => {
         link: '',
       },
     });
-    const detail = toDirectoryDetail(listing, [], [], 0);
+    const detail = toDirectoryDetail(listing, [], [], 0, new Set());
     expect(detail.shopItems[0]?.photo?.image).toBe(
       `https://api.test/files/listings/${LISTING_UUID}/shop-items/0/photo?v=${mediaReferenceVersion(galleryKey, `listings/${LISTING_UUID}/shop-items/0/photo`)}`,
     );
@@ -1618,7 +1661,7 @@ describe('listing attributes on the public directory responses', () => {
         price: storedPrice as unknown as string,
       });
       const card = toDirectoryCard(listing);
-      const detail = toDirectoryDetail(listing, [], [], 0);
+      const detail = toDirectoryDetail(listing, [], [], 0, new Set());
 
       expect(card.price).toBe('');
       expect(card.pills).toEqual([]);
@@ -1651,7 +1694,7 @@ describe('listing attributes on the public directory responses', () => {
     expect(card.cat).toBe('culture');
     expect(card.cats).toEqual(['culture', 'nightlife']);
     expect(card.cats).not.toBe(listing.cats);
-    expect(toDirectoryDetail(listing, [], [], 0).cats).toEqual([
+    expect(toDirectoryDetail(listing, [], [], 0, new Set()).cats).toEqual([
       'culture',
       'nightlife',
     ]);
@@ -1676,6 +1719,7 @@ describe('listing attributes on the public directory responses', () => {
       [],
       [],
       0,
+      new Set(),
     );
 
     expect(detail).toMatchObject({
@@ -1701,6 +1745,7 @@ describe('listing attributes on the public directory responses', () => {
       [],
       [],
       0,
+      new Set(),
       new Map(),
       null,
       null,
@@ -1720,6 +1765,7 @@ describe('listing attributes on the public directory responses', () => {
       [],
       [],
       0,
+      new Set(),
     );
 
     expect(detail).toMatchObject({

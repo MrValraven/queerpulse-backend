@@ -5,7 +5,15 @@ import {
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
-import { EntityManager, In, IsNull, Not, Repository } from 'typeorm';
+import {
+  EntityManager,
+  In,
+  IsNull,
+  Not,
+  ObjectLiteral,
+  Repository,
+  SelectQueryBuilder,
+} from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
 import { toVisibleAvatarUrl } from '../common/member-ref';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
@@ -128,8 +136,10 @@ export class SubprofileEndorsementsService {
       }
     }
 
+    // The count the endorser reads back is the one their persona page
+    // prints for them, so it carries the same viewer gates.
     const endorsementCount =
-      (await this.loadEndorsementCountsFor([id])).get(id) ?? 0;
+      (await this.loadEndorsementCountsFor([id], endorserId)).get(id) ?? 0;
 
     if (justActivated) {
       this.eventEmitter.emit(SUBPROFILE_ENDORSED, {
@@ -195,7 +205,7 @@ export class SubprofileEndorsementsService {
       );
     }
     const endorsementCount =
-      (await this.loadEndorsementCountsFor([id])).get(id) ?? 0;
+      (await this.loadEndorsementCountsFor([id], endorserId)).get(id) ?? 0;
     return { endorsementCount, viewerEndorsed: false };
   }
 
@@ -231,26 +241,13 @@ export class SubprofileEndorsementsService {
 
     // In-query block filtering (mirrors `directory()`) so `LIMIT` counts only
     // visible rows and `count` reflects the viewer's actually-visible total,
-    // not the raw active tally.
-    // SEC-21: an endorser who is paused, suspended, pending erasure or
-    // hidden for 24 hours leaves this list as they leave every other people
-    // list, from the count too.
+    // not the raw active tally. The gates live in `applyShownEndorserGates`,
+    // shared with the public count `loadEndorsementCountsFor` prints.
     const qb = this.endorsements
       .createQueryBuilder('se')
       .where('se.subprofileId = :id', { id })
-      .andWhere('se.withdrawnAt IS NULL')
-      .andWhere(memberShownOnPeopleListSql('"se"."endorser_id"'))
-      // SEC-139: so does an endorser who hid their profile from this viewer
-      // or is under a member takedown: their name, photo and note stay off.
-      .andWhere(
-        memberNotHiddenFromViewerSql(
-          '"se"."endorser_id"',
-          ':endorsersListViewerId',
-        ),
-        { endorsersListViewerId: viewerId },
-      )
-      .andWhere(memberNotTakenDownSql('"se"."endorser_id"'));
-    this.blockFilter.excludeBlocked(qb, viewerId, '"se"."endorser_id"');
+      .andWhere('se.withdrawnAt IS NULL');
+    this.applyShownEndorserGates(qb, viewerId, '"se"."endorser_id"');
     qb.orderBy('se.createdAt', 'DESC');
 
     const count = await qb.getCount();
@@ -304,22 +301,72 @@ export class SubprofileEndorsementsService {
   // (mirrors `loadSocialCountsFor`) — avoids an N+1 across every read path
   // (`listMine`, `listForProfile`, `getByHandle`, `ownerDTO`) and is reused
   // even for a single-persona read by passing a one-element id array.
-  async loadEndorsementCountsFor(ids: string[]): Promise<Map<string, number>> {
+  //
+  // SEC-162: pass `shownToViewerId` for every count a member reads. The count
+  // then drops the endorsers `listEndorsers` drops for that viewer (paused,
+  // suspended, pending erasure, hidden for 24 hours, hidden from the viewer,
+  // taken down, blocked either way), through the same
+  // `applyShownEndorserGates`, so the number beside the list always equals
+  // the list's own count and a gap between them names nobody. The anonymous
+  // viewer id matches no hide or block row, so a signed-out read keeps the
+  // viewer-free gates alone. Left out, the count is the raw active tally, for
+  // internal thresholds no member reads (public eligibility).
+  async loadEndorsementCountsFor(
+    ids: string[],
+    shownToViewerId?: string,
+  ): Promise<Map<string, number>> {
     const counts = new Map<string, number>();
     if (!ids.length) return counts;
     // Grouped SQL COUNT of active (non-withdrawn) endorsements — one row per
     // persona out of Postgres, rather than pulling every endorsement row into
-    // the app to tally.
-    const rows = await this.endorsements
+    // the app to tally. The viewer gates are `EXISTS` predicates on the same
+    // query, so the batch stays ONE query however many personas it covers.
+    const qb = this.endorsements
       .createQueryBuilder('endorsement')
       .select('endorsement.subprofileId', 'subprofileId')
       .addSelect('COUNT(*)', 'count')
       .where('endorsement.subprofileId IN (:...ids)', { ids })
-      .andWhere('endorsement.withdrawnAt IS NULL')
+      .andWhere('endorsement.withdrawnAt IS NULL');
+    if (shownToViewerId !== undefined) {
+      this.applyShownEndorserGates(
+        qb,
+        shownToViewerId,
+        '"endorsement"."endorser_id"',
+      );
+    }
+    const rows = await qb
       .groupBy('endorsement.subprofileId')
       .getRawMany<{ subprofileId: string; count: string }>();
     for (const row of rows) counts.set(row.subprofileId, Number(row.count));
     return counts;
+  }
+
+  /**
+   * The people-list gates an endorser passes to be shown to `viewerId`, on
+   * the endorser column `endorserIdColumn` (pre-quoted, spliced into raw
+   * SQL). SEC-21: an endorser who is paused, suspended, pending erasure or
+   * hidden for 24 hours leaves the list as they leave every other people
+   * list. SEC-139: so does an endorser who hid their profile from this viewer
+   * or is under a member takedown, and a block either way drops them too.
+   * Shared by `listEndorsers` and `loadEndorsementCountsFor`, so the list and
+   * the public count hold one definition. Binds `endorsersListViewerId` and
+   * the block filter's own parameter: call it at most once per query.
+   */
+  private applyShownEndorserGates<Entity extends ObjectLiteral>(
+    qb: SelectQueryBuilder<Entity>,
+    viewerId: string,
+    endorserIdColumn: string,
+  ): void {
+    qb.andWhere(memberShownOnPeopleListSql(endorserIdColumn))
+      .andWhere(
+        memberNotHiddenFromViewerSql(
+          endorserIdColumn,
+          ':endorsersListViewerId',
+        ),
+        { endorsersListViewerId: viewerId },
+      )
+      .andWhere(memberNotTakenDownSql(endorserIdColumn));
+    this.blockFilter.excludeBlocked(qb, viewerId, endorserIdColumn);
   }
 
   // Batches "did this viewer endorse this persona" for many personas into ONE

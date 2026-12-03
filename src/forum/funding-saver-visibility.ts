@@ -3,9 +3,10 @@ import {
   ownRosterRowCountsSql,
   parentStaffOfSpaceSql,
 } from '../communities/subcommunity-rules';
+import { forumThreadCommunityOpenSql } from './forum-community-closure';
 import {
   forumOpNotTakenDownSql,
-  forumThreadVisibleSql,
+  forumThreadLiveSql,
 } from './forum-threads.service';
 
 // The roster helpers in `subcommunity-rules` take a bound parameter NAME and
@@ -16,8 +17,9 @@ import {
 const SAVER_USER_ID_PLACEHOLDER = 'fundingSaverUserId';
 
 // The tiers whose content is closed to anyone off the roster, rendered from
-// the shared `GATED_ACCESS_TIERS` that `ForumThreadsService` also reads, so a
-// tier added later is gated here too. Enum values only, so inlining them as
+// the shared `GATED_ACCESS_TIERS` (derived from the `isGatedTier` that
+// `ForumThreadsService` asks), so a tier added later is gated here too. Enum
+// values only, so inlining them as
 // SQL literals is safe and adds no bind parameter.
 const GATED_ACCESS_TIERS_SQL = gatedAccessTiersSqlLiteralList();
 
@@ -29,9 +31,9 @@ function withSaverUserIdColumn(
 }
 
 /**
- * The community half of the saver gate: the SQL twin of
- * `ForumThreadsService.isCommunityHiddenFrom` as `assertVisibleOr404` applies
- * it, evaluated for the saver.
+ * The tier half of the saver gate: the SQL twin of the tier step of
+ * `ForumThreadsService.isCommunityThreadHiddenFrom`, evaluated for the saver.
+ * The closure half is `fundingSaverCommunityOpenSql` below.
  *
  * A thread with no community, or one its author cross-posted, skips the gate.
  * Otherwise the thread is hidden only when its community is on a gated tier
@@ -44,9 +46,9 @@ function withSaverUserIdColumn(
  * - parent owners, co-owners and mods read every gated space of that parent
  *   with no space roster row (`parentStaffOfSpaceSql`).
  *
- * Written as the negation of that hidden test, like the read gate itself, so
- * a `community_id` whose community row is gone counts as not hidden there and
- * here alike.
+ * Written as the negation of that hidden test. A `community_id` whose
+ * community row is gone passes this half and is caught by the closure half,
+ * which fails closed (ENG-745).
  */
 function fundingSaverCommunityVisibleSql(
   threadAlias: string,
@@ -80,6 +82,27 @@ function fundingSaverCommunityVisibleSql(
 }
 
 /**
+ * The closure half of the saver gate (SEC-166, ENG-745): the community's own
+ * takedown, archive and parent closures (`forumThreadCommunityOpenSql`),
+ * evaluated for the saver, so a reminder never names a call the thread page
+ * would 404 for them. Applies to a cross-posted thread too; only a thread
+ * with no community skips it. A missing community row fails closed.
+ */
+function fundingSaverCommunityOpenSql(
+  threadAlias: string,
+  savedAlias: string,
+): string {
+  const communityOpen = withSaverUserIdColumn(
+    forumThreadCommunityOpenSql(threadAlias, SAVER_USER_ID_PLACEHOLDER),
+    `${savedAlias}."user_id"`,
+  );
+  return `(
+           ${threadAlias}."community_id" IS NULL
+           OR ${communityOpen}
+         )`;
+}
+
+/**
  * Funding & Grants (P3): the predicate that says a saved open call may still
  * reach its saver. Shared by the reminder sweeper and the deadline-changed
  * listener so both leak nothing the thread page would hide. Each clause
@@ -98,7 +121,7 @@ export function fundingSaverVisibleSql(
 ): string {
   return `${threadAlias}."kind" = 'call'
      AND ${threadAlias}."deleted_at" IS NULL
-     AND ${forumThreadVisibleSql(threadAlias)}
+     AND ${forumThreadLiveSql(threadAlias)}
      AND ${forumOpNotTakenDownSql(threadAlias)}
      AND NOT EXISTS (
            SELECT 1
@@ -106,5 +129,6 @@ export function fundingSaverVisibleSql(
             WHERE ("block"."blocker_id" = ${savedAlias}."user_id" AND "block"."blocked_id" = ${threadAlias}."author_id")
                OR ("block"."blocked_id" = ${savedAlias}."user_id" AND "block"."blocker_id" = ${threadAlias}."author_id")
          )
-     AND ${fundingSaverCommunityVisibleSql(threadAlias, savedAlias)}`;
+     AND ${fundingSaverCommunityVisibleSql(threadAlias, savedAlias)}
+     AND ${fundingSaverCommunityOpenSql(threadAlias, savedAlias)}`;
 }

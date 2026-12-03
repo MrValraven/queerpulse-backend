@@ -367,6 +367,10 @@ describe('MuxService.getUpload / getAsset', () => {
             playback_ids: [{ id: 'pb-1', policy: 'signed' }],
             duration: 7199.62,
             aspect_ratio: '16:9',
+            tracks: [
+              { id: 'tr-video', type: 'video' },
+              { id: 'tr-audio', type: 'audio' },
+            ],
           }),
         },
       },
@@ -377,6 +381,44 @@ describe('MuxService.getUpload / getAsset', () => {
       durationSeconds: 7200,
       aspectRatio: '16:9',
       errorMessage: null,
+      hasVideoTrack: true,
+    });
+  });
+
+  it('answers hasVideoTrack false for an asset with only an audio track', async () => {
+    const service = await makeService();
+    (service as unknown as { client: unknown }).client = {
+      video: {
+        assets: {
+          retrieve: jest.fn().mockResolvedValue({
+            status: 'ready',
+            playback_ids: [{ id: 'pb-1', policy: 'signed' }],
+            duration: 180,
+            tracks: [{ id: 'tr-audio', type: 'audio' }],
+          }),
+        },
+      },
+    };
+    await expect(service.getAsset('as-1')).resolves.toMatchObject({
+      status: 'ready',
+      hasVideoTrack: false,
+    });
+  });
+
+  it('answers hasVideoTrack null when the asset carries no tracks list', async () => {
+    const service = await makeService();
+    (service as unknown as { client: unknown }).client = {
+      video: {
+        assets: {
+          retrieve: jest.fn().mockResolvedValue({
+            status: 'preparing',
+          }),
+        },
+      },
+    };
+    await expect(service.getAsset('as-1')).resolves.toMatchObject({
+      status: 'preparing',
+      hasVideoTrack: null,
     });
   });
 
@@ -401,6 +443,7 @@ describe('MuxService.getUpload / getAsset', () => {
       durationSeconds: null,
       aspectRatio: null,
       errorMessage: 'bad codec; no audio',
+      hasVideoTrack: null,
     });
   });
 });

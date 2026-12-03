@@ -73,6 +73,19 @@ export function clearAuthCookies(res: Response, opts: AuthCookieOpts): void {
 }
 
 /**
+ * Clear only the access-token cookie. Single-device logout uses this and
+ * keeps the refresh cookie in the jar (ENG-741): the refresh token is opaque
+ * and logout revokes it server-side, so a revoked one ends nothing more, while
+ * a logout response that lands late can then never delete a NEWER session's
+ * refresh cookie. At most it drops that session's access cookie, which the
+ * SPA's on-401 refresh restores from the intact refresh cookie. The access
+ * cookie still goes because it carries the member's email.
+ */
+export function clearAccessCookie(res: Response, opts: AuthCookieOpts): void {
+  res.clearCookie(ACCESS_TOKEN_COOKIE, base(opts));
+}
+
+/**
  * Set the short-lived, httpOnly `oauth_state` nonce cookie. Same flags as the
  * auth cookies (httpOnly + SameSite=Lax so it survives the top-level redirect
  * back from Google) plus a tight max-age.

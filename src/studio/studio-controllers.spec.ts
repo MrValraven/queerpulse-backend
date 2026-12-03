@@ -21,6 +21,7 @@ import {
   PUBLIC_READ_CACHE,
 } from '../common/public-read-cache';
 import { ModAuditService } from '../moderation/mod-audit.service';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { SavedModule } from '../saved/saved.module';
 import { STUDIO_LANDING_SCOPED_KEY_HANDLERS } from '../storage/shared-upload-handlers';
 import { UserRole } from '../users/entities/user.entity';
@@ -1387,6 +1388,12 @@ describe('Studio controllers', () => {
           StudioAccessAlertsListener,
         ]),
       );
+    });
+
+    it('imports the public copies the public landing shows', () => {
+      expect(
+        Reflect.getMetadata(MODULE_METADATA.IMPORTS, StudioModule),
+      ).toEqual(expect.arrayContaining([PublicCopiesModule]));
     });
   });
 });

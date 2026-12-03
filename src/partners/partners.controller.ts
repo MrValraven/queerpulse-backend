@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -16,7 +17,6 @@ import {
 } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { StaffRoles } from '../auth/decorators/staff-roles.decorator';
-import { Public } from '../auth/decorators/public.decorator';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { RolesOrStaffGuard } from '../auth/guards/roles-or-staff.guard';
 import { Feature } from '../common/feature.decorator';
@@ -44,25 +44,23 @@ import {
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 
-// Public directory: approved partners only, and public in the literal sense —
-// both reads carry `@Public()` and answer a logged-out visitor.
+/**
+ * Both cache headers of the partner reads: nothing stores a member response.
+ * `private` bars a shared cache and `no-store` bars holding it anywhere, so no
+ * CDN can hand one member's answer to the next caller.
+ */
+const MEMBER_ONLY_READ_CACHE = 'private, no-store';
+
+// Partner directory: approved partners only, for active members only since
+// 2026-12-02. The class-level `ActiveMemberGuard` covers both reads and no
+// handler carries `@Public()`, so a signed-out caller gets the global
+// `JwtAuthGuard`'s 401 and a signed-in account that is not active gets the
+// coded 403 `ACTIVE_MEMBERSHIP_REQUIRED`. The frontend gates
+// `/about/partners` and `/about/partners/:slug` to match.
 //
-// `/about/partners` and `/about/partners/:slug` are deliberately ungated in
-// the frontend's `authGate.ts`: the directory IS the proof that organisations
-// stand with the platform, and a page whose whole job is to be shown to people
-// who have not joined cannot be readable only by people who have. While these
-// reads sat behind the class guard, every such visitor got a "could not load,
-// retry" panel instead.
-//
-// `@Public()` on the handler is sufficient even though `ActiveMemberGuard` is
-// bound at class level: the guard reads the same `IS_PUBLIC_KEY` as the global
-// `JwtAuthGuard` and returns true for a public handler, so the binding stays
-// as the default for anything added here later.
-//
-// Nothing here is caller-specific — there is no ownership/authorship concept
-// on a partner (unlike companies/jobs), so no `CurrentUser`-gated variant of
-// these routes exists and the anonymous response is byte-for-byte the member
-// one. `PartnerContact` is the organisation's own published contact block, the
+// Nothing here is caller-specific: a partner has no ownership or authorship
+// concept (unlike companies/jobs), so every member gets the same answer.
+// `PartnerContact` is the organisation's own published contact block, the
 // same details it prints on its own site. Applying to become a partner
 // (`PartnerApplicationsController`) and editing one (`AdminPartnersController`)
 // are unchanged and stay gated.
@@ -74,21 +72,27 @@ import {
 export class PartnersController {
   constructor(private readonly partnersService: PartnersService) {}
 
-  @Public()
   @Get()
-  @ApiOperation({ summary: 'List approved partners (unauthenticated)' })
+  @Header('Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @Header('CDN-Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @ApiOperation({ summary: 'List approved partners (members only)' })
   @ApiOkResponse({ description: 'A paginated page of approved partners.' })
+  @ApiUnauthorizedResponse({ description: 'Authentication is required.' })
+  @ApiForbiddenResponse({ description: 'Requires an active member account.' })
   list(@Query() query: ListPartnersQuery) {
     return this.partnersService.list(query);
   }
 
-  @Public()
   @Get(':slug')
+  @Header('Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @Header('CDN-Cache-Control', MEMBER_ONLY_READ_CACHE)
   @ApiOperation({
-    summary: 'Get an approved partner by slug (unauthenticated)',
+    summary: 'Get an approved partner by slug (members only)',
   })
   @ApiOkResponse({ description: 'The partner detail.' })
   @ApiNotFoundResponse({ description: 'No approved partner with that slug.' })
+  @ApiUnauthorizedResponse({ description: 'Authentication is required.' })
+  @ApiForbiddenResponse({ description: 'Requires an active member account.' })
   getBySlug(@Param('slug') slug: string) {
     return this.partnersService.getBySlug(slug);
   }

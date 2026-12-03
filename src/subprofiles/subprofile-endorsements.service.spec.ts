@@ -9,7 +9,12 @@ import {
   SubprofileVisibility,
 } from './entities/subprofile.entity';
 import { SubprofileEndorsement } from './entities/subprofile-endorsement.entity';
+import { memberShownOnPeopleListSql } from './persona-creator-gates';
 import { SubprofileEndorsementsService } from './subprofile-endorsements.service';
+import {
+  memberNotHiddenFromViewerSql,
+  memberNotTakenDownSql,
+} from './subprofile-owner-member-gates';
 import { SubprofileMembershipService } from './subprofile-membership.service';
 import { SUBPROFILE_ENDORSED } from './subprofile.events';
 
@@ -313,5 +318,105 @@ describe('SubprofileEndorsementsService.listEndorsers', () => {
     expect(clauses.join('\n')).toContain(
       `"member_gate_takedown"."subject_type" = 'member'`,
     );
+  });
+});
+
+// SEC-162: the public endorsement count holds the endorsers list's own gates,
+// so comparing the two never tells a viewer that a hidden or blocking member
+// endorses the persona.
+describe('SubprofileEndorsementsService.loadEndorsementCountsFor', () => {
+  interface EndorsementCountQueryStub {
+    select: jest.Mock;
+    addSelect: jest.Mock;
+    where: jest.Mock;
+    andWhere: jest.Mock;
+    groupBy: jest.Mock;
+    getRawMany: jest.Mock;
+  }
+
+  let countQuery: EndorsementCountQueryStub;
+  let createQueryBuilder: jest.Mock;
+  let blockFilter: { excludeBlocked: jest.Mock };
+  let service: SubprofileEndorsementsService;
+
+  beforeEach(() => {
+    countQuery = {
+      select: jest.fn(),
+      addSelect: jest.fn(),
+      where: jest.fn(),
+      andWhere: jest.fn(),
+      groupBy: jest.fn(),
+      getRawMany: jest.fn().mockResolvedValue([
+        { subprofileId: 'sp-1', count: '3' },
+        { subprofileId: 'sp-2', count: '2' },
+      ]),
+    };
+    for (const chained of [
+      countQuery.select,
+      countQuery.addSelect,
+      countQuery.where,
+      countQuery.andWhere,
+      countQuery.groupBy,
+    ]) {
+      chained.mockReturnValue(countQuery);
+    }
+    createQueryBuilder = jest.fn().mockReturnValue(countQuery);
+    blockFilter = { excludeBlocked: jest.fn() };
+    service = new SubprofileEndorsementsService(
+      { createQueryBuilder } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      blockFilter as unknown as BlockFilterService,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+  });
+
+  it('applies the endorsers list gates for the viewer in one batched query', async () => {
+    const counts = await service.loadEndorsementCountsFor(
+      ['sp-1', 'sp-2'],
+      VISITOR_ID,
+    );
+
+    expect(createQueryBuilder).toHaveBeenCalledTimes(1);
+    expect(countQuery.andWhere).toHaveBeenCalledWith(
+      'endorsement.withdrawnAt IS NULL',
+    );
+    expect(countQuery.andWhere).toHaveBeenCalledWith(
+      memberShownOnPeopleListSql('"endorsement"."endorser_id"'),
+    );
+    expect(countQuery.andWhere).toHaveBeenCalledWith(
+      memberNotHiddenFromViewerSql(
+        '"endorsement"."endorser_id"',
+        ':endorsersListViewerId',
+      ),
+      { endorsersListViewerId: VISITOR_ID },
+    );
+    expect(countQuery.andWhere).toHaveBeenCalledWith(
+      memberNotTakenDownSql('"endorsement"."endorser_id"'),
+    );
+    expect(blockFilter.excludeBlocked).toHaveBeenCalledWith(
+      countQuery,
+      VISITOR_ID,
+      '"endorsement"."endorser_id"',
+    );
+    expect(counts).toEqual(
+      new Map([
+        ['sp-1', 3],
+        ['sp-2', 2],
+      ]),
+    );
+  });
+
+  it('keeps the raw active tally when no viewer is given', async () => {
+    await service.loadEndorsementCountsFor(['sp-1']);
+
+    expect(countQuery.andWhere).toHaveBeenCalledTimes(1);
+    expect(countQuery.andWhere).toHaveBeenCalledWith(
+      'endorsement.withdrawnAt IS NULL',
+    );
+    expect(blockFilter.excludeBlocked).not.toHaveBeenCalled();
   });
 });

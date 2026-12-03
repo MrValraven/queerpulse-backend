@@ -20,6 +20,7 @@ import {
   VJ_THUMBNAIL_KEY_PATTERN,
   isHomepageLandingScopedKey,
   isMemberAvatarKey,
+  isPublicCopyKey,
   isStudioLandingScopedKey,
   isStudioSceneScopedKey,
   storageKeyOwnerId,
@@ -473,6 +474,78 @@ describe('StorageService', () => {
       const key =
         await buildService().copyObjectToStudioSceneScope(LEGACY_AVATAR_KEY);
       expect(isStudioSceneScopedKey(key)).toBe(true);
+    });
+  });
+
+  // SEC-160: a photo slot stores a copy of its own kind of a library photo.
+  describe('copyObjectToOwnerAsKind', () => {
+    const OWNER_ID = '11111111-2222-4333-8444-555555555555';
+    const STORY_COVER_KEY = `story-covers/${OWNER_ID}/66666666-7777-4888-9999-000000000000.png`;
+    const MEMBER_AVATAR_KEY =
+      'member-avatars/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.webp';
+    let send: jest.SpiedFunction<S3Client['send']>;
+
+    beforeEach(() => {
+      send = jest
+        .spyOn(S3Client.prototype, 'send')
+        .mockResolvedValue({} as never);
+    });
+
+    afterEach(() => {
+      send.mockRestore();
+    });
+
+    it('copies a member photo to a fresh key of the target kind under the owner', async () => {
+      const key = await buildService().copyObjectToOwnerAsKind(
+        STORY_COVER_KEY,
+        OWNER_ID,
+        'work-image',
+      );
+      expect(key).toMatch(new RegExp(`^work/${OWNER_ID}/[0-9a-f-]{36}\\.png$`));
+      const [command] = send.mock.calls[0] as unknown as [CopyObjectCommand];
+      expect(command.input).toEqual({
+        Bucket: 'queerpulse-prod',
+        CopySource: `queerpulse-prod/${STORY_COVER_KEY}`,
+        Key: key,
+      });
+    });
+
+    it('copies an owner-free member avatar key under the owner given', async () => {
+      const key = await buildService().copyObjectToOwnerAsKind(
+        MEMBER_AVATAR_KEY,
+        OWNER_ID,
+        'listing-photo',
+      );
+      expect(key).toMatch(
+        new RegExp(`^listing-photos/${OWNER_ID}/[0-9a-f-]{36}\\.webp$`),
+      );
+      expect(storageKeyOwnerId(key)).toBe(OWNER_ID);
+    });
+
+    it.each<[string, string, UploadKind]>([
+      [
+        'a session-gated source',
+        `gathering-photos/${OWNER_ID}/66666666-7777-4888-9999-000000000000.jpg`,
+        'work-image',
+      ],
+      [
+        'a persona-scoped source',
+        'persona/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.jpg',
+        'work-image',
+      ],
+      [
+        'a document source',
+        `listing-menus/${OWNER_ID}/66666666-7777-4888-9999-000000000000.pdf`,
+        'work-image',
+      ],
+      ['the avatar target', STORY_COVER_KEY, 'avatar'],
+      ['a session-gated target', STORY_COVER_KEY, 'message-image'],
+      ['a malformed key', 'story-covers/not-a-key.png', 'work-image'],
+    ])('refuses %s', async (_label, sourceKey, targetKind) => {
+      await expect(
+        buildService().copyObjectToOwnerAsKind(sourceKey, OWNER_ID, targetKind),
+      ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      expect(send).not.toHaveBeenCalled();
     });
   });
 
@@ -1095,7 +1168,7 @@ describe('StorageService', () => {
       send.mockRestore();
     });
 
-    it('copyObjectToHomepageLandingScope copies to homepage-landing/<uuid>/<uuid><ext> and rejects a key without an owner', async () => {
+    it('copyObjectToHomepageLandingScope copies to homepage-landing/<uuid>/<uuid><ext> and rejects every scoped copy', async () => {
       const key =
         await buildService().copyObjectToHomepageLandingScope(STAFF_UPLOAD_KEY);
       expect(isHomepageLandingScopedKey(key)).toBe(true);
@@ -1112,17 +1185,42 @@ describe('StorageService', () => {
       });
 
       send.mockClear();
-      const keysWithoutAnOwner = [
-        'persona/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+      const refusedKeys = [
         'studio-landing/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
         'homepage-landing/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+        'public-copies/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+        'studio-scene/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+        'listing-menus/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.pdf',
+        'avatars/not-a-key.jpg',
       ];
-      for (const keyWithoutAnOwner of keysWithoutAnOwner) {
+      for (const refusedKey of refusedKeys) {
         await expect(
-          buildService().copyObjectToHomepageLandingScope(keyWithoutAnOwner),
+          buildService().copyObjectToHomepageLandingScope(refusedKey),
         ).rejects.toThrow(new BadRequestException('Invalid storage key'));
       }
       expect(send).not.toHaveBeenCalled();
+    });
+
+    it('copies an owner-free member avatar and a persona-scoped image for a featured member', async () => {
+      const ownerFreeSources = [
+        'member-avatars/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.png',
+        'persona/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.webp',
+      ];
+      for (const sourceKey of ownerFreeSources) {
+        send.mockClear();
+        const key =
+          await buildService().copyObjectToHomepageLandingScope(sourceKey);
+        expect(isHomepageLandingScopedKey(key)).toBe(true);
+        expect(key.slice(key.lastIndexOf('.'))).toBe(
+          sourceKey.slice(sourceKey.lastIndexOf('.')),
+        );
+        const [command] = send.mock.calls[0] as unknown as [CopyObjectCommand];
+        expect(command.input).toEqual({
+          Bucket: 'queerpulse-prod',
+          CopySource: `queerpulse-prod/${sourceKey}`,
+          Key: key,
+        });
+      }
     });
 
     it('refuses a session-gated source so its bytes never reach a public prefix', async () => {
@@ -1144,6 +1242,132 @@ describe('StorageService', () => {
       );
       const error: unknown = await buildService()
         .copyObjectToHomepageLandingScope(STAFF_UPLOAD_KEY)
+        .then(
+          () => undefined,
+          (rejection: unknown) => rejection,
+        );
+      expect(StorageService.isMissingObjectError(error)).toBe(true);
+    });
+  });
+
+  // Members-only images: a signed-out surface shows a copy of a members-only
+  // image under `public-copies/<uuid>/<uuid><ext>`.
+  describe('copyObjectToPublicCopyScope', () => {
+    const MEMBER_UPLOAD_KEY =
+      'work/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
+    const PUBLIC_COPY_KEY =
+      'public-copies/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg';
+    let send: jest.SpiedFunction<S3Client['send']>;
+
+    beforeEach(() => {
+      send = jest
+        .spyOn(S3Client.prototype, 'send')
+        .mockResolvedValue({} as never);
+    });
+
+    afterEach(() => {
+      send.mockRestore();
+    });
+
+    it('copies a member upload to public-copies/<uuid>/<uuid><ext> that names nobody', async () => {
+      const key =
+        await buildService().copyObjectToPublicCopyScope(MEMBER_UPLOAD_KEY);
+      expect(isPublicCopyKey(key)).toBe(true);
+      expect(key).toMatch(/^public-copies\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.jpg$/);
+      expect(key).not.toContain('11111111-2222-4333-8444-555555555555');
+      const [command] = send.mock.calls[0] as unknown as [CopyObjectCommand];
+      expect(command).toBeInstanceOf(CopyObjectCommand);
+      expect(command.input).toEqual({
+        Bucket: 'queerpulse-prod',
+        CopySource: `queerpulse-prod/${MEMBER_UPLOAD_KEY}`,
+        Key: key,
+      });
+    });
+
+    it.each([
+      [
+        'an owner-free member avatar',
+        'member-avatars/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.png',
+      ],
+      [
+        'a persona-scoped image',
+        'persona/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.webp',
+      ],
+      [
+        'a community cover',
+        'community-covers/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+      ],
+      [
+        'a scene-scoped cover',
+        'studio-scene/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+      ],
+    ])('copies %s', async (_label, sourceKey) => {
+      const key = await buildService().copyObjectToPublicCopyScope(sourceKey);
+      expect(isPublicCopyKey(key)).toBe(true);
+      expect(key.slice(key.lastIndexOf('.'))).toBe(
+        sourceKey.slice(sourceKey.lastIndexOf('.')),
+      );
+    });
+
+    it.each([
+      [
+        'a DM image',
+        'message-images/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+      ],
+      [
+        'an event photo',
+        'gathering-photos/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+      ],
+      [
+        'a VJ thumbnail',
+        'vj-thumbnails/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.webp',
+      ],
+      ['a public copy', PUBLIC_COPY_KEY],
+      [
+        'a homepage landing copy',
+        'homepage-landing/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+      ],
+      [
+        'a Studio landing copy',
+        'studio-landing/66666666-7777-4888-9999-000000000000/66666666-7777-4888-9999-000000000001.jpg',
+      ],
+      [
+        'a listing menu PDF',
+        'listing-menus/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.pdf',
+      ],
+      ['a malformed key', 'work/not-a-key.jpg'],
+      ['an external URL', 'https://lh3.googleusercontent.com/a/photo.jpg'],
+    ])('refuses %s', async (_label, sourceKey) => {
+      await expect(
+        buildService().copyObjectToPublicCopyScope(sourceKey),
+      ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('refuses to copy a public copy key to an owner or a persona scope', async () => {
+      await expect(
+        buildService().copyObjectToOwner(
+          PUBLIC_COPY_KEY,
+          '11111111-2222-4333-8444-555555555555',
+        ),
+      ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      await expect(
+        buildService().copyObjectToPersonaScope(PUBLIC_COPY_KEY),
+      ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      await expect(
+        buildService().copyObjectToPersonaScope(PUBLIC_COPY_KEY, {
+          allowsPersonaScopedSource: true,
+        }),
+      ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('surfaces a missing source as a missing-object error', async () => {
+      send.mockRejectedValue(
+        Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' }) as never,
+      );
+      const error: unknown = await buildService()
+        .copyObjectToPublicCopyScope(MEMBER_UPLOAD_KEY)
         .then(
           () => undefined,
           (rejection: unknown) => rejection,

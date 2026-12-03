@@ -366,7 +366,7 @@ export class EventLineupService {
         this.events.count({
           where: { hostId: inviterUserId, status: EventStatus.Published },
         }),
-        this.connectionsService.mutualCountsByUserIds(viewerId, [
+        this.connectionsService.visibleMutualCountsByUserIds(viewerId, [
           inviterUserId,
         ]),
       ],

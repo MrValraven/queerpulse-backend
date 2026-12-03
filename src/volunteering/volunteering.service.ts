@@ -3,11 +3,13 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { isUniqueViolation } from '../common/db-errors';
+import { reportBackgroundError } from '../common/report-background-error';
 import { toImageUrlByReference } from '../common/image-url';
 import { communityAvatarPhotoReference } from '../storage/public-media-reference';
 import {
@@ -268,6 +270,8 @@ function isStaffRole(role: string | undefined): boolean {
 
 @Injectable()
 export class VolunteeringService {
+  private readonly logger = new Logger(VolunteeringService.name);
+
   constructor(
     @InjectRepository(VolunteerOpportunity)
     private readonly opportunities: Repository<VolunteerOpportunity>,
@@ -910,6 +914,11 @@ export class VolunteeringService {
       })
       .execute();
     if (claim.affected === 0) throw teamInviteNotFound();
+    await this.notifyPosterOfTeamAnswer(
+      opportunity,
+      userId,
+      NotificationType.VolunteerTeamAccepted,
+    );
   }
 
   /**
@@ -919,12 +928,19 @@ export class VolunteeringService {
    * so a later save naming them again cannot re-invite them.
    */
   async declineTeamInvite(slug: string, userId: string): Promise<void> {
-    await this.moveOwnTeamRow(
+    const movedOpportunity = await this.moveOwnTeamRow(
       slug,
       userId,
       VolunteerTeamStatus.Invited,
       VolunteerTeamStatus.Declined,
     );
+    if (movedOpportunity) {
+      await this.notifyPosterOfTeamAnswer(
+        movedOpportunity,
+        userId,
+        NotificationType.VolunteerTeamDeclined,
+      );
+    }
   }
 
   /**
@@ -934,26 +950,70 @@ export class VolunteeringService {
    * state or any block, since removing yourself must always work.
    */
   async leaveTeam(slug: string, userId: string): Promise<void> {
-    await this.moveOwnTeamRow(
+    const movedOpportunity = await this.moveOwnTeamRow(
       slug,
       userId,
       VolunteerTeamStatus.Accepted,
       VolunteerTeamStatus.Declined,
     );
+    if (movedOpportunity) {
+      await this.notifyPosterOfTeamAnswer(
+        movedOpportunity,
+        userId,
+        NotificationType.VolunteerTeamLeft,
+      );
+    }
   }
 
+  /** Moves the caller's own team row. Returns the opportunity only when a
+   *  row actually moved, so a repeat call or an unknown slug notifies no one
+   *  and the route's answer stays the same either way. */
   private async moveOwnTeamRow(
     slug: string,
     userId: string,
     fromStatus: VolunteerTeamStatus,
     toStatus: VolunteerTeamStatus,
-  ): Promise<void> {
+  ): Promise<VolunteerOpportunity | null> {
     const opportunity = await this.opportunities.findOne({ where: { slug } });
-    if (!opportunity) return;
-    await this.team.update(
+    if (!opportunity) return null;
+    const moved = await this.team.update(
       { opportunityId: opportunity.id, userId, status: fromStatus },
       { status: toStatus },
     );
+    return (moved.affected ?? 0) > 0 ? opportunity : null;
+  }
+
+  /**
+   * ENG-740. Tells the poster that someone they named on the team accepted,
+   * declined or left, the way lineup answers reach an organizer. The invitee
+   * rides as the actor, so a block or mute on either side suppresses it
+   * inside `NotificationsService.create`, and the invitee's answer never
+   * changes. Best-effort after the write: a failed notification never fails
+   * the answer.
+   */
+  private async notifyPosterOfTeamAnswer(
+    opportunity: VolunteerOpportunity,
+    inviteeId: string,
+    type:
+      | NotificationType.VolunteerTeamAccepted
+      | NotificationType.VolunteerTeamDeclined
+      | NotificationType.VolunteerTeamLeft,
+  ): Promise<void> {
+    if (!opportunity.posterId || opportunity.posterId === inviteeId) return;
+    try {
+      await this.notifications.create(
+        opportunity.posterId,
+        type,
+        {
+          source: 'volunteering',
+          opportunitySlug: opportunity.slug,
+          opportunityRole: opportunity.role,
+        },
+        inviteeId,
+      );
+    } catch (error) {
+      reportBackgroundError(this.logger, 'volunteer-team-answer-notice', error);
+    }
   }
 
   async listSignups(
@@ -1087,7 +1147,10 @@ export class VolunteeringService {
     signup.status = status;
     signup.decidedAt = decidedAt;
 
-    const member = await this.memberRefFor(signup.userId);
+    // ENG-757: the decision has committed, so an applicant who erased their
+    // profile comes back as a null member (the same fallback the applicants
+    // list uses) and the reviewer sees the saved decision.
+    const member = await this.memberRefOrNullFor(signup.userId);
 
     try {
       await this.notifications.create(
@@ -1231,7 +1294,8 @@ export class VolunteeringService {
       completedAt: completedAt.toISOString(),
     } satisfies VolunteerSessionCompletedEvent);
 
-    const member = await this.memberRefFor(signup.userId);
+    // ENG-757: committed above, so an erased volunteer reads as a null member.
+    const member = await this.memberRefOrNullFor(signup.userId);
     return toVolunteerSignup(signup, member);
   }
 
@@ -1612,6 +1676,16 @@ export class VolunteeringService {
       throw new NotFoundException('Member profile not found');
     }
     return ref;
+  }
+
+  // ENG-757: the reply ref for a row written about SOMEONE ELSE (an
+  // applicant or volunteer) after the write committed. That member may have
+  // erased their profile since, so a miss is a null member, matching
+  // `listSignups`' `refs.get(row.userId) ?? null`, and the committed write
+  // still answers with success.
+  private async memberRefOrNullFor(userId: string): Promise<MemberRef | null> {
+    const refs = await new MemberLookup(this.profiles).byUserIds([userId]);
+    return refs.get(userId) ?? null;
   }
 
   /**

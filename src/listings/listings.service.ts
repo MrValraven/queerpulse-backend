@@ -50,6 +50,11 @@ import { MessagingService } from '../messaging/messaging.service';
 import { StorageService } from '../storage/storage.service';
 import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
 import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
+import {
+  SlotPhotoKind,
+  planSlotPhotoAdoption,
+} from '../storage/slot-photo-adoption';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ReportsService } from '../reports/reports.service';
@@ -57,6 +62,13 @@ import { ReportDTO } from '../reports/report-response';
 import { ReportSubjectType } from '../reports/entities/report.entity';
 import { ReviewReplyNotifier } from '../submissions/review-reply-notifier.service';
 import { ListingCoManagersService } from './listing-co-managers.service';
+import {
+  isPubliclyLinkableListing,
+  PUBLIC_LINK_COLUMNS,
+  PublicLinkFields,
+  takenDownListingSlugs,
+} from './listing-public-link';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import {
   assertNoOwnerPersonalListingFields,
   ManagedListingDTO,
@@ -171,9 +183,11 @@ import {
   ReviewDTO,
   SimilarListingDTO,
   ManagedListingItem,
+  MovedToCandidateItem,
   toGalleryView,
   toListingDTO,
   toManagedListingItem,
+  toMovedToCandidateItem,
   toReviewDTO,
   toSimilarListing,
 } from './listing-response';
@@ -1165,6 +1179,31 @@ export interface ListingManagementAccess {
   isOwner: boolean;
 }
 
+/** SEC-160: the slot kinds a listing stores its photos as. */
+const LISTING_SLOT_PHOTO_KINDS: readonly SlotPhotoKind[] = [
+  'listing-photo',
+  'listing-cover',
+  'listing-menu',
+];
+
+/**
+ * ENG-747: the copies among settled adoptions (incoming value to the value
+ * the slot stores). An adopted value that differs from the value sent is
+ * always a fresh copy; a refused adoption made none.
+ */
+async function copiedPhotoValuesOf(
+  adoptedValueByIncoming: ReadonlyMap<string, Promise<string>>,
+): Promise<string[]> {
+  const copiedPhotoValues: string[] = [];
+  for (const [incomingValue, adoption] of adoptedValueByIncoming) {
+    const [outcome] = await Promise.allSettled([adoption]);
+    if (outcome.status === 'fulfilled' && outcome.value !== incomingValue) {
+      copiedPhotoValues.push(outcome.value);
+    }
+  }
+  return copiedPhotoValues;
+}
+
 @Injectable()
 export class ListingsService {
   private readonly logger = new Logger(ListingsService.name);
@@ -1205,6 +1244,14 @@ export class ListingsService {
     // `Listing` and `ListingCoManager` as entities only), so the dependency
     // runs one way and there is no cycle to break here.
     private readonly safeSpaceVisits: SafeSpaceVisitsService,
+    // ENG-742: the takedown half of `isPubliclyLinkableListing`, so a moved
+    // business can only name a successor the public banner will link to.
+    // `ListingsModule` already imports `ContentModerationModule` for
+    // `DirectoryService`.
+    private readonly contentModeration: ContentModerationService,
+    // SEC-160: copy on write, so every listing photo slot stores a key of a
+    // listing kind, which the raw key route's listing holder check covers.
+    private readonly slotPhotoKeys: SlotPhotoKeysService,
   ) {}
 
   async create(
@@ -1220,35 +1267,49 @@ export class ListingsService {
     // Nothing is stored yet, so a photo the listing references could not
     // serve is refused before the ref is drawn.
     this.assertPublicListingPhotoKeys(dto, null);
-    const isSuggestion = dto.path === 'suggest';
-    // The 18+ terms are the business's own promise, so only a claimant (who
-    // runs the business) can accept them. A suggester cannot make it for a
-    // business they do not run, the same as staff and the affirming baseline,
-    // and a later claim or owner offer does not ask again. A suggestion in
-    // the 18+ category is therefore refused whatever the body says.
-    const kindFields = this.resolveCreateKindFields(
+    // SEC-160: a library photo of another kind is stored as a listing copy.
+    const copiedPhotoValues = await this.adoptListingPhotoKeys(
       dto,
-      !isSuggestion && dto.adultTermsAccepted === true,
+      null,
+      submitterUserId,
     );
+    const isSuggestion = dto.path === 'suggest';
+    // ENG-747: a refusal below (the 18+ rule, a slug clash) or a failed
+    // insert removes the copies made above.
+    const saved = await this.withPhotoCopiesDiscardedOnFailure(
+      copiedPhotoValues,
+      async () => {
+        // The 18+ terms are the business's own promise, so only a claimant
+        // (who runs the business) can accept them. A suggester cannot make it
+        // for a business they do not run, the same as staff and the affirming
+        // baseline, and a later claim or owner offer does not ask again. A
+        // suggestion in the 18+ category is therefore refused whatever the
+        // body says.
+        const kindFields = this.resolveCreateKindFields(
+          dto,
+          !isSuggestion && dto.adultTermsAccepted === true,
+        );
 
-    const ref = await this.nextRef();
-    // A suggestion is held by the platform: no owner until a claim or an owner
-    // offer hands it over. The suggester is recorded apart from ownership and
-    // their personal answers are not stored, because the listing does not
-    // describe them. The affirming baseline waits for the owner, the same as
-    // on `adminCreate`.
-    const saved = await this.createWithUniqueSlug(
-      isSuggestion ? null : submitterUserId,
-      ref,
-      dto,
-      isSuggestion
-        ? {
-            suggestedByUserId: submitterUserId,
-            affirmingBaselineAcceptedAt: null,
-            ...suggestionOwnerPersonalBlanks(),
-            ...kindFields,
-          }
-        : kindFields,
+        const ref = await this.nextRef();
+        // A suggestion is held by the platform: no owner until a claim or an
+        // owner offer hands it over. The suggester is recorded apart from
+        // ownership and their personal answers are not stored, because the
+        // listing does not describe them. The affirming baseline waits for
+        // the owner, the same as on `adminCreate`.
+        return this.createWithUniqueSlug(
+          isSuggestion ? null : submitterUserId,
+          ref,
+          dto,
+          isSuggestion
+            ? {
+                suggestedByUserId: submitterUserId,
+                affirmingBaselineAcceptedAt: null,
+                ...suggestionOwnerPersonalBlanks(),
+                ...kindFields,
+              }
+            : kindFields,
+        );
+      },
     );
     // Tell whoever works the listing-submission queue that a listing landed
     // for review. Awaited, but safe to await: `announce` catches everything
@@ -1292,18 +1353,32 @@ export class ListingsService {
     this.assertPathRequirements(dto);
     // Same photo rule as `create`: nothing is stored yet.
     this.assertPublicListingPhotoKeys(dto, null);
-    // Staff cannot accept the 18+ terms for a business (the admin body has no
-    // such field), so a staff-authored listing in that category is refused.
-    const kindFields = this.resolveCreateKindFields(dto, false);
+    const copiedPhotoValues = await this.adoptListingPhotoKeys(
+      dto,
+      null,
+      adminUserId,
+    );
+    // ENG-747: same cleanup as `create` when the insert does not land.
+    const saved = await this.withPhotoCopiesDiscardedOnFailure(
+      copiedPhotoValues,
+      async () => {
+        // Staff cannot accept the 18+ terms for a business (the admin body
+        // has no such field), so a staff-authored listing in that category
+        // is refused.
+        const kindFields = this.resolveCreateKindFields(dto, false);
 
-    const ref = await this.nextRef();
-    const saved = await this.createWithUniqueSlug(null, ref, dto, {
-      status:
-        dto.publishState === 'live' ? ListingStatus.Live : ListingStatus.Review,
-      affirmingBaselineAcceptedAt: null,
-      createdByStaffId: adminUserId,
-      ...kindFields,
-    });
+        const ref = await this.nextRef();
+        return this.createWithUniqueSlug(null, ref, dto, {
+          status:
+            dto.publishState === 'live'
+              ? ListingStatus.Live
+              : ListingStatus.Review,
+          affirmingBaselineAcceptedAt: null,
+          createdByStaffId: adminUserId,
+          ...kindFields,
+        });
+      },
+    );
 
     await this.recordStaffCreated(saved, adminUserId);
 
@@ -2025,18 +2100,29 @@ export class ListingsService {
     // reference, which 404s any key outside `isPublicPhotoKey`, so a new
     // value of another kind is refused here with its reason code.
     this.assertPublicListingPhotoKeys(dto, listing);
+    // SEC-160: ownership first (above), then a library photo of another kind
+    // is stored as a listing copy; a photo the listing already holds passes.
+    const copiedPhotoValues = await this.adoptListingPhotoKeys(
+      dto,
+      listing,
+      userId,
+    );
 
     // The attribute rules run inside `applyListingEdit`, on the row as this
     // PATCH leaves it; an attribute the listing already carries stays
     // savable, so an unrelated edit never forces the owner to delete it first.
-    const { saved, orphanedImageKeys } = await this.applyListingEdit(
-      listing,
-      userId,
-      dto,
-      ListingModerationAction.OwnerEdited,
-      true, // shouldAuditOnlyWhenLive
-      true, // shouldStampDetailsConfirmed
-    );
+    // ENG-747: a refused or rolled back edit removes the copies made above.
+    const { saved, orphanedImageKeys } =
+      await this.withPhotoCopiesDiscardedOnFailure(copiedPhotoValues, () =>
+        this.applyListingEdit(
+          listing,
+          userId,
+          dto,
+          ListingModerationAction.OwnerEdited,
+          true, // shouldAuditOnlyWhenLive
+          true, // shouldStampDetailsConfirmed
+        ),
+      );
     // Delete-on-replace: any photo object no longer referenced by the saved
     // listing is now orphaned. Best-effort + post-commit: a storage failure
     // must never fail the edit.
@@ -2077,39 +2163,78 @@ export class ListingsService {
     staffUserId: string,
     dto: AdminUpdateListingDto,
   ): Promise<ListingDTO> {
-    const { saved, orphanedImageKeys } = await this.dataSource.transaction(
-      async (manager) => {
-        const listing = await manager.getRepository(Listing).findOne({
-          where: { ref },
-          lock: { mode: 'pessimistic_write' },
-        });
-        if (!listing) throw new NotFoundException('Listing not found');
-        if (listing.ownerId !== null) {
-          throw new ConflictException({
-            message: 'This listing has an owner now, so its owner edits it.',
-            code: 'LISTING_HAS_OWNER',
+    // ENG-747: the copies are made inside the transaction, so they are
+    // collected here and removed when it rolls back.
+    const copiedPhotoValues: string[] = [];
+    const { saved, orphanedImageKeys } =
+      await this.withPhotoCopiesDiscardedOnFailure(copiedPhotoValues, () =>
+        this.dataSource.transaction(async (manager) => {
+          const listing = await manager.getRepository(Listing).findOne({
+            where: { ref },
+            lock: { mode: 'pessimistic_write' },
           });
-        }
-        // Staff uploads come from the admin's own account, but the photos a
-        // suggester uploaded are re-sent on every save. The handler is on
-        // `SHARED_UPLOAD_HANDLERS` for that, so this keeps the owner's rule:
-        // a stored photo passes, a new upload from anybody else is refused.
-        this.assertNoForeignListingPhotoIntroduced(listing, staffUserId, dto);
-        // Same public photo rule as the team's `update`.
-        this.assertPublicListingPhotoKeys(dto, listing);
-        return this.applyListingEdit(
-          listing,
-          staffUserId,
-          dto,
-          ListingModerationAction.StaffEdited,
-          false, // shouldAuditOnlyWhenLive
-          false, // shouldStampDetailsConfirmed
-          manager,
-        );
-      },
-    );
+          if (!listing) throw new NotFoundException('Listing not found');
+          if (listing.ownerId !== null) {
+            throw new ConflictException({
+              message: 'This listing has an owner now, so its owner edits it.',
+              code: 'LISTING_HAS_OWNER',
+            });
+          }
+          // Staff uploads come from the admin's own account, but the photos a
+          // suggester uploaded are re-sent on every save. The handler is on
+          // `SHARED_UPLOAD_HANDLERS` for that, so this keeps the owner's
+          // rule: a stored photo passes, a new upload from anybody else is
+          // refused.
+          this.assertNoForeignListingPhotoIntroduced(listing, staffUserId, dto);
+          // Same public photo rule as the team's `update`.
+          this.assertPublicListingPhotoKeys(dto, listing);
+          // SEC-160: copy on write needs the locked row's stored photos, so
+          // it runs here, after the ownership check against that row.
+          copiedPhotoValues.push(
+            ...(await this.adoptListingPhotoKeys(dto, listing, staffUserId)),
+          );
+          return this.applyListingEdit(
+            listing,
+            staffUserId,
+            dto,
+            ListingModerationAction.StaffEdited,
+            false, // shouldAuditOnlyWhenLive
+            false, // shouldStampDetailsConfirmed
+            manager,
+          );
+        }),
+      );
     await this.deleteOrphanedObjects(orphanedImageKeys, `listing ${saved.ref}`);
     return this.buildDTO(saved);
+  }
+
+  /**
+   * ENG-747: awaits `write`; when it fails (a refusal, a slug clash, a
+   * rolled back transaction), removes the photo copies
+   * `adoptListingPhotoKeys` made for it, with their crop rows, and rethrows
+   * the write's own error unchanged. `copiedPhotoValues` is read at failure
+   * time, so a write that makes its copies inside its own transaction can
+   * fill the array as it goes. The cleanup is best effort and never throws
+   * (`SlotPhotoKeysService.discardSlotPhotoCopies`), so it can never mask
+   * that error.
+   *
+   * Chosen over copying after the write: the copy's key has to be in the row
+   * the write saves, so copying later would need a second write that can
+   * fail on its own, and between the two writes the listing would hold the
+   * library photo of another kind that copy on write exists to keep out.
+   */
+  private async withPhotoCopiesDiscardedOnFailure<WriteResult>(
+    copiedPhotoValues: readonly string[],
+    write: () => Promise<WriteResult>,
+  ): Promise<WriteResult> {
+    try {
+      return await write();
+    } catch (error) {
+      if (copiedPhotoValues.length > 0) {
+        await this.slotPhotoKeys.discardSlotPhotoCopies(copiedPhotoValues);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -2198,18 +2323,121 @@ export class ListingsService {
         : []),
     ];
     for (const incomingGalleryKey of incomingGalleryKeys) {
-      assertPublicPhotoKey(incomingGalleryKey, storedGalleryKeys);
+      assertPublicPhotoKey(incomingGalleryKey, storedGalleryKeys, {
+        isCopiedToSlotKind: true,
+      });
     }
     assertPublicPhotoKey(
       dto.coverPhoto?.image,
       storedListing ? coverImageReferences(storedListing.coverPhoto) : [],
+      { isCopiedToSlotKind: true },
     );
     const storedShopItemKeys = storedListing
       ? shopItemImageReferences(storedListing.shopItems)
       : [];
     for (const shopItem of dto.shopItems ?? []) {
-      assertPublicPhotoKey(shopItem.photo?.image, storedShopItemKeys);
+      assertPublicPhotoKey(shopItem.photo?.image, storedShopItemKeys, {
+        isCopiedToSlotKind: true,
+      });
     }
+  }
+
+  /**
+   * SEC-160, copy on write: rewrites the photo values of `dto` in place so
+   * each slot stores a key of a listing kind. A member's own photo of
+   * another kind (an avatar, a story cover picked from Your photos) becomes
+   * a copy of the slot's kind, so the raw key route applies the listing
+   * holder check (SEC-125) to it; see
+   * `SlotPhotoKeysService.adoptPhotoKeyForSlot` for what is kept as it is.
+   * Call it after the ownership and public photo checks.
+   *
+   * Slots and kinds: gallery entries, the legacy `photos` slots and shop
+   * item photos are `listing-photo`; the cover is `listing-cover`. The menu
+   * file is left out: `normalizeListingMenu` accepts `listing-menu` uploads
+   * alone, so no photo of another kind can be stored there.
+   *
+   * Every photo `storedListing` holds counts as already stored, so a resent
+   * photo is never copied again, and one value sent to several slots is
+   * copied once.
+   *
+   * ENG-747: returns the copies it made (each adopted value that differs
+   * from the value sent), so the caller can remove them when its write
+   * fails. When one slot's copy fails, the copies already made for earlier
+   * slots are removed here before the refusal goes on.
+   */
+  private async adoptListingPhotoKeys(
+    dto: Pick<
+      ListingCreateInput,
+      'photoGallery' | 'photos' | 'coverPhoto' | 'shopItems'
+    >,
+    storedListing: Listing | null,
+    actorId: string,
+  ): Promise<string[]> {
+    const alreadyStoredPhotoKeys = storedListing
+      ? [
+          ...galleryImageReferences(storedListing.photoGallery),
+          ...coverImageReferences(storedListing.coverPhoto),
+          ...shopItemImageReferences(storedListing.shopItems),
+          ...(storedListing.menu?.file?.url
+            ? [storedListing.menu.file.url]
+            : []),
+          storedListing.photos?.wide,
+          storedListing.photos?.d1,
+          storedListing.photos?.d2,
+          storedListing.photos?.vibe,
+        ]
+      : [];
+    const adoptedValueByIncoming = new Map<string, Promise<string>>();
+    const adopt = (value: string, slotKind: SlotPhotoKind): Promise<string> => {
+      const cachedAdoption = adoptedValueByIncoming.get(value);
+      if (cachedAdoption) return cachedAdoption;
+      const adoption = this.slotPhotoKeys.adoptPhotoKeyForSlot(
+        value,
+        slotKind,
+        actorId,
+        alreadyStoredPhotoKeys,
+      );
+      adoptedValueByIncoming.set(value, adoption);
+      return adoption;
+    };
+
+    try {
+      for (const galleryPhoto of dto.photoGallery ?? []) {
+        galleryPhoto.image = await adopt(galleryPhoto.image, 'listing-photo');
+      }
+      const legacyPhotos = dto.photos;
+      if (legacyPhotos) {
+        for (const slot of ['wide', 'd1', 'd2', 'vibe'] as const) {
+          const slotValue = legacyPhotos[slot];
+          if (slotValue) {
+            legacyPhotos[slot] = await adopt(slotValue, 'listing-photo');
+          }
+        }
+      }
+      if (dto.coverPhoto?.image) {
+        dto.coverPhoto.image = await adopt(
+          dto.coverPhoto.image,
+          'listing-cover',
+        );
+      }
+      for (const shopItem of dto.shopItems ?? []) {
+        if (shopItem.photo?.image) {
+          shopItem.photo.image = await adopt(
+            shopItem.photo.image,
+            'listing-photo',
+          );
+        }
+      }
+    } catch (error) {
+      const copiedBeforeFailure = await copiedPhotoValuesOf(
+        adoptedValueByIncoming,
+      );
+      if (copiedBeforeFailure.length > 0) {
+        await this.slotPhotoKeys.discardSlotPhotoCopies(copiedBeforeFailure);
+      }
+      throw error;
+    }
+    return copiedPhotoValuesOf(adoptedValueByIncoming);
   }
 
   /**
@@ -2514,11 +2742,24 @@ export class ListingsService {
     const successor = await this.listings.findOne({
       where: { id: successorListingId },
     });
-    const isCallerSuccessorManager =
-      successor !== null &&
-      (successor.ownerId === userId ||
-        (await this.coManagers.isActiveCoManager(successor.id, userId)));
-    if (!successor || !isCallerSuccessorManager) {
+    const coManagedListingIds = new Set(
+      await this.coManagers.listingIdsCoManagedBy(userId),
+    );
+    const takenDownSlugs =
+      successor === null
+        ? new Set<string>()
+        : await takenDownListingSlugs(this.contentModeration, [successor.slug]);
+    const refusal =
+      successor === null
+        ? 'not_yours'
+        : ListingsService.successorRefusal(
+            listing,
+            successor,
+            userId,
+            coManagedListingIds,
+            takenDownSlugs,
+          );
+    if (refusal === 'not_yours') {
       throw new BadRequestException(
         codedErrorBody(
           LISTING_ERROR_CODE.MOVED_TO_LISTING_NOT_YOURS,
@@ -2526,7 +2767,7 @@ export class ListingsService {
         ),
       );
     }
-    if (successor.status !== ListingStatus.Live || successor.isHiddenByOwner) {
+    if (refusal === 'not_live') {
       throw new BadRequestException(
         codedErrorBody(
           LISTING_ERROR_CODE.MOVED_TO_LISTING_NOT_LIVE,
@@ -2535,6 +2776,86 @@ export class ListingsService {
       );
     }
     return successorListingId;
+  }
+
+  /**
+   * ENG-742. The one rule for which listing a moved business may name as its
+   * new home, read by both the write check (`resolveSuccessorListingId`) and
+   * the editor's picker (`listMovedToCandidates`), so the picker can never
+   * offer a listing the save then refuses. `null` means acceptable.
+   *
+   * The caller must own the successor or hold an active co-manager seat on it
+   * (`not_yours`), and the public banner must be able to link to it
+   * (`not_live`): `isPubliclyLinkableListing`, the very rule
+   * `DirectoryService.resolveMovedToListing` reads, so live, shown by its
+   * owner, still trading (permanently closed is out), outside the 18+ category
+   * and free of a moderator takedown (`takenDownSlugs`). The listing itself
+   * is `self`: a business cannot
+   * have moved to where it already is.
+   */
+  private static successorRefusal(
+    listing: Pick<Listing, 'id'>,
+    successor: Pick<Listing, 'id' | 'ownerId'> & PublicLinkFields,
+    userId: string,
+    coManagedListingIds: ReadonlySet<string>,
+    takenDownSlugs: ReadonlySet<string>,
+  ): 'self' | 'not_yours' | 'not_live' | null {
+    if (successor.id === listing.id) return 'self';
+    const isCallerSuccessorManager =
+      successor.ownerId === userId || coManagedListingIds.has(successor.id);
+    if (!isCallerSuccessorManager) return 'not_yours';
+    if (!isPubliclyLinkableListing(successor, takenDownSlugs)) {
+      return 'not_live';
+    }
+    return null;
+  }
+
+  /**
+   * `GET /listings/:ref/moved-to-candidates` (ENG-742): the listings the
+   * editor offers as a moved business's new home. Same gate as the
+   * operating-state write (`loadOwnedOrCoManagedOr404`), and every row passes
+   * `successorRefusal`, the rule the write applies. The query only narrows
+   * the rows it reads; the predicate decides. Sorted by name and bounded by
+   * `DEFAULT_LIST_LIMIT`.
+   */
+  async listMovedToCandidates(
+    ref: string,
+    userId: string,
+  ): Promise<MovedToCandidateItem[]> {
+    const { listing } = await this.loadOwnedOrCoManagedOr404(ref, userId);
+    const coManagedListingIdList =
+      await this.coManagers.listingIdsCoManagedBy(userId);
+    const coManagedListingIds = new Set(coManagedListingIdList);
+    const liveScope = { status: ListingStatus.Live, isHiddenByOwner: false };
+    // The listing itself is left to the predicate (`self`), which keeps the
+    // co-managed arm a plain `IN`.
+    const rows = await this.listings.find({
+      where: [
+        { ...liveScope, ownerId: userId },
+        ...(coManagedListingIdList.length > 0
+          ? [{ ...liveScope, id: In(coManagedListingIdList) }]
+          : []),
+      ],
+      select: ['id', 'name', 'address', 'ownerId', ...PUBLIC_LINK_COLUMNS],
+      order: { name: 'ASC' },
+      take: DEFAULT_LIST_LIMIT,
+    });
+    const takenDownSlugs = await takenDownListingSlugs(
+      this.contentModeration,
+      rows.map((row) => row.slug),
+    );
+    return rows
+      .filter(
+        (row) =>
+          ListingsService.successorRefusal(
+            listing,
+            row,
+            userId,
+            coManagedListingIds,
+            takenDownSlugs,
+          ) === null,
+      )
+      .map((row) => toMovedToCandidateItem(row));
   }
 
   /**
@@ -4171,12 +4492,43 @@ export class ListingsService {
    * failed object is logged and skipped, never rethrown — the DB mutation that
    * dropped the reference has already committed, and a stranded object is a
    * storage-cost issue, never a correctness one.
+   *
+   * SEC-160: a stored photo of another kind (an avatar, a story cover) predates
+   * copy on write and is the member's own library photo, which may still show
+   * elsewhere, so it is left in place for the orphan sweep. The references
+   * arrive without their slot, so a key is deleted only when every listing
+   * slot kind (photo, cover, menu) would keep it as its own.
+   *
+   * ENG-743: a key of a listing kind can still be a library photo the member
+   * shows on another listing, a review or a forum post, so only the keys the
+   * reference check finds nothing else holding are deleted. When that check
+   * cannot run, every photo stays (`replacedPhotosSafeToDelete` fails safe).
    */
   private async deleteOrphanedObjects(
     references: string[],
     context: string,
   ): Promise<void> {
-    for (const reference of references) {
+    const listingSlotOwnReferences = references.filter((reference) =>
+      LISTING_SLOT_PHOTO_KINDS.every(
+        (slotKind) =>
+          planSlotPhotoAdoption(reference, slotKind).action === 'keep',
+      ),
+    );
+    if (listingSlotOwnReferences.length === 0) return;
+    let deletableReferences: string[];
+    try {
+      deletableReferences = await this.slotPhotoKeys.replacedPhotosSafeToDelete(
+        listingSlotOwnReferences,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Kept the replaced photos of ${context}: the reference check failed (${
+          error instanceof Error ? error.name : typeof error
+        })`,
+      );
+      return;
+    }
+    for (const reference of deletableReferences) {
       try {
         await this.storage.deleteObjectByReference(reference);
       } catch (error) {

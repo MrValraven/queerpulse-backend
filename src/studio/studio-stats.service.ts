@@ -111,9 +111,10 @@ export class StudioStatsService {
       throw new NotFoundException('Artist not found');
     }
     // The stored id from here on: a link may carry it in any letter case.
-    const followerCounts = await this.followers.loadFollowerCountsFor([
-      persona.id,
-    ]);
+    const followerCounts = await this.followers.loadFollowerCountsFor(
+      [persona.id],
+      viewerId,
+    );
     const followerGrowth = await this.followerGrowth(
       persona.id,
       followerGrowthWeekStarts(new Date()),

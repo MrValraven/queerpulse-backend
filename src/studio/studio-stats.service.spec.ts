@@ -186,7 +186,10 @@ describe('StudioStatsService', () => {
     );
     expect(stats.subprofileId).toBe(PERSONA_ID);
     expect(stats.followerCount).toBe(3);
-    expect(followers.loadFollowerCountsFor).toHaveBeenCalledWith([PERSONA_ID]);
+    expect(followers.loadFollowerCountsFor).toHaveBeenCalledWith(
+      [PERSONA_ID],
+      OWNER_ID,
+    );
   });
 
   it('lists the published release first and withholds counts from 1 to 4', async () => {

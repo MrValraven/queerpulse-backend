@@ -9,13 +9,14 @@ import {
 } from './cinema-submission-video.service';
 import { CINEMA_AUDIT_ACTIONS, cinemaError } from './cinema.constants';
 import { CinemaTitle, TitleStatus } from './entities/cinema-title.entity';
-import { MuxService } from './mux.service';
+import { hasVideoTrackIn, MuxService } from './mux.service';
 
 // Shape of the (already HMAC-verified) Mux webhook payloads we act on. The
 // controller verifies the signature and hands the parsed event here; this
 // service owns the mapping from provider payload to domain transition.
 // `type`, `text_type`, `language_code` and `status` arrive on track events
-// (`video.asset.track.*`), where `id` is the Mux track id.
+// (`video.asset.track.*`), where `id` is the Mux track id. `tracks` arrives on
+// asset events; a payload without it leaves the track list unknown.
 export type MuxWebhookEvent = {
   type: string;
   data: {
@@ -29,13 +30,18 @@ export type MuxWebhookEvent = {
     text_type?: string;
     language_code?: string;
     status?: string;
+    tracks?: { type?: string }[];
   };
 };
 
+// `hasVideoTrack` is null when the event did not carry the track list. Only
+// the submission path reads it (it resolves null with a Mux read); staff title
+// uploads ignore it.
 type ReadyMeta = {
   playbackId: string | null;
   durationSeconds: number | null;
   aspectRatio: string | null;
+  hasVideoTrack: boolean | null;
 };
 
 const CAPTION_TRACK_ERRORED_FALLBACK =
@@ -265,6 +271,9 @@ export class CinemaService {
               ? Math.round(event.data.duration)
               : null,
           aspectRatio: event.data.aspect_ratio ?? null,
+          hasVideoTrack: Array.isArray(event.data.tracks)
+            ? hasVideoTrackIn(event.data.tracks)
+            : null,
         });
         break;
       case 'video.asset.errored':
@@ -366,6 +375,7 @@ export class CinemaService {
         playbackId: asset.playbackId,
         durationSeconds: asset.durationSeconds,
         aspectRatio: asset.aspectRatio,
+        hasVideoTrack: asset.hasVideoTrack,
       });
     } else if (asset.status === 'errored') {
       await this.onAssetErrored(assetId, asset.errorMessage ?? 'Asset errored');

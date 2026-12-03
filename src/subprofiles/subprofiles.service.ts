@@ -853,9 +853,12 @@ export class SubprofilesService {
       linkedEventsByItemId,
     ] = await Promise.all([
       this.publicRead.loadSocialLinksFor(subprofileIds),
-      this.endorsementsService.loadEndorsementCountsFor(subprofileIds),
+      // SEC-162: the owner's counts drop the members the endorser and
+      // followers lists drop for them, so the dashboard number always equals
+      // the list it opens.
+      this.endorsementsService.loadEndorsementCountsFor(subprofileIds, userId),
       this.membership.loadMemberCountsFor(subprofileIds),
-      this.followersService.loadFollowerCountsFor(subprofileIds),
+      this.followersService.loadFollowerCountsFor(subprofileIds, userId),
       this.publicRead.resolveAffiliationsFor(userId, subprofileIds),
       this.affiliationEligibility.resolveFlashDayEvents(
         userId,
@@ -909,7 +912,7 @@ export class SubprofilesService {
 
   async getOwnedDTO(userId: string, id: string): Promise<SubprofileView> {
     const sp = await this.getOwned(userId, id);
-    return this.ownerDTO(sp);
+    return this.ownerDTO(sp, userId);
   }
 
   // List a persona's co-owners (members-gated). Delegates to the extracted
@@ -1546,7 +1549,7 @@ export class SubprofilesService {
     } else {
       await this.saveSubprofile(sp, saveOptions);
     }
-    return this.ownerDTO(sp);
+    return this.ownerDTO(sp, userId);
   }
 
   /**
@@ -2004,7 +2007,7 @@ export class SubprofilesService {
       sectionEnum,
     );
 
-    return this.ownerDTO(sp);
+    return this.ownerDTO(sp, userId);
   }
 
   /**
@@ -2165,7 +2168,7 @@ export class SubprofilesService {
     }
     return {
       inserted: outcome.insertedTitles.length,
-      subprofile: await this.ownerDTO(sp),
+      subprofile: await this.ownerDTO(sp, editorUserId),
     };
   }
 
@@ -2204,7 +2207,7 @@ export class SubprofilesService {
       return advancedEditVersion;
     });
 
-    return this.ownerDTO(sp);
+    return this.ownerDTO(sp, userId);
   }
 
   // Replace-all for a persona's event/community links (design plan Phase 3c).
@@ -2427,7 +2430,7 @@ export class SubprofilesService {
       return advancedEditVersion;
     });
 
-    return this.ownerDTO(sp);
+    return this.ownerDTO(sp, userId);
   }
 
   // The "Part of" picker's choices: every event and community the REQUESTING
@@ -2668,7 +2671,7 @@ export class SubprofilesService {
         requiredCreatorUserId: userId,
       });
     }
-    return this.ownerDTO(sp);
+    return this.ownerDTO(sp, userId);
   }
 
   async remove(userId: string, id: string): Promise<void> {
@@ -2949,7 +2952,14 @@ export class SubprofilesService {
 
   // ---- internals -----------------------------------------------------------
 
-  private async ownerDTO(sp: Subprofile): Promise<SubprofileView> {
+  // `viewerUserId` is the co-owner the view is built for. It gates the
+  // endorsement and follower counts (SEC-162) the way the endorser and
+  // followers lists are gated for that same member; the creator stands in
+  // when it is left out.
+  private async ownerDTO(
+    sp: Subprofile,
+    viewerUserId: string = sp.userId,
+  ): Promise<SubprofileView> {
     // Owner viewing their own persona: block-filter against the OWNER's own
     // user id (mirrors the design plan's `viewerId` param — here the "viewer"
     // is the owner). Consistent with the read paths: a target that becomes
@@ -2968,8 +2978,8 @@ export class SubprofilesService {
         where: { subprofileId: sp.id },
         order: { position: 'ASC' },
       }),
-      this.endorsementsService.loadEndorsementCountsFor([sp.id]),
-      this.followersService.loadFollowerCountsFor([sp.id]),
+      this.endorsementsService.loadEndorsementCountsFor([sp.id], viewerUserId),
+      this.followersService.loadFollowerCountsFor([sp.id], viewerUserId),
       this.publicRead.resolveAffiliationsFor(sp.userId, [sp.id]),
       // Single-persona co-owner headcount — cheap enough to include on every
       // owner-facing read for consistency (Personas redesign Phase 2 dashboard

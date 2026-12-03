@@ -346,3 +346,97 @@ describe('SubprofileFollowersService.listFollowers', () => {
     );
   });
 });
+
+// SEC-162: the public follower count holds the followers list's own gates, so
+// comparing the two never tells a viewer that a hidden or blocking member
+// follows the persona.
+describe('SubprofileFollowersService.loadFollowerCountsFor', () => {
+  interface FollowerCountQueryStub {
+    select: jest.Mock;
+    addSelect: jest.Mock;
+    where: jest.Mock;
+    andWhere: jest.Mock;
+    groupBy: jest.Mock;
+    getRawMany: jest.Mock;
+  }
+
+  let countQuery: FollowerCountQueryStub;
+  let createQueryBuilder: jest.Mock;
+  let blockFilter: { excludeBlocked: jest.Mock };
+  let service: SubprofileFollowersService;
+
+  beforeEach(() => {
+    countQuery = {
+      select: jest.fn(),
+      addSelect: jest.fn(),
+      where: jest.fn(),
+      andWhere: jest.fn(),
+      groupBy: jest.fn(),
+      getRawMany: jest.fn().mockResolvedValue([
+        { subprofileId: 'sp-1', count: '4' },
+        { subprofileId: 'sp-2', count: '1' },
+      ]),
+    };
+    for (const chained of [
+      countQuery.select,
+      countQuery.addSelect,
+      countQuery.where,
+      countQuery.andWhere,
+      countQuery.groupBy,
+    ]) {
+      chained.mockReturnValue(countQuery);
+    }
+    createQueryBuilder = jest.fn().mockReturnValue(countQuery);
+    blockFilter = { excludeBlocked: jest.fn() };
+    service = new SubprofileFollowersService(
+      { createQueryBuilder } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      blockFilter as unknown as BlockFilterService,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+  });
+
+  it('applies the followers list gates for the viewer in one batched query', async () => {
+    const counts = await service.loadFollowerCountsFor(
+      ['sp-1', 'sp-2'],
+      VISITOR_ID,
+    );
+
+    expect(createQueryBuilder).toHaveBeenCalledTimes(1);
+    expect(countQuery.andWhere).toHaveBeenCalledWith(
+      memberShownOnPeopleListSql('"follower"."follower_id"'),
+    );
+    expect(countQuery.andWhere).toHaveBeenCalledWith(
+      memberNotHiddenFromViewerSql(
+        '"follower"."follower_id"',
+        ':followersListViewerId',
+      ),
+      { followersListViewerId: VISITOR_ID },
+    );
+    expect(countQuery.andWhere).toHaveBeenCalledWith(
+      memberNotTakenDownSql('"follower"."follower_id"'),
+    );
+    expect(blockFilter.excludeBlocked).toHaveBeenCalledWith(
+      countQuery,
+      VISITOR_ID,
+      '"follower"."follower_id"',
+    );
+    expect(counts).toEqual(
+      new Map([
+        ['sp-1', 4],
+        ['sp-2', 1],
+      ]),
+    );
+  });
+
+  it('keeps the raw tally when no viewer is given', async () => {
+    await service.loadFollowerCountsFor(['sp-1']);
+
+    expect(countQuery.andWhere).not.toHaveBeenCalled();
+    expect(blockFilter.excludeBlocked).not.toHaveBeenCalled();
+  });
+});

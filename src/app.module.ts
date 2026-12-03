@@ -75,6 +75,7 @@ import { GovernanceModule } from './governance/governance.module';
 import { RoadmapModule } from './roadmap/roadmap.module';
 import { LandingModule } from './landing/landing.module';
 import { PressKitModule } from './press-kit/press-kit.module';
+import { MarketingMessagesModule } from './marketing-messages/marketing-messages.module';
 import { AdminCommunitiesModule } from './admin-communities/admin-communities.module';
 import { AdminMembersModule } from './admin-members/admin-members.module';
 import { MusicEventsModule } from './music-events/music-events.module';
@@ -116,6 +117,7 @@ import { PartnersModule } from './partners/partners.module';
 import { AmbassadorsModule } from './ambassadors/ambassadors.module';
 import { OrgTiersModule } from './org-tiers/org-tiers.module';
 import { StorageModule } from './storage/storage.module';
+import { PublicCopiesModule } from './public-copies/public-copies.module';
 import { StorageKeyOwnershipInterceptor } from './storage/storage-key-ownership.interceptor';
 import { FeatureUsageModule } from './feature-usage/feature-usage.module';
 import { FeatureUsageInterceptor } from './feature-usage/feature-usage.interceptor';
@@ -381,6 +383,9 @@ import { redactSensitiveQueryParameters } from './common/redact-url';
     NotificationsModule,
     PushModule,
     StorageModule,
+    // Registered here so the nightly prune runs even before a feature
+    // module with a public surface imports it.
+    PublicCopiesModule,
     CinemaModule,
     StudioModule,
     HealthModule,
@@ -442,6 +447,7 @@ import { redactSensitiveQueryParameters } from './common/redact-url';
     ChangemakersModule,
     LandingModule,
     PressKitModule,
+    MarketingMessagesModule,
     AdminCommunitiesModule,
     AdminMembersModule,
     MusicEventsModule,

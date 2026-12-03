@@ -14,6 +14,7 @@ import { MemberStorageKey } from './entities/member-storage-key.entity';
 import { MemberStorageKeysService } from './member-storage-keys.service';
 import { PersonaImageKeysService } from './persona-image-keys.service';
 import { PresignByteQuotaService } from './presign-byte-quota.service';
+import { SlotPhotoKeysService } from './slot-photo-keys.service';
 import { StorageService } from './storage.service';
 import { StudioAudioUploadsService } from './studio-audio-uploads.service';
 import { UploadsController } from './uploads.controller';
@@ -64,12 +65,15 @@ import { UserPresignThrottlerGuard } from './user-presign-throttler.guard';
     OptionalJwtAuthGuard,
     // SEC-44: the per-member daily presign byte allowance, in memory.
     PresignByteQuotaService,
+    // SEC-160: copy on write for photo slots (community posts, listings).
+    SlotPhotoKeysService,
   ],
   exports: [
     StorageService,
     PersonaImageKeysService,
     StudioAudioUploadsService,
     MemberStorageKeysService,
+    SlotPhotoKeysService,
   ],
 })
 export class StorageModule {}

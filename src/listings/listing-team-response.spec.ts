@@ -26,9 +26,9 @@ import {
   toListingTeamManagerRow,
   toListingTeamMemberManagerRow,
   toListingTeamMemberProfile,
-  toListingTeamMemberPublic,
+  toListingTeamMemberView,
   toListingTeamPersona,
-  toListingTeamPersonaPublic,
+  toListingTeamPersonaView,
   toListingTeamPersonaRow,
   toListingWorksAt,
   type ListingTeamMemberColumns,
@@ -406,10 +406,10 @@ describe('listing team response mappers', () => {
     expect('member' in row).toBe(false);
   });
 
-  it('tags public entries with their kind and keeps persona and member fields apart', () => {
+  it('tags entries of the team shown to members with their kind and keeps persona and member fields apart', () => {
     const persona = toListingTeamPersona(makePersona(), new Map(), null);
     const profile = toListingTeamMemberProfile(makeMemberProfile(), new Map());
-    const personaEntry = toListingTeamPersonaPublic(
+    const personaEntry = toListingTeamPersonaView(
       persona as NonNullable<typeof persona>,
       'Resident artist',
     );
@@ -419,7 +419,7 @@ describe('listing team response mappers', () => {
       roleLabel: 'Resident artist',
     });
     expect('member' in personaEntry).toBe(false);
-    const memberEntry = toListingTeamMemberPublic(profile, null);
+    const memberEntry = toListingTeamMemberView(profile, null);
     expect(memberEntry).toEqual({
       kind: 'member',
       member: profile,

@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { ContentModerationModule } from '../content-moderation/content-moderation.module';
 import { ModerationModule } from '../moderation/moderation.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { StorageModule } from '../storage/storage.module';
 import { SubprofileFollower } from '../subprofiles/entities/subprofile-follower.entity';
 import { SubprofileMember } from '../subprofiles/entities/subprofile-member.entity';
@@ -23,8 +24,9 @@ import { SubprofilePostsService } from './subprofile-posts.service';
  * is. `SubprofilesModule` brings `SubprofilePublicReadService` (the
  * `/p/<handle>` read rule), `StorageModule` the persona image keys,
  * `NotificationsModule` the fan-out, `ContentModerationModule` the takedown
- * check and `ModerationModule` the audit trail. None of them imports this
- * module, so the graph stays acyclic. `Subprofile`, `SubprofileMember` and
+ * check, `ModerationModule` the audit trail and `PublicCopiesModule` the post
+ * photo copies a reader who is not an active member sees. None of them
+ * imports this module, so the graph stays acyclic. `Subprofile`, `SubprofileMember` and
  * `SubprofileFollower` are registered read-only for the lock, the roster and
  * the follower read.
  */
@@ -42,6 +44,7 @@ import { SubprofilePostsService } from './subprofile-posts.service';
     NotificationsModule,
     ContentModerationModule,
     ModerationModule,
+    PublicCopiesModule,
   ],
   controllers: [
     PersonaPostsController,

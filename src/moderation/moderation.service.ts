@@ -96,6 +96,7 @@ import {
   isSubjectBySnapshotOrAuthor,
   reportAboutActorRefusal,
 } from './report-about-actor';
+import { MESSAGE_SNAPSHOT_TYPE } from '../reports/report-evidence';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   ACCOUNT_REINSTATED,
@@ -241,6 +242,41 @@ export interface BulkActionFailure {
   id: string;
   reason: string;
   code?: string;
+}
+
+/**
+ * Members-only images (2026-12-02): the report's evidence as the drawer
+ * receives it. A `message-snapshot` attachment keeps its facts and drops its
+ * `storageKey`, which names the uploader's user id, for a `hasStoredFile`
+ * flag: the drawer opens the file through
+ * `GET /mod/report-message-attachment/:reportId`, which reads the key from
+ * the stored report itself. The stored row is never changed.
+ */
+export function evidenceForReportDrawer(evidence: unknown[]): unknown[] {
+  return evidence.map((entry) => {
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      Reflect.get(entry, 'type') !== MESSAGE_SNAPSHOT_TYPE
+    ) {
+      return entry;
+    }
+    const attachment: unknown = Reflect.get(entry, 'attachment');
+    if (typeof attachment !== 'object' || attachment === null) {
+      return entry;
+    }
+    const { storageKey, ...attachmentFacts } = attachment as Record<
+      string,
+      unknown
+    >;
+    return {
+      ...entry,
+      attachment: {
+        ...attachmentFacts,
+        hasStoredFile: typeof storageKey === 'string' && storageKey.length > 0,
+      },
+    };
+  });
 }
 
 /** The `code` on a coded `HttpException` body, or null. */
@@ -4020,10 +4056,12 @@ export class ModerationService {
       ],
       ...(sentAsIdentity ? { sentAsIdentity } : {}),
       ...listingEnrichment,
-      // Surface the raw evidence array (P0.9) so a moderator sees client-attached
-      // evidence AND the server snapshot (message/housing) on the drawer.
+      // Surface the evidence array (P0.9) so a moderator sees client-attached
+      // evidence AND the server snapshot (message/housing) on the drawer,
+      // with a message attachment's storage key left on the server
+      // (`evidenceForReportDrawer`).
       ...(report.evidence && report.evidence.length
-        ? { evidence: report.evidence }
+        ? { evidence: evidenceForReportDrawer(report.evidence) }
         : {}),
     };
   }

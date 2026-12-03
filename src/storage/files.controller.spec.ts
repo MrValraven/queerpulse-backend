@@ -5,7 +5,7 @@ import { PassThrough, Readable } from 'stream';
 import { Repository } from 'typeorm';
 import { IdentityKind } from '../identities/entities/identity.entity';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
-import { User } from '../users/entities/user.entity';
+import { User, UserStatus } from '../users/entities/user.entity';
 import { ConversationParticipant } from '../messaging/entities/conversation-participant.entity';
 import { Message } from '../messaging/entities/message.entity';
 import {
@@ -21,7 +21,17 @@ import {
   seatExcludedFromMailboxPredicate,
 } from '../messaging/mailbox-seats';
 import { notModeratedMessagePredicate } from '../messaging/message-visibility-predicates';
-import { FilesController } from './files.controller';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+  toImageUrlByReference,
+} from '../common/image-url';
+import { SERVABLE_PUBLIC_COPY_SQL } from '../public-copies/public-copy-eligibility';
+import {
+  FilesController,
+  GATHERING_PHOTO_PARTICIPANT_SQL,
+} from './files.controller';
+import { SERVABLE_HOMEPAGE_LANDING_KEY_SQL } from './homepage-landing-key-route';
 import { mediaReferenceVersion } from './media-reference-version';
 import { MemberStorageKeysService } from './member-storage-keys.service';
 import { PersonaImageKeysService } from './persona-image-keys.service';
@@ -44,7 +54,15 @@ const GATHERING_KEY = `gathering-photos/${USER_SEGMENT}/${FILE_SEGMENT}.jpg`;
 const MESSAGE_IMAGE_KEY = `message-images/${USER_SEGMENT}/${FILE_SEGMENT}.jpg`;
 const MESSAGE_DOCUMENT_KEY = `message-documents/${USER_SEGMENT}/${FILE_SEGMENT}.pdf`;
 
-const LOGGED_IN = { userId: USER_SEGMENT, email: 'member@example.com' };
+// Members-only images: every object is served to a signed-in ACTIVE member,
+// so the callers below carry an active status unless a test says otherwise.
+const LOGGED_IN = {
+  userId: USER_SEGMENT,
+  email: 'member@example.com',
+  status: 'active',
+};
+// A signed-in member with an active account, by id.
+const activeMember = (userId: string) => ({ userId, status: 'active' });
 // SEC-128: an object written a day ago, long past every presigned PUT that
 // could still overwrite it.
 const SEALED_LAST_MODIFIED = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -61,6 +79,7 @@ const EXPECTED_LEFT_AT_CEILING_CLAUSE =
 const OTHER_MEMBER = {
   userId: '99999999-8888-7777-6666-555555555555',
   email: 'other@example.com',
+  status: 'active',
 };
 
 describe('FilesController', () => {
@@ -84,7 +103,14 @@ describe('FilesController', () => {
   // The staff grants each user id holds, read by the VJ key branch.
   let grantsByUserId: Map<string, string[]>;
   let staffRoles: { exists: jest.Mock };
-  let response: { redirect: jest.Mock; setHeader: jest.Mock };
+  // The mocks every serve answers through. `serve` hands the route a fresh
+  // streaming sink per call that shares them, so a redirect and a streamed
+  // image (message images, gathering photos) are both observed here.
+  let response: {
+    redirect: jest.Mock;
+    setHeader: jest.Mock;
+    status: jest.Mock;
+  };
 
   beforeEach(() => {
     // The per-process validated-key memo is static, so isolate it between tests
@@ -133,7 +159,7 @@ describe('FilesController', () => {
     messages = {
       createQueryBuilder: jest.fn().mockReturnValue(messageQueryBuilder),
     };
-    response = { redirect: jest.fn(), setHeader: jest.fn() };
+    response = { redirect: jest.fn(), setHeader: jest.fn(), status: jest.fn() };
     // Default: no persona-scoped key is registered.
     personaImageKeys = {
       findServingRegistration: jest.fn().mockResolvedValue(null),
@@ -172,36 +198,118 @@ describe('FilesController', () => {
   // through a hand-passed string would let every test pass green against a
   // route that 404s on every real request, so this helper reproduces the real
   // router shape.
+  const freshSink = () => {
+    const sink = Object.assign(new PassThrough(), {
+      // `pipeline` detaches listeners from `response.req`, so the stand-in
+      // request is an emitter.
+      req: Object.assign(new EventEmitter(), { method: 'GET' }),
+      setHeader: response.setHeader,
+      status: response.status,
+      redirect: response.redirect,
+    });
+    sink.resume();
+    return sink;
+  };
   const serve = (key: string, user: unknown) =>
     controller.serve(
       key.split('/'),
       user as never,
-      response as unknown as Response,
+      freshSink() as unknown as Response,
     );
 
-  describe('public kinds', () => {
+  // Members-only images: a message image or gathering photo is streamed
+  // through the route with no redirect to a bucket URL.
+  const expectStreamedWithoutRedirect = (storageKey: string) => {
+    expect(storage.openObjectStream).toHaveBeenCalledWith(storageKey);
+    expect(response.redirect).not.toHaveBeenCalled();
+    expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+  };
+  const expectImageStreamed = () => {
+    expect(storage.openObjectStream).toHaveBeenCalled();
+    expect(response.redirect).not.toHaveBeenCalled();
+    expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+  };
+
+  // Members-only images (2026-12-02): every uploaded kind is served to a
+  // signed-in active member alone.
+  describe('members-only kinds', () => {
     it.each([
       ['avatars', AVATAR_KEY],
       ['work', WORK_KEY],
       ['story-covers', STORY_COVER_KEY],
-    ])('redirects %s without a session', async (_label, key) => {
-      await serve(key, null);
+    ])(
+      'asks a signed-out caller for a session on %s, before any read',
+      async (_label, key) => {
+        await expect(serve(key, null)).rejects.toBeInstanceOf(
+          UnauthorizedException,
+        );
+        expect(users.findOne).not.toHaveBeenCalled();
+        expect(users.query).not.toHaveBeenCalled();
+        expect(storage.validateImageMagicBytes).not.toHaveBeenCalled();
+        expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['avatars', AVATAR_KEY],
+      ['work', WORK_KEY],
+      ['story-covers', STORY_COVER_KEY],
+    ])('redirects %s for a signed-in active member', async (_label, key) => {
+      await serve(key, OTHER_MEMBER);
       expect(storage.createPresignedDownload).toHaveBeenCalledWith(key, {
         asAttachment: false,
       });
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, max-age=240',
+      );
     });
 
-    it('also redirects when a session is present', async () => {
-      await serve(AVATAR_KEY, LOGGED_IN);
+    it.each([UserStatus.Suspended, UserStatus.Deactivated])(
+      'answers a %s account the 404 an unknown key gets, before any read',
+      async (status) => {
+        await expect(
+          serve(AVATAR_KEY, { ...OTHER_MEMBER, status }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(users.findOne).not.toHaveBeenCalled();
+        expect(storage.validateImageMagicBytes).not.toHaveBeenCalled();
+        expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+      },
+    );
+
+    it('still serves a suspended member their own upload', async () => {
+      await serve(AVATAR_KEY, { ...LOGGED_IN, status: UserStatus.Suspended });
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('serves platform staff whatever their own account status', async () => {
+      await serve(AVATAR_KEY, {
+        ...OTHER_MEMBER,
+        status: UserStatus.Suspended,
+        role: 'moderator',
+      });
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
     });
   });
 
   describe('gathering photos', () => {
-    it('redirects for the member who uploaded the photo', async () => {
+    it('streams the photo to the member who uploaded it, with no redirect', async () => {
       await serve(GATHERING_KEY, LOGGED_IN);
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectStreamedWithoutRedirect(GATHERING_KEY);
+      // A constant name: the object's uuid stays on the server.
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Content-Disposition',
+        'inline; filename="photo.jpg"',
+      );
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, no-store',
+      );
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'X-Content-Type-Options',
+        'nosniff',
+      );
     });
 
     it('rejects an anonymous request', async () => {
@@ -217,6 +325,113 @@ describe('FilesController', () => {
       );
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
+
+    // Members-only images: the event album emits `/files/<key>` URLs, so
+    // the event's participants load the photo here too. The participant
+    // query joins the album row to its event and admits the host, a
+    // co-host, or a Going RSVP.
+    describe('event participants', () => {
+      // The viewer ids the participant query finds for GATHERING_KEY, as if
+      // the album row's event had them as host, co-host or Going RSVP.
+      let participantIds: string[];
+
+      beforeEach(() => {
+        participantIds = [];
+        users.query.mockImplementation((sql: string, parameters: unknown[]) =>
+          Promise.resolve(
+            sql === GATHERING_PHOTO_PARTICIPANT_SQL &&
+              parameters[0] === GATHERING_KEY &&
+              participantIds.includes(parameters[1] as string)
+              ? [{ found: 1 }]
+              : [],
+          ),
+        );
+      });
+
+      const participantQueryCalls = () =>
+        (users.query.mock.calls as [string, unknown[]][]).filter(
+          ([sql]) => sql === GATHERING_PHOTO_PARTICIPANT_SQL,
+        );
+
+      it('serves the uploader with no participant query', async () => {
+        await serve(GATHERING_KEY, LOGGED_IN);
+        expectStreamedWithoutRedirect(GATHERING_KEY);
+        expect(participantQueryCalls()).toHaveLength(0);
+      });
+
+      it.each([
+        ['the host', 'gathering."host_id" = $2'],
+        ['a co-host', 'cohost."user_id" = $2'],
+        ['a member whose RSVP is Going', `rsvp."status" = 'going'`],
+      ])('serves %s', async (_viewerRole, clause) => {
+        participantIds = [OTHER_MEMBER.userId];
+
+        await serve(GATHERING_KEY, OTHER_MEMBER);
+
+        expectStreamedWithoutRedirect(GATHERING_KEY);
+        expect(response.setHeader).toHaveBeenCalledWith(
+          'Cache-Control',
+          'private, no-store',
+        );
+        expect(participantQueryCalls()).toEqual([
+          [
+            GATHERING_PHOTO_PARTICIPANT_SQL,
+            [GATHERING_KEY, OTHER_MEMBER.userId],
+          ],
+        ]);
+        expect(GATHERING_PHOTO_PARTICIPANT_SQL).toContain(clause);
+      });
+
+      it('scopes the participant query to the album row that stores the key', () => {
+        expect(GATHERING_PHOTO_PARTICIPANT_SQL).toContain(
+          'FROM "event_photos" photo',
+        );
+        expect(GATHERING_PHOTO_PARTICIPANT_SQL).toContain(
+          'JOIN "events" gathering ON gathering."id" = photo."event_id"',
+        );
+        expect(GATHERING_PHOTO_PARTICIPANT_SQL).toContain(
+          'photo."storage_key" = $1',
+        );
+      });
+
+      it('404s a member with no link to the event', async () => {
+        participantIds = ['aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'];
+
+        await expect(serve(GATHERING_KEY, OTHER_MEMBER)).rejects.toThrow(
+          NotFoundException,
+        );
+        expect(participantQueryCalls()).toHaveLength(1);
+        expect(response.redirect).not.toHaveBeenCalled();
+      });
+
+      it('404s a member whose RSVP is Maybe, Waitlisted or Cancelled', async () => {
+        // The query keeps only a Going RSVP, so a Maybe, Waitlisted or
+        // Cancelled row finds nothing.
+        expect(GATHERING_PHOTO_PARTICIPANT_SQL).toContain(
+          `rsvp."status" = 'going'`,
+        );
+
+        await expect(serve(GATHERING_KEY, OTHER_MEMBER)).rejects.toThrow(
+          NotFoundException,
+        );
+        expect(response.redirect).not.toHaveBeenCalled();
+      });
+
+      it('404s a key no album row stores for everyone but the uploader', async () => {
+        const unlinkedKey = `gathering-photos/${USER_SEGMENT}/aaaaaaaa-1111-4222-8333-444444444444.jpg`;
+        participantIds = [OTHER_MEMBER.userId];
+
+        await expect(serve(unlinkedKey, OTHER_MEMBER)).rejects.toThrow(
+          NotFoundException,
+        );
+        expect(participantQueryCalls()).toEqual([
+          [GATHERING_PHOTO_PARTICIPANT_SQL, [unlinkedKey, OTHER_MEMBER.userId]],
+        ]);
+
+        await serve(unlinkedKey, LOGGED_IN);
+        expectStreamedWithoutRedirect(unlinkedKey);
+      });
+    });
   });
 
   describe('message images (participant-gated, M7)', () => {
@@ -227,10 +442,34 @@ describe('FilesController', () => {
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
 
-    it('redirects for a conversation participant', async () => {
+    it('streams to a conversation participant, with no redirect', async () => {
       messageQueryBuilder.getExists.mockResolvedValue(true);
       await serve(MESSAGE_IMAGE_KEY, OTHER_MEMBER);
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectStreamedWithoutRedirect(MESSAGE_IMAGE_KEY);
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Content-Disposition',
+        'inline; filename="photo.jpg"',
+      );
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, no-store',
+      );
+      // Neither the uploader id nor the object's uuid leaves the server.
+      const headerValues = JSON.stringify(response.setHeader.mock.calls);
+      expect(headerValues).not.toContain(USER_SEGMENT);
+      expect(headerValues).not.toContain(FILE_SEGMENT);
+    });
+
+    it('answers a participant whose account is not active the 404', async () => {
+      messageQueryBuilder.getExists.mockResolvedValue(true);
+      await expect(
+        serve(MESSAGE_IMAGE_KEY, {
+          ...OTHER_MEMBER,
+          status: UserStatus.Suspended,
+        }),
+      ).rejects.toThrow(NotFoundException);
+      expect(messageQueryBuilder.getExists).not.toHaveBeenCalled();
+      expect(storage.openObjectStream).not.toHaveBeenCalled();
     });
 
     it('404s for a logged-in member who participates in no such conversation', async () => {
@@ -249,7 +488,16 @@ describe('FilesController', () => {
       messageQueryBuilder.getExists.mockResolvedValue(false);
       await serve(MESSAGE_IMAGE_KEY, LOGGED_IN);
       expect(messages.createQueryBuilder).not.toHaveBeenCalled();
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectStreamedWithoutRedirect(MESSAGE_IMAGE_KEY);
+    });
+
+    it('admits a suspended uploader to their own image too', async () => {
+      await serve(MESSAGE_IMAGE_KEY, {
+        ...LOGGED_IN,
+        status: UserStatus.Suspended,
+      });
+      expect(messages.createQueryBuilder).not.toHaveBeenCalled();
+      expectStreamedWithoutRedirect(MESSAGE_IMAGE_KEY);
     });
   });
 
@@ -474,35 +722,35 @@ describe('FilesController', () => {
 
     it('refuses the departed staff member', async () => {
       await expect(
-        serve(MESSAGE_IMAGE_KEY, { userId: DEPARTED_STAFF }),
+        serve(MESSAGE_IMAGE_KEY, activeMember(DEPARTED_STAFF)),
       ).rejects.toThrow(NotFoundException);
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
 
     it('serves the live colleague and the customer', async () => {
-      await serve(MESSAGE_IMAGE_KEY, { userId: COLLEAGUE });
-      await serve(MESSAGE_IMAGE_KEY, { userId: CUSTOMER });
+      await serve(MESSAGE_IMAGE_KEY, activeMember(COLLEAGUE));
+      await serve(MESSAGE_IMAGE_KEY, activeMember(CUSTOMER));
 
-      expect(response.redirect).toHaveBeenCalledTimes(2);
+      expect(storage.openObjectStream).toHaveBeenCalledTimes(2);
     });
 
     it('still serves a member who left a group what was posted there before they left', async () => {
-      await serve(GROUP_IMAGE_KEY, { userId: GROUP_LEAVER });
+      await serve(GROUP_IMAGE_KEY, activeMember(GROUP_LEAVER));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     // ENG-401: history, the inbox preview and unread counts all stop at the
     // moment a member left, so the bytes of a later post stay out of reach.
     it('refuses a member who left a group a photo posted after they left, and serves it to a current member', async () => {
       await expect(
-        serve(POST_LEAVE_GROUP_IMAGE_KEY, { userId: GROUP_LEAVER }),
+        serve(POST_LEAVE_GROUP_IMAGE_KEY, activeMember(GROUP_LEAVER)),
       ).rejects.toThrow(NotFoundException);
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
 
-      await serve(POST_LEAVE_GROUP_IMAGE_KEY, { userId: COLLEAGUE });
+      await serve(POST_LEAVE_GROUP_IMAGE_KEY, activeMember(COLLEAGUE));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
       expect(
         messageQueryBuilder.andWhere.mock.calls.map(
           (call: unknown[]) => call[0] as string,
@@ -518,13 +766,13 @@ describe('FilesController', () => {
       )!;
       departedSeat.leftAt = null;
 
-      await serve(MESSAGE_IMAGE_KEY, { userId: DEPARTED_STAFF });
+      await serve(MESSAGE_IMAGE_KEY, activeMember(DEPARTED_STAFF));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it('carries the shared exclusion rule, block and departure together, in the participant query', async () => {
-      await serve(MESSAGE_IMAGE_KEY, { userId: COLLEAGUE });
+      await serve(MESSAGE_IMAGE_KEY, activeMember(COLLEAGUE));
 
       expect(
         messageQueryBuilder.andWhere.mock.calls.map(
@@ -715,28 +963,28 @@ describe('FilesController', () => {
 
     it("refuses a co-manager the owner's photo from before their floor, as a non-participant is refused", async () => {
       await expect(
-        serve(PRE_FLOOR_IMAGE_KEY, { userId: CO_MANAGER }),
+        serve(PRE_FLOOR_IMAGE_KEY, activeMember(CO_MANAGER)),
       ).rejects.toThrow(NotFoundException);
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
 
     it("refuses a co-manager the customer's document from before their floor", async () => {
       await expect(
-        serve(PRE_FLOOR_DOCUMENT_KEY, { userId: CO_MANAGER }),
+        serve(PRE_FLOOR_DOCUMENT_KEY, activeMember(CO_MANAGER)),
       ).rejects.toThrow(NotFoundException);
       expect(storage.openObjectStream).not.toHaveBeenCalled();
     });
 
     it('serves the co-manager a photo from after their floor', async () => {
-      await serve(POST_FLOOR_IMAGE_KEY, { userId: CO_MANAGER });
+      await serve(POST_FLOOR_IMAGE_KEY, activeMember(CO_MANAGER));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it('serves the pre-floor photo to the customer, who holds no floor', async () => {
-      await serve(PRE_FLOOR_IMAGE_KEY, { userId: CUSTOMER });
+      await serve(PRE_FLOOR_IMAGE_KEY, activeMember(CUSTOMER));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it('still serves the customer the pre-floor photo after the customer cleared the mailbox thread', async () => {
@@ -745,9 +993,9 @@ describe('FilesController', () => {
           seat.conversationId === MOVED_THREAD && seat.userId === CUSTOMER,
       )!.clearedAt = HISTORY_FLOOR;
 
-      await serve(PRE_FLOOR_IMAGE_KEY, { userId: CUSTOMER });
+      await serve(PRE_FLOOR_IMAGE_KEY, activeMember(CUSTOMER));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it("serves a co-manager with no history floor the owner's photo their own clear chat covers", async () => {
@@ -758,19 +1006,19 @@ describe('FilesController', () => {
       coManagerSeat.historyFloorAt = null;
       coManagerSeat.clearedAt = HISTORY_FLOOR;
 
-      await serve(PRE_FLOOR_IMAGE_KEY, { userId: CO_MANAGER });
+      await serve(PRE_FLOOR_IMAGE_KEY, activeMember(CO_MANAGER));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it('still serves a personal-thread member the photo they cleared, as before this task', async () => {
-      await serve(PERSONAL_CLEARED_IMAGE_KEY, { userId: FRIEND });
+      await serve(PERSONAL_CLEARED_IMAGE_KEY, activeMember(FRIEND));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it('carries the staff-scoped floor as an inclusive comparison in SQL on the requester seat', async () => {
-      await serve(POST_FLOOR_IMAGE_KEY, { userId: CO_MANAGER });
+      await serve(POST_FLOOR_IMAGE_KEY, activeMember(CO_MANAGER));
 
       const clauses = messageQueryBuilder.andWhere.mock.calls.map(
         (call: unknown[]) => call[0] as string,
@@ -918,51 +1166,51 @@ describe('FilesController', () => {
 
     it('refuses a late joiner a photo posted before they joined, as a non-participant is refused', async () => {
       await expect(
-        serve(PRE_JOIN_IMAGE_KEY, { userId: LATE_JOINER }),
+        serve(PRE_JOIN_IMAGE_KEY, activeMember(LATE_JOINER)),
       ).rejects.toThrow(NotFoundException);
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
 
     it('refuses a late joiner a document posted before they joined', async () => {
       await expect(
-        serve(PRE_JOIN_DOCUMENT_KEY, { userId: LATE_JOINER }),
+        serve(PRE_JOIN_DOCUMENT_KEY, activeMember(LATE_JOINER)),
       ).rejects.toThrow(NotFoundException);
       expect(storage.openObjectStream).not.toHaveBeenCalled();
     });
 
     it('serves the late joiner a photo posted after they joined', async () => {
-      await serve(POST_JOIN_IMAGE_KEY, { userId: LATE_JOINER });
+      await serve(POST_JOIN_IMAGE_KEY, activeMember(LATE_JOINER));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it('serves the pre-join photo to a member seated when the group began', async () => {
-      await serve(PRE_JOIN_IMAGE_KEY, { userId: FOUNDER });
+      await serve(PRE_JOIN_IMAGE_KEY, activeMember(FOUNDER));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it('still serves a founding member who cleared the chat the photo the clear covers', async () => {
       seatOf(FOUNDER).clearedAt = LATER_CLEAR;
 
-      await serve(PRE_JOIN_IMAGE_KEY, { userId: FOUNDER });
+      await serve(PRE_JOIN_IMAGE_KEY, activeMember(FOUNDER));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it('keeps the join floor in place after the late joiner clears the chat, and serves what came after it', async () => {
       seatOf(LATE_JOINER).clearedAt = LATER_CLEAR;
 
       await expect(
-        serve(PRE_JOIN_IMAGE_KEY, { userId: LATE_JOINER }),
+        serve(PRE_JOIN_IMAGE_KEY, activeMember(LATE_JOINER)),
       ).rejects.toThrow(NotFoundException);
-      await serve(POST_JOIN_IMAGE_KEY, { userId: LATE_JOINER });
+      await serve(POST_JOIN_IMAGE_KEY, activeMember(LATE_JOINER));
 
-      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expectImageStreamed();
     });
 
     it('carries the group-scoped join floor as an inclusive comparison in SQL on the requester seat', async () => {
-      await serve(POST_JOIN_IMAGE_KEY, { userId: LATE_JOINER });
+      await serve(POST_JOIN_IMAGE_KEY, activeMember(LATE_JOINER));
 
       const clauses = messageQueryBuilder.andWhere.mock.calls.map(
         (call: unknown[]) => call[0] as string,
@@ -1060,24 +1308,26 @@ describe('FilesController', () => {
   describe('content-type validation (magic bytes, M2)', () => {
     it('404s when the stored bytes do not match the declared image type', async () => {
       storage.validateImageMagicBytes.mockResolvedValue('mismatch');
-      await expect(serve(AVATAR_KEY, null)).rejects.toThrow(NotFoundException);
+      await expect(serve(AVATAR_KEY, LOGGED_IN)).rejects.toThrow(
+        NotFoundException,
+      );
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
 
     it('serves (fail-open) when validation is indeterminate (transient read error)', async () => {
       storage.validateImageMagicBytes.mockResolvedValue('indeterminate');
-      await serve(AVATAR_KEY, null);
+      await serve(AVATAR_KEY, LOGGED_IN);
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
     });
 
     it('memoises a passing key so it is only validated once per process', async () => {
-      await serve(AVATAR_KEY, null);
-      await serve(AVATAR_KEY, null);
+      await serve(AVATAR_KEY, LOGGED_IN);
+      await serve(AVATAR_KEY, LOGGED_IN);
       expect(storage.validateImageMagicBytes).toHaveBeenCalledTimes(1);
     });
 
     it('sets X-Content-Type-Options: nosniff on the redirect (L12)', async () => {
-      await serve(AVATAR_KEY, null);
+      await serve(AVATAR_KEY, LOGGED_IN);
       expect(response.setHeader).toHaveBeenCalledWith(
         'X-Content-Type-Options',
         'nosniff',
@@ -1096,10 +1346,13 @@ describe('FilesController', () => {
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
 
-    it('404s rather than 401s on a bad key, so the route never reveals which keys exist', async () => {
+    it('404s a bad key signed out too, so the route never reveals which keys exist', async () => {
       await expect(serve('secrets/a/b.jpg', null)).rejects.toThrow(
         NotFoundException,
       );
+      await expect(
+        serve(`avatars/${USER_SEGMENT}/${FILE_SEGMENT}.svg`, null),
+      ).rejects.toThrow(NotFoundException);
     });
   });
 
@@ -1107,7 +1360,7 @@ describe('FilesController', () => {
     it('joins an array param — the real Express 5 / path-to-regexp 8 shape — and resolves', async () => {
       await controller.serve(
         AVATAR_KEY.split('/'),
-        null,
+        LOGGED_IN as never,
         response as unknown as Response,
       );
       expect(storage.createPresignedDownload).toHaveBeenCalledWith(AVATAR_KEY, {
@@ -1117,7 +1370,11 @@ describe('FilesController', () => {
     });
 
     it('still resolves when handed a single string param (defensive)', async () => {
-      await controller.serve(AVATAR_KEY, null, response as unknown as Response);
+      await controller.serve(
+        AVATAR_KEY,
+        LOGGED_IN as never,
+        response as unknown as Response,
+      );
       expect(storage.createPresignedDownload).toHaveBeenCalledWith(AVATAR_KEY, {
         asAttachment: false,
       });
@@ -1127,7 +1384,7 @@ describe('FilesController', () => {
     it('signs an attachment disposition when ?download=1 is passed', async () => {
       await controller.serve(
         AVATAR_KEY,
-        null,
+        LOGGED_IN as never,
         response as unknown as Response,
         '1',
       );
@@ -1139,15 +1396,32 @@ describe('FilesController', () => {
   });
 
   describe('caching', () => {
-    it('allows private browser caching for public kinds, matching the presign TTL', async () => {
-      await serve(AVATAR_KEY, null);
+    it('allows private browser caching for the kinds every active member reads, matching the presign TTL', async () => {
+      await serve(AVATAR_KEY, OTHER_MEMBER);
       expect(response.setHeader).toHaveBeenCalledWith(
         'Cache-Control',
         'private, max-age=240',
       );
+      expect(response.setHeader).not.toHaveBeenCalledWith(
+        'CDN-Cache-Control',
+        expect.anything(),
+      );
     });
 
-    it('forbids all caching for session-gated kinds', async () => {
+    it('keeps a signed-out-readable copy in the browser cache alone', async () => {
+      users.query.mockResolvedValueOnce([{ found: 1 }]);
+      await serve(`studio-landing/${USER_SEGMENT}/${FILE_SEGMENT}.jpg`, null);
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, max-age=240',
+      );
+      expect(response.setHeader).not.toHaveBeenCalledWith(
+        'Cache-Control',
+        expect.stringContaining('public'),
+      );
+    });
+
+    it('forbids all caching for a streamed gathering photo', async () => {
       await serve(GATHERING_KEY, LOGGED_IN);
       expect(response.setHeader).toHaveBeenCalledWith(
         'Cache-Control',
@@ -1161,19 +1435,54 @@ describe('FilesController', () => {
   describe('persona-scoped keys', () => {
     const PERSONA_KEY = `persona/${FILE_SEGMENT}/${FILE_SEGMENT}.jpg`;
 
-    it('redirects a registered key without a session, from one registry read', async () => {
+    it('asks a signed-out caller for a session before the registry read', async () => {
       personaImageKeys.findServingRegistration.mockResolvedValue({
         uploadedById: USER_SEGMENT,
         uploaderStatus: 'active',
       });
 
-      await serve(PERSONA_KEY, null);
+      await expect(serve(PERSONA_KEY, null)).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
+
+      expect(personaImageKeys.findServingRegistration).not.toHaveBeenCalled();
+      expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    });
+
+    it('redirects a registered key for an active member, from one registry read', async () => {
+      personaImageKeys.findServingRegistration.mockResolvedValue({
+        uploadedById: USER_SEGMENT,
+        uploaderStatus: 'active',
+      });
+
+      await serve(PERSONA_KEY, OTHER_MEMBER);
 
       expect(personaImageKeys.findServingRegistration).toHaveBeenCalledWith(
         PERSONA_KEY,
       );
       expect(users.findOne).not.toHaveBeenCalled();
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('serves a suspended uploader their own persona image and 404s other accounts that are not active', async () => {
+      personaImageKeys.findServingRegistration.mockResolvedValue({
+        uploadedById: USER_SEGMENT,
+        uploaderStatus: 'suspended',
+      });
+
+      await serve(PERSONA_KEY, { ...LOGGED_IN, status: UserStatus.Suspended });
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+
+      personaImageKeys.findServingRegistration.mockResolvedValue({
+        uploadedById: USER_SEGMENT,
+        uploaderStatus: 'active',
+      });
+      await expect(
+        serve(PERSONA_KEY, {
+          ...OTHER_MEMBER,
+          status: UserStatus.Deactivated,
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
     });
 
     it('404s a key no persona holds', async () => {
@@ -1212,13 +1521,27 @@ describe('FilesController', () => {
   describe('owner-free member avatar keys', () => {
     const MEMBER_AVATAR_KEY = `member-avatars/${FILE_SEGMENT}/${FILE_SEGMENT}.jpg`;
 
-    it('redirects a registered key without a session, from one registry read', async () => {
+    it('asks a signed-out caller for a session before the registry read', async () => {
       memberStorageKeys.findServingRegistration.mockResolvedValue({
         userId: USER_SEGMENT,
         ownerStatus: 'active',
       });
 
-      await serve(MEMBER_AVATAR_KEY, null);
+      await expect(serve(MEMBER_AVATAR_KEY, null)).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
+
+      expect(memberStorageKeys.findServingRegistration).not.toHaveBeenCalled();
+      expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    });
+
+    it('redirects a registered key for an active member, from one registry read', async () => {
+      memberStorageKeys.findServingRegistration.mockResolvedValue({
+        userId: USER_SEGMENT,
+        ownerStatus: 'active',
+      });
+
+      await serve(MEMBER_AVATAR_KEY, OTHER_MEMBER);
 
       expect(memberStorageKeys.findServingRegistration).toHaveBeenCalledWith(
         MEMBER_AVATAR_KEY,
@@ -1250,19 +1573,38 @@ describe('FilesController', () => {
         serve(MEMBER_AVATAR_KEY, OTHER_MEMBER),
       ).rejects.toBeInstanceOf(NotFoundException);
       await expect(serve(MEMBER_AVATAR_KEY, null)).rejects.toBeInstanceOf(
-        NotFoundException,
+        UnauthorizedException,
       );
     });
 
-    it('still serves the suspended owner their own avatar', async () => {
+    it('still serves the suspended owner their own avatar, as the registry row names them', async () => {
       memberStorageKeys.findServingRegistration.mockResolvedValue({
         userId: USER_SEGMENT,
         ownerStatus: 'suspended',
       });
 
-      await serve(MEMBER_AVATAR_KEY, LOGGED_IN);
+      // The key names nobody, so only the registry row can say whose it is.
+      await serve(MEMBER_AVATAR_KEY, {
+        ...LOGGED_IN,
+        status: UserStatus.Suspended,
+      });
 
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('404s an account that is not active and does not own the avatar', async () => {
+      memberStorageKeys.findServingRegistration.mockResolvedValue({
+        userId: USER_SEGMENT,
+        ownerStatus: 'active',
+      });
+
+      await expect(
+        serve(MEMBER_AVATAR_KEY, {
+          ...OTHER_MEMBER,
+          status: UserStatus.Deactivated,
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
 
     it("serves staff a suspended owner's avatar", async () => {
@@ -1291,7 +1633,7 @@ describe('FilesController', () => {
     });
 
     it('keeps serving a legacy avatars/<userId> key without a registry read', async () => {
-      await serve(AVATAR_KEY, null);
+      await serve(AVATAR_KEY, OTHER_MEMBER);
 
       expect(memberStorageKeys.findServingRegistration).not.toHaveBeenCalled();
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
@@ -1317,6 +1659,17 @@ describe('FilesController', () => {
       isThreadAnonymous: boolean;
       threadAuthorId: string | null;
       isWithdrawn: boolean;
+      // SEC-158: the thread's community, absent for a flat thread.
+      threadCommunityId?: string | null;
+      isThreadCrossPosted?: boolean;
+      hasCommunityRow?: boolean;
+      // SEC-168: the community's takedown, archive and parent closures
+      // admit the viewer.
+      isCommunityOpenToViewer?: boolean;
+      communityAccessTier?: string | null;
+      isCommunitySpace?: boolean;
+      viewerOwnRole?: string | null;
+      viewerParentRole?: string | null;
     }
 
     const forumRow = (
@@ -1359,7 +1712,11 @@ describe('FilesController', () => {
         ACTIVE_READER as never,
         sink as unknown as Response,
       );
-      expect(query).toHaveBeenCalledWith(expect.any(String), [POST_ID, 0]);
+      expect(query).toHaveBeenCalledWith(expect.any(String), [
+        POST_ID,
+        0,
+        OTHER_MEMBER.userId,
+      ]);
       expect(storage.openObjectStream).toHaveBeenCalledWith(FORUM_KEY);
       expect(sink.redirect).not.toHaveBeenCalled();
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
@@ -1401,14 +1758,61 @@ describe('FilesController', () => {
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
-    it('streams a listing gallery photo signed out', async () => {
+    it('streams a listing gallery photo to an active member', async () => {
       query.mockResolvedValueOnce([{ value: LISTING_KEY }]);
       await controller.serve(
         `listings/${LISTING_ID}/photos/2`.split('/'),
-        null,
+        ACTIVE_READER as never,
         streamingSink() as unknown as Response,
       );
       expect(query).toHaveBeenCalledWith(expect.any(String), [LISTING_ID, 2]);
+      expect(storage.openObjectStream).toHaveBeenCalledWith(LISTING_KEY);
+    });
+
+    // Members-only images: a row reference needs a session like the key it
+    // names, and is refused before any read.
+    it.each([
+      ['a listing photo', `listings/${LISTING_ID}/photos/0`],
+      ['an event cover', `events/${LISTING_ID}/cover`],
+      ['a community avatar', `communities/${LISTING_ID}/avatar`],
+      ['a listing menu', `listings/${LISTING_ID}/menu`],
+    ])(
+      'asks a signed-out caller for a session on %s, before any read',
+      async (_label, reference) => {
+        await expect(serve(reference, null)).rejects.toBeInstanceOf(
+          UnauthorizedException,
+        );
+        expect(query).not.toHaveBeenCalled();
+        expect(storage.openObjectStream).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([UserStatus.Suspended, UserStatus.Deactivated])(
+      'answers a %s account the 404 on a row reference, before any read',
+      async (status) => {
+        query.mockResolvedValue([{ value: LISTING_KEY, isWithdrawn: false }]);
+        await expect(
+          serve(`listings/${LISTING_ID}/photos/0`, {
+            ...ACTIVE_READER,
+            status,
+          }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(query).not.toHaveBeenCalled();
+        expect(storage.openObjectStream).not.toHaveBeenCalled();
+      },
+    );
+
+    it('serves a row reference to platform staff whatever their own account status', async () => {
+      query.mockResolvedValueOnce([{ value: LISTING_KEY, isWithdrawn: false }]);
+      await controller.serve(
+        `listings/${LISTING_ID}/photos/0`.split('/'),
+        {
+          ...ACTIVE_READER,
+          status: UserStatus.Suspended,
+          role: 'admin',
+        },
+        streamingSink() as unknown as Response,
+      );
       expect(storage.openObjectStream).toHaveBeenCalledWith(LISTING_KEY);
     });
 
@@ -1416,13 +1820,13 @@ describe('FilesController', () => {
       ['events', 'event-covers', 'FROM "events"'],
       ['communities', 'community-covers', 'FROM "communities"'],
     ])(
-      'streams a %s cover by reference signed out',
+      'streams a %s cover by reference to an active member',
       async (segment, prefix, expectedSql) => {
         const coverKey = `${prefix}/${USER_SEGMENT}/${FILE_SEGMENT}.webp`;
         query.mockResolvedValueOnce([{ value: coverKey }]);
         await controller.serve(
           `${segment}/${LISTING_ID}/cover`.split('/'),
-          null,
+          ACTIVE_READER as never,
           streamingSink() as unknown as Response,
         );
         expect(query).toHaveBeenCalledWith(
@@ -1433,29 +1837,29 @@ describe('FilesController', () => {
       },
     );
 
-    it('lets a shared cache keep a listing photo, longer when the version matches', async () => {
+    it('lets only the browser keep a listing photo, longer when the version matches', async () => {
       query.mockResolvedValue([{ value: LISTING_KEY, isWithdrawn: false }]);
       const unversioned = streamingSink();
       await controller.serve(
         `listings/${LISTING_ID}/photos/0`.split('/'),
-        null,
+        ACTIVE_READER as never,
         unversioned as unknown as Response,
       );
       expect(unversioned.setHeader).toHaveBeenCalledWith(
         'Cache-Control',
-        'public, max-age=240',
+        'private, max-age=240',
       );
       const versioned = streamingSink();
       await controller.serve(
         `listings/${LISTING_ID}/photos/0`.split('/'),
-        null,
+        ACTIVE_READER as never,
         versioned as unknown as Response,
         undefined,
         mediaReferenceVersion(LISTING_KEY, `listings/${LISTING_ID}/photos/0`),
       );
       expect(versioned.setHeader).toHaveBeenCalledWith(
         'Cache-Control',
-        'public, max-age=86400',
+        'private, max-age=86400',
       );
     });
 
@@ -1466,23 +1870,23 @@ describe('FilesController', () => {
       const sink = streamingSink();
       await controller.serve(
         `listings/${LISTING_ID}/photos/0`.split('/'),
-        null,
+        ACTIVE_READER as never,
         sink as unknown as Response,
         undefined,
         mediaReferenceVersion(LISTING_KEY, `listings/${LISTING_ID}/cover`),
       );
       expect(sink.setHeader).toHaveBeenCalledWith(
         'Cache-Control',
-        'public, max-age=240',
+        'private, max-age=240',
       );
     });
 
-    it('names the file photo.<ext> and caps a shared cache at the short window', async () => {
+    it('names the file photo.<ext> and sends no shared cache header', async () => {
       query.mockResolvedValue([{ value: LISTING_KEY, isWithdrawn: false }]);
       const sink = streamingSink();
       await controller.serve(
         `listings/${LISTING_ID}/photos/0`.split('/'),
-        null,
+        ACTIVE_READER as never,
         sink as unknown as Response,
         undefined,
         mediaReferenceVersion(LISTING_KEY, `listings/${LISTING_ID}/photos/0`),
@@ -1491,9 +1895,9 @@ describe('FilesController', () => {
         'Content-Disposition',
         'inline; filename="photo.webp"',
       );
-      expect(sink.setHeader).toHaveBeenCalledWith(
+      expect(sink.setHeader).not.toHaveBeenCalledWith(
         'CDN-Cache-Control',
-        'public, max-age=240',
+        expect.anything(),
       );
     });
 
@@ -1505,7 +1909,7 @@ describe('FilesController', () => {
         },
       ]);
       await expect(
-        serve(`events/${LISTING_ID}/cover`, null),
+        serve(`events/${LISTING_ID}/cover`, ACTIVE_READER),
       ).rejects.toBeInstanceOf(NotFoundException);
       expect(query).toHaveBeenCalledWith(
         expect.stringContaining(
@@ -1524,13 +1928,13 @@ describe('FilesController', () => {
       // A 404 here rejects and fails the test.
       await controller.serve(
         `events/${LISTING_ID}/cover`.split('/'),
-        null,
+        ACTIVE_READER as never,
         sink as unknown as Response,
       );
       expect(storage.openObjectStream).toHaveBeenCalledWith(eventCoverKey);
       expect(sink.setHeader).toHaveBeenCalledWith(
         'Cache-Control',
-        'public, max-age=240',
+        'private, max-age=240',
       );
       // Only a takedown withdraws an event cover, so the gate never reads
       // the event's status.
@@ -1585,7 +1989,7 @@ describe('FilesController', () => {
         },
       ]);
       await expect(
-        serve(`listings/${LISTING_ID}/photos/0`, null),
+        serve(`listings/${LISTING_ID}/photos/0`, ACTIVE_READER),
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
@@ -1597,7 +2001,7 @@ describe('FilesController', () => {
       const sink = streamingSink();
       await controller.serve(
         `listings/${LISTING_ID}/menu`.split('/'),
-        null,
+        ACTIVE_READER as never,
         sink as unknown as Response,
       );
       expect(storage.openObjectStream).toHaveBeenCalledWith(menuKey);
@@ -1664,7 +2068,7 @@ describe('FilesController', () => {
     it('404s a listing slot that holds no member key', async () => {
       query.mockResolvedValueOnce([{ value: 'https://cdn.example.com/a.jpg' }]);
       await expect(
-        serve(`listings/${LISTING_ID}/cover`, null),
+        serve(`listings/${LISTING_ID}/cover`, ACTIVE_READER),
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
@@ -1682,7 +2086,7 @@ describe('FilesController', () => {
       query.mockResolvedValueOnce([
         { isThreadAnonymous: false, isWithdrawn: true },
       ]);
-      await expect(serve(FORUM_KEY, null)).rejects.toBeInstanceOf(
+      await expect(serve(FORUM_KEY, OTHER_MEMBER)).rejects.toBeInstanceOf(
         NotFoundException,
       );
     });
@@ -1699,6 +2103,340 @@ describe('FilesController', () => {
       await serve(FORUM_KEY, LOGGED_IN);
       expect(query).not.toHaveBeenCalled();
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    // SEC-173: a legacy row holding the key as an absolute `/files/` URL,
+    // under any origin, or as a relative `/files/<key>`, is rendered by
+    // reference, so the reference route serves the key it names.
+    describe('legacy /files/ row values (SEC-173)', () => {
+      const OLD_ORIGIN_VALUE = `https://old-api.example.org/api/v1/files/${LISTING_KEY}`;
+      const PHOTO_REFERENCE = `listings/${LISTING_ID}/photos/0`;
+
+      afterEach(() => {
+        resetImageUrlBaseForTesting();
+      });
+
+      it('streams the key an absolute URL under another origin names', async () => {
+        query.mockResolvedValueOnce([
+          { value: OLD_ORIGIN_VALUE, isWithdrawn: false },
+        ]);
+        const sink = streamingSink();
+        await controller.serve(
+          PHOTO_REFERENCE.split('/'),
+          ACTIVE_READER as never,
+          sink as unknown as Response,
+        );
+        expect(storage.openObjectStream).toHaveBeenCalledWith(LISTING_KEY);
+        expect(sink.setHeader).toHaveBeenCalledWith(
+          'Content-Disposition',
+          'inline; filename="photo.webp"',
+        );
+      });
+
+      it('streams the key a relative /files/<key> value names', async () => {
+        query.mockResolvedValueOnce([
+          { value: `/files/${LISTING_KEY}`, isWithdrawn: false },
+        ]);
+        await controller.serve(
+          PHOTO_REFERENCE.split('/'),
+          ACTIVE_READER as never,
+          streamingSink() as unknown as Response,
+        );
+        expect(storage.openObjectStream).toHaveBeenCalledWith(LISTING_KEY);
+      });
+
+      it('matches the version token the read wrote from the stored value', async () => {
+        setImageUrlBase('https://api.example.com');
+        const renderedUrl = toImageUrlByReference(
+          OLD_ORIGIN_VALUE,
+          PHOTO_REFERENCE,
+        );
+        const writtenToken = new URL(renderedUrl ?? '').searchParams.get('v');
+        expect(writtenToken).toBe(
+          mediaReferenceVersion(OLD_ORIGIN_VALUE, PHOTO_REFERENCE),
+        );
+        query.mockResolvedValue([
+          { value: OLD_ORIGIN_VALUE, isWithdrawn: false },
+        ]);
+        const versioned = streamingSink();
+        await controller.serve(
+          PHOTO_REFERENCE.split('/'),
+          ACTIVE_READER as never,
+          versioned as unknown as Response,
+          undefined,
+          writtenToken ?? undefined,
+        );
+        expect(versioned.setHeader).toHaveBeenCalledWith(
+          'Cache-Control',
+          'private, max-age=86400',
+        );
+        // A token made from the collapsed key is no version of this row.
+        const keyToken = streamingSink();
+        await controller.serve(
+          PHOTO_REFERENCE.split('/'),
+          ACTIVE_READER as never,
+          keyToken as unknown as Response,
+          undefined,
+          mediaReferenceVersion(LISTING_KEY, PHOTO_REFERENCE),
+        );
+        expect(keyToken.setHeader).toHaveBeenCalledWith(
+          'Cache-Control',
+          'private, max-age=240',
+        );
+      });
+
+      it.each([
+        [
+          'a tail that is no storage key',
+          'https://old-api.example.org/files/listing-photos/not-a-key.webp',
+        ],
+        [
+          'a tail naming a session-gated kind',
+          `https://old-api.example.org/files/${MESSAGE_IMAGE_KEY}`,
+        ],
+        [
+          'a trusted external host whose path ends in a key',
+          `https://images.unsplash.com/files/${LISTING_KEY}`,
+        ],
+      ])('404s %s', async (_label, value) => {
+        query.mockResolvedValueOnce([{ value, isWithdrawn: false }]);
+        await expect(
+          serve(PHOTO_REFERENCE, ACTIVE_READER),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(storage.openObjectStream).not.toHaveBeenCalled();
+      });
+
+      it('still refuses a withdrawn listing whose row holds an absolute URL', async () => {
+        query.mockResolvedValueOnce([
+          { value: OLD_ORIGIN_VALUE, isWithdrawn: true },
+        ]);
+        await expect(
+          serve(PHOTO_REFERENCE, OTHER_MEMBER),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(storage.openObjectStream).not.toHaveBeenCalled();
+      });
+
+      it('streams a forum photo stored as an absolute URL under another origin', async () => {
+        query.mockResolvedValueOnce([
+          forumRow({
+            storageKey: `https://old-api.example.org/files/${FORUM_KEY}`,
+          }),
+        ]);
+        const sink = streamingSink();
+        await controller.serve(
+          `forum-posts/${POST_ID}/photos/0`.split('/'),
+          ACTIVE_READER as never,
+          sink as unknown as Response,
+        );
+        expect(storage.openObjectStream).toHaveBeenCalledWith(FORUM_KEY);
+        expect(sink.setHeader).toHaveBeenCalledWith(
+          'Cache-Control',
+          'private, max-age=60',
+        );
+      });
+
+      it('404s a forum photo whose absolute URL names a session-gated kind', async () => {
+        query.mockResolvedValueOnce([
+          forumRow({
+            storageKey: `https://old-api.example.org/files/${MESSAGE_IMAGE_KEY}`,
+          }),
+        ]);
+        await expect(
+          serve(`forum-posts/${POST_ID}/photos/0`, ACTIVE_READER),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(storage.openObjectStream).not.toHaveBeenCalled();
+      });
+    });
+
+    // SEC-158: a thread posted in a gated community shows its photos only to
+    // the readers the thread page admits, on both routes.
+    describe('threads posted in a gated community', () => {
+      const COMMUNITY_ID = 'cccccccc-1111-4111-8111-cccccccccccc';
+      const STAFF_READER = { ...ACTIVE_READER, role: 'moderator' };
+      const gatedThread = {
+        threadCommunityId: COMMUNITY_ID,
+        isThreadCrossPosted: false,
+        hasCommunityRow: true,
+        isCommunityOpenToViewer: true,
+        communityAccessTier: 'invite',
+        isCommunitySpace: false,
+        viewerOwnRole: null,
+        viewerParentRole: null,
+      };
+      // A named thread whose reply author is neither the viewer nor masked.
+      const gatedForumRow = (overrides: Partial<ForumPhotoRowFixture> = {}) =>
+        forumRow({
+          isThreadAnonymous: false,
+          threadAuthorId: 'thread-author-1',
+          ...gatedThread,
+          ...overrides,
+        });
+      const gatedKeyRow = (overrides: Record<string, unknown> = {}) => ({
+        isThreadAnonymous: false,
+        isWithdrawn: false,
+        ...gatedThread,
+        ...overrides,
+      });
+
+      async function streamReference(viewer: unknown): Promise<void> {
+        await controller.serve(
+          `forum-posts/${POST_ID}/photos/0`.split('/'),
+          viewer as never,
+          streamingSink() as unknown as Response,
+        );
+      }
+
+      it('streams the photo to a member of the community', async () => {
+        query.mockResolvedValueOnce([
+          gatedForumRow({ viewerOwnRole: 'member' }),
+        ]);
+        await streamReference(ACTIVE_READER);
+        expect(storage.openObjectStream).toHaveBeenCalledWith(FORUM_KEY);
+      });
+
+      it('refuses the photo to a member off the roster', async () => {
+        query.mockResolvedValueOnce([gatedForumRow()]);
+        await expect(
+          serve(`forum-posts/${POST_ID}/photos/0`, ACTIVE_READER),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(storage.openObjectStream).not.toHaveBeenCalled();
+      });
+
+      it('refuses the photo to a former member of a space whose parent row is gone', async () => {
+        query.mockResolvedValueOnce([
+          gatedForumRow({ isCommunitySpace: true, viewerOwnRole: 'member' }),
+        ]);
+        await expect(
+          serve(`forum-posts/${POST_ID}/photos/0`, ACTIVE_READER),
+        ).rejects.toBeInstanceOf(NotFoundException);
+      });
+
+      it('keeps streaming the photo to platform staff and to the post author', async () => {
+        query.mockResolvedValueOnce([gatedForumRow()]);
+        await streamReference(STAFF_READER);
+        query.mockResolvedValueOnce([
+          gatedForumRow({ postAuthorId: OTHER_MEMBER.userId }),
+        ]);
+        await streamReference(ACTIVE_READER);
+        expect(storage.openObjectStream).toHaveBeenCalledTimes(2);
+      });
+
+      it('keeps streaming a public community thread and a cross-posted one to anyone', async () => {
+        query.mockResolvedValueOnce([
+          gatedForumRow({ communityAccessTier: 'public' }),
+        ]);
+        await streamReference(ACTIVE_READER);
+        query.mockResolvedValueOnce([
+          gatedForumRow({ isThreadCrossPosted: true }),
+        ]);
+        await streamReference(ACTIVE_READER);
+        expect(storage.openObjectStream).toHaveBeenCalledTimes(2);
+      });
+
+      it('keeps streaming a thread posted in no community', async () => {
+        query.mockResolvedValueOnce([
+          gatedForumRow({ threadCommunityId: null, hasCommunityRow: false }),
+        ]);
+        await streamReference(ACTIVE_READER);
+        expect(storage.openObjectStream).toHaveBeenCalledWith(FORUM_KEY);
+      });
+
+      it('asks a signed-out caller for a session on a raw key, before any read', async () => {
+        query.mockResolvedValueOnce([gatedKeyRow()]);
+        await expect(serve(FORUM_KEY, null)).rejects.toBeInstanceOf(
+          UnauthorizedException,
+        );
+        expect(query).not.toHaveBeenCalled();
+        expect(response.redirect).not.toHaveBeenCalled();
+      });
+
+      it('refuses a raw key to a member off the roster', async () => {
+        query.mockResolvedValueOnce([gatedKeyRow()]);
+        await expect(serve(FORUM_KEY, OTHER_MEMBER)).rejects.toBeInstanceOf(
+          NotFoundException,
+        );
+        expect(query).toHaveBeenCalledWith(expect.any(String), [
+          FORUM_KEY,
+          OTHER_MEMBER.userId,
+        ]);
+      });
+
+      it('serves a raw key to a member of the community', async () => {
+        query.mockResolvedValueOnce([gatedKeyRow({ viewerOwnRole: 'member' })]);
+        await serve(FORUM_KEY, OTHER_MEMBER);
+        expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      });
+
+      it('serves a raw key to platform staff with no forum lookup', async () => {
+        query.mockResolvedValue([]);
+        await serve(FORUM_KEY, STAFF_READER);
+        expect(query).not.toHaveBeenCalledWith(
+          expect.stringContaining('FROM "forum_post" p'),
+          expect.anything(),
+        );
+        expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      });
+
+      it('keeps serving a raw key of a public community thread to a member off the roster', async () => {
+        query.mockResolvedValueOnce([
+          gatedKeyRow({ communityAccessTier: 'public' }),
+        ]);
+        await serve(FORUM_KEY, OTHER_MEMBER);
+        expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      });
+
+      // SEC-168: an archived or taken-down community, or a space under a
+      // closed parent, reads `isCommunityOpenToViewer` false for a viewer
+      // its closures shut out, whatever the tier or the cross-post says.
+      it('refuses the photo of a closed community, public or cross-posted, to a member', async () => {
+        query.mockResolvedValueOnce([
+          gatedForumRow({
+            communityAccessTier: 'public',
+            isCommunityOpenToViewer: false,
+          }),
+        ]);
+        await expect(
+          serve(`forum-posts/${POST_ID}/photos/0`, ACTIVE_READER),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        query.mockResolvedValueOnce([
+          gatedForumRow({
+            isThreadCrossPosted: true,
+            isCommunityOpenToViewer: false,
+          }),
+        ]);
+        await expect(
+          serve(`forum-posts/${POST_ID}/photos/0`, ACTIVE_READER),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(storage.openObjectStream).not.toHaveBeenCalled();
+      });
+
+      it('refuses the photo of a thread whose community row is gone', async () => {
+        query.mockResolvedValueOnce([
+          gatedForumRow({
+            hasCommunityRow: false,
+            isCommunityOpenToViewer: false,
+            communityAccessTier: null,
+            isThreadCrossPosted: true,
+          }),
+        ]);
+        await expect(
+          serve(`forum-posts/${POST_ID}/photos/0`, ACTIVE_READER),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(storage.openObjectStream).not.toHaveBeenCalled();
+      });
+
+      it('refuses a raw key of a closed public community thread to a member', async () => {
+        query.mockResolvedValueOnce([
+          gatedKeyRow({
+            communityAccessTier: 'public',
+            isCommunityOpenToViewer: false,
+          }),
+        ]);
+        await expect(serve(FORUM_KEY, OTHER_MEMBER)).rejects.toBeInstanceOf(
+          NotFoundException,
+        );
+        expect(response.redirect).not.toHaveBeenCalled();
+      });
     });
   });
 
@@ -1731,9 +2469,11 @@ describe('FilesController', () => {
     });
   });
 
-  // Homepage landing: a homepage-landing-scoped key names nobody, and is
-  // served only while a member `landing_feature` row stores it as
-  // `copy.photoKey` and that member still shows their photo.
+  // Homepage landing: a homepage-landing-scoped key names nobody, is
+  // signed-out readable, and is served only while a `landing_feature` slot
+  // stores it and would show it now (`isServableHomepageLandingKey`): a
+  // member slot's `copy.photoKey` while the member still shows their photo,
+  // or a community, gathering or story slot's `copy.imageKey`.
   describe('homepage-landing-scoped keys', () => {
     const HOMEPAGE_LANDING_KEY = `homepage-landing/${USER_SEGMENT}/${FILE_SEGMENT}.jpg`;
     const ADMIN_VIEWER = { ...OTHER_MEMBER, role: 'admin' };
@@ -1752,16 +2492,29 @@ describe('FilesController', () => {
     const servingSqlOf = (callIndex: number): string =>
       String(queryCallAt(callIndex)?.[0]).replace(/\s+/g, ' ').trim();
 
-    it('serves a homepage-landing key a member landing slot stores', async () => {
+    it('serves a homepage-landing key a landing slot stores, signed out, through the shared rule', async () => {
       query.mockResolvedValueOnce([{ found: 1 }]);
       await serve(HOMEPAGE_LANDING_KEY, null);
       expect(query).toHaveBeenCalledTimes(1);
-      expect(queryCallAt(0)?.[1]).toEqual([HOMEPAGE_LANDING_KEY]);
+      expect(queryCallAt(0)).toEqual([
+        SERVABLE_HOMEPAGE_LANDING_KEY_SQL,
+        [HOMEPAGE_LANDING_KEY, false],
+      ]);
       const servingSql = servingSqlOf(0);
       expect(servingSql).toContain('FROM "landing_feature" lf');
       expect(servingSql).toContain(`lf."section" = 'member'`);
       expect(servingSql).toContain(`lf."copy"->>'photoKey' = $1`);
+      // Community, gathering and story slots serve their own cover copies.
+      expect(servingSql).toContain(`lf."copy"->>'imageKey' = $1`);
+      expect(servingSql).toContain(`lf."section" = 'community'`);
+      expect(servingSql).toContain(`lf."section" = 'gathering'`);
+      expect(servingSql).toContain(`lf."section" = 'story'`);
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      // Signed-out readable kinds stay out of every shared cache too.
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, max-age=240',
+      );
       // The key names nobody, so no uploader status is looked up.
       expect(users.findOne).not.toHaveBeenCalled();
     });
@@ -1781,11 +2534,39 @@ describe('FilesController', () => {
         '(p."hidden_until" IS NULL OR p."hidden_until" <= now())',
       );
       expect(servingSql).toContain(`u."status" = 'active'`);
-      // Staff viewers are held to the same rule.
+      // Staff viewers are held to the same member rules.
       await expect(
         serve(HOMEPAGE_LANDING_KEY, ADMIN_VIEWER),
       ).rejects.toBeInstanceOf(NotFoundException);
       expect(response.redirect).not.toHaveBeenCalled();
+    });
+
+    it('serves a member photo on a paused slot to platform staff alone', async () => {
+      // The member branch reads `(lf."active" = true OR $2)`, so the second
+      // parameter decides whether a paused slot still serves.
+      query.mockResolvedValueOnce([]);
+      await expect(serve(HOMEPAGE_LANDING_KEY, null)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(queryCallAt(0)?.[1]).toEqual([HOMEPAGE_LANDING_KEY, false]);
+      expect(servingSqlOf(0)).toContain(`AND (lf."active" = true OR $2)`);
+
+      query.mockResolvedValueOnce([{ found: 1 }]);
+      await serve(HOMEPAGE_LANDING_KEY, ADMIN_VIEWER);
+      expect(queryCallAt(1)?.[1]).toEqual([HOMEPAGE_LANDING_KEY, true]);
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+
+    it('404s a community cover copy once the community is unlisted or taken down', async () => {
+      query.mockResolvedValueOnce([]);
+      await expect(serve(HOMEPAGE_LANDING_KEY, null)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      const servingSql = servingSqlOf(0);
+      expect(servingSql).toContain(`c."is_publicly_listed" = true`);
+      expect(servingSql).toContain(
+        `community_moderation."subject_id" IN (c."slug", c."id"::text)`,
+      );
     });
 
     it('404s a homepage-landing key no row stores', async () => {
@@ -1793,8 +2574,72 @@ describe('FilesController', () => {
       await expect(
         serve(HOMEPAGE_LANDING_KEY, LOGGED_IN),
       ).rejects.toBeInstanceOf(NotFoundException);
-      expect(queryCallAt(0)?.[1]).toEqual([HOMEPAGE_LANDING_KEY]);
+      expect(queryCallAt(0)?.[1]).toEqual([HOMEPAGE_LANDING_KEY, false]);
       expect(response.redirect).not.toHaveBeenCalled();
+    });
+
+    it('serves a homepage-landing key to an account that is not active, as it does signed out', async () => {
+      query.mockResolvedValueOnce([{ found: 1 }]);
+      await serve(HOMEPAGE_LANDING_KEY, {
+        ...OTHER_MEMBER,
+        status: UserStatus.Suspended,
+      });
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+    });
+  });
+
+  // Members-only images: a public copy key (`public-copies/<uuid>/<uuid>`)
+  // names nobody, is signed-out readable, and is served only while its
+  // `public_copies` row says the surface is still public with the same
+  // source (`isServablePublicCopyKey`).
+  describe('public copy keys', () => {
+    const PUBLIC_COPY_KEY = `public-copies/${FILE_SEGMENT}/${USER_SEGMENT}.webp`;
+    const ADMIN_VIEWER = { ...OTHER_MEMBER, role: 'admin' };
+    let query: jest.Mock;
+
+    beforeEach(() => {
+      query = jest.fn();
+      (users as unknown as { query: jest.Mock }).query = query;
+    });
+
+    it('serves a public copy signed out while its surface is public, through the shared rule', async () => {
+      query.mockResolvedValueOnce([{ '?column?': 1 }]);
+      await serve(PUBLIC_COPY_KEY, null);
+      expect(query).toHaveBeenCalledWith(SERVABLE_PUBLIC_COPY_SQL, [
+        PUBLIC_COPY_KEY,
+      ]);
+      expect(storage.createPresignedDownload).toHaveBeenCalledWith(
+        PUBLIC_COPY_KEY,
+        { asAttachment: false },
+      );
+      expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
+      expect(response.setHeader).toHaveBeenCalledWith(
+        'Cache-Control',
+        'private, max-age=240',
+      );
+      // The key names nobody, so no owner status is looked up.
+      expect(users.findOne).not.toHaveBeenCalled();
+    });
+
+    it('404s a public copy whose surface closed or whose source changed, for every viewer', async () => {
+      query.mockResolvedValue([]);
+      for (const viewer of [null, OTHER_MEMBER, ADMIN_VIEWER]) {
+        await expect(serve(PUBLIC_COPY_KEY, viewer)).rejects.toBeInstanceOf(
+          NotFoundException,
+        );
+      }
+      expect(storage.validateImageMagicBytes).not.toHaveBeenCalled();
+      expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    });
+
+    it('404s a public-copies value that is no well-formed key, with no read', async () => {
+      await expect(
+        serve(`public-copies/${FILE_SEGMENT}/${USER_SEGMENT}.svg`, null),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(
+        serve(`public-copies/${USER_SEGMENT}.webp`, null),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(query).not.toHaveBeenCalled();
     });
   });
 
@@ -1971,8 +2816,8 @@ describe('FilesController', () => {
       storage.validateImageMagicBytesWithMetadata.mockResolvedValue(
         withMetadata('valid', new Date()),
       );
-      await serve(AVATAR_KEY, null);
-      await serve(AVATAR_KEY, null);
+      await serve(AVATAR_KEY, LOGGED_IN);
+      await serve(AVATAR_KEY, LOGGED_IN);
       expect(storage.validateImageMagicBytesWithMetadata).toHaveBeenCalledTimes(
         2,
       );
@@ -1983,8 +2828,8 @@ describe('FilesController', () => {
         .mockResolvedValueOnce(withMetadata('valid', new Date()))
         // A JPEG carrying a GPS block (SEC-43) answers `mismatch` too.
         .mockResolvedValueOnce(withMetadata('mismatch', new Date()));
-      await serve(AVATAR_KEY, null);
-      await expect(serve(AVATAR_KEY, null)).rejects.toBeInstanceOf(
+      await serve(AVATAR_KEY, LOGGED_IN);
+      await expect(serve(AVATAR_KEY, LOGGED_IN)).rejects.toBeInstanceOf(
         NotFoundException,
       );
     });
@@ -1993,8 +2838,8 @@ describe('FilesController', () => {
       storage.validateImageMagicBytesWithMetadata.mockResolvedValue(
         withMetadata('valid', null),
       );
-      await serve(AVATAR_KEY, null);
-      await serve(AVATAR_KEY, null);
+      await serve(AVATAR_KEY, LOGGED_IN);
+      await serve(AVATAR_KEY, LOGGED_IN);
       expect(storage.validateImageMagicBytesWithMetadata).toHaveBeenCalledTimes(
         2,
       );
@@ -2008,13 +2853,13 @@ describe('FilesController', () => {
         storage.validateImageMagicBytesWithMetadata.mockResolvedValue(
           withMetadata('valid', new Date('2026-12-02T11:00:00Z')),
         );
-        await serve(AVATAR_KEY, null);
-        await serve(AVATAR_KEY, null);
+        await serve(AVATAR_KEY, LOGGED_IN);
+        await serve(AVATAR_KEY, LOGGED_IN);
         expect(
           storage.validateImageMagicBytesWithMetadata,
         ).toHaveBeenCalledTimes(1);
         now.mockReturnValue(Date.parse('2026-12-02T12:11:00Z'));
-        await serve(AVATAR_KEY, null);
+        await serve(AVATAR_KEY, LOGGED_IN);
         expect(
           storage.validateImageMagicBytesWithMetadata,
         ).toHaveBeenCalledTimes(2);
@@ -2058,7 +2903,7 @@ describe('FilesController', () => {
     });
 
     it('keeps serving a key no community post holds', async () => {
-      await serve(WORK_KEY, null);
+      await serve(WORK_KEY, ACTIVE_READER);
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
     });
 
@@ -2070,11 +2915,12 @@ describe('FilesController', () => {
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
 
-    it('refuses a signed-out caller a post photo', async () => {
+    it('asks a signed-out caller for a session on a post photo, before any read', async () => {
       answerCommunityPosts([postHolder()]);
       await expect(serve(WORK_KEY, null)).rejects.toBeInstanceOf(
-        NotFoundException,
+        UnauthorizedException,
       );
+      expect(query).not.toHaveBeenCalled();
     });
 
     it('refuses a non-member a photo from a private community', async () => {
@@ -2149,7 +2995,7 @@ describe('FilesController', () => {
     });
 
     it('keeps serving a key no row holds', async () => {
-      await serve(EVENT_COVER_KEY, null);
+      await serve(EVENT_COVER_KEY, OTHER_MEMBER);
       expect(response.redirect).toHaveBeenCalledWith(302, PRESIGNED_DOWNLOAD);
     });
 
@@ -2162,7 +3008,10 @@ describe('FilesController', () => {
       await expect(serve(key, OTHER_MEMBER)).rejects.toBeInstanceOf(
         NotFoundException,
       );
-      await expect(serve(key, null)).rejects.toBeInstanceOf(NotFoundException);
+      // Signed out, the session is asked for before the holder is read.
+      await expect(serve(key, null)).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     });
 

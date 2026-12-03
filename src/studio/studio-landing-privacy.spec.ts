@@ -29,6 +29,10 @@ const PERSONA_AVATAR_KEY =
   'persona/88888888-8888-4888-8888-888888888881/88888888-8888-4888-8888-888888888882.jpg';
 const PERSONA_COVER_KEY =
   'persona/99999999-9999-4999-8999-999999999991/99999999-9999-4999-8999-999999999992.jpg';
+const AVATAR_COPY_KEY =
+  'public-copies/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2.jpg';
+const COVER_COPY_KEY =
+  'public-copies/cccccccc-cccc-4ccc-8ccc-ccccccccccc1/cccccccc-cccc-4ccc-8ccc-ccccccccccc2.jpg';
 const LANDING_PHOTO_KEY =
   'studio-landing/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2.jpg';
 
@@ -126,9 +130,14 @@ function buildPayloadFromFixtures(): StudioLandingResponse {
       releases: 30,
       events_this_month: 6,
     }),
-    nextEvent: toStudioLandingNextEvent(eventRow),
-    previews: [toStudioLandingPreviewCard(previewRow)],
-    artists: [toStudioLandingArtistCard(cardRow)],
+    nextEvent: toStudioLandingNextEvent(eventRow, AVATAR_COPY_KEY),
+    previews: [
+      toStudioLandingPreviewCard(previewRow, {
+        coverValue: COVER_COPY_KEY,
+        artistAvatarValue: AVATAR_COPY_KEY,
+      }),
+    ],
+    artists: [toStudioLandingArtistCard(cardRow, AVATAR_COPY_KEY)],
     photos: { hero: toStudioLandingPhoto(photoRow), manifesto: null },
   };
 }
@@ -175,6 +184,14 @@ describe('studio landing privacy', () => {
     ]) {
       expect(serialized).not.toContain(sensitiveId);
     }
+  });
+
+  it('carries public copies of persona images and leaves the stored keys out', () => {
+    const serialized = JSON.stringify(buildPayloadFromFixtures());
+    expect(serialized).not.toContain(PERSONA_AVATAR_KEY);
+    expect(serialized).not.toContain(PERSONA_COVER_KEY);
+    expect(serialized).toContain(AVATAR_COPY_KEY);
+    expect(serialized).toContain(COVER_COPY_KEY);
   });
 
   it('carries no member field in an owner preview item', () => {

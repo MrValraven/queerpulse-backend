@@ -3,7 +3,14 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, IsNull, Repository } from 'typeorm';
 import { ConnectionsService } from '../connections/connections.service';
 import { BlockFilterService } from '../social/block-filter.service';
-import { GroupsService, MATCHED_GROUP_LOCKED_CODE } from './groups.service';
+import {
+  GROUP_DISSOLVED_CODE,
+  GROUP_OWNER_REQUIRED_CODE,
+  GroupsService,
+  MATCHED_GROUP_LOCKED_CODE,
+  NOT_MATCHED_GROUP_CODE,
+} from './groups.service';
+import { ConversationResponse } from './message-response';
 import { MessagingCoreService } from './messaging-core.service';
 import {
   ConversationParticipant,
@@ -586,6 +593,12 @@ describe('GroupsService matched groups', () => {
     await expect(
       service.addMatchedMembers(CONVERSATION_ID, MEMBER_A_ID, [MEMBER_C_ID]),
     ).rejects.toBeInstanceOf(ForbiddenException);
+    // ENG-754: the refusal names the missing owner seat.
+    await expect(
+      service.addMatchedMembers(CONVERSATION_ID, MEMBER_A_ID, [MEMBER_C_ID]),
+    ).rejects.toMatchObject({
+      response: { code: GROUP_OWNER_REQUIRED_CODE },
+    });
     expect(dataSource.transaction).not.toHaveBeenCalled();
   });
 
@@ -597,6 +610,12 @@ describe('GroupsService matched groups', () => {
     await expect(
       service.addMatchedMembers(CONVERSATION_ID, HOUSE_ID, [MEMBER_C_ID]),
     ).rejects.toBeInstanceOf(BadRequestException);
+    // ENG-754: the refusal names a group Go together did not form.
+    await expect(
+      service.addMatchedMembers(CONVERSATION_ID, HOUSE_ID, [MEMBER_C_ID]),
+    ).rejects.toMatchObject({
+      response: { code: NOT_MATCHED_GROUP_CODE },
+    });
     expect(core.requireParticipant).not.toHaveBeenCalled();
     expect(dataSource.transaction).not.toHaveBeenCalled();
   });
@@ -609,8 +628,51 @@ describe('GroupsService matched groups', () => {
     await expect(
       service.addMatchedMembers(CONVERSATION_ID, HOUSE_ID, [MEMBER_C_ID]),
     ).rejects.toBeInstanceOf(BadRequestException);
+    // ENG-754: the refusal carries the shared ended group code.
+    await expect(
+      service.addMatchedMembers(CONVERSATION_ID, HOUSE_ID, [MEMBER_C_ID]),
+    ).rejects.toMatchObject({
+      response: { code: GROUP_DISSOLVED_CODE },
+    });
     expect(participants.find).not.toHaveBeenCalled();
     expect(dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  // ENG-755: the owner seat of a matched group sees no invite link, transfer
+  // or end controls, since `requireGroupRole` refuses each of those actions
+  // with MATCHED_GROUP_LOCKED. An ordinary group keeps them.
+  describe('owner capability flags', () => {
+    const responseFor = (convo: Conversation): Promise<ConversationResponse> =>
+      (
+        service as unknown as {
+          toGroupConversationResponse: (
+            conversation: Conversation,
+            userId: string,
+          ) => Promise<ConversationResponse>;
+        }
+      ).toGroupConversationResponse(convo, HOUSE_ID);
+
+    it('turns the three owner flags off on a matched group', async () => {
+      const response = await responseFor(matchedGroup());
+
+      expect(response).toMatchObject({
+        canManageInviteLink: false,
+        canTransferOwnership: false,
+        canDissolve: false,
+      });
+    });
+
+    it('keeps the three owner flags on for the owner of an ordinary group', async () => {
+      const response = await responseFor(
+        matchedGroup({ eventMatchGroupId: null }),
+      );
+
+      expect(response).toMatchObject({
+        canManageInviteLink: true,
+        canTransferOwnership: true,
+        canDissolve: true,
+      });
+    });
   });
 
   it('dissolves a matched group when asked by its owner through dissolveMatchedGroup', async () => {

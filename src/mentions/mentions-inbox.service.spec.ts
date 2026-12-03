@@ -10,9 +10,15 @@ import { NOTIFICATION_STATE_CHANGED } from '../notifications/notification.events
 import { CommunityPost } from '../communities/entities/community-post.entity';
 import { CommunityPostReply } from '../communities/entities/community-post-reply.entity';
 import {
+  AccessTier,
   Community,
   CommunityKind,
 } from '../communities/entities/community.entity';
+import {
+  CommunityMember,
+  RosterRole,
+} from '../communities/entities/community-member.entity';
+import { Block } from '../social/entities/block.entity';
 import { ContentModeration } from '../content-moderation/entities/content-moderation.entity';
 import { ForumPost } from '../forum/entities/forum-post.entity';
 import { Message } from '../messaging/entities/message.entity';
@@ -44,6 +50,26 @@ function mentionRow(
     bundleKey: null,
     otherActorCount: 0,
   };
+}
+
+/**
+ * A `communities.find` fake that honours the `slug` or `id` filter the
+ * inbox sends: the label read goes by slug, the viewer gate's reads of
+ * thread communities and space parents go by id.
+ */
+function communityTable(rows: Array<Partial<Community>>) {
+  return ({
+    where,
+  }: {
+    where: { slug?: FindOperator<string[]>; id?: FindOperator<string[]> };
+  }) =>
+    Promise.resolve(
+      rows.filter((row) =>
+        where.slug
+          ? where.slug.value.includes(row.slug!)
+          : !!where.id && where.id.value.includes(row.id!),
+      ),
+    );
 }
 
 function build() {
@@ -80,8 +106,14 @@ function build() {
   const parentCommunities = { find: jest.fn().mockResolvedValue([]) };
   // PRD-423: the seats of a matched chat whose excerpt names a member key.
   const conversationParticipants = { find: jest.fn().mockResolvedValue([]) };
+  // SEC-171: the viewer's roster rows and the blocks between the viewer and
+  // a thread's named author, read by the viewer gate.
+  const communityMembers = { find: jest.fn().mockResolvedValue([]) };
+  const blocks = { find: jest.fn().mockResolvedValue([]) };
   const repositoryByEntity = new Map<unknown, unknown>([
     [ConversationParticipant, conversationParticipants],
+    [CommunityMember, communityMembers],
+    [Block, blocks],
     [ForumPost, forumPosts],
     [CommunityPost, communityPosts],
     [CommunityPostReply, communityReplies],
@@ -115,6 +147,8 @@ function build() {
     contentModeration,
     parentCommunities,
     conversationParticipants,
+    communityMembers,
+    blocks,
   };
 }
 
@@ -883,7 +917,9 @@ describe('MentionsInboxService', () => {
         postId: POST_ID,
         excerpt: 'space words',
       });
+      const SPACE_ID = '77777777-7777-4777-8777-777777777777';
       const liveSpace = {
+        id: SPACE_ID,
         slug: 'pride-book-club',
         name: 'Book club',
         archivedAt: null,
@@ -891,10 +927,16 @@ describe('MentionsInboxService', () => {
       };
       const liveParent = { id: PARENT_ID, slug: 'pride', archivedAt: null };
 
-      function buildSpacePage() {
+      // The viewer gate reads the space's parent by id through the same
+      // community repository the labels come from, and hands it on to the
+      // excerpt check, so `parentCommunities` (the export's own read) stays
+      // unread on the inbox path.
+      function buildSpacePage(parents: Array<Partial<Community>> = []) {
         const built = build();
         built.notifications.find.mockResolvedValue([spaceRow]);
-        built.communities.find.mockResolvedValue([liveSpace]);
+        built.communities.find.mockImplementation(
+          communityTable([liveSpace, ...parents]),
+        );
         built.communityPosts.find.mockResolvedValue([
           { id: POST_ID, deletedAt: null, editedAt: null },
         ]);
@@ -902,9 +944,7 @@ describe('MentionsInboxService', () => {
       }
 
       it('drops the excerpt of a live post while the parent community is taken down, and keeps it once the parent is restored', async () => {
-        const { service, contentModeration, parentCommunities } =
-          buildSpacePage();
-        parentCommunities.find.mockResolvedValue([liveParent]);
+        const { service, contentModeration } = buildSpacePage([liveParent]);
         contentModeration.find.mockResolvedValue([
           {
             subjectType: 'community',
@@ -917,6 +957,7 @@ describe('MentionsInboxService', () => {
         const takenDownResult = await service.list('me', {});
 
         expect(takenDownResult.items[0]!.excerpt).toBe('');
+        expect(takenDownResult.items[0]!.sourceLabel).toBeNull();
 
         // Restoring clears the hide and the removal and keeps the row.
         contentModeration.find.mockResolvedValue([
@@ -931,28 +972,36 @@ describe('MentionsInboxService', () => {
         const restoredResult = await service.list('me', {});
 
         expect(restoredResult.items[0]!.excerpt).toBe('space words');
+        expect(restoredResult.items[0]!.sourceLabel).toBe('Book club');
       });
 
-      it("reads the parent once by id and puts its slug beside the space's in the one takedown lookup", async () => {
-        const { service, contentModeration, parentCommunities } =
-          buildSpacePage();
-        parentCommunities.find.mockResolvedValue([liveParent]);
+      it("reads the parent once by id and puts its slug beside the space's in each takedown lookup", async () => {
+        const { service, communities, contentModeration, parentCommunities } =
+          buildSpacePage([liveParent]);
 
         await service.list('me', {});
 
-        expect(parentCommunities.find).toHaveBeenCalledTimes(1);
-        expect(parentCommunities.find).toHaveBeenCalledWith({
-          where: { id: expect.any(FindOperator) },
-          select: { id: true, slug: true, archivedAt: true },
-        });
-        const [parentFindOptions] = parentCommunities.find.mock.calls[0] as [
+        // The label read by slug, then the parent by id, and nothing more.
+        expect(communities.find).toHaveBeenCalledTimes(2);
+        const [parentFindOptions] = communities.find.mock.calls[1] as [
           { where: { id: FindOperator<string[]> } },
         ];
         expect(parentFindOptions.where.id.value).toEqual([PARENT_ID]);
+        expect(parentCommunities.find).not.toHaveBeenCalled();
 
-        expect(contentModeration.find).toHaveBeenCalledTimes(1);
+        // The viewer gate's community takedown read, then the excerpt
+        // check's one read for every source on the page.
+        expect(contentModeration.find).toHaveBeenCalledTimes(2);
+        const [gateFindOptions] = contentModeration.find.mock.calls[0] as [
+          { where: { subjectType: string; subjectId: FindOperator<string[]> } },
+        ];
+        expect(gateFindOptions.where.subjectType).toBe('community');
+        expect([...gateFindOptions.where.subjectId.value].sort()).toEqual([
+          'pride',
+          'pride-book-club',
+        ]);
         const [moderationFindOptions] = contentModeration.find.mock
-          .calls[0] as [
+          .calls[1] as [
           {
             where: Array<{
               subjectType: unknown;
@@ -970,32 +1019,32 @@ describe('MentionsInboxService', () => {
       });
 
       it('drops the excerpt of a live post whose parent community is archived', async () => {
-        const { service, parentCommunities } = buildSpacePage();
-        parentCommunities.find.mockResolvedValue([
+        const { service } = buildSpacePage([
           { ...liveParent, archivedAt: afterMention },
         ]);
 
         const result = await service.list('me', {});
 
         expect(result.items[0]!.excerpt).toBe('');
+        expect(result.items[0]!.sourceLabel).toBeNull();
       });
 
       it('drops the excerpt of a live post whose parent community does not load', async () => {
-        const { service, parentCommunities } = buildSpacePage();
-        parentCommunities.find.mockResolvedValue([]);
+        const { service } = buildSpacePage();
 
         const result = await service.list('me', {});
 
         expect(result.items[0]!.excerpt).toBe('');
+        expect(result.items[0]!.sourceLabel).toBeNull();
       });
 
-      it('keeps the excerpt of a live post in a space whose parent is live and standing', async () => {
-        const { service, parentCommunities } = buildSpacePage();
-        parentCommunities.find.mockResolvedValue([liveParent]);
+      it('keeps the excerpt and the name of a live post in a space whose parent is live and standing', async () => {
+        const { service } = buildSpacePage([liveParent]);
 
         const result = await service.list('me', {});
 
         expect(result.items[0]!.excerpt).toBe('space words');
+        expect(result.items[0]!.sourceLabel).toBe('Book club');
       });
 
       it('reads no parent when the page names no space', async () => {
@@ -1015,6 +1064,7 @@ describe('MentionsInboxService', () => {
 
         await service.list('me', {});
 
+        expect(communities.find).toHaveBeenCalledTimes(1);
         expect(parentCommunities.find).not.toHaveBeenCalled();
       });
 
@@ -1174,6 +1224,354 @@ describe('MentionsInboxService', () => {
         { id: expect.any(FindOperator) },
         { threadId: expect.any(FindOperator), isOp: true },
       ]);
+    });
+  });
+
+  // SEC-171: a source label resolves only while the member could open the
+  // source by its own page today, and a source that fails reads exactly as
+  // a gone one: no label, no community kind, an empty excerpt.
+  describe('viewer gate on source labels (SEC-171)', () => {
+    const AUTHOR_ID = 'author-1';
+    const COMMUNITY_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const PARENT_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const SPACE_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+    const forumRow = mentionRow('n-forum', {
+      source: 'forum',
+      threadSlug: 'welcome',
+      excerpt: 'thread words',
+    });
+    const communityRow = mentionRow('n-community', {
+      source: 'community',
+      communitySlug: 'square',
+      postId: POST_ID,
+      excerpt: 'post words',
+    });
+
+    function gatedThread(fields: Record<string, unknown> = {}) {
+      return {
+        id: THREAD_ID,
+        slug: 'welcome',
+        title: 'Welcome',
+        reviewState: null,
+        communityId: null,
+        crossPosted: false,
+        authorId: AUTHOR_ID,
+        isAnonymous: false,
+        isOfficial: false,
+        ...fields,
+      };
+    }
+
+    function square(fields: Partial<Community> = {}): Partial<Community> {
+      return {
+        id: COMMUNITY_ID,
+        slug: 'square',
+        name: 'Square',
+        kind: CommunityKind.Community,
+        accessTier: AccessTier.Public,
+        archivedAt: null,
+        parentId: null,
+        ...fields,
+      };
+    }
+
+    function viewerSeat(role: RosterRole, communityId = COMMUNITY_ID) {
+      return { communityId, role };
+    }
+
+    function buildGatePage(page: {
+      rows: Notification[];
+      threads?: Array<Record<string, unknown>>;
+      communities?: Array<Partial<Community>>;
+      roster?: Array<{ communityId: string; role: RosterRole }>;
+      takenDownSlugs?: string[];
+      blockRows?: Array<{ blockerId: string; blockedId: string }>;
+    }) {
+      const built = build();
+      built.notifications.find.mockResolvedValue(page.rows);
+      built.threads.find.mockResolvedValue(page.threads ?? []);
+      built.communities.find.mockImplementation(
+        communityTable(page.communities ?? []),
+      );
+      built.communityMembers.find.mockResolvedValue(page.roster ?? []);
+      built.contentModeration.find.mockResolvedValue(
+        (page.takenDownSlugs ?? []).map((slug) => ({
+          subjectType: 'community',
+          subjectId: slug,
+          hiddenAt: afterMention,
+          removedAt: null,
+        })),
+      );
+      built.blocks.find.mockResolvedValue(page.blockRows ?? []);
+      // The sources themselves are live and unedited, so only the viewer
+      // gate can take a label or an excerpt away.
+      built.forumPosts.find.mockResolvedValue([
+        {
+          id: POST_ID,
+          threadId: THREAD_ID,
+          isOp: true,
+          deletedAt: null,
+          editedAt: null,
+        },
+      ]);
+      built.communityPosts.find.mockResolvedValue([
+        { id: POST_ID, deletedAt: null, editedAt: null },
+      ]);
+      return built;
+    }
+
+    describe('thread titles', () => {
+      it('withholds the title and excerpt of a thread in a taken-down community, and keeps them for its own staff', async () => {
+        const page = {
+          rows: [forumRow],
+          threads: [gatedThread({ communityId: COMMUNITY_ID })],
+          communities: [square()],
+          takenDownSlugs: ['square'],
+        };
+
+        const forMember = await buildGatePage({
+          ...page,
+          roster: [viewerSeat(RosterRole.Member)],
+        }).service.list('me', {});
+        const forMod = await buildGatePage({
+          ...page,
+          roster: [viewerSeat(RosterRole.Mod)],
+        }).service.list('me', {});
+
+        expect(forMember.items[0]).toMatchObject({
+          sourceLabel: null,
+          excerpt: '',
+        });
+        expect(forMod.items[0]).toMatchObject({
+          sourceLabel: 'Welcome',
+          excerpt: 'thread words',
+        });
+      });
+
+      it('withholds the title of a thread in an archived community off its roster, and keeps it for a member', async () => {
+        const page = {
+          rows: [forumRow],
+          threads: [gatedThread({ communityId: COMMUNITY_ID })],
+          communities: [square({ archivedAt: afterMention })],
+        };
+
+        const forOutsider = await buildGatePage(page).service.list('me', {});
+        const forMember = await buildGatePage({
+          ...page,
+          roster: [viewerSeat(RosterRole.Member)],
+        }).service.list('me', {});
+
+        expect(forOutsider.items[0]!.sourceLabel).toBeNull();
+        expect(forOutsider.items[0]!.excerpt).toBe('');
+        expect(forMember.items[0]!.sourceLabel).toBe('Welcome');
+      });
+
+      it('withholds the title of a thread in a private community from a member who left it, and keeps it for its roster', async () => {
+        const page = {
+          rows: [forumRow],
+          threads: [gatedThread({ communityId: COMMUNITY_ID })],
+          communities: [square({ accessTier: AccessTier.Private })],
+        };
+
+        const forOutsider = await buildGatePage(page).service.list('me', {});
+        const forMember = await buildGatePage({
+          ...page,
+          roster: [viewerSeat(RosterRole.Member)],
+        }).service.list('me', {});
+
+        expect(forOutsider.items[0]!.sourceLabel).toBeNull();
+        expect(forMember.items[0]!.sourceLabel).toBe('Welcome');
+      });
+
+      it('withholds the title of a cross-posted thread in a space whose parent was taken down', async () => {
+        const { service, communities } = buildGatePage({
+          rows: [forumRow],
+          threads: [gatedThread({ communityId: SPACE_ID, crossPosted: true })],
+          communities: [
+            square({ id: SPACE_ID, slug: 'space', parentId: PARENT_ID }),
+            square({ id: PARENT_ID, slug: 'parent' }),
+          ],
+          takenDownSlugs: ['parent'],
+        });
+
+        const result = await service.list('me', {});
+
+        expect(result.items[0]!.sourceLabel).toBeNull();
+        expect(result.items[0]!.excerpt).toBe('');
+        // The thread's community, then its parent, each by id.
+        expect(communities.find).toHaveBeenCalledTimes(2);
+      });
+
+      it('reads a thread blocked either way with its named author exactly as a withdrawn thread', async () => {
+        const blockedByAuthor = await buildGatePage({
+          rows: [forumRow],
+          threads: [gatedThread()],
+          blockRows: [{ blockerId: AUTHOR_ID, blockedId: 'me' }],
+        }).service.list('me', {});
+        const blockedByViewer = await buildGatePage({
+          rows: [forumRow],
+          threads: [gatedThread()],
+          blockRows: [{ blockerId: 'me', blockedId: AUTHOR_ID }],
+        }).service.list('me', {});
+        // The `deletedAt: IsNull()` filter leaves a withdrawn thread out.
+        const withdrawn = await buildGatePage({
+          rows: [forumRow],
+          threads: [],
+        }).service.list('me', {});
+
+        expect(withdrawn.items[0]).toMatchObject({
+          sourceLabel: null,
+          excerpt: '',
+        });
+        expect(blockedByAuthor.items).toEqual(withdrawn.items);
+        expect(blockedByViewer.items).toEqual(withdrawn.items);
+      });
+
+      it('withholds an official thread from a blocked viewer, since its author stays named underneath', async () => {
+        const { service } = buildGatePage({
+          rows: [forumRow],
+          threads: [gatedThread({ isOfficial: true })],
+          blockRows: [{ blockerId: AUTHOR_ID, blockedId: 'me' }],
+        });
+
+        const result = await service.list('me', {});
+
+        expect(result.items[0]!.sourceLabel).toBeNull();
+      });
+
+      it('keeps an anonymous, non-official thread and an erased author thread, reading no block for them', async () => {
+        const anonymous = buildGatePage({
+          rows: [forumRow],
+          threads: [gatedThread({ isAnonymous: true })],
+          blockRows: [{ blockerId: AUTHOR_ID, blockedId: 'me' }],
+        });
+        const erased = buildGatePage({
+          rows: [forumRow],
+          threads: [gatedThread({ authorId: null })],
+        });
+
+        const anonymousResult = await anonymous.service.list('me', {});
+        const erasedResult = await erased.service.list('me', {});
+
+        expect(anonymousResult.items[0]).toMatchObject({
+          sourceLabel: 'Welcome',
+          excerpt: 'thread words',
+        });
+        expect(erasedResult.items[0]!.sourceLabel).toBe('Welcome');
+        expect(anonymous.blocks.find).not.toHaveBeenCalled();
+        expect(erased.blocks.find).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('community names', () => {
+      it('withholds the name, kind and excerpt of a taken-down community, and keeps the name for its own staff', async () => {
+        const page = {
+          rows: [communityRow],
+          communities: [square()],
+          takenDownSlugs: ['square'],
+        };
+
+        const forOutsider = await buildGatePage(page).service.list('me', {});
+        const forMod = await buildGatePage({
+          ...page,
+          roster: [viewerSeat(RosterRole.Mod)],
+        }).service.list('me', {});
+
+        expect(forOutsider.items[0]!.sourceLabel).toBeNull();
+        expect(forOutsider.items[0]!.communityKind).toBeUndefined();
+        expect(forOutsider.items[0]!.excerpt).toBe('');
+        expect(forMod.items[0]!.sourceLabel).toBe('Square');
+      });
+
+      it('reads a closed community exactly as one that is gone with its posts', async () => {
+        const closed = await buildGatePage({
+          rows: [communityRow],
+          communities: [square({ archivedAt: afterMention })],
+        }).service.list('me', {});
+        const gone = buildGatePage({ rows: [communityRow], communities: [] });
+        gone.communityPosts.find.mockResolvedValue([]);
+        const goneResult = await gone.service.list('me', {});
+
+        expect(closed.items[0]!.sourceLabel).toBeNull();
+        expect(closed.items[0]!.communityKind).toBeUndefined();
+        expect(closed.items).toEqual(goneResult.items);
+      });
+
+      it('withholds the name of an archived community off its roster, and keeps it for a member', async () => {
+        const page = {
+          rows: [communityRow],
+          communities: [square({ archivedAt: afterMention })],
+        };
+
+        const forOutsider = await buildGatePage(page).service.list('me', {});
+        const forMember = await buildGatePage({
+          ...page,
+          roster: [viewerSeat(RosterRole.Member)],
+        }).service.list('me', {});
+
+        expect(forOutsider.items[0]!.sourceLabel).toBeNull();
+        expect(forMember.items[0]!.sourceLabel).toBe('Square');
+        expect(forMember.items[0]!.communityKind).toBe(CommunityKind.Community);
+      });
+
+      it('withholds the name of a private community off its roster, and keeps a request-tier name, which its gate card shows', async () => {
+        const privateOutsider = await buildGatePage({
+          rows: [communityRow],
+          communities: [square({ accessTier: AccessTier.Private })],
+        }).service.list('me', {});
+        const privateMember = await buildGatePage({
+          rows: [communityRow],
+          communities: [square({ accessTier: AccessTier.Private })],
+          roster: [viewerSeat(RosterRole.Member)],
+        }).service.list('me', {});
+        const requestOutsider = await buildGatePage({
+          rows: [communityRow],
+          communities: [square({ accessTier: AccessTier.Request })],
+        }).service.list('me', {});
+
+        expect(privateOutsider.items[0]).toMatchObject({
+          sourceLabel: null,
+          excerpt: '',
+        });
+        expect(privateMember.items[0]).toMatchObject({
+          sourceLabel: 'Square',
+          excerpt: 'post words',
+        });
+        expect(requestOutsider.items[0]!.sourceLabel).toBe('Square');
+      });
+    });
+
+    it('still resolves an open thread and an open community, with one batched read per gate lookup', async () => {
+      const {
+        service,
+        communities,
+        communityMembers,
+        blocks,
+        contentModeration,
+      } = buildGatePage({
+        rows: [forumRow, communityRow],
+        threads: [gatedThread({ communityId: COMMUNITY_ID })],
+        communities: [square()],
+      });
+
+      const result = await service.list('me', {});
+
+      expect(result.items[0]).toMatchObject({
+        sourceLabel: 'Welcome',
+        excerpt: 'thread words',
+      });
+      expect(result.items[1]).toMatchObject({
+        sourceLabel: 'Square',
+        communityKind: CommunityKind.Community,
+        excerpt: 'post words',
+      });
+      // The thread's community is the label community, so no second read.
+      expect(communities.find).toHaveBeenCalledTimes(1);
+      expect(communityMembers.find).toHaveBeenCalledTimes(1);
+      expect(blocks.find).toHaveBeenCalledTimes(1);
+      // The gate's community takedown read and the excerpt check's own.
+      expect(contentModeration.find).toHaveBeenCalledTimes(2);
     });
   });
 

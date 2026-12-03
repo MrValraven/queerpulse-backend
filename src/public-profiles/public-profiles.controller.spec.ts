@@ -18,7 +18,10 @@ describe('PublicProfilesController', () => {
     displayName: 'Ada Lovelace',
     pronouns: 'she/her',
     tagline: 'Building queer software',
-    avatarUrl: null,
+    // Members-only images: the service emits a public copy, which names
+    // nobody; the member's own avatar key stays private.
+    avatarUrl:
+      'https://api.example/files/public-copies/0b8e3f1c-6a2d-4c55-9e0f-2d7a1b3c4d5e/1f2e3d4c-5b6a-4789-8abc-def012345678.webp',
     bio: null,
     socials: [],
     work: [],
@@ -47,6 +50,12 @@ describe('PublicProfilesController', () => {
 
     expect(service.getBySlug).toHaveBeenCalledWith('ada');
     expect(result).toEqual(view);
+  });
+
+  it('passes the public copy URL through unchanged', async () => {
+    const result = await controller.getBySlug('ada', res);
+
+    expect(result.avatarUrl).toContain('/files/public-copies/');
   });
 
   describe('caching', () => {

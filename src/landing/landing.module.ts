@@ -15,6 +15,7 @@ import { AdminLandingController } from './admin-landing.controller';
 import { LandingFeature } from './entities/landing-feature.entity';
 import { ModAuditLog } from '../moderation/entities/mod-audit-log.entity';
 import { LandingController } from './landing.controller';
+import { LandingImageSyncService } from './landing-image-sync.service';
 import { LandingMemberPhotoService } from './landing-member-photo.service';
 import { LandingService } from './landing.service';
 import { AdminLandingVisitsController } from './admin-landing-visits.controller';
@@ -53,8 +54,9 @@ import { LandingVisitsService } from './landing-visits.service';
       // change's transaction (`writeLandingAuditRow`, ENG-714).
       ModAuditLog,
     ]),
-    // `StorageService` for a member slot's homepage photo: the scoped copy
-    // of a staff upload and the deletion of a replaced copy.
+    // `StorageService` for a slot's homepage image: the homepage-landing
+    // copy of a staff upload, a member avatar or a cover, and the deletion
+    // of a replaced copy.
     StorageModule,
   ],
   controllers: [
@@ -62,6 +64,13 @@ import { LandingVisitsService } from './landing-visits.service';
     AdminLandingController,
     AdminLandingVisitsController,
   ],
-  providers: [LandingService, LandingVisitsService, LandingMemberPhotoService],
+  providers: [
+    LandingService,
+    LandingVisitsService,
+    LandingMemberPhotoService,
+    // Every 10 minutes: keeps each slot's homepage-landing image in line
+    // with its target. The backfill CLI reaches it through the app context.
+    LandingImageSyncService,
+  ],
 })
 export class LandingModule {}

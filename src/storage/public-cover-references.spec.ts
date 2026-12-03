@@ -26,6 +26,10 @@ const COMMUNITY_ID = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
 const EVENT_COVER_KEY = `event-covers/${UPLOADER_ID}/cccccccc-3333-4333-8333-cccccccccccc.webp`;
 const COMMUNITY_COVER_KEY = `community-covers/${UPLOADER_ID}/dddddddd-4444-4444-8444-dddddddddddd.webp`;
 const COMMUNITY_AVATAR_KEY = `community-avatars/${UPLOADER_ID}/ffffffff-6666-4666-8666-ffffffffffff.webp`;
+const COMMUNITY_LANDING_COPY_KEY =
+  'homepage-landing/12121212-1212-4121-8121-121212121212/34343434-3434-4343-8343-343434343434.webp';
+const EVENT_LANDING_COPY_KEY =
+  'homepage-landing/56565656-5656-4565-8565-565656565656/78787878-7878-4787-8787-787878787878.webp';
 
 function makeEvent(coverImageUrl: string | null): Event {
   // Only the columns `toEventSummary` reads, as in
@@ -131,26 +135,73 @@ describe('cover references on event and community reads', () => {
     );
   });
 
-  // The homepage spotlight.
-  it('renders landing community and event covers by reference', () => {
-    const feature = { id: 'feature-1', copy: {} } as unknown as LandingFeature;
+  // The homepage spotlight: a signed-out visitor loads only the slot's own
+  // homepage-landing copy, made while the target stored the same cover.
+  it('renders landing community and event covers by their homepage-landing copies', () => {
+    const communityFeature = {
+      id: 'feature-1',
+      copy: {
+        imageKey: COMMUNITY_LANDING_COPY_KEY,
+        imageSourceKey: COMMUNITY_COVER_KEY,
+      },
+    } as unknown as LandingFeature;
     const community = toLandingCommunityFeatureDTO(
-      feature,
+      communityFeature,
       makeCommunity(COMMUNITY_COVER_KEY),
       3,
       null,
       [],
     );
     expect(community.coverImageUrl).toBe(
-      `https://api.test/files/communities/${COMMUNITY_ID}/cover?v=${mediaReferenceVersion(COMMUNITY_COVER_KEY, `communities/${COMMUNITY_ID}/cover`)}`,
+      `https://api.test/files/${COMMUNITY_LANDING_COPY_KEY}`,
     );
+    expect(JSON.stringify(community)).not.toContain(UPLOADER_ID);
+    const gatheringFeature = {
+      id: 'feature-2',
+      copy: {
+        imageKey: EVENT_LANDING_COPY_KEY,
+        imageSourceKey: EVENT_COVER_KEY,
+      },
+    } as unknown as LandingFeature;
     const gathering = toLandingGatheringFeatureDTO(
-      feature,
+      gatheringFeature,
       makeEvent(EVENT_COVER_KEY),
     );
     expect(gathering.coverImageUrl).toBe(
-      `https://api.test/files/events/${EVENT_ID}/cover?v=${mediaReferenceVersion(EVENT_COVER_KEY, `events/${EVENT_ID}/cover`)}`,
+      `https://api.test/files/${EVENT_LANDING_COPY_KEY}`,
     );
+    expect(JSON.stringify(gathering)).not.toContain(UPLOADER_ID);
+  });
+
+  it('renders no landing cover when the slot has no copy, or the cover changed since the copy', () => {
+    const emptyFeature = {
+      id: 'feature-1',
+      copy: {},
+    } as unknown as LandingFeature;
+    expect(
+      toLandingCommunityFeatureDTO(
+        emptyFeature,
+        makeCommunity(COMMUNITY_COVER_KEY),
+        3,
+        null,
+        [],
+      ).coverImageUrl,
+    ).toBe(null);
+    expect(
+      toLandingGatheringFeatureDTO(emptyFeature, makeEvent(EVENT_COVER_KEY))
+        .coverImageUrl,
+    ).toBe(null);
+    const staleFeature = {
+      id: 'feature-2',
+      copy: {
+        imageKey: EVENT_LANDING_COPY_KEY,
+        imageSourceKey: `event-covers/${UPLOADER_ID}/eeeeeeee-5555-4555-8555-eeeeeeeeeeee.webp`,
+      },
+    } as unknown as LandingFeature;
+    expect(
+      toLandingGatheringFeatureDTO(staleFeature, makeEvent(EVENT_COVER_KEY))
+        .coverImageUrl,
+    ).toBe(null);
   });
 
   it('renders a feed event card cover by reference', () => {

@@ -180,7 +180,7 @@ export class EventCohostInvitesService {
         : this.rsvps.count({
             where: { eventId: event.id, status: RsvpStatus.Waitlisted },
           }),
-      this.connectionsService.mutualCountsByUserIds(invite.inviteeId, [
+      this.connectionsService.visibleMutualCountsByUserIds(invite.inviteeId, [
         invite.inviterId,
       ]),
       this.events.count({

@@ -98,8 +98,10 @@ export class CinemaSubmissionContentNoteDto {
  * reads 409 `cinema_terms_version_outdated`.
  */
 export class CreateCinemaSubmissionDto {
-  /** A persona the caller owns or co-owns, of a kind in
-   *  `CINEMA_SUBMISSION_PERSONA_KINDS`. */
+  /** Required: a persona the caller owns or co-owns, of a kind in
+   *  `CINEMA_SUBMISSION_PERSONA_KINDS`. Validation lets a missing value
+   *  through so the service answers 422
+   *  `cinema_submission_persona_required`, which names the cause. */
   @IsOptional()
   @IsUUID()
   personaId?: string | null;

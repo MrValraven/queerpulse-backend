@@ -301,6 +301,13 @@ export const NOTIFICATION_TYPE_CATEGORY: Partial<
   // SEC-112. A poster named you on their opportunity's team.
   [NotificationType.VolunteerTeamInvite]:
     NotificationPreferenceCategory.Opportunities,
+  // ENG-740. Someone you named on your team accepted, declined or left.
+  [NotificationType.VolunteerTeamAccepted]:
+    NotificationPreferenceCategory.Opportunities,
+  [NotificationType.VolunteerTeamDeclined]:
+    NotificationPreferenceCategory.Opportunities,
+  [NotificationType.VolunteerTeamLeft]:
+    NotificationPreferenceCategory.Opportunities,
   [NotificationType.BarterProposalReceived]:
     NotificationPreferenceCategory.Opportunities,
   [NotificationType.HousingListingMatch]:

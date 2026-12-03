@@ -1,4 +1,3 @@
-import { toImageUrl } from '../common/image-url';
 import { isMemberScopedKey } from '../storage/storage-key';
 import { SubprofileLinkVisibility } from '../subprofiles/entities/subprofile.entity';
 import { UserStatus } from '../users/entities/user.entity';
@@ -171,24 +170,27 @@ export function grantHoldingPersonaMembersSql(
 }
 
 /**
- * Contract delta 1 (contract 1.3): an image URL a public landing payload may
- * carry, by the public persona page rule of `/p/:handle`. A linked persona
- * already shows its avatar URL, with its owner's name and slug, to anyone
- * signed out on that page, so its image goes out through `toImageUrl`. For
- * an unlinked persona a persona-scoped, landing-scoped or absolute URL
- * passes, and a member-scoped key reads null, so the frontend shows its
- * tinted placeholder: one whose middle segment names a member, or (SEC-136)
- * an owner-free member avatar key, whose owner the registry knows.
+ * Contract delta 1 (contract 1.3): whether a public landing payload may show
+ * an image of a persona at all, by the persona's link visibility. A linked
+ * persona's image shows. For an unlinked persona a member-scoped image stays
+ * off the page and the frontend shows its tinted placeholder: one whose
+ * middle segment names a member, or (SEC-136) an owner-free member avatar
+ * key, which only its owner's linked personas may show. Every other value
+ * (a persona-scoped key, an absolute URL) shows.
+ *
+ * Members-only images: a value that shows is still never emitted as it is.
+ * `StudioLandingReadService` passes it to `PublicCopiesService.publicValueFor`
+ * and emits the copy, so this decides only whether a copy is made.
  */
-export function landingImageUrl(
+export function isLandingImageShown(
   value: string | null | undefined,
   linkVisibility: string,
-): string | null {
+): value is string {
   if (!value) {
-    return null;
+    return false;
   }
   if (linkVisibility === String(SubprofileLinkVisibility.Linked)) {
-    return toImageUrl(value);
+    return true;
   }
-  return isMemberScopedKey(value) ? null : toImageUrl(value);
+  return !isMemberScopedKey(value);
 }

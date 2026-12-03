@@ -396,12 +396,28 @@ describe('GroupInvitesService (messaging scan section 8)', () => {
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
-    it('refuses GROUP_ADD_REFUSED when blocked either way with an active member', async () => {
+    // SEC-159: a block is answered with the identical status, code and
+    // message body an unknown invite gets, and the invite row is left as it is.
+    it('answers a block either way with an active member like an unknown invite, writing nothing', async () => {
       blockFilter.blockedAgainstAnyOf.mockResolvedValue(new Set([INVITEE_ID]));
+      invites.findOne.mockResolvedValueOnce(null);
+      const unknownInviteError = await service
+        .accept('unknown-invite', INVITEE_ID)
+        .catch((error: unknown) => error);
 
-      await expect(
-        service.accept(INVITE_ID, INVITEE_ID),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const blockedError = await service
+        .accept(INVITE_ID, INVITEE_ID)
+        .catch((error: unknown) => error);
+
+      expect(blockedError).toBeInstanceOf(NotFoundException);
+      expect((blockedError as NotFoundException).getStatus()).toBe(404);
+      expect((blockedError as NotFoundException).getResponse()).toEqual(
+        (unknownInviteError as NotFoundException).getResponse(),
+      );
+      expect((blockedError as NotFoundException).getResponse()).toEqual(
+        expect.objectContaining({ code: INVITE_NOT_FOUND_CODE }),
+      );
+      expect(invites.update).not.toHaveBeenCalled();
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
@@ -1180,6 +1196,67 @@ describe('GroupInvitesService (messaging scan section 8)', () => {
         expect.arrayContaining([INVITER_ID, OTHER_INVITER_ID]),
       );
       expect(result.map((invite) => invite.id)).toEqual(['inv2']);
+    });
+
+    // SEC-159: `accept` answers a block with any active member like an
+    // unknown invite, so the Requests tab leaves that invite out too.
+    it('drops a pending invite to a group with an active member blocked either way with the caller, in one member read', async () => {
+      const OTHER_CONVERSATION_ID = '30000000-0000-4000-8000-000000000002';
+      const BLOCKED_MEMBER_ID = '20000000-0000-4000-8000-000000000004';
+      const FRIENDLY_MEMBER_ID = '20000000-0000-4000-8000-000000000005';
+      invites.find.mockResolvedValue([
+        pendingInvite(),
+        pendingInvite({ id: 'inv2', conversationId: OTHER_CONVERSATION_ID }),
+      ]);
+      conversations.find.mockResolvedValue([
+        activeGroup(),
+        { ...activeGroup(), id: OTHER_CONVERSATION_ID, title: 'Hiking' },
+      ]);
+      participants.find.mockImplementation(
+        (options: { where: { userId?: string } }) =>
+          Promise.resolve(
+            options.where.userId
+              ? []
+              : [
+                  { conversationId: CONVERSATION_ID, userId: INVITER_ID },
+                  {
+                    conversationId: CONVERSATION_ID,
+                    userId: BLOCKED_MEMBER_ID,
+                  },
+                  { conversationId: OTHER_CONVERSATION_ID, userId: INVITER_ID },
+                  {
+                    conversationId: OTHER_CONVERSATION_ID,
+                    userId: FRIENDLY_MEMBER_ID,
+                  },
+                ],
+          ),
+      );
+      blockFilter.blockedUserIds.mockImplementation(
+        (_actorId: string, candidateIds: string[]) =>
+          Promise.resolve(
+            new Set(
+              candidateIds.filter(
+                (candidateId) => candidateId === BLOCKED_MEMBER_ID,
+              ),
+            ),
+          ),
+      );
+
+      const result = await service.listMyInvites(INVITEE_ID);
+
+      expect(result.map((invite) => invite.id)).toEqual(['inv2']);
+      const memberReads = (
+        participants.find.mock.calls as [{ where: { userId?: string } }][]
+      ).filter(([options]) => !options.where.userId);
+      expect(memberReads).toHaveLength(1);
+      expect(blockFilter.blockedUserIds).toHaveBeenCalledWith(
+        INVITEE_ID,
+        expect.arrayContaining([
+          INVITER_ID,
+          BLOCKED_MEMBER_ID,
+          FRIENDLY_MEMBER_ID,
+        ]),
+      );
     });
 
     it('keeps a pending invite whose inviter account is gone (null inviter)', async () => {

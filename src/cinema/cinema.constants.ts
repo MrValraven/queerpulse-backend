@@ -99,6 +99,7 @@ export const CINEMA_VIDEO_FAILURE_REASONS = [
   'cinema_video_upload_expired',
   'cinema_video_upload_failed',
   'cinema_video_processing_failed',
+  'cinema_video_no_picture',
 ] as const;
 export const CINEMA_LANDING_JOIN_SOURCE = 'cinema_landing';
 export const CINEMA_SUBMISSION_OPEN_STATUSES = [
@@ -485,6 +486,11 @@ export const CINEMA_ERRORS = {
     status: HttpStatus.FORBIDDEN,
     message: 'You can submit as a persona you own or co-own.',
   },
+  cinema_submission_persona_required: {
+    status: HttpStatus.UNPROCESSABLE_ENTITY,
+    message:
+      'Submitting a film needs one of your film or video personas: a filmmaker, videomaker, video creator, short-form creator, screenwriter or animator persona.',
+  },
   cinema_submission_persona_kind: {
     status: HttpStatus.UNPROCESSABLE_ENTITY,
     message:
@@ -527,6 +533,11 @@ export const CINEMA_ERRORS = {
     status: HttpStatus.UNPROCESSABLE_ENTITY,
     message:
       'This film runs longer than 4 hours, so the file was removed. Upload a version of 4 hours or less.',
+  },
+  cinema_video_no_picture: {
+    status: HttpStatus.UNPROCESSABLE_ENTITY,
+    message:
+      'This file has no picture. Upload the film file itself, with its video track.',
   },
   cinema_video_upload_expired: {
     status: HttpStatus.CONFLICT,

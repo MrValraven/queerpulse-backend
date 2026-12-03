@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
@@ -24,6 +25,7 @@ import {
 import { StorageService } from '../storage/storage.service';
 import { Profile } from '../users/entities/profile.entity';
 import { SafeSpaceBadgeService } from '../safe-space-nominations/safe-space-badge.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { DirectoryService } from './directory.service';
 import { ListingReviewHelpfulVote } from './entities/listing-review-helpful-vote.entity';
 import { ListingReview } from './entities/listing-review.entity';
@@ -44,12 +46,27 @@ import {
 describe('DirectoryService', () => {
   let service: DirectoryService;
   let listings: { findOne: jest.Mock; query: jest.Mock };
-  let reviews: { findOne: jest.Mock; save: jest.Mock; find: jest.Mock };
+  let reviews: {
+    findOne: jest.Mock;
+    save: jest.Mock;
+    find: jest.Mock;
+    create: jest.Mock;
+  };
   let helpfulVotes: Record<string, jest.Mock>;
   let profiles: { find: jest.Mock; findOne: jest.Mock };
   let contentModeration: { statesFor: jest.Mock; statesForAnyType: jest.Mock };
   let notifications: { create: jest.Mock };
   let storage: { deleteObjectByReference: jest.Mock };
+  // SEC-160: copy on write. Hands every value back as it is unless a case
+  // makes it answer with a copy.
+  // ENG-743: `replacedPhotosSafeToDelete` passes every value through by
+  // default (nothing else references it); ENG-747: `discardSlotPhotoCopies`
+  // records the copies a failed write leaves.
+  let slotPhotoKeys: {
+    adoptPhotoKeyForSlot: jest.Mock;
+    replacedPhotosSafeToDelete: jest.Mock;
+    discardSlotPhotoCopies: jest.Mock;
+  };
   let dataSource: { transaction: jest.Mock; getRepository: jest.Mock };
   let coManagerSeats: { exists: jest.Mock };
   let transactionManager: {
@@ -106,8 +123,16 @@ describe('DirectoryService', () => {
     };
     reviews = {
       findOne: jest.fn(),
-      save: jest.fn((row: object) => Promise.resolve(row)),
+      // An insert gets `createdAt` from the database, as TypeORM fills the
+      // create-date column on save; a loaded row keeps its own.
+      save: jest.fn((row: object) =>
+        Promise.resolve({
+          createdAt: new Date('2026-03-02T10:00:00.000Z'),
+          ...row,
+        }),
+      ),
       find: jest.fn().mockResolvedValue([]),
+      create: jest.fn((row: object) => row),
     };
     helpfulVotes = {};
     profiles = {
@@ -120,6 +145,13 @@ describe('DirectoryService', () => {
     };
     notifications = { create: jest.fn() };
     storage = { deleteObjectByReference: jest.fn() };
+    slotPhotoKeys = {
+      adoptPhotoKeyForSlot: jest.fn((value: string) => Promise.resolve(value)),
+      replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
+        Promise.resolve(values),
+      ),
+      discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
+    };
     transactionManager = {
       createQueryBuilder: jest.fn(() => insertChain()),
       // Backs `lockReviewRow`'s `SELECT ... FOR UPDATE`.
@@ -164,6 +196,7 @@ describe('DirectoryService', () => {
           useValue: { getMany: jest.fn().mockResolvedValue(new Map()) },
         },
         { provide: StorageService, useValue: storage },
+        { provide: SlotPhotoKeysService, useValue: slotPhotoKeys },
         { provide: DataSource, useValue: dataSource },
         // The batched open-suspension lookup every public card read now makes.
         // No suspensions in these fixtures, so it answers with an empty Map.
@@ -356,6 +389,170 @@ describe('DirectoryService', () => {
           photo: '',
         }),
       ).resolves.toEqual(expect.objectContaining({ photoUrl: null }));
+    });
+  });
+
+  // ENG-747: a copy made for a review write that then fails is removed with
+  // its crop row; ENG-743: a replaced photo something else shows is kept.
+  describe('review photo cleanup (ENG-743, ENG-747)', () => {
+    const MEMBER_UUID = '11111111-1111-4111-8111-111111111111';
+    const AVATAR_KEY = `avatars/${MEMBER_UUID}/22222222-2222-4222-8222-222222222222.webp`;
+    const COPIED_KEY = `listing-photos/${MEMBER_UUID}/33333333-3333-4333-8333-333333333333.webp`;
+
+    it('discards the copy when a duplicate review answers 409', async () => {
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(COPIED_KEY);
+      reviews.save.mockRejectedValueOnce({
+        code: '23505',
+        constraint: 'UQ_listing_reviews_reviewer',
+      });
+
+      await expect(
+        service.addReview('lux-cafe', 'member-1', {
+          stars: 5,
+          text: 'Best place in town.',
+          photo: AVATAR_KEY,
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
+        COPIED_KEY,
+      ]);
+    });
+
+    it('discards nothing when the failed review stored the photo it was sent', async () => {
+      reviews.save.mockRejectedValueOnce({
+        code: '23505',
+        constraint: 'UQ_listing_reviews_reviewer',
+      });
+
+      await expect(
+        service.addReview('lux-cafe', 'member-1', {
+          stars: 5,
+          text: 'Best place in town.',
+          photo: COPIED_KEY,
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(slotPhotoKeys.discardSlotPhotoCopies).not.toHaveBeenCalled();
+    });
+
+    it('discards the copy and rethrows when a review edit fails to save', async () => {
+      const saveFailure = new Error('connection terminated');
+      reviews.findOne.mockResolvedValue(
+        existingReview({ photo: 'listing-photos/member-1/old.jpg' }),
+      );
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(COPIED_KEY);
+      reviews.save.mockRejectedValueOnce(saveFailure);
+
+      await expect(
+        service.updateReview('lux-cafe', 'review-1', 'member-1', {
+          stars: 2,
+          text: 'The ramp was blocked.',
+          photo: AVATAR_KEY,
+        }),
+      ).rejects.toBe(saveFailure);
+      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
+        COPIED_KEY,
+      ]);
+      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+    });
+
+    it('keeps a replaced review photo the reference check finds elsewhere', async () => {
+      reviews.findOne.mockResolvedValue(
+        existingReview({ photo: 'listing-photos/member-1/old.jpg' }),
+      );
+      slotPhotoKeys.replacedPhotosSafeToDelete.mockResolvedValue([]);
+
+      await service.updateReview('lux-cafe', 'review-1', 'member-1', {
+        stars: 2,
+        text: 'The ramp was blocked.',
+        photo: '',
+      });
+
+      expect(slotPhotoKeys.replacedPhotosSafeToDelete).toHaveBeenCalledWith([
+        'listing-photos/member-1/old.jpg',
+      ]);
+      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('review photo copy on write (SEC-160)', () => {
+    const MEMBER_UUID = '11111111-1111-4111-8111-111111111111';
+    const AVATAR_KEY = `avatars/${MEMBER_UUID}/22222222-2222-4222-8222-222222222222.webp`;
+    const COPIED_KEY = `listing-photos/${MEMBER_UUID}/33333333-3333-4333-8333-333333333333.webp`;
+
+    it('stores the listing-photo copy of an avatar picked for a new review', async () => {
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(COPIED_KEY);
+
+      await service.addReview('lux-cafe', 'member-1', {
+        stars: 5,
+        text: 'Best place in town.',
+        photo: AVATAR_KEY,
+      });
+
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
+        AVATAR_KEY,
+        'listing-photo',
+        'member-1',
+      );
+      expect(reviews.save).toHaveBeenCalledWith(
+        expect.objectContaining({ photo: COPIED_KEY }),
+      );
+    });
+
+    it('keeps an empty photo empty on a new review', async () => {
+      await service.addReview('lux-cafe', 'member-1', {
+        stars: 5,
+        text: 'Best place in town.',
+      });
+
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
+        '',
+        'listing-photo',
+        'member-1',
+      );
+      expect(reviews.save).toHaveBeenCalledWith(
+        expect.objectContaining({ photo: '' }),
+      );
+    });
+
+    it('stores the copy on an edit and passes the stored photo as already stored', async () => {
+      reviews.findOne.mockResolvedValue(
+        existingReview({ photo: 'listing-photos/member-1/old.jpg' }),
+      );
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(COPIED_KEY);
+
+      await service.updateReview('lux-cafe', 'review-1', 'member-1', {
+        stars: 2,
+        text: 'The ramp was blocked.',
+        photo: AVATAR_KEY,
+      });
+
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
+        AVATAR_KEY,
+        'listing-photo',
+        'member-1',
+        ['listing-photos/member-1/old.jpg'],
+      );
+      expect(reviews.save).toHaveBeenCalledWith(
+        expect.objectContaining({ photo: COPIED_KEY }),
+      );
+      expect(storage.deleteObjectByReference).toHaveBeenCalledWith(
+        'listing-photos/member-1/old.jpg',
+      );
+    });
+
+    it('leaves a replaced avatar-kind photo in the member library', async () => {
+      reviews.findOne.mockResolvedValue(existingReview({ photo: AVATAR_KEY }));
+
+      await service.updateReview('lux-cafe', 'review-1', 'member-1', {
+        stars: 2,
+        text: 'The ramp was blocked.',
+        photo: COPIED_KEY,
+      });
+
+      expect(reviews.save).toHaveBeenCalledWith(
+        expect.objectContaining({ photo: COPIED_KEY }),
+      );
+      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
     });
   });
 

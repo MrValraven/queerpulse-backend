@@ -8,12 +8,17 @@ import {
   MEMBER_AVATAR_PREFIX,
   MEMBER_AVATAR_SCOPED_KIND_SPEC,
   PERSONA_SCOPED_KIND_SPEC,
+  PUBLIC_COPY_KEY_PATTERN,
+  PUBLIC_COPY_PREFIX,
+  PUBLIC_COPY_SCOPED_KIND_SPEC,
   STUDIO_AUDIO_KEY_PATTERN,
   STUDIO_LANDING_SCOPED_KIND_SPEC,
+  STUDIO_SCENE_SCOPED_KIND_SPEC,
   isHomepageLandingScopedKey,
   isMemberAvatarKey,
   isMemberScopedKey,
   isPersonaScopedKey,
+  isPublicCopyKey,
   isStorageKey,
   isStudioAudioKey,
   isStudioDownloadableAudioKey,
@@ -39,11 +44,12 @@ const VALID_MESSAGE_DOCUMENT_KEY =
   'message-documents/11111111-2222-3333-4444-555555555555/66666666-7777-8888-9999-000000000000.pdf';
 
 describe('parseStorageKey', () => {
-  it('resolves a public kind and reports it needs no session', () => {
+  it('resolves an avatar as member-readable and closed to signed-out visitors', () => {
     const spec = parseStorageKey(VALID_AVATAR_KEY);
     expect(spec).not.toBeNull();
     expect(spec?.prefix).toBe('avatars');
     expect(spec?.requiresSession).toBe(false);
+    expect(spec?.signedOutReadable).toBe(false);
   });
 
   it('resolves gathering photos as session-gated', () => {
@@ -140,9 +146,10 @@ describe('persona-scoped keys', () => {
   const PERSONA_KEY =
     'persona/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.webp';
 
-  it('parses to the public persona-scoped spec', () => {
+  it('parses to the member-readable persona-scoped spec', () => {
     expect(parseStorageKey(PERSONA_KEY)).toBe(PERSONA_SCOPED_KIND_SPEC);
     expect(PERSONA_SCOPED_KIND_SPEC.requiresSession).toBe(false);
+    expect(PERSONA_SCOPED_KIND_SPEC.signedOutReadable).toBe(false);
     expect(isStorageKey(PERSONA_KEY)).toBe(true);
     expect(isPersonaScopedKey(PERSONA_KEY)).toBe(true);
   });
@@ -174,12 +181,13 @@ describe('owner-free member avatar keys', () => {
   const MEMBER_AVATAR_KEY =
     'member-avatars/0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d.jpg';
 
-  it('parses to the public member avatar spec with the avatar cap', () => {
+  it('parses to the member-readable member avatar spec with the avatar cap', () => {
     expect(parseStorageKey(MEMBER_AVATAR_KEY)).toBe(
       MEMBER_AVATAR_SCOPED_KIND_SPEC,
     );
     expect(MEMBER_AVATAR_SCOPED_KIND_SPEC.prefix).toBe(MEMBER_AVATAR_PREFIX);
     expect(MEMBER_AVATAR_SCOPED_KIND_SPEC.requiresSession).toBe(false);
+    expect(MEMBER_AVATAR_SCOPED_KIND_SPEC.signedOutReadable).toBe(false);
     expect(MEMBER_AVATAR_SCOPED_KIND_SPEC.maxBytes).toBe(
       UPLOAD_KIND_SPECS.avatar.maxBytes,
     );
@@ -326,9 +334,10 @@ describe('landing-scoped keys', () => {
   const UUID = '0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b';
   const LANDING_KEY = `studio-landing/${UUID}/${UUID}.jpg`;
 
-  it('parses a landing-scoped key as public and names no owner', () => {
+  it('parses a landing-scoped key as signed-out readable and names no owner', () => {
     expect(parseStorageKey(LANDING_KEY)).toBe(STUDIO_LANDING_SCOPED_KIND_SPEC);
     expect(STUDIO_LANDING_SCOPED_KIND_SPEC.requiresSession).toBe(false);
+    expect(STUDIO_LANDING_SCOPED_KIND_SPEC.signedOutReadable).toBe(true);
     expect(STUDIO_LANDING_SCOPED_KIND_SPEC.maxBytes).toBe(10 * 1024 * 1024);
     expect([
       isStudioLandingScopedKey(LANDING_KEY),
@@ -360,6 +369,7 @@ describe('homepage-landing-scoped keys', () => {
       prefix: 'homepage-landing',
       maxBytes: 10 * 1024 * 1024,
       requiresSession: false,
+      signedOutReadable: true,
     });
     expect(isStorageKey(HOMEPAGE_LANDING_KEY)).toBe(true);
     expect(isHomepageLandingScopedKey(HOMEPAGE_LANDING_KEY)).toBe(true);
@@ -392,6 +402,90 @@ describe('homepage-landing-scoped keys', () => {
 
   it('storageKeyOwnerId is null for a homepage-landing key', () => {
     expect(storageKeyOwnerId(HOMEPAGE_LANDING_KEY)).toBeNull();
+  });
+});
+
+// Members-only images: a copy for a signed-out surface lives under
+// `public-copies/<uuid>/<uuid><ext>`, where neither segment names anyone.
+describe('public copy keys', () => {
+  const FIRST_UUID = '0b6f2a4c-1d2e-4f30-9a8b-7c6d5e4f3a2b';
+  const SECOND_UUID = '5d1e7c90-2a3b-4c4d-8e5f-6a7b8c9d0e1f';
+  const PUBLIC_COPY_KEY = `public-copies/${FIRST_UUID}/${SECOND_UUID}.jpg`;
+
+  it('parseStorageKey resolves a public copy key to the signed-out readable spec', () => {
+    expect(parseStorageKey(PUBLIC_COPY_KEY)).toBe(PUBLIC_COPY_SCOPED_KIND_SPEC);
+    expect(PUBLIC_COPY_PREFIX).toBe('public-copies');
+    expect(PUBLIC_COPY_SCOPED_KIND_SPEC).toEqual({
+      prefix: 'public-copies',
+      maxBytes: 10 * 1024 * 1024,
+      requiresSession: false,
+      signedOutReadable: true,
+    });
+    expect(isStorageKey(PUBLIC_COPY_KEY)).toBe(true);
+    expect(isPublicCopyKey(PUBLIC_COPY_KEY)).toBe(true);
+    expect(PUBLIC_COPY_KEY_PATTERN.test(PUBLIC_COPY_KEY)).toBe(true);
+    for (const extension of ['.png', '.webp', '.gif']) {
+      expect(
+        parseStorageKey(
+          `public-copies/${FIRST_UUID}/${SECOND_UUID}${extension}`,
+        ),
+      ).toBe(PUBLIC_COPY_SCOPED_KIND_SPEC);
+    }
+  });
+
+  it('isPublicCopyKey rejects other scoped keys, member keys and malformed strings', () => {
+    const rejectedValues = [
+      `avatars/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `member-avatars/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `persona/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `homepage-landing/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `studio-landing/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `public-copies/../${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      `../public-copies/${FIRST_UUID}/${SECOND_UUID}.jpg`,
+      'public-copies/not-a-uuid/x.jpg',
+      `public-copies/${FIRST_UUID}/${SECOND_UUID}.pdf`,
+      `public-copies/${FIRST_UUID}/${SECOND_UUID}.JPG`,
+      `public-copies/${FIRST_UUID}/${SECOND_UUID}.jpg/extra`,
+      `public-copies/${SECOND_UUID}.jpg`,
+      42 as unknown as string,
+    ];
+    for (const value of rejectedValues) {
+      expect(isPublicCopyKey(value)).toBe(false);
+    }
+    expect(
+      parseStorageKey(`public-copies/${FIRST_UUID}/${SECOND_UUID}.pdf`),
+    ).toBeNull();
+  });
+
+  it('storageKeyOwnerId is null for a public copy key', () => {
+    expect(storageKeyOwnerId(PUBLIC_COPY_KEY)).toBeNull();
+    expect(isMemberScopedKey(PUBLIC_COPY_KEY)).toBe(false);
+  });
+});
+
+// Members-only images: every uploaded kind is closed to signed-out visitors,
+// and only the scoped copies whose keys name nobody open to them.
+describe('signedOutReadable', () => {
+  it('is false for every uploaded kind', () => {
+    for (const spec of Object.values(UPLOAD_KIND_SPECS)) {
+      expect(spec.signedOutReadable).toBe(false);
+    }
+  });
+
+  it('is false for the persona, member avatar and scene scoped specs', () => {
+    expect([
+      PERSONA_SCOPED_KIND_SPEC.signedOutReadable,
+      MEMBER_AVATAR_SCOPED_KIND_SPEC.signedOutReadable,
+      STUDIO_SCENE_SCOPED_KIND_SPEC.signedOutReadable,
+    ]).toEqual([false, false, false]);
+  });
+
+  it('is true for the homepage landing, Studio landing and public copy specs', () => {
+    expect([
+      HOMEPAGE_LANDING_SCOPED_KIND_SPEC.signedOutReadable,
+      STUDIO_LANDING_SCOPED_KIND_SPEC.signedOutReadable,
+      PUBLIC_COPY_SCOPED_KIND_SPEC.signedOutReadable,
+    ]).toEqual([true, true, true]);
   });
 });
 
@@ -495,6 +589,7 @@ describe('VJ preview keys', () => {
       prefix: 'vj-previews',
       maxBytes: 524288,
       requiresSession: true,
+      signedOutReadable: false,
     });
   });
 

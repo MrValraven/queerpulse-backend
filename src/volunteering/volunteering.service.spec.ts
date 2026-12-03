@@ -1881,6 +1881,17 @@ describe('VolunteeringService', () => {
       const qb = qbStub();
       qb.execute = jest.fn().mockResolvedValue({ affected: 1 });
       signups.createQueryBuilder.mockReturnValue(qb);
+      // The returned DTO carries the applicant's member card, read after the
+      // decision commits.
+      profiles.find.mockResolvedValue([
+        {
+          userId: 'user-1',
+          slug: 'jo',
+          firstName: 'Jo',
+          lastName: 'D',
+          avatarUrl: null,
+        },
+      ]);
 
       const res = await service.decideSignup(
         'x',
@@ -1934,6 +1945,79 @@ describe('VolunteeringService', () => {
         NotificationType.VolunteerApplicationDecided,
         expect.objectContaining({ opportunitySlug: 'x', status: 'declined' }),
       );
+    });
+
+    it('answers the saved decision with a null member when the applicant erased their profile (ENG-757)', async () => {
+      opportunities.findOne.mockResolvedValue({
+        id: 'opp-1',
+        slug: 'x',
+        posterId: 'poster-1',
+      });
+      managerFindOne.mockResolvedValue({ id: 'opp-1', spotsTotal: 3 });
+      signups.findOne.mockResolvedValue({ ...pendingSignup });
+      const qb = qbStub();
+      qb.update = jest.fn().mockReturnValue(qb);
+      qb.set = jest.fn().mockReturnValue(qb);
+      qb.execute = jest.fn().mockResolvedValue({ affected: 1 });
+      signups.createQueryBuilder.mockReturnValue(qb);
+      // The applicant's profile row is gone after erasure.
+      profiles.find.mockResolvedValue([]);
+
+      const res = await service.decideSignup(
+        'x',
+        'signup-1',
+        'poster-1',
+        SignupStatus.Accepted,
+      );
+
+      expect(res).toMatchObject({
+        id: 'signup-1',
+        status: 'accepted',
+        member: null,
+      });
+      expect(res.decidedAt).not.toBeNull();
+      expect(qb.execute).toHaveBeenCalled();
+    });
+  });
+
+  describe('confirmCompletion', () => {
+    it('answers the saved session with a null member when the volunteer erased their profile (ENG-757)', async () => {
+      opportunities.findOne.mockResolvedValue({
+        id: 'opp-1',
+        slug: 'x',
+        posterId: 'poster-1',
+      });
+      signups.findOne.mockResolvedValue({
+        id: 'signup-1',
+        opportunityId: 'opp-1',
+        userId: 'user-1',
+        note: null,
+        status: 'accepted',
+        decidedAt: new Date('2026-08-17T00:00:00.000Z'),
+        createdAt: new Date('2026-08-16T00:00:00.000Z'),
+        attended: null,
+        hoursContributed: null,
+        completedAt: null,
+      });
+      const qb = qbStub();
+      qb.update = jest.fn().mockReturnValue(qb);
+      qb.set = jest.fn().mockReturnValue(qb);
+      qb.execute = jest.fn().mockResolvedValue({ affected: 1 });
+      signups.createQueryBuilder.mockReturnValue(qb);
+      profiles.find.mockResolvedValue([]);
+
+      const res = await service.confirmCompletion('x', 'signup-1', 'poster-1', {
+        attended: true,
+        hours: 3,
+      });
+
+      expect(res).toMatchObject({
+        id: 'signup-1',
+        attended: true,
+        hoursContributed: 3,
+        member: null,
+      });
+      expect(res.completedAt).not.toBeNull();
     });
   });
 
@@ -2452,6 +2536,13 @@ describe('VolunteeringService', () => {
             invitedTeamStatus: VolunteerTeamStatus.Invited,
           },
         );
+        // ENG-740: the poster hears about it, with the invitee as the actor.
+        expect(notificationsService.create).toHaveBeenCalledWith(
+          'poster-1',
+          NotificationType.VolunteerTeamAccepted,
+          expect.objectContaining({ opportunitySlug: 'mentor-qyc' }),
+          'invitee-1',
+        );
       });
 
       it('answers a block with the poster exactly like a missing invite, writing nothing', async () => {
@@ -2534,6 +2625,21 @@ describe('VolunteeringService', () => {
         },
         { status: VolunteerTeamStatus.Declined },
       );
+      expect(notificationsService.create).toHaveBeenCalledWith(
+        'poster-1',
+        NotificationType.VolunteerTeamDeclined,
+        expect.objectContaining({ opportunitySlug: 'mentor-qyc' }),
+        'invitee-1',
+      );
+    });
+
+    it('notifies no one when a decline moved no row', async () => {
+      opportunities.findOne.mockResolvedValue(invitedOpportunity());
+      team.update.mockResolvedValue({ affected: 0 });
+
+      await service.declineTeamInvite('mentor-qyc', 'invitee-1');
+
+      expect(notificationsService.create).not.toHaveBeenCalled();
     });
 
     it('lets an accepted member leave the team', async () => {
@@ -2548,6 +2654,12 @@ describe('VolunteeringService', () => {
           status: VolunteerTeamStatus.Accepted,
         },
         { status: VolunteerTeamStatus.Declined },
+      );
+      expect(notificationsService.create).toHaveBeenCalledWith(
+        'poster-1',
+        NotificationType.VolunteerTeamLeft,
+        expect.objectContaining({ opportunitySlug: 'mentor-qyc' }),
+        'invitee-1',
       );
     });
 

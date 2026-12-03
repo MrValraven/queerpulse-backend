@@ -144,12 +144,19 @@ export function toMyInviteView(
 // Reachable by anyone holding the link, so it exposes only public profile
 // fields (no emails, ids or other inviter data), and the inviter's identity,
 // note and vouch only on a usable invite (see `PublicInviteView.inviter`).
+//
+// `inviterAvatarUrl` arrives already resolved: `InvitesService.resolveInvite`
+// hands in the URL of the inviter's public copy, because every `/files/*`
+// object of an ordinary kind is served to signed-in active members only and
+// this link is read signed out. Left out, the card carries no photo, so the
+// private avatar key can never reach this payload.
 export function toPublicInviteView(
   invite: Invite,
   inviter: User | null,
   memberCount: number,
   now: Date,
   isInviterAmbassador: boolean,
+  inviterAvatarUrl: string | null = null,
 ): PublicInviteView {
   const status = resolveInviteStatus(invite, now);
   // Only an active member can meaningfully be "your inviter": a missing row
@@ -176,7 +183,7 @@ export function toPublicInviteView(
     validForDays,
     memberCount,
     inviter: isUsable
-      ? toPublicInviterView(inviter, isInviterAmbassador)
+      ? toPublicInviterView(inviter, isInviterAmbassador, inviterAvatarUrl)
       : null,
     inviterActive,
     note: isUsable ? (invite.note ?? null) : null,
@@ -189,6 +196,7 @@ export function toPublicInviteView(
 function toPublicInviterView(
   inviter: User | null,
   isInviterAmbassador: boolean,
+  avatarUrl: string | null,
 ): PublicInviterView {
   const profile = inviter?.profile;
   // "Member since <year>": the year they became active, falling back to
@@ -200,7 +208,7 @@ function toPublicInviterView(
     slug: profile?.slug ?? '',
     firstName: profile?.firstName ?? '',
     lastName: profile?.lastName ?? '',
-    avatarUrl: toImageUrl(profile?.avatarUrl),
+    avatarUrl,
     ...(memberSince ? { memberSince } : {}),
     isAmbassador: isInviterAmbassador,
   };

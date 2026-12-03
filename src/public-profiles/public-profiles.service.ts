@@ -4,6 +4,11 @@ import { Repository, SelectQueryBuilder } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { HandlesService } from '../handles/handles.service';
 import { MemberPreferences } from '../preferences/entities/member-preferences.entity';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import {
+  PublicCopiesService,
+  type PublicCopyTarget,
+} from '../public-copies/public-copies.service';
 import { Activity } from '../profiles/entities/activity.entity';
 import { ActivityVisibilityService } from '../profiles/activity-visibility.service';
 import { dedupeActivity } from '../profiles/activity-describe';
@@ -12,6 +17,7 @@ import { WorkItem } from '../profiles/entities/work-item.entity';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import { UserStatus } from '../users/entities/user.entity';
 import {
+  PublicProfileImages,
   PublicProfileResponse,
   toPublicProfile,
 } from './public-profile-response';
@@ -50,6 +56,12 @@ export class PublicProfilesService {
     // answers drift apart, and a drifted answer here forwards a stranger's
     // traffic to the wrong member. Nothing in this file writes to the registry.
     private readonly handles: HandlesService,
+    // Members-only images: every `/files/*` object is served to signed-in
+    // active members only, so this page emits public copies of the avatar
+    // and work images (`public-copies/...`, naming nobody), made only after
+    // the gates below passed. `GET /files/*` serves a copy only while the
+    // page stays published (`profile.eligibility.ts`).
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   // The public page shows the same short "Recent activity" window the
@@ -170,7 +182,54 @@ export class PublicProfilesService {
       await this.activityVisibility.filterVisible(activity, null),
     ).slice(0, PublicProfilesService.ACTIVITY_LIMIT);
 
-    return toPublicProfile(profile, socials, work, visibleActivity);
+    const images = await this.publicImagesFor(profile, work);
+    return toPublicProfile(profile, socials, work, visibleActivity, images);
+  }
+
+  /**
+   * The public copies the page emits, resolved only once every gate above
+   * passed. The avatar honours `photoVisible` before any copy is made, so a
+   * hidden photo is never copied under a public prefix. `publicValuesFor`
+   * reads every stored copy of the page with one query, is best effort and
+   * answers null on failure, so a storage error shows initials or no image
+   * and never fails the page.
+   */
+  private async publicImagesFor(
+    profile: Profile,
+    work: WorkItem[],
+  ): Promise<PublicProfileImages> {
+    const targets: PublicCopyTarget[] = work.map((workItem) => ({
+      surface: PublicCopySurface.ProfileWork,
+      userId: profile.userId,
+      targetRef: workItem.id,
+    }));
+    const sourceValues: (string | null)[] = work.map(
+      (workItem) => workItem.imageUrl,
+    );
+    if (profile.photoVisible) {
+      targets.unshift({
+        surface: PublicCopySurface.ProfileAvatar,
+        userId: profile.userId,
+      });
+      sourceValues.unshift(profile.avatarUrl);
+    }
+    const publicValues = await this.publicCopies.publicValuesFor(
+      targets,
+      sourceValues,
+    );
+    const avatarValue = profile.photoVisible
+      ? (publicValues.shift() ?? null)
+      : null;
+    const workImageValues = publicValues;
+    return {
+      avatarValue,
+      workImageValueByItemId: new Map(
+        work.map((workItem, index) => [
+          workItem.id,
+          workImageValues[index] ?? null,
+        ]),
+      ),
+    };
   }
 
   /**

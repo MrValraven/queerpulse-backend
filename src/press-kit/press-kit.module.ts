@@ -5,6 +5,7 @@ import { Community } from '../communities/entities/community.entity';
 import { Event } from '../events/entities/event.entity';
 import { MagazineIssue } from '../magazine/entities/magazine-issue.entity';
 import { SafeSpaceNomination } from '../safe-space-nominations/entities/safe-space-nomination.entity';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { UsersModule } from '../users/users.module';
 import { AdminPressKitController } from './admin-press-kit.controller';
 import { PressContact } from './entities/press-contact.entity';
@@ -35,6 +36,9 @@ import { PressKitService } from './press-kit.service';
       Community,
     ]),
     UsersModule,
+    // Members-only images: the signed-out press kit shows each contact's
+    // photo as a public copy (`PressKitService.publicContactAvatarUrl`).
+    PublicCopiesModule,
   ],
   controllers: [PressKitController, AdminPressKitController],
   providers: [PressKitService],

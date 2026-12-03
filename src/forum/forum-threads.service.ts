@@ -19,6 +19,7 @@ import {
   EntityManager,
   In,
   IsNull,
+  Not,
   Repository,
   SelectQueryBuilder,
 } from 'typeorm';
@@ -44,8 +45,11 @@ import { MemberLookup, MemberRef } from '../common/member-ref';
 import { allocateUniqueSlug, slugify } from '../common/slug.util';
 import { MentionNotificationService } from '../mentions/mention-notification.service';
 import { CommunityMembershipService } from '../communities/community-membership.service';
-import { GATED_ACCESS_TIERS } from '../communities/community-gate';
-import { COMMUNITY_MODERATION_SUBJECT_TYPE } from '../communities/community-read-gate';
+import { isGatedTier } from '../communities/community-gate';
+import {
+  COMMUNITY_MODERATION_SUBJECT_TYPE,
+  assertCommunityInteriorReadable,
+} from '../communities/community-read-gate';
 import {
   ownRosterRowCountsSql,
   parentStaffOfSpaceSql,
@@ -68,6 +72,12 @@ import { UserRole } from '../users/entities/user.entity';
 import { ForumSubscriptionsService } from './forum-subscriptions.service';
 import { CreateThreadPollDto } from './dto/create-thread-poll.dto';
 import { CreateThreadFundingDto } from './dto/create-thread-funding.dto';
+import {
+  forumCommunityOpenToEveryoneSql,
+  forumThreadCommunityOpenSql,
+  forumThreadNotHeldByArchiveSql,
+  isThreadHeldByArchive,
+} from './forum-community-closure';
 import { ForumPostPhotoDto } from './dto/forum-post-photo.dto';
 import { ForumPostEdit } from './entities/forum-post-edit.entity';
 import { ForumPostPhoto } from './entities/forum-post-photo.entity';
@@ -124,6 +134,104 @@ import {
   decodeTopThreadsCursor,
   encodeTopThreadsCursor,
 } from './forum-top-keyset';
+
+/**
+ * Reason code on the 403 a write gets in a thread whose community was
+ * archived. An archive leaves the community readable to its roster and shuts
+ * its write side for everyone, its own staff and platform moderators
+ * included. The archive refuses:
+ *
+ * - a reply and a poll vote (SEC-166, `assertCanReplyInThread`);
+ * - a post vote (`ForumPostsService.assertCanVote`) and a post body edit
+ *   (`ForumPostsService.updatePostBody`) (ENG-751);
+ * - a thread edit (title, tags, category, funding details), marking or
+ *   clearing the accepted answer, and following the thread (ENG-751);
+ * - restoring a deleted post (`ForumPostsService.restorePost`) (ENG-759);
+ * - deleting a reply (`ForumPostsService.tombstonePost`) and withdrawing a
+ *   whole thread (`ForumThreadsService.deleteThread`) (ENG-761), as the
+ *   community board refuses a post delete. The one delete it keeps open is
+ *   the author cancelling a held scheduled thread (ENG-765, exits below);
+ * - approving a thread held for review (`reviewThread` approve) (ENG-764):
+ *   it would publish a new thread into the frozen record and send its
+ *   announcements. Rejecting stays open, because it keeps the thread out
+ *   of sight;
+ * - locking or unlocking (`setLocked`), pinning (`setPinned` to true) and
+ *   setting or clearing the official byline (`setOfficial`) (ENG-764), for
+ *   platform moderators and admins too: each changes the lock badge, the
+ *   pinned bucket or the displayed author the roster reads;
+ * - the author retracting a co-author credit (`removeCoAuthor` called by
+ *   the author) (ENG-764), which changes the byline.
+ *
+ * A thread scheduled for later is held while the archive lasts (ENG-765,
+ * decision 8): one that had not announced itself and whose `publishedAt`
+ * falls after the archive (`isThreadHeldByArchive`) stays unpublished. It is
+ * hidden wherever a scheduled thread is hidden (`assertVisibleOr404`, the
+ * browse gate, `forumThreadLiveSql`), to everyone but its author and the
+ * staff paths that reach a scheduled thread, and `publishLoadedThread` sends
+ * none of its announcements (profile activity, topic link, co-author credit
+ * notice, @mentions), so an approved fundraiser held this way opens no ask.
+ * After an unarchive it goes live by the normal path and announces once. A
+ * thread that went live before the archive stays frozen as it stands.
+ *
+ * A platform takedown of harmful content stays open: report actions write
+ * `content_moderation` rows through `ContentModerationService.applyAction`
+ * and never call either delete.
+ *
+ * Five exits stay open, each with its reason:
+ *
+ * - unfollowing (`setSubscribed` false), so a member can still stop the
+ *   notifications of a thread they follow;
+ * - the author cancelling a held scheduled thread (`deleteThread` called by
+ *   the author on a thread `isThreadHeldByArchive` holds) (ENG-765), because
+ *   nobody else has read it and the archive is what keeps it waiting.
+ *   Moderators and co-authors stay refused, and a live thread's delete stays
+ *   refused for its author too (ENG-761);
+ * - a co-author removing their own name (`removeCoAuthor` called by the
+ *   co-author), because the author wrote the credit and the co-author never
+ *   chose to carry it;
+ * - the author ending their fundraiser (`endFundingAsk`), so an archived
+ *   community stops asking for money once the goal is met or the ask closes;
+ * - a moderator unpinning (`setPinned` false), so an archived thread hands
+ *   its pin slot back to the live forum.
+ *
+ * System paths never reach these checks: the block listener
+ * (`ForumCoAuthorBlockListener`) clears a credit with its own update, and
+ * account erasure writes raw SQL, so both keep working in an archive.
+ */
+export const FORUM_COMMUNITY_ARCHIVED_CODE = 'FORUM_COMMUNITY_ARCHIVED';
+
+export function forumCommunityArchivedException(): ForbiddenException {
+  return new ForbiddenException({
+    statusCode: 403,
+    message: 'This community has been archived',
+    code: FORUM_COMMUNITY_ARCHIVED_CODE,
+  });
+}
+
+/**
+ * ENG-751: the archive half of the write gate, for the writes that already
+ * passed their own visibility gate (`loadOr404`, `loadByIdOr404`, or the
+ * author check on a post edit). A thread in no community passes. A thread
+ * whose community row is gone answers the read gate's 404, failing closed as
+ * `assertCanReplyInThread` does (ENG-745). An archived community answers
+ * `forumCommunityArchivedException()`.
+ */
+export async function assertThreadCommunityNotArchived(
+  manager: EntityManager,
+  communityId: string | null | undefined,
+): Promise<void> {
+  if (!communityId) return;
+  const community = await manager.findOne(Community, {
+    where: { id: communityId },
+    select: { id: true, archivedAt: true },
+  });
+  if (!community) {
+    throw new NotFoundException('Thread not found');
+  }
+  if (community.archivedAt != null) {
+    throw forumCommunityArchivedException();
+  }
+}
 
 /**
  * The options every thread visibility gate takes. Shared by `loadOr404` (by
@@ -248,6 +356,23 @@ export const FORUM_THREAD_VISIBLE_SQL = forumThreadVisibleSql('t');
  */
 export function forumThreadVisibleSql(alias: string): string {
   return `${alias}.published_at <= now() AND (${alias}.review_state IS NULL OR ${alias}.review_state = 'approved')`;
+}
+
+/**
+ * ENG-765: the forum's read gate with the archive hold added, for the readers
+ * that hide a scheduled thread: `forumThreadVisibleSql(alias)` AND
+ * `forumThreadNotHeldByArchiveSql(alias)`. A thread its community's archive
+ * holds (`isThreadHeldByArchive`) fails it exactly as a scheduled thread
+ * does, so the same author and staff bypasses apply around it.
+ *
+ * The frozen string leads unchanged and the hold rides as one more conjunct,
+ * so the review arms still match the partial index predicates. Use it inside
+ * an OR arm or under NOT as one unit (`(${forumThreadLiveSql(a)} OR ...)`);
+ * the forum's own browse gate emits the two halves as two `andWhere` calls
+ * (`applyPublishedThreadGate`).
+ */
+export function forumThreadLiveSql(alias: string): string {
+  return `${forumThreadVisibleSql(alias)} AND ${forumThreadNotHeldByArchiveSql(alias)}`;
 }
 
 /**
@@ -1014,6 +1139,14 @@ export class ForumThreadsService {
       // has to lock one before it lands must be able to reach it.
       includeUnpublished: true,
     });
+    // An archive freezes the lock state too (ENG-764): locking and unlocking
+    // both change what the roster reads, so an archived community refuses
+    // either with `FORUM_COMMUNITY_ARCHIVED_CODE`, platform moderators
+    // included. Checked after the role gate, before anything is written.
+    await assertThreadCommunityNotArchived(
+      this.threads.manager,
+      thread.communityId,
+    );
     if (thread.isLocked !== locked) {
       thread.isLocked = locked;
       const trimmedReason = reason?.trim();
@@ -1051,6 +1184,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -1079,6 +1213,15 @@ export class ForumThreadsService {
       // publish instant rather than only after it lands.
       includeUnpublished: true,
     });
+    // An archive refuses a new pin (ENG-764). Unpinning is an exit and stays
+    // open, so an archived thread can hand its pin slot back to the live
+    // forum.
+    if (pinned) {
+      await assertThreadCommunityNotArchived(
+        this.threads.manager,
+        thread.communityId,
+      );
+    }
     if (thread.isPinned !== pinned) {
       if (pinned) {
         // Withdrawn threads do not hold a pin slot: they are not in anybody's
@@ -1125,6 +1268,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -1145,6 +1289,13 @@ export class ForumThreadsService {
       includeDeleted: true,
       includeUnpublished: true,
     });
+    // An archive freezes the displayed author (ENG-764): setting and clearing
+    // the official byline are both refused in an archived community, for
+    // admins too. Checked before anything is written.
+    await assertThreadCommunityNotArchived(
+      this.threads.manager,
+      thread.communityId,
+    );
     // A fundraiser is posted under its author's own name (donors need to know
     // who they are trusting), so the official byline is refused on an ask.
     // Clearing it stays allowed, which repairs any row that carries it.
@@ -1187,6 +1338,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -1343,6 +1495,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -1600,6 +1753,7 @@ export class ForumThreadsService {
       photoRows.get(opPost.id) ?? [],
       polls.get(thread.id) ?? null,
       fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -1678,6 +1832,11 @@ export class ForumThreadsService {
     // Not yet: still scheduled ahead, or still pending, or rejected. The debt
     // stays owed and the next observer asks again.
     if (!isThreadPublished(thread)) return false;
+    // Not yet either: its community's archive holds it (ENG-765, decision 8).
+    // Nothing is claimed, so the profile activity, the topic link, the
+    // co-author credit notice and the @mentions all wait for the first read
+    // after an unarchive, which pays the debt once.
+    if (await this.isHeldByArchive(thread)) return false;
 
     const claim = await this.threads
       .createQueryBuilder()
@@ -1715,6 +1874,70 @@ export class ForumThreadsService {
       );
     }
     return true;
+  }
+
+  /**
+   * ENG-765: whether `thread` is held by its community's archive
+   * (`isThreadHeldByArchive`). A thread in no community, or one that already
+   * announced itself, answers false on its own columns with no read, which is
+   * every thread on a read path but the few still owing their fan-out. A
+   * missing community row answers false here; the community gate already
+   * fails it closed.
+   */
+  private async isHeldByArchive(thread: ForumThread): Promise<boolean> {
+    return isThreadHeldByArchive(
+      thread,
+      await this.communityArchiveStampOf(thread),
+    );
+  }
+
+  /**
+   * ENG-770: the archive stamp of `thread`'s own community, which the hold
+   * (`isThreadHeldByArchive`) and every thread response read. Null with no
+   * read for a thread in no community, or one that already announced
+   * itself, since the archive never holds either; null too for a live or
+   * missing community row (the community gate fails a missing one closed).
+   */
+  private async communityArchiveStampOf(
+    thread: ForumThread,
+  ): Promise<Date | null> {
+    if (!thread.communityId || thread.fannedOutAt !== null) return null;
+    const community = await this.threads.manager.findOne(Community, {
+      where: { id: thread.communityId },
+      select: { id: true, archivedAt: true },
+    });
+    return community?.archivedAt ?? null;
+  }
+
+  /**
+   * ENG-770: `communityArchiveStampOf` for a page of threads, keyed by
+   * community id, in one read. Only the communities of threads still owing
+   * their announcement are asked about, and only archived ones come back, so
+   * a page of announced threads costs no query at all.
+   */
+  private async communityArchiveStampsOf(
+    rows: ForumThread[],
+  ): Promise<Map<string, Date>> {
+    const communityIds = [
+      ...new Set(
+        rows
+          .filter((row) => row.fannedOutAt === null)
+          .map((row) => row.communityId)
+          .filter((communityId): communityId is string => communityId !== null),
+      ),
+    ];
+    if (communityIds.length === 0) return new Map<string, Date>();
+    const archivedCommunities = await this.threads.manager.find(Community, {
+      where: { id: In(communityIds), archivedAt: Not(IsNull()) },
+      select: { id: true, archivedAt: true },
+    });
+    const archiveStampByCommunity = new Map<string, Date>();
+    for (const community of archivedCommunities) {
+      if (community.archivedAt != null) {
+        archiveStampByCommunity.set(community.id, community.archivedAt);
+      }
+    }
+    return archiveStampByCommunity;
   }
 
   /**
@@ -1847,15 +2070,19 @@ export class ForumThreadsService {
 
   /**
    * Can every active member read this thread (ENG-418)? True for a thread
-   * that belongs to no community, for a cross-posted thread (which the town
-   * square carries by the author's choice, see `applyCommunityAccessFilter`),
-   * and for a thread in a top-level, live, `public` community. A space never
-   * counts, even a public one: its threads reach a reader only through their
+   * that belongs to no community. For a community thread, the community must
+   * first be open to a reader with no role in it (SEC-168,
+   * `forumCommunityOpenToEveryoneSql`): its row exists, no moderator has
+   * taken it down, it is not archived, and a space's parent is live and up.
+   * Past that, a cross-posted thread counts (the town square carries it by
+   * the author's choice, see `applyCommunityAccessFilter`), and so does a
+   * thread in a top-level `public` community. A space never counts by tier,
+   * even a public one: its threads reach a reader only through their
    * standing in it, the same rule `applyCommunityAccessFilter` applies.
    *
    * Runs against the `communities` entity via the thread repo's shared entity
-   * manager, as `isCommunityHiddenFrom` does, so `ForumModule` needs no extra
-   * repository registration.
+   * manager, as `isCommunityThreadHiddenFrom` does, so `ForumModule` needs no
+   * extra repository registration.
    *
    * NEVER THROWS. `create` runs the fan-out after the thread has committed,
    * so a failed probe there would answer 500 for a thread that exists, and a
@@ -1865,17 +2092,19 @@ export class ForumThreadsService {
    */
   private async isThreadForumWide(thread: ForumThread): Promise<boolean> {
     if (thread.communityId === null) return true;
-    if (thread.crossPosted) return true;
     try {
-      return await this.threads.manager
+      const probe = this.threads.manager
         .createQueryBuilder(Community, 'com')
         .where('com.id = :communityId', { communityId: thread.communityId })
-        .andWhere('com.accessTier = :publicTier', {
-          publicTier: AccessTier.Public,
-        })
-        .andWhere('com.parentId IS NULL')
-        .andWhere('com.archivedAt IS NULL')
-        .getExists();
+        .andWhere(forumCommunityOpenToEveryoneSql('"com"."id"'));
+      if (!thread.crossPosted) {
+        probe
+          .andWhere('com.accessTier = :publicTier', {
+            publicTier: AccessTier.Public,
+          })
+          .andWhere('com.parentId IS NULL');
+      }
+      return await probe.getExists();
     } catch (error) {
       this.logger.warn(
         `Forum-wide probe failed for forum thread ${thread.slug}; announcing it as gated: ${
@@ -2058,6 +2287,16 @@ export class ForumThreadsService {
     if (thread.reviewState !== REVIEW_STATE_PENDING) {
       throw new ConflictException('This thread is not waiting on a review');
     }
+    // An approval adds a whole new thread to an archived community and sends
+    // its announcements, so the archive refuses it (ENG-764), for every
+    // moderator. Rejecting stays open: it keeps the thread out of sight.
+    // Checked before the verdict, the audit row and the author's notification.
+    if (approve) {
+      await assertThreadCommunityNotArchived(
+        this.threads.manager,
+        thread.communityId,
+      );
+    }
     thread.reviewState = approve
       ? REVIEW_STATE_APPROVED
       : REVIEW_STATE_REJECTED;
@@ -2106,6 +2345,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -2168,6 +2408,13 @@ export class ForumThreadsService {
    * community. Privileged callers
    * (moderator lock/pin) pass `bypassCommunityAccess` so they can still act on
    * a thread in a community they don't happen to be a member of.
+   *
+   * The community gate also carries the community's own closures (SEC-166):
+   * a community a moderator took down hides its threads from everyone but
+   * its own staff, and an archived one hides them from everyone off its
+   * roster, cross-posted threads included. A thread whose community row is
+   * missing hides from everyone but a caller passing `bypassCommunityAccess`
+   * (ENG-745). See `isCommunityThreadHiddenFrom`.
    *
    * Deliberately checks blocks only, not mutes: a mute is a soft silence that
    * keeps content out of feeds and lists (see `BlockFilterService.isMutedBy`),
@@ -2250,10 +2497,13 @@ export class ForumThreadsService {
     // expressed as an `OR author_id = :viewerId` arm on the browse query would
     // cost every viewer both partial-index seeks (see
     // `applyPublishedThreadGate`). Staff pass `includeUnpublished`.
+    // A thread its community's archive holds (ENG-765) fails the same gate,
+    // with the same two bypasses: it is a scheduled thread that has not gone
+    // live yet.
     if (
       !options?.includeUnpublished &&
       thread.authorId !== viewerId &&
-      !isThreadPublished(thread)
+      (!isThreadPublished(thread) || (await this.isHeldByArchive(thread)))
     ) {
       throw new NotFoundException('Thread not found');
     }
@@ -2269,15 +2519,22 @@ export class ForumThreadsService {
     ) {
       throw new NotFoundException('Thread not found');
     }
-    // A cross-posted thread skips the community gate (PRD-407): its author
+    // The community gate (`isCommunityThreadHiddenFrom`): the community's
+    // own takedown, archive and parent closures, then its access tier. A
+    // cross-posted thread skips the tier half only (PRD-407): its author
     // chose to show it to the whole forum, which is the same row the browse
-    // list admits through `applyCommunityAccessFilter`.
+    // list admits through `applyCommunityAccessFilter`, while an archive or
+    // a takedown still closes it with the rest of the community (SEC-166).
+    // A platform moderator passes `bypassCommunityAccess` and skips all of
+    // it, so a reported thread stays reviewable.
     if (
       viewerId &&
       !options?.bypassCommunityAccess &&
       thread.communityId &&
-      !thread.crossPosted &&
-      (await this.isCommunityHiddenFrom(thread.communityId, viewerId))
+      (await this.isCommunityThreadHiddenFrom(
+        { communityId: thread.communityId, crossPosted: thread.crossPosted },
+        viewerId,
+      ))
     ) {
       throw new NotFoundException('Thread not found');
     }
@@ -2310,18 +2567,35 @@ export class ForumThreadsService {
    * votes from anyone but its own staff, and says so with the same 404 its
    * board answers (`assertCommunityNotTakenDown`). That check runs before the
    * roster check, so a non-member learns nothing more than a member does.
+   *
+   * An ARCHIVED community takes no new replies or poll votes from anyone,
+   * its own staff included (SEC-166), the same shut write side
+   * `CommunityPostsService.assertNotArchived` gives its board. Its roster
+   * still reads every thread; the 403 carries
+   * `FORUM_COMMUNITY_ARCHIVED_CODE` so the client can say why.
+   *
+   * A thread whose community row is gone answers the read gate's 404
+   * (ENG-745): `forum_thread.community_id` has no foreign key, so this fails
+   * closed.
    */
   async assertCanReplyInThread(
     thread: ForumThread,
     userId: string,
   ): Promise<void> {
     if (!thread.communityId) return;
-    const communitySlug = await this.membership.slugById(thread.communityId);
-    if (communitySlug) {
-      await this.assertCommunityNotTakenDown(
-        { id: thread.communityId, slug: communitySlug },
-        userId,
-      );
+    const community = await this.threads.manager.findOne(Community, {
+      where: { id: thread.communityId },
+      select: { id: true, slug: true, archivedAt: true },
+    });
+    if (!community) {
+      throw new NotFoundException('Thread not found');
+    }
+    await this.assertCommunityNotTakenDown(
+      { id: thread.communityId, slug: community.slug },
+      userId,
+    );
+    if (community.archivedAt != null) {
+      throw forumCommunityArchivedException();
     }
     if (!(await this.membership.isMember(thread.communityId, userId))) {
       throw new ForbiddenException(
@@ -2428,6 +2702,12 @@ export class ForumThreadsService {
     const thread = await this.loadOr404(slug, user.userId, {
       includeUnpublished: isModeratorRole(user.role),
     });
+    // An archived community's threads keep their title, tags, category and
+    // funding details as they stood at archive (ENG-751).
+    await assertThreadCommunityNotArchived(
+      this.threads.manager,
+      thread.communityId,
+    );
     const isAuthor = thread.authorId === user.userId;
     const isModerator = isModeratorRole(user.role);
     if (title !== undefined && !isAuthor) {
@@ -2617,6 +2897,7 @@ export class ForumThreadsService {
       opPost ? (photosByPost.get(opPost.id) ?? []) : [],
       pollByThread.get(thread.id) ?? null,
       fundingByThread.get(thread.id) ?? null,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -2634,6 +2915,8 @@ export class ForumThreadsService {
     const thread = await this.loadOr404(slug, user.userId, {
       includeUnpublished: isModerator,
     });
+    // No archive check (ENG-764): ending a fundraiser is an exit, so an
+    // archived community stops asking for money once its author says so.
     await this.funding.endAsk(thread, user.userId, reason, new Date());
     const [byline, op, isSubscribed] = await Promise.all([
       this.bylineRefs(thread, user.userId),
@@ -2653,6 +2936,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -2689,7 +2973,9 @@ export class ForumThreadsService {
    *
    * WHO. The author, or a platform Moderator/Admin. A moderator's delete is
    * recorded in `mod_audit_logs`; an author withdrawing their own thread is not
-   * a moderation action and writes no audit row.
+   * a moderation action and writes no audit row. In an archived community
+   * both are refused with `FORUM_COMMUNITY_ARCHIVED_CODE` (ENG-761), except
+   * the author cancelling a scheduled thread the archive holds (ENG-765).
    *
    * WHAT IT TOUCHES. The thread's `deleted_at`/`deleted_by_id`, and the OP post
    * tombstoned exactly the way `ForumPostsService.tombstonePost` does it (same
@@ -2732,6 +3018,24 @@ export class ForumThreadsService {
       }
       throw new ForbiddenException(
         'Only the author or a moderator can delete this thread',
+      );
+    }
+    // An archive freezes deletes too (ENG-761): withdrawing a thread changes
+    // what the community's roster reads, so an archived community refuses it
+    // with `FORUM_COMMUNITY_ARCHIVED_CODE` for the author and a moderator
+    // alike, as the community board refuses a post delete. Checked after the
+    // authorization gate, before anything is written.
+    //
+    // One delete stays open (ENG-765, decision 8): the author cancelling a
+    // scheduled thread the archive holds. Nobody else has read it, so
+    // withdrawing it changes nothing the roster reads. A moderator, and an
+    // author whose thread went live before the archive, are refused as above.
+    const isAuthorCancellingHeldThread =
+      isAuthor && (await this.isHeldByArchive(thread));
+    if (!isAuthorCancellingHeldThread) {
+      await assertThreadCommunityNotArchived(
+        this.threads.manager,
+        thread.communityId,
       );
     }
 
@@ -2789,6 +3093,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -2819,6 +3124,11 @@ export class ForumThreadsService {
         'Only the thread author or a moderator can accept an answer',
       );
     }
+    // The accepted answer is part of what an archive freezes (ENG-751).
+    await assertThreadCommunityNotArchived(
+      this.threads.manager,
+      thread.communityId,
+    );
 
     if (!postId) {
       thread.acceptedPostId = null;
@@ -2857,6 +3167,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -2868,6 +3179,11 @@ export class ForumThreadsService {
    * gated by exactly the same visibility rules as reading it: a private
    * community's thread cannot be followed by a non-member, and a blocked
    * author's thread cannot be followed at all. Idempotent in both directions.
+   *
+   * Following a thread in an archived community answers
+   * `FORUM_COMMUNITY_ARCHIVED_CODE` (ENG-751): nothing new will be posted
+   * there. Unfollowing stays open, so a member can still stop a thread's
+   * notifications after its community is archived.
    */
   async setSubscribed(
     slug: string,
@@ -2878,6 +3194,10 @@ export class ForumThreadsService {
       includeUnpublished: isModeratorRole(user.role),
     });
     if (isSubscribed) {
+      await assertThreadCommunityNotArchived(
+        this.threads.manager,
+        thread.communityId,
+      );
       await this.subscriptions.subscribe(thread.id, user.userId);
     } else {
       await this.subscriptions.unsubscribe(thread.id, user.userId);
@@ -2900,6 +3220,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -2938,6 +3259,15 @@ export class ForumThreadsService {
     if (!isCoAuthor && !isAuthor) {
       throw new NotFoundException('Thread not found');
     }
+    // In an archived community the co-author removing their own name is an
+    // exit and stays open; the author retracting the credit changes the
+    // byline the roster reads, so the archive refuses it (ENG-764).
+    if (!isCoAuthor) {
+      await assertThreadCommunityNotArchived(
+        this.threads.manager,
+        thread.communityId,
+      );
+    }
     if (thread.coAuthorId != null) {
       await this.threads.update({ id: thread.id }, { coAuthorId: null });
       thread.coAuthorId = null;
@@ -2963,6 +3293,7 @@ export class ForumThreadsService {
       op.opPhotos,
       op.poll,
       op.fundingRow,
+      await this.communityArchiveStampOf(thread),
     );
   }
 
@@ -3237,8 +3568,13 @@ export class ForumThreadsService {
     // is on which roster.
     if (
       readGate.communityId !== null &&
-      !readGate.crossPosted &&
-      (await this.isCommunityHiddenFrom(readGate.communityId, coAuthorId))
+      (await this.isCommunityThreadHiddenFrom(
+        {
+          communityId: readGate.communityId,
+          crossPosted: readGate.crossPosted,
+        },
+        coAuthorId,
+      ))
     ) {
       throw new BadRequestException(
         'No member with that handle to credit as co-author',
@@ -3515,6 +3851,10 @@ export class ForumThreadsService {
     // ONE `andWhere`, one frozen string: split across two calls, the arms stop
     // matching the partial index predicate.
     qb.andWhere(FORUM_THREAD_VISIBLE_SQL);
+    // ENG-765: a scheduled thread its community's archive holds stays off the
+    // list too. Its own conjunct, after the frozen one, so the review arms
+    // above keep matching the partial indexes.
+    qb.andWhere(forumThreadNotHeldByArchiveSql('t'));
   }
 
   // Folds the text (`q`) and tag (`:tag = ANY(t.tags)`) filters onto a query
@@ -3622,7 +3962,10 @@ export class ForumThreadsService {
   // their own roster row, which counts only while they still hold the parent
   // row (`ownRosterRowCountsSql`), or staff standing in the parent, which
   // gives full mod powers in every space with no space roster row
-  // (`parentStaffOfSpaceSql`). Mirrors `FeedService`'s equivalent arm.
+  // (`parentStaffOfSpaceSql`). The general feed's `forum_thread` branch
+  // (`FeedService.fetchCandidates`) builds this same tier gate arm for arm,
+  // parent staff included, and its `community_post` branch carries every
+  // arm except the cross-post one, which posts do not have (ENG-758).
   //
   // `OR t.cross_posted = true` (PRD-407): cross-posting is the author's
   // deliberate choice to show a community thread in the town square too, so a
@@ -3652,56 +3995,77 @@ export class ForumThreadsService {
       )`,
       { publicTier: AccessTier.Public, viewerId },
     );
+    // SEC-166 / ENG-745: the community's own takedown, archive and parent
+    // closures, ANDed on as a second predicate because cross-posting opens
+    // the tier gate above and nothing else. A thread whose community row is
+    // gone fails closed here. See `forumThreadCommunityOpenSql`.
+    qb.andWhere(
+      `(
+        t.community_id IS NULL
+        OR ${forumThreadCommunityOpenSql('t', 'viewerId')}
+      )`,
+      { viewerId },
+    );
   }
 
   // Single-thread counterpart to `applyCommunityAccessFilter`, used by
-  // `loadOr404`: true only when the thread's community is NOT `public` AND the
-  // viewer isn't on its roster, the exact condition
-  // `CommunityPostsService.assertViewable` refuses on. Every tier but `public`
-  // closes its content to anyone off the roster, which is what the community
-  // gate promises, so a `request`- or `invite`-tier thread now hides from a
-  // non-member exactly as a `private` one always did. Flat/global threads never
-  // reach here: `loadOr404` only probes when the thread carries a
-  // `communityId`, so no gate applies to them.
+  // `assertVisibleOr404` and the co-author check: true when the viewer must
+  // not see a thread of this community. It applies the community's own rule
+  // in the order `CommunityPostsService.assertViewable` draws it, through the
+  // same shared helper (`assertCommunityInteriorReadable`):
   //
-  // This one reads the tier half inverted, so it asks for the gated tiers
-  // instead of for `public`. The list comes from the shared
-  // `GATED_ACCESS_TIERS` in `community-gate.ts` (derived from `isGatedTier`)
-  // rather than being spelled out here, so a tier added later hides its
-  // content until somebody deliberately opens it.
+  // 1. The community row is gone (ENG-745). `forum_thread.community_id` has
+  //    no foreign key, so a row removed by hand must hide its threads.
+  // 2. A moderator takedown (hidden or removed) hides it from everyone but
+  //    the community's own staff (SEC-166).
+  // 3. An archive hides it from everyone with no effective role, while the
+  //    roster keeps reading (SEC-166, PRD-143).
+  // 4. A space whose parent is gone, archived or taken down hides from
+  //    everyone with no effective role in the space.
+  // 5. THE TIER GATE: every tier but `public` hides from a viewer with no
+  //    effective role, the condition `CommunityPostsService.assertViewable`
+  //    refuses on. Skipped for a cross-posted thread (PRD-407), which its
+  //    author showed to the whole forum. A tier added later hides until
+  //    somebody deliberately opens it (`isGatedTier`).
   //
-  // Inside a space the viewer's standing is their effective role: a space
-  // roster row counts only while the parent row is still held
-  // (`ownRosterRowCountsSql`), and parent owners, co-owners and mods read
-  // every space with no space roster row (`parentStaffOfSpaceSql`). So a
-  // gated space's thread opens to exactly the readers its page and posts
-  // open to. A public space needs neither, since only the gated tiers are
-  // probed here.
+  // The effective role is `CommunityMembershipService.effectiveRole`: a space
+  // roster row counts only while the parent row is still held, and parent
+  // owners, co-owners and mods read every space with no space roster row. So
+  // a thread opens to exactly the readers the community's page and posts
+  // open to.
   //
-  // Runs against the `communities` entity via the thread repo's shared entity
+  // Reads the `communities` entity via the thread repo's shared entity
   // manager, so `ForumModule` needs no extra `Community` repository
   // registration.
-  private async isCommunityHiddenFrom(
-    communityId: string,
+  private async isCommunityThreadHiddenFrom(
+    readGate: { communityId: string; crossPosted: boolean },
     viewerId: string,
   ): Promise<boolean> {
-    return this.threads.manager
-      .createQueryBuilder(Community, 'com')
-      .where('com.id = :communityId', { communityId })
-      .andWhere('com.accessTier IN (:...gatedTiers)', {
-        gatedTiers: GATED_ACCESS_TIERS,
-      })
-      .andWhere(
-        `NOT EXISTS (
-          SELECT 1 FROM "community_members" "mem"
-          WHERE "mem"."community_id" = com.id
-            AND "mem"."user_id" = :viewerId
-            AND ${ownRosterRowCountsSql('com.id', 'viewerId')}
-        )
-        AND NOT ${parentStaffOfSpaceSql('com.id', 'viewerId')}`,
-        { viewerId },
-      )
-      .getExists();
+    const community = await this.threads.manager.findOne(Community, {
+      where: { id: readGate.communityId },
+      select: {
+        id: true,
+        slug: true,
+        parentId: true,
+        archivedAt: true,
+        accessTier: true,
+      },
+    });
+    if (!community) return true;
+    const viewerRole = await this.membership.effectiveRole(community, viewerId);
+    try {
+      await assertCommunityInteriorReadable({
+        community,
+        viewerRole,
+        communities: this.threads.manager.getRepository(Community),
+        contentModeration: this.contentModeration,
+      });
+    } catch (error) {
+      if (error instanceof NotFoundException) return true;
+      throw error;
+    }
+    if (readGate.crossPosted) return false;
+    return isGatedTier(community.accessTier) && viewerRole === null;
   }
 
   // Maps a `sort` to its `cursorPaginate` keyset. `active` swaps the leading
@@ -3926,6 +4290,7 @@ export class ForumThreadsService {
       pollByThread,
       fundingByThread,
       blockedCoAuthorIds,
+      archiveStampByCommunity,
     ] = await Promise.all([
       new MemberLookup(this.profiles).byUserIds(authorIds),
       this.posts.find({ where: { isOp: true, threadId: In(threadIds) } }),
@@ -3952,6 +4317,9 @@ export class ForumThreadsService {
       viewerId && coAuthorIds.length
         ? this.blockFilter.blockedUserIds(viewerId, coAuthorIds)
         : Promise.resolve(new Set<string>()),
+      // ENG-770: one `id IN (...)` read for the page's archived communities,
+      // skipped on the page of announced threads, which is nearly every page.
+      this.communityArchiveStampsOf(rows),
     ]);
     const opByThread = new Map(opPosts.map((post) => [post.threadId, post]));
 
@@ -4004,6 +4372,11 @@ export class ForumThreadsService {
         pollByThread.get(t.id) ?? null,
         // Absent from the map = no funding row, which is nearly every thread.
         fundingByThread.get(t.id) ?? null,
+        // ENG-770: absent from the map = a live community, no community, or a
+        // thread that already announced itself, none of which the archive holds.
+        t.communityId
+          ? (archiveStampByCommunity.get(t.communityId) ?? null)
+          : null,
       );
     });
   }

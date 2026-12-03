@@ -726,12 +726,12 @@ login() { /* ... */ }
 - **Per-throttler config keys:** `name`, `ttl`, `limit`, `blockDuration`, `ignoreUserAgents`, `skipIf(context)`; root-level extras: `storage`, `throttlers`, `errorMessage`, `getTracker`, `generateKey`.
 - **WebSockets/GraphQL:** extend `ThrottlerGuard` and override `handleRequest` (WS) or `getRequestResponse` (GraphQL); WS guard cannot be bound via `APP_GUARD`.
 
-## Project wiring checklist (QueerPulse)
+## Project wiring (QueerPulse)
 
-1. `main.ts`: `app.use(cookieParser())` → `app.use(helmet())` → `app.enableCors({ origin, credentials: true })` → `app.use(doubleCsrfProtection)` (order matters; security middleware before routes).
-2. `JwtModule.registerAsync` with `JWT_ACCESS_SECRET` / `JWT_REFRESH_SECRET` from `ConfigService`; short access TTL (~15m), longer refresh TTL (~7d).
-3. Two Passport JWT strategies (`'jwt'` access, `'jwt-refresh'` refresh) using cookie extractors; `GoogleStrategy` for OAuth login.
-4. Global guards in order: `JwtAuthGuard` (honors `@Public()`) → `RolesGuard` → `StatusGuard`; OAuth routes marked `@Public()`.
-5. Hash passwords with bcrypt/argon2; hash stored refresh tokens with argon2 and verify on rotation.
-6. Global `ThrottlerGuard`; tighten `@Throttle` on auth endpoints.
-7. Cookies: `httpOnly: true`, `secure: true` (prod), `sameSite: 'lax'` (or `'none'` for cross-site SPA + mandatory CSRF).
+The generic examples above show the library APIs. The live wiring is below; read these files before changing it.
+
+1. `src/main.ts`: `cookie-parser` and `helmet` run before routes, and CORS is credentialed with origins from `FRONTEND_URL` (`src/config/frontend-origins.ts`).
+2. Global guards are bound with `APP_GUARD` in `src/app.module.ts`, in this order: `HttpThrottlerGuard` → `LaunchedFeaturesGuard` → `CsrfGuard` (double-submit check, `src/security/csrf.guard.ts`) → `JwtAuthGuard` → `EarlyAccessGuard` → `PlatformLockdownGuard`. `@Public()` opts a route out of auth; `@SkipCsrf()` is reserved for routes with their own request authentication, such as signed webhooks.
+3. Sign-in is Google OAuth (`src/auth/strategies/google.strategy.ts`) plus emailed one-time sign-in codes (`src/auth/email-code/`). The app stores no passwords.
+4. Sessions are JWT access and refresh cookies: access default `15m`, refresh default `30d` (`src/config/auth.config.ts`, overridable with `JWT_ACCESS_TTL` / `JWT_REFRESH_TTL`). Stored refresh tokens are SHA-256 hashes (`hashToken` in `src/auth/auth.service.ts`).
+5. Cookies are set in `src/auth/auth-cookies.ts`: `httpOnly`, `secure` in production, `sameSite: 'lax'`.

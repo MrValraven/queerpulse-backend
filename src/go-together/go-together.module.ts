@@ -39,6 +39,7 @@ import { GoTogetherGroupService } from './go-together-group.service';
 import { GoTogetherGroupsController } from './go-together-groups.controller';
 import { GoTogetherListener } from './go-together.listener';
 import { GoTogetherMatchingService } from './go-together-matching.service';
+import { GoTogetherPairInviteNoticeService } from './go-together-pair-invite-notice.service';
 
 /**
  * Go together: friend matching for members attending a gathering alone or
@@ -92,6 +93,7 @@ import { GoTogetherMatchingService } from './go-together-matching.service';
     GoTogetherPoolService,
     GoTogetherFormationService,
     GoTogetherMatchingService,
+    GoTogetherPairInviteNoticeService,
     GoTogetherGroupService,
     GoTogetherFeedbackService,
     GoTogetherListener,

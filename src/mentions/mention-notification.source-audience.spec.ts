@@ -17,6 +17,9 @@ import { UserRole } from '../users/entities/user.entity';
 
 const PAST = new Date('2020-01-01T00:00:00.000Z');
 const FUTURE = new Date('2999-01-01T00:00:00.000Z');
+// ENG-765: around the archive of `community-archived`, which is stamped PAST.
+const BEFORE_ARCHIVE = new Date('2019-01-01T00:00:00.000Z');
+const AFTER_ARCHIVE = new Date('2021-01-01T00:00:00.000Z');
 
 interface CommunityFixture {
   id: string;
@@ -41,6 +44,7 @@ interface ThreadFixture {
   crossPosted: boolean;
   publishedAt: Date;
   reviewState: string | null;
+  fannedOutAt: Date | null;
 }
 
 function community(
@@ -65,6 +69,7 @@ function thread(
     crossPosted: false,
     publishedAt: PAST,
     reviewState: null,
+    fannedOutAt: PAST,
     ...fields,
   };
 }
@@ -207,6 +212,43 @@ const SOURCE_THREADS: ThreadFixture[] = [
     slug: 'scheduled-gated-thread',
     communityId: 'community-private',
     publishedAt: FUTURE,
+  }),
+  // SEC-168: cross-posted threads of closed communities, and threads of the
+  // community the takedown cases hide or remove.
+  thread({
+    slug: 'archived-cross-posted-thread',
+    communityId: 'community-archived',
+    crossPosted: true,
+  }),
+  thread({ slug: 'closed-thread', communityId: 'community-closed' }),
+  thread({
+    slug: 'closed-cross-posted-thread',
+    communityId: 'community-closed',
+    crossPosted: true,
+  }),
+  thread({
+    slug: 'orphan-cross-posted-thread',
+    communityId: 'community-gone',
+    crossPosted: true,
+  }),
+  thread({
+    slug: 'public-space-cross-posted-thread',
+    communityId: 'community-public-space',
+    crossPosted: true,
+  }),
+  // ENG-765: unannounced threads of the archived community, one due after
+  // its archive (held) and one due before it.
+  thread({
+    slug: 'held-archived-thread',
+    communityId: 'community-archived',
+    publishedAt: AFTER_ARCHIVE,
+    fannedOutAt: null,
+  }),
+  thread({
+    slug: 'due-before-archive-thread',
+    communityId: 'community-archived',
+    publishedAt: BEFORE_ARCHIVE,
+    fannedOutAt: null,
   }),
 ];
 
@@ -563,8 +605,109 @@ describe('MentionNotificationService.notify, forum thread audience (U10)', () =>
     expect(notifiedRecipients()).toEqual(
       new Set(['user-insider', 'user-outsider']),
     );
-    expect(communities.findOne).not.toHaveBeenCalled();
+    // SEC-168: the community row and its takedown state are read even for a
+    // cross-post, since a closure outranks it; no roster read is needed.
+    expect(communities.findOne).toHaveBeenCalledTimes(1);
     expect(members.find).not.toHaveBeenCalled();
+  });
+
+  // SEC-168: the community's own closures, which the thread page applies
+  // ahead of the tier gate and the cross-post.
+  it('holds a cross-posted thread of an archived community to its roster', async () => {
+    const { service, notifiedRecipients } = build();
+
+    await service.notify(
+      '@insider @outsider',
+      'author-1',
+      forumPayload('archived-cross-posted-thread'),
+    );
+
+    expect(notifiedRecipients()).toEqual(new Set(['user-insider']));
+  });
+
+  it.each([
+    ['closed-thread', 'hidden'],
+    ['closed-thread', 'removed'],
+    ['closed-cross-posted-thread', 'hidden'],
+    ['closed-cross-posted-thread', 'removed'],
+  ] as const)(
+    'holds %s in a %s community to its staff and platform staff',
+    async (threadSlug, takedownState) => {
+      const { service, notifiedRecipients } = build({
+        takenDown: { 'closed-circle': takedownState },
+      });
+
+      await service.notify(
+        '@closed-owner @closed-co-owner @closed-mod @closed-member @outsider @platform-mod',
+        'author-1',
+        forumPayload(threadSlug),
+      );
+
+      expect(notifiedRecipients()).toEqual(
+        new Set([
+          'user-closed-owner',
+          'user-closed-co-owner',
+          'user-closed-mod',
+          'user-platform-mod',
+        ]),
+      );
+    },
+  );
+
+  it('lets every recipient through on a thread of the same community while nobody took it down', async () => {
+    const { service, notifiedRecipients } = build();
+
+    await service.notify(
+      '@closed-member @outsider',
+      'author-1',
+      forumPayload('closed-thread'),
+    );
+
+    expect(notifiedRecipients()).toEqual(
+      new Set(['user-closed-member', 'user-outsider']),
+    );
+  });
+
+  it('fails closed on a cross-posted thread whose community row is gone', async () => {
+    const { service, notifiedRecipients } = build();
+
+    await service.notify(
+      '@insider @outsider',
+      'author-1',
+      forumPayload('orphan-cross-posted-thread'),
+    );
+
+    expect(notifiedRecipients()).toEqual(new Set());
+  });
+
+  it('holds a cross-posted space thread to the space effective roster once its parent is taken down', async () => {
+    const { service, notifiedRecipients } = build({
+      takenDown: { 'parent-circle': 'removed' },
+    });
+
+    await service.notify(
+      '@seated @parent-mod @parent-member @outsider',
+      'author-1',
+      forumPayload('public-space-cross-posted-thread'),
+    );
+
+    expect(notifiedRecipients()).toEqual(
+      new Set(['user-seated', 'user-parent-mod']),
+    );
+  });
+
+  it('lets every recipient through on a cross-posted space thread under a live parent', async () => {
+    const { service, notifiedRecipients } = build();
+
+    await service.notify(
+      '@seated @parent-member @outsider',
+      'author-1',
+      forumPayload('public-space-cross-posted-thread'),
+    );
+
+    expect(notifiedRecipients()).toEqual(
+      new Set(['user-seated', 'user-parent-member', 'user-outsider']),
+    );
   });
 
   it('lets every recipient through on a thread in a top-level public community', async () => {
@@ -625,6 +768,44 @@ describe('MentionNotificationService.notify, forum thread audience (U10)', () =>
       );
     },
   );
+
+  it('a reply in a thread its community archive holds skips the roster and reaches platform staff alone (ENG-765)', async () => {
+    const { service, users, notifiedRecipients } = build();
+
+    await service.notify(
+      '@insider @outsider @platform-mod',
+      'author-1',
+      forumPayload('held-archived-thread'),
+    );
+
+    // The hold drops the roster member a live archived thread would reach.
+    expect(notifiedRecipients()).toEqual(new Set(['user-platform-mod']));
+    expect(users.find).toHaveBeenCalledTimes(1);
+  });
+
+  it('a reply in an unannounced thread due before the archive still reaches the roster (ENG-765)', async () => {
+    const { service, notifiedRecipients } = build();
+
+    await service.notify(
+      '@insider @outsider',
+      'author-1',
+      forumPayload('due-before-archive-thread'),
+    );
+
+    expect(notifiedRecipients()).toEqual(new Set(['user-insider']));
+  });
+
+  it('selects the announcement stamp the hold reads (ENG-765)', async () => {
+    const { service, threads } = build();
+
+    await service.notify('@insider', 'author-1', forumPayload('global-thread'));
+
+    expect(threads.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({
+        select: expect.objectContaining({ fannedOutAt: true }) as unknown,
+      }),
+    );
+  });
 
   it('reads no platform staff roles when no gate drops anybody', async () => {
     const { service, users, notifiedRecipients } = build();

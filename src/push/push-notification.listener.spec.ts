@@ -1420,6 +1420,53 @@ describe('PushNotificationListener', () => {
       const [, payload] = sentCall();
       expect(payload.data.url).toBe('/notifications');
     });
+
+    it('pushes a fresh pair invite as a new ask stamped with the row time', async () => {
+      const { sentCall } = await pushFor(
+        NotificationType.GoTogetherPairInvite,
+        { eventSlug: 'pride-picnic', actorId: 'actor-1' },
+      );
+
+      const [, payload] = sentCall();
+      expect(payload.body).toMatch(/ wants to go to an event together$/);
+      expect(payload.l10n?.bodyKey).toBe('push:goTogether.pairInvite.body');
+      expect(payload.timestamp).toBe(NOTIFICATION_CREATED_AT.getTime());
+    });
+
+    // ENG-750: an invite the reconcile sweep woke later says it was sent
+    // earlier and carries the time the friend was asked.
+    it('pushes a woken pair invite as an earlier ask stamped with the invite time', async () => {
+      const invitedAt = '2026-11-28T09:30:00.000Z';
+      const { sentCall } = await pushFor(
+        NotificationType.GoTogetherPairInvite,
+        {
+          eventSlug: 'pride-picnic',
+          actorId: 'actor-1',
+          isWokenInvite: true,
+          invitedAt,
+        },
+      );
+
+      const [, payload] = sentCall();
+      expect(payload.body).toMatch(/ asked you to go to an event together$/);
+      expect(payload.l10n?.bodyKey).toBe(
+        'push:goTogether.pairInvite.bodyEarlier',
+      );
+      expect(payload.timestamp).toBe(Date.parse(invitedAt));
+    });
+
+    it('keeps the row time for a woken invite whose invite time is unreadable', async () => {
+      const { sentCall } = await pushFor(
+        NotificationType.GoTogetherPairInvite,
+        { eventSlug: 'pride-picnic', isWokenInvite: true, invitedAt: 'soon' },
+      );
+
+      const [, payload] = sentCall();
+      expect(payload.l10n?.bodyKey).toBe(
+        'push:goTogether.pairInvite.bodyEarlier',
+      );
+      expect(payload.timestamp).toBe(NOTIFICATION_CREATED_AT.getTime());
+    });
   });
 
   // PRD-463: a moderator took a published listing down. The push says it came

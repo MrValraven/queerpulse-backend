@@ -1,28 +1,37 @@
 import {
+  GUARDS_METADATA,
   HEADERS_METADATA,
   INTERCEPTORS_METADATA,
   PATH_METADATA,
 } from '@nestjs/common/constants';
 import { IS_PUBLIC_KEY } from '../auth/decorators/public.decorator';
-import {
-  NO_STALE_READ_CDN_CACHE,
-  PUBLIC_READ_CACHE,
-  PUBLIC_READ_CDN_CACHE,
-} from '../common/public-read-cache';
-import {
-  AnonymousNoStaleCacheInterceptor,
-  AnonymousPublicCacheInterceptor,
-} from '../subprofiles/anonymous-public-cache.interceptor';
+import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
+import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { DirectoryController } from './directory.controller';
 
 /**
- * Which CDN freshness each public directory read declares. Every read that can
- * carry a listing its owner has since paused or moved into the 18+ category
- * (or a badge since suspended) must drop the CDN stale window, so a logged-out
- * visitor stops being served it within about a minute.
+ * The directory is for active members only. Every read is guarded by the
+ * class-level `ActiveMemberGuard`, none is `@Public()`, and every read sends
+ * `private, no-store` to the browser and the CDN alike, so no shared cache
+ * ever stores a member response.
  */
 
+const MEMBER_ONLY_READ_CACHE = 'private, no-store';
+
 type DirectoryHandlerName = keyof DirectoryController;
+
+const MEMBER_ONLY_READS = [
+  'listPartnerSpaces',
+  'listDirectoryPartners',
+  'listAttributeVocabulary',
+  'listDirectory',
+  'listSafeSpaces',
+  'getSafeSpace',
+  'listByMember',
+  'listAdultDirectory',
+  'getDirectoryListing',
+  'listReviews',
+] as const satisfies readonly DirectoryHandlerName[];
 
 function handlerOf(handlerName: DirectoryHandlerName): object {
   return Object.getOwnPropertyDescriptor(
@@ -43,19 +52,46 @@ function declaredHeaders(
   return headers;
 }
 
-describe('DirectoryController cache headers', () => {
-  it('serves the partner spaces with no CDN stale window', () => {
-    expect(declaredHeaders('listPartnerSpaces')).toEqual({
-      'Cache-Control': PUBLIC_READ_CACHE,
-      'CDN-Cache-Control': 'public, s-maxage=60',
-    });
+describe('DirectoryController members-only reads', () => {
+  it('guards the whole controller with ActiveMemberGuard', () => {
+    const classGuards = (Reflect.getMetadata(
+      GUARDS_METADATA,
+      DirectoryController,
+    ) ?? []) as unknown[];
+    expect(classGuards).toContain(ActiveMemberGuard);
   });
 
-  it('keeps the stale window on the static attribute vocabulary', () => {
-    expect(declaredHeaders('listAttributeVocabulary')).toEqual({
-      'Cache-Control': PUBLIC_READ_CACHE,
-      'CDN-Cache-Control': PUBLIC_READ_CDN_CACHE,
-    });
+  it.each(MEMBER_ONLY_READS)('%s is not @Public()', (handlerName) => {
+    expect(
+      Reflect.getMetadata(IS_PUBLIC_KEY, handlerOf(handlerName)),
+    ).toBeUndefined();
+  });
+
+  it.each(MEMBER_ONLY_READS)(
+    '%s sends private, no-store to the browser and the CDN',
+    (handlerName) => {
+      expect(declaredHeaders(handlerName)).toEqual({
+        'Cache-Control': MEMBER_ONLY_READ_CACHE,
+        'CDN-Cache-Control': MEMBER_ONLY_READ_CACHE,
+      });
+    },
+  );
+
+  it.each(MEMBER_ONLY_READS)(
+    '%s carries no anonymous cache interceptor and no optional auth guard',
+    (handlerName) => {
+      expect(
+        Reflect.getMetadata(INTERCEPTORS_METADATA, handlerOf(handlerName)),
+      ).toBeUndefined();
+      const routeGuards = (Reflect.getMetadata(
+        GUARDS_METADATA,
+        handlerOf(handlerName),
+      ) ?? []) as unknown[];
+      expect(routeGuards).not.toContain(OptionalJwtAuthGuard);
+    },
+  );
+
+  it('serves the attribute vocabulary at attributes', () => {
     expect(
       Reflect.getMetadata(PATH_METADATA, handlerOf('listAttributeVocabulary')),
     ).toBe('attributes');
@@ -67,17 +103,10 @@ describe('DirectoryController cache headers', () => {
     ).not.toContain('listTagVocabulary');
   });
 
-  it('serves the directory partners publicly at partners with no CDN stale window', () => {
-    expect(declaredHeaders('listDirectoryPartners')).toEqual({
-      'Cache-Control': PUBLIC_READ_CACHE,
-      'CDN-Cache-Control': NO_STALE_READ_CDN_CACHE,
-    });
+  it('serves the directory partners at partners', () => {
     expect(
       Reflect.getMetadata(PATH_METADATA, handlerOf('listDirectoryPartners')),
     ).toBe('partners');
-    expect(
-      Reflect.getMetadata(IS_PUBLIC_KEY, handlerOf('listDirectoryPartners')),
-    ).toBe(true);
   });
 
   it('declares partners above the :slug detail route', () => {
@@ -89,32 +118,4 @@ describe('DirectoryController cache headers', () => {
       handlerNames.indexOf('getDirectoryListing'),
     );
   });
-
-  it.each([
-    'listDirectory',
-    'listSafeSpaces',
-    'getSafeSpace',
-    'listByMember',
-    'listDirectoryPartners',
-  ] as const)('serves %s with no CDN stale window', (handlerName) => {
-    expect(declaredHeaders(handlerName)['CDN-Cache-Control']).toBe(
-      NO_STALE_READ_CDN_CACHE,
-    );
-  });
-
-  it.each(['getDirectoryListing', 'listReviews'] as const)(
-    '%s uses the no-stale anonymous cache interceptor',
-    (handlerName) => {
-      const interceptors = Reflect.getMetadata(
-        INTERCEPTORS_METADATA,
-        handlerOf(handlerName),
-      ) as unknown[];
-      expect(interceptors).toEqual([AnonymousNoStaleCacheInterceptor]);
-      expect(interceptors).not.toContain(AnonymousPublicCacheInterceptor);
-      // The interceptor owns these headers; a static pair would fight it.
-      expect(
-        Reflect.getMetadata(HEADERS_METADATA, handlerOf(handlerName)),
-      ).toBeUndefined();
-    },
-  );
 });

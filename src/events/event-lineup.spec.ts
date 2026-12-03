@@ -49,7 +49,7 @@ describe('EventLineupService (lineup invites)', () => {
   let eventsService: { isOrganizer: jest.Mock; assertCanView: jest.Mock };
   let connectionsService: {
     areConnected: jest.Mock;
-    mutualCountsByUserIds: jest.Mock;
+    visibleMutualCountsByUserIds: jest.Mock;
   };
   let blockFilter: { isBlockedEitherWay: jest.Mock };
   let contentModeration: { stateFor: jest.Mock };
@@ -132,7 +132,7 @@ describe('EventLineupService (lineup invites)', () => {
     };
     connectionsService = {
       areConnected: jest.fn().mockResolvedValue(true),
-      mutualCountsByUserIds: jest.fn().mockResolvedValue(new Map()),
+      visibleMutualCountsByUserIds: jest.fn().mockResolvedValue(new Map()),
     };
     blockFilter = { isBlockedEitherWay: jest.fn().mockResolvedValue(false) };
     contentModeration = {

@@ -3,6 +3,10 @@ import { validate } from 'class-validator';
 import type { EventEmitter2 } from '@nestjs/event-emitter';
 import type { DataSource } from 'typeorm';
 import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
 import type { ModAuditService } from '../moderation/mod-audit.service';
 import type { StorageService } from '../storage/storage.service';
 import type { CinemaSubmissionVideoService } from './cinema-submission-video.service';
@@ -240,6 +244,13 @@ describe('AdminCinemaSubmissionsService', () => {
       mux as unknown as MuxService,
       submissionVideo as unknown as CinemaSubmissionVideoService,
     );
+    // The admin mappers resolve the poster key to a URL, which needs the base
+    // that bootstrap wires in production.
+    setImageUrlBase('https://api.test');
+  });
+
+  afterEach(() => {
+    resetImageUrlBaseForTesting();
   });
 
   describe('list and get', () => {
@@ -445,8 +456,9 @@ describe('AdminCinemaSubmissionsService', () => {
         coverImageUrl: COPIED_POSTER_KEY,
         sourceSubmissionId: SUBMISSION_ID,
         createdBy: { id: STAFF_ID },
-        publishedAt: undefined,
       });
+      // A draft title stays unpublished: accept never sets the column.
+      expect(insertedTitle().publishedAt).toBeUndefined();
       expect(insertedNotes()).toEqual([
         expect.objectContaining({
           titleId: TITLE_ID,
@@ -535,7 +547,7 @@ describe('AdminCinemaSubmissionsService', () => {
         decisionNote: '  ',
       });
       expect(storage.copyObjectToOwner).not.toHaveBeenCalled();
-      expect(insertedTitle()).toBeUndefined();
+      expect(savedOf(CinemaTitle)).toEqual([]);
       expect(insertedCredits()).toEqual([]);
       expect(savedSubmission()).toMatchObject({
         status: 'accepted',

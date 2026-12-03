@@ -6,6 +6,7 @@ import {
   setImageUrlBase,
 } from '../common/image-url';
 import { StorageService } from '../storage/storage.service';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import {
   LANDING_COUNTS_SQL,
   LANDING_PREVIEWS_SQL,
@@ -168,7 +169,18 @@ describeWithDatabase('Studio landing public read on real Postgres', () => {
     new StudioLandingReadService(
       dataSource,
       storage as unknown as StorageService,
+      publicCopiesPassThrough as unknown as PublicCopiesService,
     );
+
+  /** Hands back the stored value, so these reads see the keys the SQL picked. */
+  const publicCopiesPassThrough = {
+    publicValueFor: (_target: unknown, sourceValue: string | null) =>
+      Promise.resolve(sourceValue),
+    publicValuesFor: (
+      _targets: unknown[],
+      sourceValues: (string | null)[],
+    ): Promise<(string | null)[]> => Promise.resolve(sourceValues),
+  };
 
   /** Every eligible approved preview, by track title, under a wide limit. */
   const previewTitles = async (): Promise<string[]> => {

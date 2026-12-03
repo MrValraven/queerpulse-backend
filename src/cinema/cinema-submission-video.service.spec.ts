@@ -248,6 +248,7 @@ describe('CinemaSubmissionVideoService', () => {
         playbackId: 'playback-x',
         durationSeconds: 60,
         aspectRatio: null,
+        hasVideoTrack: true,
       });
       await service.onAssetErrored('asset-x');
       await service.onUploadFailed('upload-x');
@@ -262,6 +263,7 @@ describe('CinemaSubmissionVideoService', () => {
         playbackId: 'playback-1',
         durationSeconds: 14401,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(mux.deleteAsset).toHaveBeenCalledWith('asset-1');
       expect(lastUpdate()).toMatchObject({
@@ -285,6 +287,7 @@ describe('CinemaSubmissionVideoService', () => {
         playbackId: 'playback-1',
         durationSeconds: 14400,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(mux.deleteAsset).not.toHaveBeenCalled();
       expect(lastUpdate()).toMatchObject({
@@ -304,6 +307,7 @@ describe('CinemaSubmissionVideoService', () => {
         playbackId: 'playback-1',
         durationSeconds: null,
         aspectRatio: null,
+        hasVideoTrack: true,
       });
       expect(lastUpdate()).toMatchObject({ videoStatus: 'ready' });
     });
@@ -321,6 +325,7 @@ describe('CinemaSubmissionVideoService', () => {
         playbackId: 'playback-1',
         durationSeconds: 20000,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(lastUpdate()).toMatchObject({
         videoStatus: 'failed',
@@ -329,6 +334,184 @@ describe('CinemaSubmissionVideoService', () => {
       expect(lastUpdate()).not.toHaveProperty('muxAssetId');
       expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('https://');
       expect(JSON.stringify(warnSpy.mock.calls)).toContain('submission-1');
+    });
+
+    it('deletes an asset with no video track and stores cinema_video_no_picture', async () => {
+      rows = [
+        makeSubmission({ videoStatus: 'processing', muxAssetId: 'asset-1' }),
+      ];
+      await service.onAssetReady('asset-1', {
+        playbackId: 'playback-1',
+        durationSeconds: 180,
+        aspectRatio: null,
+        hasVideoTrack: false,
+      });
+      expect(mux.getAsset).not.toHaveBeenCalled();
+      expect(mux.deleteAsset).toHaveBeenCalledWith('asset-1');
+      expect(updateCalls).toHaveLength(1);
+      expect(lastUpdate()).toMatchObject({
+        videoStatus: 'failed',
+        videoFailureReason: 'cinema_video_no_picture',
+        muxAssetId: null,
+        muxUploadId: null,
+        muxPlaybackId: null,
+      });
+      expect(lastUpdate()).not.toHaveProperty('videoDurationSeconds');
+      expect(updateCalls[0]!.parameters).toMatchObject({
+        matchValue: 'asset-1',
+        fromVideoStatuses: ['processing'],
+      });
+    });
+
+    it('keeps the asset id when deleting a no-picture asset fails', async () => {
+      rows = [
+        makeSubmission({ videoStatus: 'processing', muxAssetId: 'asset-1' }),
+      ];
+      mux.deleteAsset.mockRejectedValue(
+        Object.assign(new Error('https://api.mux.example/assets'), {
+          status: 503,
+        }),
+      );
+      await service.onAssetReady('asset-1', {
+        playbackId: 'playback-1',
+        durationSeconds: 180,
+        aspectRatio: null,
+        hasVideoTrack: false,
+      });
+      expect(lastUpdate()).toMatchObject({
+        videoStatus: 'failed',
+        videoFailureReason: 'cinema_video_no_picture',
+      });
+      expect(lastUpdate()).not.toHaveProperty('muxAssetId');
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('https://');
+    });
+
+    it('readies a file with a video track and a normal duration', async () => {
+      rows = [
+        makeSubmission({ videoStatus: 'processing', muxAssetId: 'asset-1' }),
+      ];
+      await service.onAssetReady('asset-1', {
+        playbackId: 'playback-1',
+        durationSeconds: 900,
+        aspectRatio: '16:9',
+        hasVideoTrack: true,
+      });
+      expect(mux.getAsset).not.toHaveBeenCalled();
+      expect(mux.deleteAsset).not.toHaveBeenCalled();
+      expect(lastUpdate()).toMatchObject({
+        videoStatus: 'ready',
+        videoFailureReason: null,
+        muxPlaybackId: 'playback-1',
+        videoDurationSeconds: 900,
+      });
+    });
+
+    it('reads the track list from Mux when the event did not carry it', async () => {
+      rows = [
+        makeSubmission({ videoStatus: 'processing', muxAssetId: 'asset-1' }),
+      ];
+      mux.getAsset.mockResolvedValueOnce({
+        status: 'ready',
+        playbackId: 'playback-1',
+        durationSeconds: 180,
+        aspectRatio: null,
+        errorMessage: null,
+        hasVideoTrack: false,
+      });
+      await service.onAssetReady('asset-1', {
+        playbackId: 'playback-1',
+        durationSeconds: 180,
+        aspectRatio: null,
+        hasVideoTrack: null,
+      });
+      expect(mux.getAsset).toHaveBeenCalledWith('asset-1');
+      expect(mux.deleteAsset).toHaveBeenCalledWith('asset-1');
+      expect(lastUpdate()).toMatchObject({
+        videoStatus: 'failed',
+        videoFailureReason: 'cinema_video_no_picture',
+      });
+    });
+
+    it('readies a file once Mux confirms the video track the event left out', async () => {
+      rows = [
+        makeSubmission({ videoStatus: 'processing', muxAssetId: 'asset-1' }),
+      ];
+      mux.getAsset.mockResolvedValueOnce({
+        status: 'ready',
+        playbackId: 'playback-1',
+        durationSeconds: 900,
+        aspectRatio: '16:9',
+        errorMessage: null,
+        hasVideoTrack: true,
+      });
+      await service.onAssetReady('asset-1', {
+        playbackId: 'playback-1',
+        durationSeconds: 900,
+        aspectRatio: '16:9',
+        hasVideoTrack: null,
+      });
+      expect(mux.deleteAsset).not.toHaveBeenCalled();
+      expect(lastUpdate()).toMatchObject({ videoStatus: 'ready' });
+    });
+
+    it('leaves the file processing when the track list is unknown and Mux no longer knows the asset', async () => {
+      rows = [
+        makeSubmission({ videoStatus: 'processing', muxAssetId: 'asset-1' }),
+      ];
+      mux.getAsset.mockRejectedValueOnce(
+        Object.assign(new Error('not found'), { status: 404 }),
+      );
+      await service.onAssetReady('asset-1', {
+        playbackId: 'playback-1',
+        durationSeconds: 900,
+        aspectRatio: '16:9',
+        hasVideoTrack: null,
+      });
+      expect(mux.deleteAsset).not.toHaveBeenCalled();
+      expect(updateCalls).toHaveLength(0);
+    });
+
+    it('rethrows when the track list is unknown and Mux cannot be reached', async () => {
+      rows = [
+        makeSubmission({ videoStatus: 'processing', muxAssetId: 'asset-1' }),
+      ];
+      mux.getAsset.mockRejectedValueOnce(
+        Object.assign(new Error('mux down'), { status: 503 }),
+      );
+      await expect(
+        service.onAssetReady('asset-1', {
+          playbackId: 'playback-1',
+          durationSeconds: 900,
+          aspectRatio: '16:9',
+          hasVideoTrack: null,
+        }),
+      ).rejects.toMatchObject({ status: 503 });
+      expect(updateCalls).toHaveLength(0);
+    });
+
+    it('fails a stuck file whose polled asset has no video track', async () => {
+      const stuckRow = makeSubmission({
+        videoStatus: 'processing',
+        muxAssetId: 'asset-1',
+        videoLastEventAt: new Date(NOW.getTime() - 16 * 60 * 1000),
+      });
+      rows = [stuckRow];
+      sweepFinds({ stuck: [stuckRow] });
+      mux.getAsset.mockResolvedValueOnce({
+        status: 'ready',
+        playbackId: 'playback-1',
+        durationSeconds: 180,
+        aspectRatio: null,
+        errorMessage: null,
+        hasVideoTrack: false,
+      });
+      await service.sweepSubmissionVideos(NOW);
+      expect(mux.getAsset).toHaveBeenCalledTimes(1);
+      expect(mux.deleteAsset).toHaveBeenCalledWith('asset-1');
+      expect(lastUpdate()).toMatchObject({
+        videoStatus: 'failed',
+        videoFailureReason: 'cinema_video_no_picture',
+      });
     });
 
     it('deletes the replaced asset once the new file is ready', async () => {
@@ -343,6 +526,7 @@ describe('CinemaSubmissionVideoService', () => {
         playbackId: 'playback-2',
         durationSeconds: 900,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(updateCalls[0]!.changes).toMatchObject({ videoStatus: 'ready' });
       expect(mux.deleteAsset).toHaveBeenCalledWith('asset-old');
@@ -366,6 +550,7 @@ describe('CinemaSubmissionVideoService', () => {
         playbackId: 'playback-2',
         durationSeconds: 900,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(mux.deleteAsset).not.toHaveBeenCalled();
       expect(updateCalls).toHaveLength(1);
@@ -437,6 +622,7 @@ describe('CinemaSubmissionVideoService', () => {
         playbackId: 'playback-1',
         durationSeconds: 900,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(mux.cancelDirectUpload).toHaveBeenCalledWith('upload-1');
       expect(mux.deleteAsset).toHaveBeenCalledTimes(1);
@@ -481,6 +667,7 @@ describe('CinemaSubmissionVideoService', () => {
         playbackId: 'playback-1',
         durationSeconds: 900,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       await service.onAssetErrored('asset-1');
       expect(updateCalls).toHaveLength(0);
@@ -716,6 +903,7 @@ describe('CinemaSubmissionVideoService', () => {
         durationSeconds: null,
         aspectRatio: null,
         errorMessage: null,
+        hasVideoTrack: false,
       });
       await service.sweepSubmissionVideos(NOW);
       expect(updateCalls).toHaveLength(0);
@@ -730,6 +918,7 @@ describe('CinemaSubmissionVideoService', () => {
         durationSeconds: 900,
         aspectRatio: '16:9',
         errorMessage: null,
+        hasVideoTrack: true,
       });
       await service.sweepSubmissionVideos(NOW);
       expect(lastUpdate()).toMatchObject({
@@ -879,6 +1068,7 @@ describe('CinemaSubmissionVideoService', () => {
           durationSeconds: 600,
           aspectRatio: '16:9',
           errorMessage: null,
+          hasVideoTrack: true,
         });
       await service.sweepSubmissionVideos(NOW);
       const secondRowWasProcessed = updateCalls.some(

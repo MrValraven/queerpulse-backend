@@ -12,7 +12,6 @@ import { ConnectionsService } from '../connections/connections.service';
 import { Event } from '../events/entities/event.entity';
 import { EventAudienceGateService } from '../events/event-audience-gate.service';
 import { EventsService } from '../events/events.service';
-import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -31,6 +30,7 @@ import {
   unansweredHostQuestionIds,
 } from './go-together-answers';
 import { computeCardState, isOpenToPairInvites } from './go-together-card';
+import { sendPairInviteNoticeOnce } from './go-together-pair-invite-notice.service';
 import {
   GoTogetherEligibilityService,
   effectiveCutoffAt,
@@ -196,25 +196,27 @@ export class GoTogetherEntryService {
           groupId: null,
           mergeOfferGroupId: null,
           ...answerFields,
+          // ENG-739: a repeat invite keeps its stamp, so it never notifies
+          // twice; an invite to someone new starts unsent.
+          pairInviteNotifiedAt: isRepeatInvite
+            ? (existing?.pairInviteNotifiedAt ?? null)
+            : null,
         });
         const isStillOpen = await this.settleAgainstConfig(
           event.id,
           userId,
           answeredQuestions,
         );
-        // SEC-118: a dormant invite sends nothing; the friend finds it on
-        // their card once they could answer it.
-        if (isStillOpen && !isRepeatInvite && isPartnerOpen) {
-          await this.notifications.create(
-            partnerId,
-            NotificationType.GoTogetherPairInvite,
-            {
-              eventId: event.id,
-              eventSlug: event.slug,
-              eventTitle: event.title,
-              actorId: userId,
-            },
+        // SEC-118: a dormant invite sends nothing yet. The reconcile sweep
+        // sends its one notification when it goes live for the friend
+        // (`GoTogetherPairInviteNoticeService.wakeDormant`).
+        if (isStillOpen && isPartnerOpen) {
+          await sendPairInviteNoticeOnce(
+            this.entries,
+            this.notifications,
+            event,
             userId,
+            partnerId,
           );
         }
       }
@@ -748,7 +750,7 @@ export class GoTogetherEntryService {
     eventId: string,
     userId: string,
     existing: EventMatchEntry | null,
-    fields: EntryWrite,
+    fields: EntryWrite & Partial<Pick<EventMatchEntry, 'pairInviteNotifiedAt'>>,
   ): Promise<EventMatchEntry> {
     const row = existing
       ? Object.assign(existing, fields)

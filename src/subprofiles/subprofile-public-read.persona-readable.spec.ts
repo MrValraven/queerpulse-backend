@@ -80,6 +80,8 @@ describe('SubprofilePublicReadService.resolveReadablePersona', () => {
       unused,
       // The credit graph, read only by `directory()`.
       unused,
+      // The public copies, read only when a persona view is assembled.
+      unused,
     );
   });
 

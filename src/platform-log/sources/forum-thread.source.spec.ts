@@ -1,5 +1,6 @@
 import type { Repository } from 'typeorm';
 import type { ForumThread } from '../../forum/entities/forum-thread.entity';
+import { forumThreadNotHeldByArchiveSql } from '../../forum/forum-community-closure';
 import type { SourceWindow } from '../platform-log.types';
 import { ForumThreadSource } from './forum-thread.source';
 
@@ -91,5 +92,17 @@ describe('ForumThreadSource', () => {
         route: '/thread/quiet-coffee-in-porto',
       },
     });
+  });
+
+  it('leaves out a thread its community archive holds (ENG-765)', async () => {
+    const queryBuilder = queryBuilderStub();
+    const repository = { createQueryBuilder: jest.fn(() => queryBuilder) };
+    const source = new ForumThreadSource(
+      repository as unknown as Repository<ForumThread>,
+    );
+    await source.fetch(windowWith());
+    expect(conditionsOf(queryBuilder)).toContain(
+      forumThreadNotHeldByArchiveSql('"e"'),
+    );
   });
 });

@@ -1,14 +1,19 @@
 import { UUID_SEGMENT } from './storage-key';
 
-// Final fix F1 (C1): the opaque name of one message's attachment,
+// Final fix F1 (C1), widened by members-only images (2026-12-02): the
+// opaque name of one message's attachment,
 // `messages/<messageId>/<attachmentIndex>`. A storage key carries its
 // uploader's user id (`<prefix>/<ownerUserId>/<uuid><ext>`), so every read
-// renders a photo or document sent AS a business, persona or company by this
-// reference in place of its key. `toImageUrl` turns it into
+// renders every image and document message by this reference, so its key
+// stays on the server, in a personal thread, a group, a matched Go together
+// chat and a business mailbox alike, whoever sent it
+// (`withMessageAttachmentRoute`).
+// `toImageUrl` turns it into
 // `<apiBaseUrl>/files/messages/<messageId>/<attachmentIndex>`, and
-// `FilesController` serves the bytes after authorizing the requester against
-// that one message. The reference names the message alone, and it is the
-// same for every viewer.
+// `FilesController` authorizes the requester against that one message, then
+// streams the bytes (an image named `photo.<ext>`), so no bucket key or
+// presigned bucket URL reaches the browser. The reference names the message
+// alone, and it is the same for every viewer.
 //
 // A message holds one attachment today, so the only index is 0. The index
 // keeps the route stable for a message that one day carries several.

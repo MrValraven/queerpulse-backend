@@ -36,6 +36,8 @@ interface AuthServiceMock {
   revokeSessionForToken: jest.Mock;
   rotateRefreshToken: jest.Mock;
   revokeRefreshToken: jest.Mock;
+  findPresentedSession: jest.Mock;
+  revokeNamedSessionOfUser: jest.Mock;
   revokeAllForUser: jest.Mock;
   suspensionInfoFor: jest.Mock;
   staffRolesFor: jest.Mock;
@@ -84,6 +86,8 @@ function build(configNodeEnv = 'test', domain?: string) {
     revokeSessionForToken: jest.fn().mockResolvedValue(undefined),
     rotateRefreshToken: jest.fn(),
     revokeRefreshToken: jest.fn().mockResolvedValue(undefined),
+    findPresentedSession: jest.fn().mockResolvedValue(null),
+    revokeNamedSessionOfUser: jest.fn().mockResolvedValue(false),
     revokeAllForUser: jest.fn().mockResolvedValue(undefined),
     suspensionInfoFor: jest
       .fn()
@@ -499,7 +503,7 @@ describe('AuthController.refresh', () => {
 });
 
 describe('AuthController.logout', () => {
-  it('revokes the refresh row and clears auth + csrf cookies', async () => {
+  it('revokes the refresh row and clears the access and csrf cookies, keeping the refresh cookie (ENG-741)', async () => {
     const { controller, authService } = build();
     const res = makeRes();
     const out = await controller.logout(
@@ -512,7 +516,8 @@ describe('AuthController.logout', () => {
       'access_token',
       expect.anything(),
     );
-    expect(res.clearCookie).toHaveBeenCalledWith(
+    // A late response must never delete a newer session's refresh cookie.
+    expect(res.clearCookie).not.toHaveBeenCalledWith(
       'refresh_token',
       expect.anything(),
     );
@@ -539,20 +544,203 @@ describe('AuthController.logout', () => {
     expect(out).toEqual({ ok: true });
   });
 
-  it('swallows a revoke error and still returns ok', async () => {
+  it('answers 503 LOGOUT_NOT_CONFIRMED when the revoke throws, still clearing the access cookie (ENG-741)', async () => {
     const { controller, authService } = build();
+    const loggerError = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
     authService.revokeRefreshToken.mockRejectedValue(new Error('db down'));
     const res = makeRes();
-    const out = await controller.logout(
-      makeReq({ cookies: { refresh_token: 'raw' } }),
-      res as unknown as Response,
-      {},
+    const refusal: unknown = await controller
+      .logout(
+        makeReq({ cookies: { refresh_token: 'raw' } }),
+        res as unknown as Response,
+        {},
+      )
+      .catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(ServiceUnavailableException);
+    expect((refusal as ServiceUnavailableException).getResponse()).toEqual(
+      expect.objectContaining({ code: 'LOGOUT_NOT_CONFIRMED' }),
     );
-    expect(out).toEqual({ ok: true });
     expect(res.clearCookie).toHaveBeenCalledWith(
       'access_token',
       expect.anything(),
     );
+    expect(res.clearCookie).not.toHaveBeenCalledWith(
+      'refresh_token',
+      expect.anything(),
+    );
+    expect(loggerError).toHaveBeenCalled();
+    loggerError.mockRestore();
+  });
+
+  describe('bound to a session (ENG-741)', () => {
+    const OLD_SESSION = '11111111-1111-4111-8111-111111111111';
+    const NEWER_SESSION = '22222222-2222-4222-8222-222222222222';
+
+    it('ends the presented session when it is the one the body names', async () => {
+      const { controller, authService, pushService } = build();
+      authService.findPresentedSession.mockResolvedValue({
+        userId: 'u1',
+        familyId: OLD_SESSION,
+      });
+      authService.revokeRefreshToken.mockResolvedValue('u1');
+      const res = makeRes();
+      const out = await controller.logout(
+        makeReq({ cookies: { refresh_token: 'raw' } }),
+        res as unknown as Response,
+        {
+          sessionId: OLD_SESSION,
+          pushEndpoint: 'https://fcm.googleapis.com/fcm/send/abc',
+        },
+      );
+      expect(authService.findPresentedSession).toHaveBeenCalledWith('raw');
+      expect(authService.revokeRefreshToken).toHaveBeenCalledWith('raw');
+      expect(authService.revokeNamedSessionOfUser).not.toHaveBeenCalled();
+      expect(pushService.removeSubscription).toHaveBeenCalledWith(
+        'u1',
+        'https://fcm.googleapis.com/fcm/send/abc',
+      );
+      expect(res.clearCookie).toHaveBeenCalledWith(
+        'access_token',
+        expect.anything(),
+      );
+      expect(res.clearCookie).not.toHaveBeenCalledWith(
+        'refresh_token',
+        expect.anything(),
+      );
+      expect(out).toEqual({ ok: true });
+    });
+
+    it('keeps a newer session of the same member: revokes only the named one and clears no cookie', async () => {
+      const { controller, authService, pushService } = build();
+      authService.findPresentedSession.mockResolvedValue({
+        userId: 'u1',
+        familyId: NEWER_SESSION,
+      });
+      authService.revokeNamedSessionOfUser.mockResolvedValue(true);
+      const res = makeRes();
+      const out = await controller.logout(
+        makeReq({ cookies: { refresh_token: 'raw' } }),
+        res as unknown as Response,
+        {
+          sessionId: OLD_SESSION,
+          pushEndpoint: 'https://fcm.googleapis.com/fcm/send/abc',
+        },
+      );
+      expect(authService.revokeNamedSessionOfUser).toHaveBeenCalledWith(
+        'u1',
+        OLD_SESSION,
+      );
+      expect(authService.revokeRefreshToken).not.toHaveBeenCalled();
+      expect(pushService.removeSubscription).not.toHaveBeenCalled();
+      expect(res.clearCookie).not.toHaveBeenCalled();
+      expect(out).toEqual({ ok: true });
+    });
+
+    it("keeps another member's newer session: the revoke is scoped to the presented member, so nothing of theirs ends", async () => {
+      const { controller, authService } = build();
+      // The browser now holds u2's session; the named session was u1's.
+      authService.findPresentedSession.mockResolvedValue({
+        userId: 'u2',
+        familyId: NEWER_SESSION,
+      });
+      authService.revokeNamedSessionOfUser.mockResolvedValue(false);
+      const res = makeRes();
+      const out = await controller.logout(
+        makeReq({ cookies: { refresh_token: 'raw' } }),
+        res as unknown as Response,
+        { sessionId: OLD_SESSION },
+      );
+      // Only a session of the presented member can match, so u1's named
+      // session is left alone and u2's own session is untouched.
+      expect(authService.revokeNamedSessionOfUser).toHaveBeenCalledWith(
+        'u2',
+        OLD_SESSION,
+      );
+      expect(authService.revokeRefreshToken).not.toHaveBeenCalled();
+      expect(res.clearCookie).not.toHaveBeenCalled();
+      expect(out).toEqual({ ok: true });
+    });
+
+    it('revokes nothing and clears the access cookie when no refresh cookie is presented', async () => {
+      const { controller, authService } = build();
+      const res = makeRes();
+      const out = await controller.logout(
+        makeReq(),
+        res as unknown as Response,
+        { sessionId: OLD_SESSION },
+      );
+      expect(authService.findPresentedSession).not.toHaveBeenCalled();
+      expect(authService.revokeRefreshToken).not.toHaveBeenCalled();
+      expect(authService.revokeNamedSessionOfUser).not.toHaveBeenCalled();
+      expect(res.clearCookie).toHaveBeenCalledWith(
+        'access_token',
+        expect.anything(),
+      );
+      expect(res.clearCookie).not.toHaveBeenCalledWith(
+        'refresh_token',
+        expect.anything(),
+      );
+      expect(out).toEqual({ ok: true });
+    });
+
+    it('revokes nothing and clears the access cookie for an unknown token', async () => {
+      const { controller, authService } = build();
+      authService.findPresentedSession.mockResolvedValue(null);
+      const res = makeRes();
+      const out = await controller.logout(
+        makeReq({ cookies: { refresh_token: 'raw' } }),
+        res as unknown as Response,
+        { sessionId: OLD_SESSION },
+      );
+      expect(authService.revokeRefreshToken).not.toHaveBeenCalled();
+      expect(authService.revokeNamedSessionOfUser).not.toHaveBeenCalled();
+      expect(res.clearCookie).toHaveBeenCalledWith(
+        'access_token',
+        expect.anything(),
+      );
+      expect(out).toEqual({ ok: true });
+    });
+
+    it('answers 503 and clears no cookie when revoking the named session throws', async () => {
+      const { controller, authService } = build();
+      const loggerError = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      authService.findPresentedSession.mockResolvedValue({
+        userId: 'u1',
+        familyId: NEWER_SESSION,
+      });
+      authService.revokeNamedSessionOfUser.mockRejectedValue(
+        new Error('db down'),
+      );
+      const res = makeRes();
+      const refusal: unknown = await controller
+        .logout(
+          makeReq({ cookies: { refresh_token: 'raw' } }),
+          res as unknown as Response,
+          { sessionId: OLD_SESSION },
+        )
+        .catch((error: unknown) => error);
+      expect((refusal as ServiceUnavailableException).getResponse()).toEqual(
+        expect.objectContaining({ code: 'LOGOUT_NOT_CONFIRMED' }),
+      );
+      expect(res.clearCookie).not.toHaveBeenCalled();
+      loggerError.mockRestore();
+    });
+
+    it('treats a malformed sessionId as an unbound logout', async () => {
+      const { controller, authService } = build();
+      const res = makeRes();
+      await controller.logout(
+        makeReq({ cookies: { refresh_token: 'raw' } }),
+        res as unknown as Response,
+        { sessionId: 'not-a-uuid' },
+      );
+      expect(authService.findPresentedSession).not.toHaveBeenCalled();
+      expect(authService.revokeRefreshToken).toHaveBeenCalledWith('raw');
+    });
   });
 
   it("removes the named push endpoint for the revoked session's owner", async () => {
@@ -602,7 +790,7 @@ describe('AuthController.logout', () => {
     );
     expect(pushService.removeSubscription).not.toHaveBeenCalled();
     expect(res.clearCookie).toHaveBeenCalledWith(
-      'refresh_token',
+      'access_token',
       expect.anything(),
     );
     expect(out).toEqual({ ok: true });
@@ -786,6 +974,8 @@ describe('AuthController.me', () => {
     expect(out).toEqual({
       id: 'u1',
       email: 'a@b.c',
+      // No `sid` on this fixture's token, so no session to name (ENG-741).
+      sessionId: null,
       status: 'active',
       role: 'member',
       // NULL for accounts created before the 18+ gate shipped (this fixture has
@@ -823,6 +1013,26 @@ describe('AuthController.me', () => {
       suspendedUntil: null,
       suspension: null,
     });
+  });
+
+  it('me names the session the access token belongs to (ENG-741)', async () => {
+    const { controller, usersService } = build();
+    usersService.findByIdWithProfile.mockResolvedValue({
+      id: 'u1',
+      status: 'active',
+      role: 'member',
+      termsVersion: null,
+      guidelinesVersion: null,
+      profile: null,
+    });
+    const out = await controller.me({
+      userId: 'u1',
+      email: 'a@b.c',
+      status: 'active',
+      role: 'member',
+      sessionId: 'fam-1',
+    });
+    expect(out.sessionId).toBe('fam-1');
   });
 
   it("me reports hasGoogle from the account's Google identity", async () => {

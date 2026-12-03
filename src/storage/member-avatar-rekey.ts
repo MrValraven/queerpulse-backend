@@ -126,7 +126,8 @@ export function redactStorageKey(storageKey: string): string {
   }
   const lastSegment = segments[segments.length - 1] ?? '';
   const extensionStart = lastSegment.lastIndexOf('.');
-  const extension = extensionStart > 0 ? lastSegment.slice(extensionStart) : '';
+  const extension =
+    extensionStart > 0 ? lastSegment.slice(extensionStart + 1) : '';
   return `${firstSegment}/*/${lastSegment.slice(0, 8)}...${extension}`;
 }
 
@@ -233,18 +234,6 @@ export const REKEY_SWAP_COLUMNS: readonly RekeySwapColumn[] = [
     field: 'CommunityPost.image',
     entity: CommunityPost,
     propertyName: 'image',
-    coverage: 'source',
-  },
-  {
-    field: 'ForumPost.image',
-    entity: ForumPost,
-    propertyName: 'image',
-    coverage: 'source',
-  },
-  {
-    field: 'ForumPostPhoto.storageKey',
-    entity: ForumPostPhoto,
-    propertyName: 'storageKey',
     coverage: 'source',
   },
   {
@@ -457,9 +446,42 @@ export const REKEY_SWAP_COLUMNS: readonly RekeySwapColumn[] = [
 ];
 
 /**
- * Reference fields the re-key leaves alone, with the reason. Each one only
- * ever stores a key of its own upload kind or a server-made scoped copy, so
- * it cannot hold a member avatar key.
+ * SEC-170: the forum post photo columns. They are never swapped: the new
+ * key `--apply` gives an avatar is owner-free, so the forum read path would
+ * have to hide it, and a post photo sharing the avatar's key can tie an
+ * anonymous post to the member. Each forum photo holding an avatar key gets
+ * its own `forum-photo` copy from the realign CLI's forum mode
+ * (`slot-photo-realign-cli.ts --apply --forum`). The re-key reads these
+ * columns for two things only: the dry run and `--apply` count the photos
+ * still holding an avatar key and name that command, and `--delete-old`
+ * keeps every old object a forum photo still holds, whatever the general
+ * reference check answers.
+ */
+export const REKEY_FORUM_PHOTO_COLUMNS: readonly RekeySwapColumn[] = [
+  {
+    field: 'ForumPost.image',
+    entity: ForumPost,
+    propertyName: 'image',
+    coverage: 'source',
+  },
+  {
+    field: 'ForumPostPhoto.storageKey',
+    entity: ForumPostPhoto,
+    propertyName: 'storageKey',
+    coverage: 'source',
+  },
+];
+
+/** The operator command that gives forum photos holding an avatar key
+ *  their own copies (SEC-170). */
+export const FORUM_PHOTO_REALIGN_COMMAND =
+  'node dist/storage/slot-photo-realign-cli.js --apply --forum (dev: npx ts-node -r tsconfig-paths/register src/storage/slot-photo-realign-cli.ts --apply --forum)';
+
+/**
+ * Reference fields the re-key leaves alone, with the reason. Most only ever
+ * store a key of their own upload kind or a server-made scoped copy, so they
+ * cannot hold a member avatar key. The forum photo fields can, and are left
+ * alone on purpose (SEC-170, see `REKEY_FORUM_PHOTO_COLUMNS`).
  */
 export const REKEY_EXCLUDED_FIELDS: readonly {
   field: string;
@@ -507,10 +529,24 @@ export const REKEY_EXCLUDED_FIELDS: readonly {
     reason: 'stores a homepage-landing scoped copy the server mints',
   },
   {
+    field: 'PublicCopy.publicKey',
+    reason: 'stores a public-copies scoped copy the server mints',
+  },
+  {
+    field: 'PublicCopy.sourceKey',
+    reason:
+      'records the value a public copy was made from; a re-keyed source no longer matches, and the next public read makes a fresh copy',
+  },
+  {
     field: 'PersonaStorageKey.storageKey',
     reason:
       'persona_storage_keys holds persona-scoped keys only; unlinked personas are re-homed by persona-image-backfill-cli first',
   },
+  ...REKEY_FORUM_PHOTO_COLUMNS.map((column) => ({
+    field: column.field,
+    reason:
+      'SEC-170: a forum photo never takes the avatar key, so the anonymous post cannot be tied to the member; slot-photo-realign-cli --forum gives it a forum photo copy, and --delete-old keeps every old object it still holds',
+  })),
 ];
 
 /** The `MEDIA_REFERENCE_SOURCES` fields that are neither swapped nor
@@ -540,6 +576,8 @@ export interface ResolvedSwapColumn {
 
 export interface RekeySwapPlan {
   columns: ResolvedSwapColumn[];
+  /** SEC-170: read only, never swapped (`REKEY_FORUM_PHOTO_COLUMNS`). */
+  forumPhotoColumns: ResolvedSwapColumn[];
   mediaCrops: {
     tableName: string;
     keyColumnName: string;
@@ -625,7 +663,7 @@ function shapeOfColumn(
 export function resolveRekeySwapPlan(
   metadataSource: RekeyMetadataSource,
 ): RekeySwapPlan {
-  const columns = REKEY_SWAP_COLUMNS.map((swapColumn) => {
+  const resolveColumn = (swapColumn: RekeySwapColumn): ResolvedSwapColumn => {
     const metadata = metadataSource.getMetadata(swapColumn.entity);
     return {
       field: swapColumn.field,
@@ -644,7 +682,9 @@ export function resolveRekeySwapPlan(
           )
         : null,
     };
-  });
+  };
+  const columns = REKEY_SWAP_COLUMNS.map(resolveColumn);
+  const forumPhotoColumns = REKEY_FORUM_PHOTO_COLUMNS.map(resolveColumn);
   const mediaCropMetadata = metadataSource.getMetadata(MediaCrop);
   const mediaCropKeyColumnName = columnNameOf(
     mediaCropMetadata,
@@ -654,6 +694,7 @@ export function resolveRekeySwapPlan(
   const personaMetadata = metadataSource.getMetadata(Subprofile);
   return {
     columns,
+    forumPhotoColumns,
     mediaCrops: {
       tableName: mediaCropMetadata.tableName,
       keyColumnName: mediaCropKeyColumnName,
@@ -816,6 +857,41 @@ export function buildCountStatement(column: ResolvedSwapColumn): string {
   return `SELECT count(*)::int AS "row_count"
   FROM ${quoteIdentifier(column.tableName)} AS "target"
  WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) AS "mapping"("old_key") WHERE ${buildSwapColumnPredicate(column, '"mapping"."old_key"', '$2::text')})`;
+}
+
+/**
+ * SEC-170: which of the old keys `$1` a forum photo column still holds, in
+ * any of the three forms (`$2` = '/files/'). `--delete-old` keeps each one.
+ */
+export function buildForumPhotoHeldKeysStatement(
+  forumPhotoColumns: readonly ResolvedSwapColumn[],
+): string {
+  const heldPredicates = forumPhotoColumns.map(
+    (column) =>
+      `EXISTS (SELECT 1 FROM ${quoteIdentifier(column.tableName)} AS "target" WHERE ${buildSwapColumnPredicate(column, '"mapping"."old_key"', '$2::text')})`,
+  );
+  return `SELECT DISTINCT "mapping"."old_key" AS "storage_key"
+  FROM unnest($1::text[]) AS "mapping"("old_key")
+ WHERE ${heldPredicates.length > 0 ? heldPredicates.join('\n    OR ') : 'false'}`;
+}
+
+/**
+ * SEC-170: how many forum photo values hold a value ending in an avatar key
+ * of either shape. `$1` is `AVATAR_KEY_TAIL_SQL_PATTERN`.
+ */
+export function buildForumPhotoAvatarCountStatement(
+  forumPhotoColumns: readonly ResolvedSwapColumn[],
+): string {
+  const countQueries = forumPhotoColumns.map(
+    (column) =>
+      `SELECT 1 FROM ${quoteIdentifier(column.tableName)} AS "target" WHERE "target".${quoteIdentifier(column.columnName)} ~ $1::text`,
+  );
+  if (countQueries.length === 0) {
+    return `SELECT 0 AS "row_count"`;
+  }
+  return `SELECT count(*)::int AS "row_count" FROM (
+  ${countQueries.join('\n  UNION ALL\n  ')}
+) AS "held"`;
 }
 
 /** Copies each old key's reframe crop to its new key (a crop already on the
@@ -1007,6 +1083,13 @@ export interface RekeyPorts {
   areUnreferenced: (
     storageKeys: readonly string[],
   ) => Promise<UnreferencedKeysResult>;
+  /** SEC-170: forum photo values still holding an avatar key of either
+   *  shape (`REKEY_FORUM_PHOTO_COLUMNS`). */
+  countForumPhotoAvatarReferences: () => Promise<number>;
+  /** SEC-170: the subset of `legacyKeys` a forum photo still holds. */
+  findForumPhotoHeldKeys: (
+    legacyKeys: readonly string[],
+  ) => Promise<Set<string>>;
   deleteObject: (storageKey: string) => Promise<void>;
   /** Clears `legacy_key` on the row and drops any crop left on the old key. */
   clearLegacyKey: (legacyKey: string) => Promise<void>;
@@ -1026,6 +1109,11 @@ export interface RekeySummary {
   bumpedPersonaCount: number;
   deletedCount: number;
   keptReferencedCount: number;
+  /** SEC-170: old keys kept because a forum photo still holds them
+   *  (a subset of `keptReferencedCount`). */
+  keptForumPhotoCount: number;
+  /** SEC-170: forum photo values still holding an avatar key. */
+  forumPhotoAvatarCount: number;
   notRekeyedCount: number;
   failureCount: number;
 }
@@ -1045,6 +1133,8 @@ export function createRekeySummary(): RekeySummary {
     bumpedPersonaCount: 0,
     deletedCount: 0,
     keptReferencedCount: 0,
+    keptForumPhotoCount: 0,
+    forumPhotoAvatarCount: 0,
     notRekeyedCount: 0,
     failureCount: 0,
   };
@@ -1138,6 +1228,25 @@ async function passesPersonaPreflight(
     summary.failureCount += 1;
   }
   return false;
+}
+
+/**
+ * SEC-170: counts the forum photos still holding an avatar key and names
+ * the realign command. Never refuses: the re-key leaves those photos alone
+ * (they are not in `REKEY_SWAP_COLUMNS`) and `--delete-old` keeps every old
+ * object they hold, so any run order is safe; the realign is what stops
+ * them sharing the avatar's photo.
+ */
+async function reportForumPhotoAvatarKeys(
+  ports: RekeyPorts,
+  summary: RekeySummary,
+): Promise<void> {
+  summary.forumPhotoAvatarCount = await ports.countForumPhotoAvatarReferences();
+  if (summary.forumPhotoAvatarCount > 0) {
+    ports.warn(
+      `${summary.forumPhotoAvatarCount} forum photo(s) still hold an avatar key. The re-key leaves them as they are and ${DELETE_OLD_FLAG} keeps every old avatar they hold; give each its own forum photo key with ${FORUM_PHOTO_REALIGN_COMMAND}.`,
+    );
+  }
 }
 
 /**
@@ -1235,6 +1344,7 @@ export async function runRekeyApply(
     ports.warn(`Refusing ${APPLY_FLAG}: nothing was copied or changed.`);
     return summary;
   }
+  await reportForumPhotoAvatarKeys(ports, summary);
   const workList = await collectRekeyWorkList(ports);
   summary.legacyKeyCount = workList.legacyKeys.length;
   summary.skippedUnparseableCount = workList.skippedKeys.length;
@@ -1255,6 +1365,11 @@ export async function runRekeyApply(
  * clears its `legacy_key`. Deleting a missing object succeeds, so a run that
  * crashed between the two steps deletes again and clears on the next run.
  * A degraded reference check deletes nothing.
+ *
+ * SEC-170: an old key a forum photo still holds is always kept, whatever
+ * the general reference check answers, since the re-key never rewrites a
+ * forum photo. The forum lookup runs before any delete, so when it fails
+ * the run stops with nothing deleted.
  */
 export async function runRekeyDeleteOld(
   ports: RekeyPorts,
@@ -1274,6 +1389,7 @@ export async function runRekeyDeleteOld(
   if (pendingKeys.length === 0) {
     return summary;
   }
+  const forumPhotoHeldKeys = await ports.findForumPhotoHeldKeys(pendingKeys);
   const result = await ports.areUnreferenced(pendingKeys);
   if (result.isDegraded) {
     summary.failureCount += 1;
@@ -1283,6 +1399,14 @@ export async function runRekeyDeleteOld(
     return summary;
   }
   for (const legacyKey of pendingKeys) {
+    if (forumPhotoHeldKeys.has(legacyKey)) {
+      summary.keptReferencedCount += 1;
+      summary.keptForumPhotoCount += 1;
+      ports.warn(
+        `${redactStorageKey(legacyKey)}: a forum photo still holds it, kept. Run ${FORUM_PHOTO_REALIGN_COMMAND}, then ${DELETE_OLD_FLAG}.`,
+      );
+      continue;
+    }
     if (!result.unreferencedKeys.has(legacyKey)) {
       summary.keptReferencedCount += 1;
       ports.warn(
@@ -1312,6 +1436,7 @@ export async function runRekeyDryRun(
 ): Promise<RekeySummary> {
   const summary = createRekeySummary();
   await passesPersonaPreflight(ports, summary, false);
+  await reportForumPhotoAvatarKeys(ports, summary);
   const workList = await collectRekeyWorkList(ports);
   summary.legacyKeyCount = workList.legacyKeys.length;
   summary.skippedUnparseableCount = workList.skippedKeys.length;
@@ -1327,15 +1452,22 @@ export async function runRekeyDryRun(
   }
   const pendingKeys = [...workList.pendingLegacyKeys].sort();
   if (pendingKeys.length > 0) {
+    const forumPhotoHeldKeys = await ports.findForumPhotoHeldKeys(pendingKeys);
     const result = await ports.areUnreferenced(pendingKeys);
     if (result.isDegraded) {
       ports.warn(
         'The reference check is degraded right now; --delete-old would delete nothing.',
       );
     } else {
-      summary.deletedCount = result.unreferencedKeys.size;
-      summary.keptReferencedCount =
-        pendingKeys.length - result.unreferencedKeys.size;
+      summary.deletedCount = pendingKeys.filter(
+        (legacyKey) =>
+          result.unreferencedKeys.has(legacyKey) &&
+          !forumPhotoHeldKeys.has(legacyKey),
+      ).length;
+      summary.keptReferencedCount = pendingKeys.length - summary.deletedCount;
+      summary.keptForumPhotoCount = pendingKeys.filter((legacyKey) =>
+        forumPhotoHeldKeys.has(legacyKey),
+      ).length;
     }
   }
   return summary;
@@ -1355,7 +1487,8 @@ export function formatRekeySummary(
       `${APPLY_FLAG} would copy ${summary.copiedCount} and resume ${summary.resumedCount} already registered.`,
       `Rows referencing an old key:`,
       ...(fieldLines.length > 0 ? fieldLines : ['  none']),
-      `${DELETE_OLD_FLAG} could delete ${summary.deletedCount} old object(s) now; ${summary.keptReferencedCount} still referenced.`,
+      `Forum photos holding an avatar key, left for the forum realign: ${summary.forumPhotoAvatarCount}.`,
+      `${DELETE_OLD_FLAG} could delete ${summary.deletedCount} old object(s) now; ${summary.keptReferencedCount} still referenced (${summary.keptForumPhotoCount} by a forum photo).`,
     ];
   }
   if (mode === 'apply') {
@@ -1365,10 +1498,11 @@ export function formatRekeySummary(
       `Rows changed:`,
       ...(fieldLines.length > 0 ? fieldLines : ['  none']),
       `Crops moved: ${summary.copiedCropCount}. Personas bumped: ${summary.bumpedPersonaCount}. Failures: ${summary.failureCount}.`,
+      `Forum photos holding an avatar key, left for the forum realign: ${summary.forumPhotoAvatarCount}.`,
       `Old keys keep working until ${DELETE_OLD_FLAG}. Wait 24 to 48 hours, then run ${DELETE_OLD_FLAG}.`,
     ];
   }
   return [
-    `${summary.legacyKeyCount} re-keyed old object(s) pending; deleted ${summary.deletedCount}, kept ${summary.keptReferencedCount} still referenced, ${summary.notRekeyedCount} not re-keyed yet. Failures: ${summary.failureCount}.`,
+    `${summary.legacyKeyCount} re-keyed old object(s) pending; deleted ${summary.deletedCount}, kept ${summary.keptReferencedCount} still referenced (${summary.keptForumPhotoCount} by a forum photo), ${summary.notRekeyedCount} not re-keyed yet. Failures: ${summary.failureCount}.`,
   ];
 }

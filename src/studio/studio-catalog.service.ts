@@ -746,7 +746,7 @@ export class StudioCatalogService {
       remindedIds,
       foundingIds,
     ] = await Promise.all([
-      this.followers.loadFollowerCountsFor([persona.id]),
+      this.followers.loadFollowerCountsFor([persona.id], viewerId),
       this.followers.viewerFollowingFor(viewerId, [persona.id]),
       this.releaseExtras.supportLinksFor(persona.id),
       this.releaseExtras.reminderStatesFor(

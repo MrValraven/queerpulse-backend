@@ -3,6 +3,10 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
 import { RsvpStatus } from './entities/event-rsvp.entity';
 import { EventPhotosService } from './event-photos.service';
 
@@ -100,7 +104,6 @@ function build(
       ),
   };
   const storage = {
-    createPresignedDownload: jest.fn().mockResolvedValue('https://signed/url'),
     deleteObjectByReference: jest.fn().mockResolvedValue(true),
   };
   const mediaCropService = {
@@ -137,6 +140,9 @@ function build(
 }
 
 describe('EventPhotosService', () => {
+  beforeAll(() => setImageUrlBase('https://api.test'));
+  afterAll(() => resetImageUrlBaseForTesting());
+
   it('attach: rejects a non-organizer', async () => {
     const { service } = build();
     await expect(
@@ -151,14 +157,14 @@ describe('EventPhotosService', () => {
     ).rejects.toBeInstanceOf(ForbiddenException);
   });
 
-  it('attach: organizer records the row and returns a presigned view', async () => {
+  it('attach: organizer records the row and returns a files route view', async () => {
     const { service, photos } = build();
     const view = await service.attach('poetry-night', organizer, {
       key: GATHERING_KEY,
       caption: 'the toast',
     });
     expect(photos.save).toHaveBeenCalled();
-    expect(view.url).toBe('https://signed/url');
+    expect(view.url).toBe(`https://api.test/files/${GATHERING_KEY}`);
     expect(view.caption).toBe('the toast');
   });
 

@@ -51,7 +51,7 @@ describe('EventCohostInvitesService', () => {
     isTakenDown: jest.Mock;
   };
   let blockFilter: { isBlockedEitherWay: jest.Mock };
-  let connectionsService: { mutualCountsByUserIds: jest.Mock };
+  let connectionsService: { visibleMutualCountsByUserIds: jest.Mock };
   let emitter: { emit: jest.Mock };
 
   beforeEach(async () => {
@@ -102,7 +102,7 @@ describe('EventCohostInvitesService', () => {
     };
     blockFilter = { isBlockedEitherWay: jest.fn().mockResolvedValue(false) };
     connectionsService = {
-      mutualCountsByUserIds: jest.fn().mockResolvedValue(new Map()),
+      visibleMutualCountsByUserIds: jest.fn().mockResolvedValue(new Map()),
     };
     emitter = { emit: jest.fn() };
 
@@ -406,7 +406,7 @@ describe('EventCohostInvitesService', () => {
       });
       events.count.mockResolvedValue(14);
       rsvps.count.mockResolvedValueOnce(22).mockResolvedValueOnce(4);
-      connectionsService.mutualCountsByUserIds.mockResolvedValue(
+      connectionsService.visibleMutualCountsByUserIds.mockResolvedValue(
         new Map([['host-1', 11]]),
       );
 

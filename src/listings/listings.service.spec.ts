@@ -13,12 +13,15 @@ import { DataSource, EntityManager, In, IsNull, MoreThan, Not } from 'typeorm';
 import { DEFAULT_LIST_LIMIT } from '../common/pagination';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { SafeSpaceVisitsService } from '../safe-space-vouches/safe-space-visits.service';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { ADULT_LISTING_CATEGORY_SLUG } from './listing-categories';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { MessagingService } from '../messaging/messaging.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { StorageService } from '../storage/storage.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { ReportsService } from '../reports/reports.service';
 import {
   foldedHaystack,
@@ -280,6 +283,19 @@ describe('ListingsService', () => {
     listingIdsCoManagedBy: jest.Mock;
   };
   let adminQueueNotifications: { announce: jest.Mock };
+  // The takedown half of the public-link rule (ENG-742): which successor
+  // slugs a moderator has hidden or removed. Empty by default.
+  let contentModeration: { statesForAnyType: jest.Mock };
+  // SEC-160: copy on write. Hands every photo back as it is unless a case
+  // makes it answer with a copy.
+  // ENG-743: `replacedPhotosSafeToDelete` passes every value through by
+  // default (nothing else references it); ENG-747: `discardSlotPhotoCopies`
+  // records the copies a failed write leaves.
+  let slotPhotoKeys: {
+    adoptPhotoKeyForSlot: jest.Mock;
+    replacedPhotosSafeToDelete: jest.Mock;
+    discardSlotPhotoCopies: jest.Mock;
+  };
   let reports: { create: jest.Mock };
   // The stub `EntityManager` every `dataSource.transaction(...)` call in a
   // given test is handed — see `buildTransactionManager`'s doc comment for
@@ -350,6 +366,16 @@ describe('ListingsService', () => {
       isActiveCoManager: jest.fn().mockResolvedValue(false),
       listingIdsCoManagedBy: jest.fn().mockResolvedValue([]),
     };
+    contentModeration = {
+      statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+    };
+    slotPhotoKeys = {
+      adoptPhotoKeyForSlot: jest.fn((value: string) => Promise.resolve(value)),
+      replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
+        Promise.resolve(values),
+      ),
+      discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
+    };
     adminQueueNotifications = {
       announce: jest.fn().mockResolvedValue(undefined),
     };
@@ -414,6 +440,8 @@ describe('ListingsService', () => {
           provide: SafeSpaceVisitsService,
           useValue: { countIndependentVisits: jest.fn() },
         },
+        { provide: ContentModerationService, useValue: contentModeration },
+        { provide: SlotPhotoKeysService, useValue: slotPhotoKeys },
       ],
     }).compile();
     service = module.get(ListingsService);
@@ -2919,6 +2947,189 @@ describe('ListingsService', () => {
       });
       expect(listings.save).not.toHaveBeenCalled();
     });
+
+    it('accepts a live successor the caller co-manages (ENG-742)', async () => {
+      listings.findOne
+        .mockResolvedValueOnce(baseListing({ ownerId: 'owner-1' }))
+        .mockResolvedValueOnce(
+          baseListing({
+            id: SUCCESSOR_ID,
+            ownerId: 'partner-1',
+            status: ListingStatus.Live,
+          }),
+        );
+      coManagers.listingIdsCoManagedBy.mockResolvedValue([SUCCESSOR_ID]);
+
+      await service.setOperatingState('QPL-2026-0001', 'owner-1', {
+        state: ListingOperatingState.Moved,
+        movedToAddress: 'Rua Nova 1',
+        movedToListingId: SUCCESSOR_ID,
+      });
+
+      expect(listings.save).toHaveBeenCalledWith(
+        expect.objectContaining({ movedToListingId: SUCCESSOR_ID }),
+      );
+    });
+
+    it.each([
+      [
+        'permanently closed',
+        { operatingState: ListingOperatingState.PermanentlyClosed },
+        false,
+      ],
+      ['in the 18+ category', { cats: [ADULT_LISTING_CATEGORY_SLUG] }, false],
+      ['taken down by a moderator', {}, true],
+    ])(
+      'refuses an own successor that is %s, as the banner would drop it (ENG-742)',
+      async (_case, successorOverrides, isTakenDown) => {
+        listings.findOne
+          .mockResolvedValueOnce(baseListing({ ownerId: 'owner-1' }))
+          .mockResolvedValueOnce(
+            baseListing({
+              id: SUCCESSOR_ID,
+              slug: 'new-home',
+              ownerId: 'owner-1',
+              status: ListingStatus.Live,
+              ...successorOverrides,
+            }),
+          );
+        if (isTakenDown) {
+          contentModeration.statesForAnyType.mockResolvedValue(
+            new Map([['new-home', { hidden: true, removed: false }]]),
+          );
+        }
+
+        await expect(
+          service.setOperatingState('QPL-2026-0001', 'owner-1', {
+            state: ListingOperatingState.Moved,
+            movedToAddress: 'Rua Nova 1',
+            movedToListingId: SUCCESSOR_ID,
+          }),
+        ).rejects.toMatchObject({
+          response: { code: 'MOVED_TO_LISTING_NOT_LIVE' },
+        });
+        expect(listings.save).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe('listMovedToCandidates (ENG-742)', () => {
+    it('offers only what the successor check accepts', async () => {
+      const editedListing = baseListing({ ownerId: 'owner-1' });
+      listings.findOne.mockResolvedValueOnce(editedListing);
+      coManagers.listingIdsCoManagedBy.mockResolvedValue(['co-managed-1']);
+      listings.find.mockResolvedValueOnce([
+        baseListing({
+          id: 'owned-live',
+          slug: 'owned-live',
+          name: 'Owned Live',
+          address: ' Rua Nova 1 ',
+          ownerId: 'owner-1',
+          status: ListingStatus.Live,
+        }),
+        baseListing({
+          id: 'co-managed-1',
+          slug: 'co-managed',
+          name: 'Co Managed',
+          address: '',
+          ownerId: 'partner-1',
+          status: ListingStatus.Live,
+        }),
+        baseListing({
+          id: 'owned-hidden',
+          ownerId: 'owner-1',
+          status: ListingStatus.Live,
+          isHiddenByOwner: true,
+        }),
+        baseListing({
+          id: 'owned-in-review',
+          ownerId: 'owner-1',
+          status: ListingStatus.Review,
+        }),
+        { ...editedListing, status: ListingStatus.Live },
+      ]);
+
+      await expect(
+        service.listMovedToCandidates('QPL-2026-0001', 'owner-1'),
+      ).resolves.toEqual([
+        {
+          id: 'owned-live',
+          slug: 'owned-live',
+          name: 'Owned Live',
+          address: 'Rua Nova 1',
+        },
+        {
+          id: 'co-managed-1',
+          slug: 'co-managed',
+          name: 'Co Managed',
+          address: null,
+        },
+      ]);
+    });
+
+    it('leaves out a permanently closed, an 18+ and a taken-down listing', async () => {
+      listings.findOne.mockResolvedValueOnce(
+        baseListing({ ownerId: 'owner-1' }),
+      );
+      listings.find.mockResolvedValueOnce([
+        baseListing({
+          id: 'owned-closed',
+          slug: 'owned-closed',
+          ownerId: 'owner-1',
+          status: ListingStatus.Live,
+          operatingState: ListingOperatingState.PermanentlyClosed,
+        }),
+        baseListing({
+          id: 'owned-adult',
+          slug: 'owned-adult',
+          ownerId: 'owner-1',
+          status: ListingStatus.Live,
+          cats: [ADULT_LISTING_CATEGORY_SLUG],
+        }),
+        baseListing({
+          id: 'owned-taken-down',
+          slug: 'owned-taken-down',
+          ownerId: 'owner-1',
+          status: ListingStatus.Live,
+        }),
+        baseListing({
+          id: 'owned-moved',
+          slug: 'owned-moved',
+          name: 'Owned Moved',
+          address: '',
+          ownerId: 'owner-1',
+          status: ListingStatus.Live,
+          operatingState: ListingOperatingState.Moved,
+        }),
+      ]);
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['owned-taken-down', { hidden: false, removed: true }]]),
+      );
+
+      await expect(
+        service.listMovedToCandidates('QPL-2026-0001', 'owner-1'),
+      ).resolves.toEqual([
+        {
+          id: 'owned-moved',
+          slug: 'owned-moved',
+          name: 'Owned Moved',
+          address: null,
+        },
+      ]);
+    });
+
+    it('404s a caller who does not manage the listing', async () => {
+      scopeFindOneToOwner(
+        listings.findOne,
+        'owner-1',
+        baseListing({ ownerId: 'owner-1' }),
+      );
+
+      await expect(
+        service.listMovedToCandidates('QPL-2026-0001', 'someone-else'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(listings.find).not.toHaveBeenCalled();
+    });
   });
 
   describe('setStatus', () => {
@@ -4863,6 +5074,217 @@ describe('ListingsService', () => {
         ).rejects.toThrow('alt text for the main photo');
         expect(listings.save).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('library photo copy on write (SEC-160)', () => {
+    const OWNER_ID = '11111111-1111-4111-8111-111111111111';
+    const AVATAR_KEY = `avatars/${OWNER_ID}/22222222-2222-4222-8222-222222222222.webp`;
+    const COPIED_PHOTO_KEY = `listing-photos/${OWNER_ID}/33333333-3333-4333-8333-333333333333.webp`;
+    const COPIED_COVER_KEY = `listing-covers/${OWNER_ID}/44444444-4444-4444-8444-444444444444.webp`;
+    const OLD_PHOTO_KEY = `listing-photos/${OWNER_ID}/55555555-5555-4555-8555-555555555555.webp`;
+
+    const lastSavedRow = (): Listing => {
+      const saveCalls = listings.save.mock.calls as [Listing][];
+      const lastCall = saveCalls[saveCalls.length - 1];
+      expect(lastCall).toBeDefined();
+      return lastCall![0];
+    };
+
+    const storage = () =>
+      (
+        service as unknown as {
+          storage: { deleteObjectByReference: jest.Mock };
+        }
+      ).storage;
+
+    it('stores the listing-photo copy of an avatar picked for the gallery', async () => {
+      listings.findOne.mockResolvedValue(baseListing({ ownerId: OWNER_ID }));
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockImplementation((value: string) =>
+        Promise.resolve(value === AVATAR_KEY ? COPIED_PHOTO_KEY : value),
+      );
+
+      await service.update('QPL-2026-0001', OWNER_ID, {
+        photoGallery: [{ image: AVATAR_KEY, alt: 'The bar' }],
+      });
+
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
+        AVATAR_KEY,
+        'listing-photo',
+        OWNER_ID,
+        expect.any(Array),
+      );
+      expect(lastSavedRow().photoGallery?.[0]?.image).toBe(COPIED_PHOTO_KEY);
+    });
+
+    it('adopts the cover as a listing-cover on create', async () => {
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockImplementation((value: string) =>
+        Promise.resolve(value === AVATAR_KEY ? COPIED_COVER_KEY : value),
+      );
+
+      await service.create(OWNER_ID, {
+        name: 'Lux Café',
+        path: 'claim',
+        hours: {
+          Mon: { open: true, intervals: [{ from: '09:00', to: '17:00' }] },
+        },
+        photoGallery: [
+          { image: 'https://example.com/front.jpg', alt: 'The front door' },
+        ],
+        coverPhoto: { image: AVATAR_KEY, alt: 'Front door' },
+      } as CreateListingDto);
+
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
+        AVATAR_KEY,
+        'listing-cover',
+        OWNER_ID,
+        [],
+      );
+      expect(lastSavedRow().coverPhoto?.image).toBe(COPIED_COVER_KEY);
+    });
+
+    it('copies one value sent to two slots once', async () => {
+      listings.findOne.mockResolvedValue(baseListing({ ownerId: OWNER_ID }));
+
+      await service.update('QPL-2026-0001', OWNER_ID, {
+        photoGallery: [{ image: AVATAR_KEY, alt: 'The bar' }],
+        coverPhoto: { image: AVATAR_KEY, alt: 'The bar' },
+      });
+
+      const avatarAdoptions =
+        slotPhotoKeys.adoptPhotoKeyForSlot.mock.calls.filter(
+          ([value]) => value === AVATAR_KEY,
+        );
+      expect(avatarAdoptions).toHaveLength(1);
+    });
+
+    it('never deletes a replaced avatar-kind photo from the member library', async () => {
+      listings.findOne.mockResolvedValue(
+        baseListing({
+          ownerId: OWNER_ID,
+          photoGallery: [
+            { image: AVATAR_KEY, alt: 'The bar', caption: '' },
+            { image: OLD_PHOTO_KEY, alt: 'The door', caption: '' },
+          ],
+        }),
+      );
+
+      await service.update('QPL-2026-0001', OWNER_ID, { photoGallery: [] });
+
+      expect(storage().deleteObjectByReference).not.toHaveBeenCalledWith(
+        AVATAR_KEY,
+      );
+      expect(storage().deleteObjectByReference).toHaveBeenCalledWith(
+        OLD_PHOTO_KEY,
+      );
+    });
+
+    // ENG-743: a listing-kind photo may be a library photo another listing,
+    // review or forum post still shows.
+    it('keeps a replaced photo the reference check finds elsewhere', async () => {
+      listings.findOne.mockResolvedValue(
+        baseListing({
+          ownerId: OWNER_ID,
+          photoGallery: [
+            { image: OLD_PHOTO_KEY, alt: 'The door', caption: '' },
+          ],
+        }),
+      );
+      slotPhotoKeys.replacedPhotosSafeToDelete.mockResolvedValue([]);
+
+      await service.update('QPL-2026-0001', OWNER_ID, { photoGallery: [] });
+
+      expect(slotPhotoKeys.replacedPhotosSafeToDelete).toHaveBeenCalledWith([
+        OLD_PHOTO_KEY,
+      ]);
+      expect(storage().deleteObjectByReference).not.toHaveBeenCalled();
+    });
+
+    it('keeps every replaced photo when the reference check fails', async () => {
+      listings.findOne.mockResolvedValue(
+        baseListing({
+          ownerId: OWNER_ID,
+          photoGallery: [
+            { image: OLD_PHOTO_KEY, alt: 'The door', caption: '' },
+          ],
+        }),
+      );
+      slotPhotoKeys.replacedPhotosSafeToDelete.mockRejectedValue(
+        new Error('connection terminated'),
+      );
+
+      await expect(
+        service.update('QPL-2026-0001', OWNER_ID, { photoGallery: [] }),
+      ).resolves.toBeDefined();
+      expect(storage().deleteObjectByReference).not.toHaveBeenCalled();
+    });
+
+    // ENG-747: copies made for a write that fails are removed, and the
+    // write's own error reaches the caller.
+    it('removes the copies made before a later slot copy fails', async () => {
+      const STORY_COVER_KEY = `story-covers/${OWNER_ID}/66666666-6666-4666-8666-666666666666.webp`;
+      const copyFailure = new Error('copy failed');
+      listings.findOne.mockResolvedValue(baseListing({ ownerId: OWNER_ID }));
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockImplementation((value: string) =>
+        value === STORY_COVER_KEY
+          ? Promise.reject(copyFailure)
+          : Promise.resolve(value === AVATAR_KEY ? COPIED_PHOTO_KEY : value),
+      );
+
+      await expect(
+        service.update('QPL-2026-0001', OWNER_ID, {
+          photoGallery: [{ image: AVATAR_KEY, alt: 'The bar' }],
+          coverPhoto: { image: STORY_COVER_KEY, alt: 'The bar' },
+        }),
+      ).rejects.toBe(copyFailure);
+      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
+        COPIED_PHOTO_KEY,
+      ]);
+      expect(listings.save).not.toHaveBeenCalled();
+    });
+
+    it('removes the copy when the create insert fails', async () => {
+      const insertFailure = new Error('connection terminated');
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockImplementation((value: string) =>
+        Promise.resolve(value === AVATAR_KEY ? COPIED_COVER_KEY : value),
+      );
+      listings.save.mockRejectedValueOnce(insertFailure);
+
+      await expect(
+        service.create(OWNER_ID, {
+          name: 'Lux Café',
+          path: 'claim',
+          hours: {
+            Mon: { open: true, intervals: [{ from: '09:00', to: '17:00' }] },
+          },
+          photoGallery: [
+            { image: 'https://example.com/front.jpg', alt: 'The front door' },
+          ],
+          coverPhoto: { image: AVATAR_KEY, alt: 'Front door' },
+        } as CreateListingDto),
+      ).rejects.toBe(insertFailure);
+      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
+        COPIED_COVER_KEY,
+      ]);
+    });
+
+    it('removes nothing when a failed write made no copy', async () => {
+      const insertFailure = new Error('connection terminated');
+      listings.save.mockRejectedValueOnce(insertFailure);
+
+      await expect(
+        service.create(OWNER_ID, {
+          name: 'Lux Café',
+          path: 'claim',
+          hours: {
+            Mon: { open: true, intervals: [{ from: '09:00', to: '17:00' }] },
+          },
+          photoGallery: [
+            { image: 'https://example.com/front.jpg', alt: 'The front door' },
+          ],
+        } as CreateListingDto),
+      ).rejects.toBe(insertFailure);
+      expect(slotPhotoKeys.discardSlotPhotoCopies).not.toHaveBeenCalled();
     });
   });
 });

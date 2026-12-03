@@ -1,5 +1,4 @@
 import { EntityManager, Repository, SelectQueryBuilder } from 'typeorm';
-import { IdentityKind } from '../identities/entities/identity.entity';
 import {
   DocumentAttachment,
   GifAttachment,
@@ -26,6 +25,12 @@ import { UPLOAD_KIND_SPECS } from './upload-kinds';
 
 // Final fix F1 (C1): which attachments are served by message, and who may
 // fetch them. See `message-attachment-reference.ts` for the reference itself.
+//
+// Members-only images (2026-12-02): every image and document message, in
+// every conversation type, is served by its reference. A storage key names
+// its uploader's user id and a raw key route answered with a presigned
+// bucket URL anyone could open for five minutes, so no read hands a message
+// image or document key to the browser any more.
 
 /** The row fields the helpers below read. */
 export interface MessageAttachmentRow {
@@ -36,46 +41,24 @@ export interface MessageAttachmentRow {
 }
 
 /**
- * Whether a message was sent AS a business, persona or company. A present
- * `senderIdentityId` that did not resolve counts as one: it is a former
- * business (`renderMessageSender` names it `FORMER_IDENTITY_AUTHOR` for the
- * same reason), so its attachments stay behind the reference too.
- */
-export function isSentAsMailboxIdentity(
-  message: Pick<MessageAttachmentRow, 'senderIdentityId'>,
-  identityKindById: ReadonlyMap<string, IdentityKind>,
-): boolean {
-  const senderIdentityId = message.senderIdentityId;
-  return (
-    Boolean(senderIdentityId) &&
-    identityKindById.get(senderIdentityId!) !== IdentityKind.Profile
-  );
-}
-
-/**
- * The message as every read renders it: an image or document sent as a
- * business, persona or company carries its opaque reference in place of its
- * storage key (an image's `previewUrl` too, the same bytes), so the serialized
- * URL names the message alone. The rendering depends on the message alone,
- * so a customer and every staff member receive the same URL. Every other message, personal and group
- * messages, GIFs and stickers included, is returned as it came. The stored
- * row is never changed: the return value is a copy.
+ * The message as every read renders it: an image or document carries its
+ * opaque reference as its URL (an image's `previewUrl` too, the same
+ * bytes), so the serialized URL names the message alone and the storage
+ * key stays on the server. This holds
+ * in a personal thread, a group, a matched Go together chat and a business
+ * mailbox alike, whoever sent it. The rendering depends on the message
+ * alone, so every viewer receives the same URL. GIFs (provider URLs) and
+ * stickers (platform artwork) are returned as they came. The stored row is
+ * never changed: the return value is a copy.
  */
 export function withMessageAttachmentRoute<Row extends MessageAttachmentRow>(
   message: Row,
-  identityKindById: ReadonlyMap<string, IdentityKind>,
-  // PRD-423: an image or document in a matched Go together chat renders by
-  // reference whoever sent it, since its storage key names the uploader's
-  // user id, which a matched chat never hands the other members.
-  options: { isMatchedChat?: boolean } = {},
 ): Row {
   const attachment = message.attachment;
   if (
     !attachment ||
     (message.kind !== MessageKind.Image &&
-      message.kind !== MessageKind.Document) ||
-    (!options.isMatchedChat &&
-      !isSentAsMailboxIdentity(message, identityKindById))
+      message.kind !== MessageKind.Document)
   ) {
     return message;
   }
@@ -130,16 +113,16 @@ export function messageAttachmentRouteStorageKey(
  * refuses it. A member's own "clear chat" writes `cleared_at` alone and keeps
  * its access, as before.
  *
- * Fix round N1: two more rules. A message a moderator hid or removed
+ * Fix round N1: a message a moderator hid or removed
  * (`notModeratedMessagePredicate`, the takedown clause every message
  * listing composes) is refused, since the thread renders it without its
- * attachment. And only a message sent as a business, persona or company
- * qualifies, the one case the readers render by reference
- * (`isSentAsMailboxIdentity`): its `sender_identity_id` is set and names no
- * `profile` identity, a deleted business included. PRD-423: so does any
- * message in a matched Go together chat, which the readers render by
- * reference too. Any other personal message keeps the key route, with that
- * route's suspended-uploader rule.
+ * attachment.
+ *
+ * Members-only images (2026-12-02): every image and document message
+ * qualifies, whichever conversation holds it and whoever sent it, because
+ * every read renders it by reference (`withMessageAttachmentRoute`). The
+ * uploader's suspension is applied afterwards, by
+ * `isMessageAttachmentUploaderWithheld`.
  */
 export function viewableMessageAttachmentQuery(
   messages: Repository<Message>,
@@ -181,8 +164,7 @@ export function viewableMessageAttachmentQuery(
     )
     .andWhere(notModeratedMessagePredicate('message'), {
       messageSubjectType: MESSAGE_SUBJECT_TYPE,
-    })
-    .andWhere(`(${SENT_AS_MAILBOX_IDENTITY_SQL} OR ${IN_MATCHED_CHAT_SQL})`);
+    });
 }
 
 /** The message was sent as a business, persona or company: its
@@ -195,11 +177,9 @@ const SENT_AS_MAILBOX_IDENTITY_SQL = `(message.sender_identity_id IS NOT NULL
           AND "attachment_sender_identity"."kind" = 'profile'
       ))`;
 
-/** PRD-423: the message sits in a matched Go together chat, whose readers
- *  render every image and document by reference
- *  (`withMessageAttachmentRoute`'s `isMatchedChat`). The durable flag
- *  decides, with a live group link counting too, as `memberNameOptionsFor`
- *  reads it. */
+/** PRD-423: the message sits in a matched Go together chat, whose member
+ *  names are masked. The durable flag decides, with a live group link
+ *  counting too, as `memberNameOptionsFor` reads it. */
 const IN_MATCHED_CHAT_SQL = `EXISTS (
         SELECT 1 FROM "conversations" "attachment_matched_chat"
         WHERE "attachment_matched_chat"."id" = message.conversation_id
@@ -207,29 +187,36 @@ const IN_MATCHED_CHAT_SQL = `EXISTS (
             OR "attachment_matched_chat"."event_match_group_id" IS NOT NULL)
       )`;
 
+/** Whether the uploader's suspension applies to a message's attachment: a
+ *  member's own photo or document, which is every message sent as the
+ *  member themself, plus every message of a matched Go together chat
+ *  (PRD-423 keeps that chat's rule for a mailbox reply in it too). A reply
+ *  sent as a business, persona or company elsewhere is the business's
+ *  photo, and no staff member's suspension shows on it. */
+const UPLOADER_SUSPENSION_APPLIES_SQL = `(${IN_MATCHED_CHAT_SQL} OR NOT ${SENT_AS_MAILBOX_IDENTITY_SQL})`;
+
 /**
- * PRD-423 (opaque member keys): whether the bytes of a matched Go together
- * chat attachment at `storageKey` are withheld from `viewerId` because their
- * uploader is suspended or banned. A matched chat renders a member's own
- * photo or document by reference (`withMessageAttachmentRoute`'s
- * `isMatchedChat`), so the reference route, and a forward of the reference,
- * apply the rule the key route (`GET /files/*`) applies to that member's
- * media: withheld from everyone but the uploader and platform staff. A
- * mailbox reply keeps the reference route's own rule (the business sent it,
- * and no staff member's suspension shows). `isInMatchedChat` comes from the
- * same query that found the message (`findViewableMessageAttachment`), so
- * any other conversation answers false with no read at all.
+ * Members-only images (2026-12-02), widening PRD-423: whether the bytes of a
+ * message attachment at `storageKey` are withheld from `viewerId` because
+ * their uploader is suspended or banned. Every image and document renders by
+ * reference (`withMessageAttachmentRoute`), so the reference route, and a
+ * forward of the reference, apply the rule the key route (`GET /files/*`)
+ * applies to a member's media: withheld from everyone but the uploader and
+ * platform staff. `isUploaderSuspensionApplied` comes from the same query
+ * that found the message (`findViewableMessageAttachment`): a business,
+ * persona or company reply outside a matched chat answers false with no read
+ * at all.
  */
-export async function isMatchedChatUploaderWithheld(
+export async function isMessageAttachmentUploaderWithheld(
   manager: Pick<EntityManager, 'findOne'>,
   input: {
-    isInMatchedChat: boolean;
+    isUploaderSuspensionApplied: boolean;
     storageKey: string;
     viewerId: string;
     isStaffViewer: boolean;
   },
 ): Promise<boolean> {
-  if (!input.isInMatchedChat) return false;
+  if (!input.isUploaderSuspensionApplied) return false;
   const uploaderId = storageKeyOwnerId(input.storageKey);
   if (!uploaderId || uploaderId === input.viewerId || input.isStaffViewer) {
     return false;
@@ -241,21 +228,29 @@ export async function isMatchedChatUploaderWithheld(
   return uploader?.status === UserStatus.Suspended;
 }
 
-/** The raw column `findViewableMessageAttachment` reads the matched chat
- *  flag from. */
+/** The raw columns `findViewableMessageAttachment` reads its flags from. */
 const IS_IN_MATCHED_CHAT_ALIAS = 'is_in_matched_chat';
+const IS_UPLOADER_SUSPENSION_APPLIED_ALIAS = 'is_uploader_suspension_applied';
 
 /**
  * PRD-423: the one message `query` (a `viewableMessageAttachmentQuery`)
- * finds, with whether it sits in a matched Go together chat, read in the
- * same query through the clause the viewability rule already evaluates
- * (`IN_MATCHED_CHAT_SQL`). Null when the requester may not see it.
+ * finds, with whether it sits in a matched Go together chat and whether its
+ * uploader's suspension applies (`UPLOADER_SUSPENSION_APPLIES_SQL`), both
+ * read in the same query. Null when the requester may not see it.
  */
 export async function findViewableMessageAttachment(
   query: SelectQueryBuilder<Message>,
-): Promise<{ message: Message; isInMatchedChat: boolean } | null> {
+): Promise<{
+  message: Message;
+  isInMatchedChat: boolean;
+  isUploaderSuspensionApplied: boolean;
+} | null> {
   const { entities, raw } = await query
     .addSelect(IN_MATCHED_CHAT_SQL, IS_IN_MATCHED_CHAT_ALIAS)
+    .addSelect(
+      UPLOADER_SUSPENSION_APPLIES_SQL,
+      IS_UPLOADER_SUSPENSION_APPLIED_ALIAS,
+    )
     .getRawAndEntities();
   const message = entities[0];
   if (!message) return null;
@@ -263,5 +258,7 @@ export async function findViewableMessageAttachment(
   return {
     message,
     isInMatchedChat: row?.[IS_IN_MATCHED_CHAT_ALIAS] === true,
+    isUploaderSuspensionApplied:
+      row?.[IS_UPLOADER_SUSPENSION_APPLIED_ALIAS] === true,
   };
 }

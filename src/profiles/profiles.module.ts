@@ -11,6 +11,7 @@ import { ContentModerationModule } from '../content-moderation/content-moderatio
 import { EventsModule } from '../events/events.module';
 import { HandlesModule } from '../handles/handles.module';
 import { MediaCropsModule } from '../media-crops/media-crops.module';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { SocialModule } from '../social/social.module';
 import { StorageModule } from '../storage/storage.module';
 import { UsersModule } from '../users/users.module';
@@ -79,6 +80,9 @@ import { ProfilesService } from './profiles.service';
     // `StorageService` — delete the previous avatar object when `updateMe`
     // replaces or clears `avatarUrl`, so a superseded upload stops orphaning.
     StorageModule,
+    // `PublicCopiesService`: `updateMe` drops the opt-in public page's
+    // outdated public copies. Imports only `StorageModule`, so no cycle.
+    PublicCopiesModule,
     // `ContentModerationService` — the member read path honours a moderator
     // `hide_content`/`remove_content` takedown on a `member` subject.
     ContentModerationModule,

@@ -3,6 +3,7 @@ import { Event, EventStatus } from '../events/entities/event.entity';
 import { EVENT_CANCELLED } from '../events/event.events';
 import { QUIZSHOW_OWNER_ERASING } from '../quizshow/quizshow-owner-erasure.events';
 import { NotificationType } from '../notifications/entities/notification.entity';
+import { forumThreadLiveSql } from '../forum/forum-threads.service';
 import { ContentOwnerErasureService } from './content-owner-erasure.service';
 
 const HOUR_IN_MILLISECONDS = 3_600_000;
@@ -392,6 +393,20 @@ describe('ContentOwnerErasureService forum threads', () => {
   it('deletes a scheduled thread', async () => {
     const deletion = await threadDeletion();
     expect(deletion.sql).toContain('NOT ("t".published_at <= now()');
+  });
+
+  it('deletes a thread its community archive holds, co-authored or not (ENG-765)', async () => {
+    const deletion = await threadDeletion();
+    // The hold rides inside the negated gate, ahead of the co-author group,
+    // so a co-author does not save a held thread from going public after an
+    // unarchive.
+    const liveGate = forumThreadLiveSql('"t"').replace(/\s+/g, ' ');
+    const heldArmAt = deletion.sql.indexOf(`NOT (${liveGate})`);
+    expect(heldArmAt).toBeGreaterThan(-1);
+    expect(deletion.sql).toContain('"held_c"."archived_at" IS NOT NULL');
+    expect(deletion.sql.indexOf('"t"."co_author_id"')).toBeGreaterThan(
+      heldArmAt,
+    );
   });
 
   it('deletes a thread pending review or rejected', async () => {

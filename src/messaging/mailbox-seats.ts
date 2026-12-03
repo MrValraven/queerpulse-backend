@@ -523,7 +523,9 @@ export function isCustomerSeatExcludedByIdentityBlock(
  * there (a co-manager removed, a listing transferred, a persona handed
  * over). The customer wrote to the business, so a former employee has no
  * standing in its customers' threads: such a seat reads, writes and joins
- * nothing, as though it were never seated. A group leaver's seat and a
+ * nothing. ENG-768: `MessagingCoreService.requireParticipant` answers it with
+ * the coded `IDENTITY_NOT_STAFF` refusal, which names the departure, the
+ * member's own fact, ahead of any block. A group leaver's seat and a
  * customer's seat speak for the member themself and never match. Rehiring
  * clears `leftAt` on the same row, which restores access.
  *

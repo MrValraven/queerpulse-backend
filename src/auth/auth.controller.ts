@@ -27,7 +27,7 @@ import {
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import { timingSafeEqual } from 'node:crypto';
-import { isURL } from 'class-validator';
+import { isURL, isUUID } from 'class-validator';
 import { Request, Response } from 'express';
 import { PushService } from '../push/push.service';
 import { User, UserStatus } from '../users/entities/user.entity';
@@ -35,6 +35,7 @@ import { UsersService } from '../users/users.service';
 import { JoinRequestsService } from '../membership/join-requests.service';
 import {
   setAuthCookies,
+  clearAccessCookie,
   clearAuthCookies,
   clearCsrfCookie,
   clearOAuthStateCookie,
@@ -84,6 +85,26 @@ import { FeatureAccessService } from '../early-access/feature-access.service';
  * database revoke failed. The sessions page maps it to its own copy.
  */
 export const SESSIONS_NOT_REVOKED_CODE = 'SESSIONS_NOT_REVOKED';
+
+/**
+ * ENG-741: `POST /auth/logout` answers 503 with this code when the session
+ * could not be revoked (a database fault). The client keeps its pending-logout
+ * marker and sends the logout again, since the refresh cookie logout leaves in
+ * the jar would otherwise still name a live session.
+ */
+export const LOGOUT_NOT_CONFIRMED_CODE = 'LOGOUT_NOT_CONFIRMED';
+
+/**
+ * ENG-741: the optional `sessionId` a logout body carries (the session the
+ * client means to end, as `GET /auth/me` reported it), or `null` when it is
+ * absent or not a UUID. Never throws: logout ignores a malformed value and
+ * behaves as an unbound logout.
+ */
+export function loggedOutSessionId(body: unknown): string | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const candidate = (body as Record<string, unknown>).sessionId;
+  return typeof candidate === 'string' && isUUID(candidate) ? candidate : null;
+}
 
 /** Same ceiling `PushSubscribeDto.endpoint` stores, so no longer value can match a row. */
 const PUSH_ENDPOINT_MAX_LENGTH = 1024;
@@ -415,10 +436,31 @@ export class AuthController {
 
   // @Public so an EXPIRED access token still logs the user out (JwtAuthGuard is
   // skipped) — but it stays a POST behind the global CsrfGuard, so it remains
-  // CSRF-protected. Best-effort: revoke the refresh row if we can, ALWAYS clear
-  // cookies, ALWAYS return ok.
+  // CSRF-protected.
+  //
+  // ENG-741: a logout can never end a session created after it, by
+  // construction:
+  //   - It never clears the refresh cookie (`clearSignedOutCookies`). The
+  //     refresh token is opaque and revoked server-side, so a response that
+  //     lands after a newer sign-in can drop at most that session's access
+  //     cookie, which the SPA's on-401 refresh restores.
+  //   - A body naming `sessionId` binds the logout to that session. When the
+  //     browser now holds a DIFFERENT session's refresh cookie (a newer
+  //     sign-in replaced it), nothing of that session is touched and no
+  //     cookie is cleared; the named session is revoked only when it belongs
+  //     to the member whose cookie was presented.
+  // A revoke that fails answers 503 `LOGOUT_NOT_CONFIRMED` so the client
+  // keeps its marker and retries: with the refresh cookie kept, answering 200
+  // would leave a live session in the jar.
   @ApiOperation({ summary: 'Log out this device and clear auth cookies.' })
-  @ApiCreatedResponse({ description: 'Logged out; auth cookies cleared.' })
+  @ApiCreatedResponse({
+    description:
+      'Logged out; access, CSRF and trusted-requester cookies cleared, or nothing cleared when the browser holds a newer session.',
+  })
+  @ApiServiceUnavailableResponse({
+    description:
+      'The session could not be revoked (code LOGOUT_NOT_CONFIRMED). The client keeps its pending logout and retries.',
+  })
   @Version(VERSION_NEUTRAL)
   @Public()
   @Post('logout')
@@ -426,40 +468,99 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
     // Typed `unknown` on purpose: the global ValidationPipe skips it, so a
-    // malformed body is ignored here instead of failing the logout with a 400
-    // before the cookies are cleared. Read through `signedOutPushEndpoint`.
+    // malformed body is ignored here, never failing the logout with a 400
+    // before the cookies are cleared. Read through `signedOutPushEndpoint`
+    // and `loggedOutSessionId`.
     @Body() body: unknown,
   ): Promise<{ ok: true }> {
     const raw = this.presentingRefreshToken(req);
-    if (raw) {
-      let ownerId: string | null = null;
-      try {
-        ownerId = await this.authService.revokeRefreshToken(raw);
-      } catch {
-        // Best-effort: a bad/unknown refresh token must not block logout.
-      }
-      // ENG-225: the client names this device's push endpoint in the logout
-      // request itself, so sign-out is one request dispatched at the click and
-      // this device stops receiving the member's pushes even when the tab is
-      // closed straight after. Removed only for the owner of the live session
-      // just revoked, and only as the exact `{ userId, endpoint }` row.
-      const pushEndpoint = signedOutPushEndpoint(body);
-      if (ownerId && pushEndpoint) {
+    try {
+      const isNewerSessionKept = raw
+        ? await this.endLoggedOutSession(raw, body)
+        : false;
+      if (isNewerSessionKept) return { ok: true };
+    } catch (error) {
+      // Already shaped by the newer-session branch, which clears no cookie.
+      if (error instanceof ServiceUnavailableException) throw error;
+      this.clearSignedOutCookies(res);
+      throw this.logoutNotConfirmed(error);
+    }
+    this.clearSignedOutCookies(res);
+    return { ok: true };
+  }
+
+  /**
+   * Revoke the session a logout ends. Resolves true when the browser holds a
+   * newer session than the one the body names, in which case the caller
+   * clears no cookie. Throws when a revoke fails.
+   */
+  private async endLoggedOutSession(
+    raw: string,
+    body: unknown,
+  ): Promise<boolean> {
+    const namedSessionId = loggedOutSessionId(body);
+    if (namedSessionId) {
+      const presented = await this.authService.findPresentedSession(raw);
+      // An unknown token: nothing to revoke, and the cookies still go.
+      if (!presented) return false;
+      if (presented.familyId !== namedSessionId) {
         try {
-          await this.pushService.removeSubscription(ownerId, pushEndpoint);
-        } catch {
-          // Best-effort: a push cleanup failure must not block logout. The
-          // browser drops the subscription too, so the next delivery attempt
-          // gets a 404/410 and prunes the row.
+          await this.authService.revokeNamedSessionOfUser(
+            presented.userId,
+            namedSessionId,
+          );
+        } catch (error) {
+          throw this.logoutNotConfirmed(error);
         }
+        return true;
       }
     }
-    clearAuthCookies(res, this.cookieOpts());
+    const ownerId = await this.authService.revokeRefreshToken(raw);
+    // ENG-225: the client names this device's push endpoint in the logout
+    // request itself, so sign-out is one request dispatched at the click and
+    // this device stops receiving the member's pushes even when the tab is
+    // closed straight after. Removed only for the owner of the live session
+    // just revoked, and only as the exact `{ userId, endpoint }` row.
+    const pushEndpoint = signedOutPushEndpoint(body);
+    if (ownerId && pushEndpoint) {
+      try {
+        await this.pushService.removeSubscription(ownerId, pushEndpoint);
+      } catch {
+        // Best-effort: a push cleanup failure must not block logout. The
+        // browser drops the subscription too, so the next delivery attempt
+        // gets a 404/410 and prunes the row.
+      }
+    }
+    return false;
+  }
+
+  /**
+   * The cookies single-device logout clears (ENG-741): the access cookie
+   * (it carries the email), the CSRF cookie (self-heals through the
+   * `CSRF_REJECTED` retry) and the trusted-requester cookie. The refresh
+   * cookie stays, see `clearAccessCookie`.
+   */
+  private clearSignedOutCookies(res: Response): void {
+    clearAccessCookie(res, this.cookieOpts());
     clearCsrfCookie(res);
     // SEC-11: a signed-out browser stops counting as a trusted email-code
     // requester, so a shared device keeps no trace of the address.
     clearTrustedRequesterCookie(res, this.cookieOpts());
-    return { ok: true };
+  }
+
+  /** Log a failed logout revoke and build its 503 (no token value logged). */
+  private logoutNotConfirmed(error: unknown): ServiceUnavailableException {
+    this.logger.error(
+      'Logout failed to revoke the session',
+      error instanceof Error ? error.stack : String(error),
+    );
+    return new ServiceUnavailableException(
+      codedErrorBody(
+        LOGOUT_NOT_CONFIRMED_CODE,
+        'Your sign-out could not be confirmed. Try again.',
+      ),
+      { cause: error },
+    );
   }
 
   // "Sign out everywhere, including this device."
@@ -477,7 +578,8 @@ export class AuthController {
   // the only identity a public request could offer here is the presenting
   // refresh token — which would mean trusting an unauthenticated caller's
   // cookie to name whose sessions to end. `logout` can be public because it
-  // revokes exactly the row it was handed and clears the caller's own cookies;
+  // revokes the session of the cookie it was handed (or one named session of
+  // that same cookie's member) and clears the caller's own cookies;
   // ending a whole account's sessions is a different blast radius, so it goes
   // through JwtAuthGuard and reads the id off the verified access token. The
   // cost is that a member whose access token has already expired must let the
@@ -498,8 +600,9 @@ export class AuthController {
   // would show "signed out everywhere" when nothing ended. So on failure this
   // route logs the cause, keeps every cookie (the member stays signed in here
   // and can retry from the same page) and answers 503 with
-  // `SESSIONS_NOT_REVOKED`. Single-device `logout` stays best-effort because
-  // clearing its own cookies is the whole of what it promises.
+  // `SESSIONS_NOT_REVOKED`. Single-device `logout` answers a failed revoke
+  // with its own 503 (`LOGOUT_NOT_CONFIRMED`) and still clears the cookies it
+  // always clears, since it keeps the refresh cookie either way (ENG-741).
   @ApiOperation({
     summary: 'Sign out every session including this one, and clear cookies.',
   })
@@ -588,6 +691,10 @@ export class AuthController {
       // entity: `User.email` is `select: false`, and `findByIdWithProfile` is
       // also used by a public invite view that must not load it.
       email: current.email,
+      // ENG-741: the session this access token belongs to (its refresh-token
+      // family). The SPA binds its logout to it, so a logout that lands late
+      // can never end a newer session. Null for a token without `sid`.
+      sessionId: current.sessionId ?? null,
       status: user.status,
       role: user.role,
       // NULL for accounts created before the 18+ gate shipped — the frontend

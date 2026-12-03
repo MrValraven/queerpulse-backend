@@ -15,6 +15,7 @@ import {
 import { Profile } from '../users/entities/profile.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import { Community } from '../communities/entities/community.entity';
+import { CommunityMember } from '../communities/entities/community-member.entity';
 import { ContentModeration } from '../content-moderation/entities/content-moderation.entity';
 import { Event, EventStatus } from '../events/entities/event.entity';
 import { EventAudienceGateService } from '../events/event-audience-gate.service';
@@ -22,6 +23,7 @@ import { PAGE_SIZE, Paginated, normalizePage } from '../common/pagination';
 import { ConversationParticipant } from '../messaging/entities/conversation-participant.entity';
 import { loadMatchedChatMentionRenderer } from '../messaging/matched-chat-mention-text';
 import { hasMatchedChatMentions } from '../messaging/matched-member-key';
+import { Block } from '../social/entities/block.entity';
 import {
   MentionResolvers,
   MentionResponse,
@@ -33,6 +35,13 @@ import {
   isReadableThread,
   staleMentionExcerptIds,
 } from './mention-stale-excerpts';
+import {
+  isCommunityNameReadable,
+  isCommunityThreadReadable,
+  isThreadClearOfAuthorBlocks,
+  loadMentionViewerGate,
+  MENTION_GATE_COMMUNITY_SELECT,
+} from './mention-source-gate';
 
 /**
  * Read side of the `@`-mentions feature — the inbox `MentionNotificationService`
@@ -52,6 +61,15 @@ import {
  * so an excerpt whose words were deleted, edited or taken down is served
  * empty. The post, reply and message repositories are reached through the
  * `DataSource` so this read adds no entity registrations to `MentionsModule`.
+ *
+ * SEC-171: a source label resolves only while the member could open that
+ * source by its own page today (`loadMentionViewerGate`, batched over the
+ * page). A thread title passes the thread page's community gate
+ * (`isCommunityThreadReadable`: takedown, archive, space parent and tier)
+ * and its author check (`isThreadClearOfAuthorBlocks`: a block either way
+ * with the named author). A community name passes the community page's
+ * gates (`isCommunityNameReadable`). A source that fails reads exactly as
+ * one that is gone: no label, no community kind, an empty excerpt.
  */
 @Injectable()
 export class MentionsInboxService {
@@ -170,55 +188,102 @@ export class MentionsInboxService {
               // `toMentionResponse`'s existing "no source label" path, which is
               // what a mention whose source is gone should read as.
               where: { slug: In(threadSlugs), deletedAt: IsNull() },
-              select: { id: true, slug: true, title: true, reviewState: true },
+              select: {
+                id: true,
+                slug: true,
+                title: true,
+                reviewState: true,
+                communityId: true,
+                crossPosted: true,
+                authorId: true,
+                isAnonymous: true,
+                isOfficial: true,
+              },
             })
           : Promise.resolve([] as ForumThread[]),
         communitySlugs.length
           ? this.communities.find({
               where: { slug: In(communitySlugs) },
-              select: {
-                slug: true,
-                name: true,
-                kind: true,
-                archivedAt: true,
-                parentId: true,
-              },
+              select: MENTION_GATE_COMMUNITY_SELECT,
             })
           : Promise.resolve([] as Community[]),
         this.readableMentionEvents(eventSlugs, userId),
       ]);
 
+    // A thread moved to rejected or pending after the mention names a place
+    // the member can no longer open, so it never reaches the viewer gate.
+    const reviewReadableThreads = threadRows.filter(isReadableThread);
+    const viewerGate = await loadMentionViewerGate(
+      userId,
+      { threads: reviewReadableThreads, communities: communityRows },
+      {
+        communities: this.communities,
+        communityMembers: this.dataSource.getRepository(CommunityMember),
+        contentModeration: this.dataSource.getRepository(ContentModeration),
+        blocks: this.dataSource.getRepository(Block),
+      },
+    );
+    const openThreads = reviewReadableThreads.filter(
+      (thread) =>
+        isCommunityThreadReadable(thread, viewerGate.community) &&
+        isThreadClearOfAuthorBlocks(thread, viewerGate.blockedAuthorIds),
+    );
+    const openCommunities = communityRows.filter((community) =>
+      isCommunityNameReadable(community, viewerGate.community),
+    );
+
     // A gathering this member can no longer open serves no excerpt either:
     // it is left out of `events`, which the freshness check reads as gone.
+    // A thread the viewer gate closes is left out of `threads` the same way.
+    // The space parents the viewer gate read are handed on, so no parent is
+    // read twice.
     const staleExcerptNotificationIds = await staleMentionExcerptIds(
       rows,
       this.dataSource,
       {
-        threads: threadRows,
+        threads: openThreads,
         communities: communityRows,
         events: readableEvents.map(({ event }) => event),
+        parentCommunities: [...viewerGate.community.communityById.values()],
       },
     );
+    // A community the viewer gate closes serves no excerpt either, the same
+    // empty excerpt a gone source shows.
+    const openCommunitySlugs = new Set(
+      openCommunities.map((community) => community.slug),
+    );
+    const closedCommunitySlugs = new Set(
+      communityRows
+        .map((community) => community.slug)
+        .filter((slug) => !openCommunitySlugs.has(slug)),
+    );
+    for (const row of rows) {
+      const communitySlug = row.payload?.communitySlug;
+      if (
+        typeof communitySlug === 'string' &&
+        closedCommunitySlugs.has(communitySlug)
+      ) {
+        staleExcerptNotificationIds.add(row.id);
+      }
+    }
 
     const resolvers: MentionResolvers = {
       profileByUserId: new Map(
         profiles.map((profile) => [profile.userId, profile]),
       ),
-      // A thread moved to rejected or pending after the mention names a
-      // place the member can no longer open, so its title stays unresolved,
-      // the same list the excerpt check reads.
+      // Only a thread past review and the viewer gate keeps its title, the
+      // same list the excerpt check reads.
       threadTitleBySlug: new Map(
-        threadRows
-          .filter(isReadableThread)
-          .map((thread) => [thread.slug, thread.title]),
+        openThreads.map((thread) => [thread.slug, thread.title]),
       ),
       communityNameBySlug: new Map(
-        communityRows.map((community) => [community.slug, community.name]),
+        openCommunities.map((community) => [community.slug, community.name]),
       ),
       // The kind rides on the same batched community read that resolves the
-      // names, so a page with no community runs no kind lookup at all.
+      // names, so a page with no community runs no kind lookup at all. A
+      // community the viewer gate closes carries no kind, as a gone one.
       communityKindBySlug: new Map(
-        communityRows.map((community) => [community.slug, community.kind]),
+        openCommunities.map((community) => [community.slug, community.kind]),
       ),
       eventTitleBySlug: new Map(
         readableEvents

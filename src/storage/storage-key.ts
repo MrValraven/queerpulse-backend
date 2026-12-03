@@ -16,7 +16,7 @@ import type { VjClipMimeType } from '../vj/vj.contract';
 //
 // This regex is the path-traversal boundary for `GET /files/*`: the segment
 // pattern admits only hex and dashes, so `..` can never appear in a key that
-// parses. Everything else — unknown prefixes, odd extensions, probe strings —
+// parses. Everything else (unknown prefixes, odd extensions, probe strings)
 // is rejected the same way, and the caller turns that into a 404 so the route
 // never reveals which keys exist.
 
@@ -61,8 +61,8 @@ export const UUID_SEGMENT =
 // rejected as a malformed key.
 //
 // The middle segment (the owner's user id, minted as `user.userId` in
-// `uploads.controller.ts`) is captured too — `storageKeyOwnerId` below reuses
-// this same pattern rather than duplicating it, so the ownership check can
+// `uploads.controller.ts`) is captured too: `storageKeyOwnerId` below reuses
+// this same pattern, so the ownership check can
 // never drift out of sync with what actually parses as a key.
 // Cinema v1: `cinema-captions/<userId>/<uuid>.vtt` parses so ownership checks
 // reach it. Nothing serves a `.vtt` through `GET /files/*` (no content type is
@@ -103,15 +103,18 @@ const SPECS_BY_PREFIX = new Map<string, UploadKindSpec>(
 export const PERSONA_SCOPED_PREFIX = 'persona';
 
 /**
- * The read policy of a persona-scoped key. Public like the three kinds a
- * persona image comes from (`avatar`, `persona-cover`, `work-image`): a
- * published persona page is reachable signed out and by link unfurlers.
- * 10 MB is the largest of those three caps.
+ * The read policy of a persona-scoped key: readable by every signed-in active
+ * member, like the three kinds a persona image comes from (`avatar`,
+ * `persona-cover`, `work-image`). Members-only on `GET /files/*`: a signed-out
+ * visitor to an Open, published persona page sees a `public-copies` copy of
+ * each image, whose key names nobody. 10 MB is the largest of those three
+ * caps.
  */
 export const PERSONA_SCOPED_KIND_SPEC: UploadKindSpec = {
   prefix: PERSONA_SCOPED_PREFIX,
   maxBytes: 10 * 1024 * 1024,
   requiresSession: false,
+  signedOutReadable: false,
 };
 
 // Images only: a persona holds avatars, covers and item images.
@@ -150,14 +153,16 @@ export function isPersonaScopedExtension(extension: string): boolean {
 export const MEMBER_AVATAR_PREFIX = 'member-avatars';
 
 /**
- * The read policy of an owner-free member avatar key: public like the legacy
- * `avatar` kind it replaces (signed-out profile pages and link unfurlers load
- * it), with the same byte cap.
+ * The read policy of an owner-free member avatar key: the same as the legacy
+ * `avatar` kind it replaces, with the same byte cap. Members-only on
+ * `GET /files/*`: an opt-in public profile shows a `public-copies` copy and a
+ * featured homepage slot a `homepage-landing` copy.
  */
 export const MEMBER_AVATAR_SCOPED_KIND_SPEC: UploadKindSpec = {
   prefix: MEMBER_AVATAR_PREFIX,
   maxBytes: UPLOAD_KIND_SPECS.avatar.maxBytes,
   requiresSession: false,
+  signedOutReadable: false,
 };
 
 // Images only: an avatar is always an image.
@@ -185,7 +190,8 @@ export function isMemberScopedKey(value: string): boolean {
  * `studio-scene/<uuid>/<uuid><ext>`.
  *
  * Staff upload a scene cover as a `work-image`, whose key names the staff
- * member, and a scene page is public. So the server copies that upload
+ * member, and every member who opens a scene page sees the cover. So the
+ * server copies that upload
  * under this prefix (`StorageService.copyObjectToStudioSceneScope`), where
  * both segments are random, and stores the copy. Nothing presigns under it.
  * `GET /files/*` serves one only while a `studio_scenes` row names it as its
@@ -194,12 +200,14 @@ export function isMemberScopedKey(value: string): boolean {
  */
 export const STUDIO_SCENE_SCOPED_PREFIX = 'studio-scene';
 
-/** The read policy of a scene-scoped key: public like the `work-image` it
- *  is copied from, with the same 10 MB cap. */
+/** The read policy of a scene-scoped key: readable by every signed-in active
+ *  member, like the `work-image` it is copied from, with the same 10 MB cap.
+ *  Members-only on `GET /files/*`. */
 export const STUDIO_SCENE_SCOPED_KIND_SPEC: UploadKindSpec = {
   prefix: STUDIO_SCENE_SCOPED_PREFIX,
   maxBytes: 10 * 1024 * 1024,
   requiresSession: false,
+  signedOutReadable: false,
 };
 
 const STUDIO_SCENE_SCOPED_KEY_PATTERN = new RegExp(
@@ -226,12 +234,15 @@ export function isStudioSceneScopedKey(value: string): boolean {
  */
 export const STUDIO_LANDING_SCOPED_PREFIX = 'studio-landing';
 
-/** The read policy of a landing-scoped key: public like the `work-image` it
- *  is copied from, with the same 10 MB cap. */
+/** The read policy of a landing-scoped key: signed-out readable, because its
+ *  key names nobody and the Studio page that stores it is public. The files
+ *  route serves it only while a `studio_landing_photos` row stores it. Same
+ *  10 MB cap as the `work-image` it is copied from. */
 export const STUDIO_LANDING_SCOPED_KIND_SPEC: UploadKindSpec = {
   prefix: STUDIO_LANDING_SCOPED_PREFIX,
   maxBytes: 10 * 1024 * 1024,
   requiresSession: false,
+  signedOutReadable: true,
 };
 
 const STUDIO_LANDING_SCOPED_KEY_PATTERN = new RegExp(
@@ -250,24 +261,28 @@ export function isStudioLandingScopedKey(value: string): boolean {
  * Homepage landing: the prefix of a HOMEPAGE-LANDING-SCOPED key:
  * `homepage-landing/<uuid>/<uuid><ext>`.
  *
- * Staff upload a homepage photo for a featured member as a `work-image`,
- * whose key names the staff member, and the homepage is public. So
- * `LandingService` copies that upload under this prefix, where both segments
- * are random, and stores the copy as a member slot's `copy.photoKey`. Nothing
- * presigns under it. `GET /files/*` serves one only while a member
- * `landing_feature` row stores it and that member still shows their photo
- * (see `FilesController`), and the orphan sweep keeps exactly the keys a
- * member slot stores, so a copy whose write rolled back is never served and
- * is reclaimed.
+ * The homepage is public, and every image it shows is a copy under this
+ * prefix, where both segments are random: a featured member's staff-uploaded
+ * photo (a `work-image` whose key names the staff member) or, failing that, a
+ * copy of the member's own avatar, plus the featured community, gathering and
+ * story images. `LandingService` makes each copy
+ * (`StorageService.copyObjectToHomepageLandingScope`) and stores it on the
+ * `landing_feature` row. Nothing presigns under it. `GET /files/*` serves one
+ * only while a `landing_feature` row stores it and the featured target is
+ * still eligible for the homepage (see `FilesController`), and the orphan
+ * sweep keeps exactly the keys a slot stores, so a copy whose write rolled
+ * back is never served and is reclaimed.
  */
 export const HOMEPAGE_LANDING_SCOPED_PREFIX = 'homepage-landing';
 
-/** The read policy of a homepage-landing-scoped key: public like the
- *  `work-image` it is copied from, with the same 10 MB cap. */
+/** The read policy of a homepage-landing-scoped key: signed-out readable,
+ *  because its key names nobody and the homepage that stores it is public.
+ *  10 MB, the largest cap of the kinds it is copied from. */
 export const HOMEPAGE_LANDING_SCOPED_KIND_SPEC: UploadKindSpec = {
   prefix: HOMEPAGE_LANDING_SCOPED_PREFIX,
   maxBytes: 10 * 1024 * 1024,
   requiresSession: false,
+  signedOutReadable: true,
 };
 
 const HOMEPAGE_LANDING_SCOPED_KEY_PATTERN = new RegExp(
@@ -280,6 +295,44 @@ export function isHomepageLandingScopedKey(value: string): boolean {
   return (
     typeof value === 'string' && HOMEPAGE_LANDING_SCOPED_KEY_PATTERN.test(value)
   );
+}
+
+/**
+ * Members-only images: the prefix of a PUBLIC COPY key:
+ * `public-copies/<uuid>/<uuid><ext>`.
+ *
+ * Every uploaded kind is members-only on `GET /files/*`. A surface that stays
+ * reachable signed out (an opt-in public profile, a community teaser, an
+ * Open persona page, a council seat, a press contact, an inviter, a quiz
+ * host) shows a copy of each image under this prefix, where both segments
+ * are random and say nothing about who uploaded the bytes or whose they are.
+ * Nothing presigns under it. The server mints each copy itself
+ * (`StorageService.copyObjectToPublicCopyScope`) and records it in the
+ * `public_copies` registry (`PublicCopiesService`), which names the surface
+ * and the live source value. `GET /files/*` serves one only while that row
+ * exists and the surface is still public with the same source, and the
+ * registry's nightly prune removes copies whose surface closed.
+ */
+export const PUBLIC_COPY_PREFIX = 'public-copies';
+
+/** The read policy of a public copy key: signed-out readable, because its key
+ *  names nobody and the files route serves it only while its surface stays
+ *  public. 10 MB, the largest cap of the image kinds it is copied from. */
+export const PUBLIC_COPY_SCOPED_KIND_SPEC: UploadKindSpec = {
+  prefix: PUBLIC_COPY_PREFIX,
+  maxBytes: 10 * 1024 * 1024,
+  requiresSession: false,
+  signedOutReadable: true,
+};
+
+/** `public-copies/<uuid>/<uuid><ext>`, images only. */
+export const PUBLIC_COPY_KEY_PATTERN = new RegExp(
+  `^${escapeForRegex(PUBLIC_COPY_PREFIX)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${IMAGE_EXTENSIONS.map(escapeForRegex).join('|')})$`,
+);
+
+/** Whether a value is a public copy key (`public-copies/<uuid>/<uuid><ext>`). */
+export function isPublicCopyKey(key: string): boolean {
+  return typeof key === 'string' && PUBLIC_COPY_KEY_PATTERN.test(key);
 }
 
 const VJ_CLIP_EXTENSIONS = Object.values(VJ_CLIP_UPLOAD_TYPES).map(
@@ -361,8 +414,9 @@ export function vjPreviewContentTypeForKey(
  * Resolves a storage key to the upload kind that owns it, or `null` when the
  * value is not a well-formed key for a known kind. A persona-scoped key
  * resolves to `PERSONA_SCOPED_KIND_SPEC`, a scene-scoped key to
- * `STUDIO_SCENE_SCOPED_KIND_SPEC`, and (SEC-136) an owner-free member avatar
- * key to `MEMBER_AVATAR_SCOPED_KIND_SPEC`.
+ * `STUDIO_SCENE_SCOPED_KIND_SPEC`, (SEC-136) an owner-free member avatar
+ * key to `MEMBER_AVATAR_SCOPED_KIND_SPEC`, and a public copy key to
+ * `PUBLIC_COPY_SCOPED_KIND_SPEC`.
  */
 export function parseStorageKey(value: string): UploadKindSpec | null {
   if (typeof value !== 'string') {
@@ -382,6 +436,9 @@ export function parseStorageKey(value: string): UploadKindSpec | null {
   }
   if (HOMEPAGE_LANDING_SCOPED_KEY_PATTERN.test(value)) {
     return HOMEPAGE_LANDING_SCOPED_KIND_SPEC;
+  }
+  if (PUBLIC_COPY_KEY_PATTERN.test(value)) {
+    return PUBLIC_COPY_SCOPED_KIND_SPEC;
   }
   if (VJ_CLIP_KEY_PATTERN.test(value)) {
     return UPLOAD_KIND_SPECS.vj_clip;
@@ -411,16 +468,18 @@ export function isStorageKey(value: string): boolean {
 /**
  * Extracts the owner user id embedded in a storage key
  * (`<prefix>/<ownerUserId>/<uuid><ext>`), or `null` when the value is not a
- * well-formed key. Reuses `STORAGE_KEY_PATTERN` — the sole authority on what a
- * key looks like — rather than a second hand-rolled pattern, so this can never
- * accept something `parseStorageKey` would reject (or vice versa).
+ * well-formed key. Reuses `STORAGE_KEY_PATTERN`, the sole authority on what a
+ * key looks like, so this can never accept something `parseStorageKey` would
+ * reject (or vice versa).
  *
  * A persona-scoped key has no owner segment and resolves to `null` here.
  * A caller doing an ownership check must therefore test
  * `isPersonaScopedKey` first: `null` alone reads as "not one of our keys".
  * The same holds for a scene-scoped key (`isStudioSceneScopedKey`), a
- * landing-scoped key (`isStudioLandingScopedKey`) and a
- * homepage-landing-scoped key (`isHomepageLandingScopedKey`).
+ * landing-scoped key (`isStudioLandingScopedKey`), a
+ * homepage-landing-scoped key (`isHomepageLandingScopedKey`) and a public
+ * copy key (`isPublicCopyKey`): a public copy names nobody, and its surface
+ * lives in the `public_copies` registry.
  *
  * SEC-136: an owner-free member avatar key (`member-avatars/<uuid>/<uuid>`)
  * resolves to `null` here as well. Its owner lives in `member_storage_keys`

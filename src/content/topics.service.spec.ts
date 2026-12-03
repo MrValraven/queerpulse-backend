@@ -2,6 +2,7 @@ import { NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { AccessTier } from '../communities/entities/community.entity';
+import { forumThreadNotHeldByArchiveSql } from '../forum/forum-community-closure';
 import { BlockFilterService } from '../social/block-filter.service';
 import { TopicPost } from './entities/topic-post.entity';
 import { Topic } from './entities/topic.entity';
@@ -300,6 +301,22 @@ describe('TopicsService', () => {
         topicPostViewerId: VIEWER_ID,
         topicPostModerationSubjectTypes: ['post', 'reply'],
       });
+    });
+
+    it('listPosts drops a row whose thread its community archive holds (ENG-765)', async () => {
+      topics.findOne.mockResolvedValue(healthcare);
+      const qb = makeQueryBuilder([]);
+      topicPosts.createQueryBuilder.mockReturnValue(qb);
+
+      await service.listPosts('healthcare', VIEWER_ID, undefined, undefined);
+
+      const gateCall = (
+        qb.andWhere.mock.calls as unknown as Array<
+          [string, Record<string, unknown>]
+        >
+      ).find(([sql]) => sql.includes('"tp"."forum_thread_id"'));
+      if (!gateCall) throw new Error('expected the linked-thread gate');
+      expect(gateCall[0]).toContain(forumThreadNotHeldByArchiveSql('t'));
     });
 
     it('listPosts drops a row whose opening post was taken down', async () => {

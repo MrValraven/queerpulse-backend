@@ -7,7 +7,12 @@ import {
   ForumPostsService,
   POST_AUTHOR_FILTER_COLUMN_SQL,
 } from './forum-posts.service';
-import { forumThreadVisibleSql } from './forum-threads.service';
+import { forumThreadNotHeldByArchiveSql } from './forum-community-closure';
+import {
+  FORUM_COMMUNITY_ARCHIVED_CODE,
+  forumThreadLiveSql,
+  forumThreadVisibleSql,
+} from './forum-threads.service';
 
 const GRINNING_FACE = '\u{1F600}';
 
@@ -157,6 +162,45 @@ describe('ForumPostsService authorization', () => {
     );
   });
 
+  it('updatePostBody: refuses the author in an archived community (ENG-751)', async () => {
+    const { service, posts, managerSave } = build();
+    posts.manager.findOne
+      .mockResolvedValueOnce({
+        id: 't1',
+        kind: 'discussion',
+        communityId: 'community-1',
+      })
+      .mockResolvedValueOnce({
+        id: 'community-1',
+        archivedAt: new Date('2026-11-01'),
+      });
+
+    const attempt = service.updatePostBody('p1', author, 'new body');
+
+    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toMatchObject({
+      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+    });
+    expect(managerSave).not.toHaveBeenCalled();
+  });
+
+  it('updatePostBody: lets the author edit in a live community', async () => {
+    const { service, posts, managerSave } = build();
+    posts.manager.findOne
+      .mockResolvedValueOnce({
+        id: 't1',
+        kind: 'discussion',
+        communityId: 'community-1',
+      })
+      .mockResolvedValueOnce({ id: 'community-1', archivedAt: null });
+
+    await service.updatePostBody('p1', author, 'new body');
+
+    expect(managerSave).toHaveBeenCalledWith(
+      expect.objectContaining({ body: 'new body' }),
+    );
+  });
+
   it('updatePostBody: editing a deleted post 404s', async () => {
     const { service, post } = build();
     post.deletedAt = new Date();
@@ -180,6 +224,95 @@ describe('ForumPostsService authorization', () => {
     );
   });
 
+  // ENG-761: an archive freezes deletes too, as the community board does.
+  const deleteInCommunity = (
+    posts: ReturnType<typeof build>['posts'],
+    archivedAt: Date | null,
+  ): void => {
+    posts.manager.findOne
+      .mockResolvedValueOnce({ id: 't1', communityId: 'community-1' })
+      .mockResolvedValueOnce({ id: 'community-1', archivedAt });
+  };
+
+  it('tombstonePost: refuses the author in an archived community and writes nothing (ENG-761)', async () => {
+    const { service, post, posts, managerSave, managerUpdate } = build();
+    deleteInCommunity(posts, new Date('2026-11-01'));
+
+    const attempt = service.tombstonePost('p1', author);
+
+    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toMatchObject({
+      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+    });
+    expect(managerSave).not.toHaveBeenCalled();
+    expect(managerUpdate).not.toHaveBeenCalled();
+    expect(posts.manager.transaction).not.toHaveBeenCalled();
+    expect(post.deletedAt).toBeNull();
+  });
+
+  it('tombstonePost: refuses a moderator in an archived community the same way (ENG-761)', async () => {
+    const { service, post, posts, managerSave } = build();
+    deleteInCommunity(posts, new Date('2026-11-01'));
+
+    await expect(service.tombstonePost('p1', mod)).rejects.toMatchObject({
+      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+    });
+    expect(managerSave).not.toHaveBeenCalled();
+    expect(post.deletedAt).toBeNull();
+  });
+
+  it('tombstonePost: lets the author delete their reply in a live community', async () => {
+    const { service, posts, managerSave } = build();
+    deleteInCommunity(posts, null);
+
+    await service.tombstonePost('p1', author);
+
+    expect(managerSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        deletedAt: expect.any(Date) as unknown,
+        deletedById: author.userId,
+      }),
+    );
+  });
+
+  it('tombstonePost: lets a moderator delete a reply in a live community', async () => {
+    const { service, posts, managerSave } = build();
+    deleteInCommunity(posts, null);
+
+    await service.tombstonePost('p1', mod);
+
+    expect(managerSave).toHaveBeenCalledWith(
+      expect.objectContaining({ deletedById: mod.userId }),
+    );
+  });
+
+  it('tombstonePost: lets the author delete a reply in a thread in no community', async () => {
+    const { service, posts, managerSave } = build();
+    posts.manager.findOne.mockResolvedValueOnce({
+      id: 't1',
+      communityId: null,
+    });
+
+    await service.tombstonePost('p1', author);
+
+    expect(managerSave).toHaveBeenCalledWith(
+      expect.objectContaining({ deletedAt: expect.any(Date) as unknown }),
+    );
+  });
+
+  it('tombstonePost: answers 404 when the thread community row is gone', async () => {
+    const { service, post, posts, managerSave } = build();
+    posts.manager.findOne
+      .mockResolvedValueOnce({ id: 't1', communityId: 'community-1' })
+      .mockResolvedValueOnce(null);
+
+    await expect(service.tombstonePost('p1', author)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect(managerSave).not.toHaveBeenCalled();
+    expect(post.deletedAt).toBeNull();
+  });
+
   it('restorePost: clears the tombstone for staff', async () => {
     const { service, post, managerSave } = build();
     post.deletedAt = new Date();
@@ -195,6 +328,73 @@ describe('ForumPostsService authorization', () => {
     post.deletedById = mod.userId;
     await expect(service.restorePost('p1', author)).rejects.toBeInstanceOf(
       ForbiddenException,
+    );
+    expect(managerSave).not.toHaveBeenCalled();
+  });
+
+  // ENG-759: a restored reply changes what readers of an archived community
+  // see, so it meets the same frozen write side as a reply and a body edit.
+  const restoreInCommunity = (
+    posts: ReturnType<typeof build>['posts'],
+    archivedAt: Date | null,
+  ): void => {
+    posts.manager.findOne
+      .mockResolvedValueOnce({ id: 't1', communityId: 'community-1' })
+      .mockResolvedValueOnce({ id: 'community-1', archivedAt });
+  };
+
+  it('restorePost: refuses the author in an archived community (ENG-759)', async () => {
+    const { service, post, posts, managerSave, managerUpdate } = build();
+    post.deletedAt = new Date();
+    post.deletedById = author.userId;
+    restoreInCommunity(posts, new Date('2026-11-01'));
+
+    const attempt = service.restorePost('p1', author);
+
+    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toMatchObject({
+      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+    });
+    expect(managerSave).not.toHaveBeenCalled();
+    expect(managerUpdate).not.toHaveBeenCalled();
+    expect(post.deletedAt).not.toBeNull();
+  });
+
+  it('restorePost: refuses a moderator in an archived community too, as a reply does (ENG-759)', async () => {
+    const { service, post, posts, managerSave } = build();
+    post.deletedAt = new Date();
+    post.deletedById = mod.userId;
+    restoreInCommunity(posts, new Date('2026-11-01'));
+
+    await expect(service.restorePost('p1', mod)).rejects.toMatchObject({
+      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+    });
+    expect(managerSave).not.toHaveBeenCalled();
+  });
+
+  it('restorePost: lets the author restore their own reply in a live community', async () => {
+    const { service, post, posts, managerSave } = build();
+    post.deletedAt = new Date();
+    post.deletedById = author.userId;
+    restoreInCommunity(posts, null);
+
+    await service.restorePost('p1', author);
+
+    expect(managerSave).toHaveBeenCalledWith(
+      expect.objectContaining({ deletedAt: null, deletedById: null }),
+    );
+  });
+
+  it('restorePost: answers 404 when the thread community row is gone', async () => {
+    const { service, post, posts, managerSave } = build();
+    post.deletedAt = new Date();
+    post.deletedById = author.userId;
+    posts.manager.findOne
+      .mockResolvedValueOnce({ id: 't1', communityId: 'community-1' })
+      .mockResolvedValueOnce(null);
+
+    await expect(service.restorePost('p1', author)).rejects.toBeInstanceOf(
+      NotFoundException,
     );
     expect(managerSave).not.toHaveBeenCalled();
   });
@@ -279,6 +479,10 @@ function buildVote(options: {
   isBlocked?: boolean;
   moderation?: { hidden: boolean; removed: boolean };
   threadVisible?: boolean;
+  // ENG-751: the thread's community and when it was archived. Omitted, the
+  // thread belongs to no community and no archive lookup runs.
+  communityId?: string;
+  communityArchivedAt?: Date | null;
 }) {
   const post = {
     id: 'p1',
@@ -330,6 +534,11 @@ function buildVote(options: {
       transaction: jest.fn(
         async (cb: (m: typeof manager) => Promise<unknown>) => cb(manager),
       ),
+      // The community row the archive gate reads (ENG-751).
+      findOne: jest.fn().mockResolvedValue({
+        id: options.communityId ?? null,
+        archivedAt: options.communityArchivedAt ?? null,
+      }),
     },
   };
   // The thread-visibility gate: `loadByIdOr404` throws exactly as it does for a
@@ -338,7 +547,7 @@ function buildVote(options: {
   const loadByIdOr404 = jest.fn(() =>
     options.threadVisible === false
       ? Promise.reject(new NotFoundException('Thread not found'))
-      : Promise.resolve({ id: 't1' }),
+      : Promise.resolve({ id: 't1', communityId: options.communityId ?? null }),
   );
   const isBlockedEitherWay = jest
     .fn()
@@ -366,7 +575,7 @@ function buildVote(options: {
     // Funding & Grants: the real payment-details rule (pure, no I/O).
     fundingRules,
   );
-  return { service, post, threadUpdate, loadByIdOr404 };
+  return { service, post, posts, threadUpdate, loadByIdOr404 };
 }
 
 describe('ForumPostsService vote → op_vote_count denorm', () => {
@@ -482,6 +691,50 @@ describe('ForumPostsService.vote authorization', () => {
 
   it('still lets an unrelated member vote on a visible post', async () => {
     const { service } = buildVote({ isOp: false, voteCount: 0 });
+
+    await expect(service.vote('p1', 'voter-1', 1)).resolves.toEqual({
+      voteCount: 1,
+      myVote: 1,
+    });
+  });
+
+  // ENG-751: an archive freezes scores along with replies.
+  it('refuses a vote in an archived community with its reason code', async () => {
+    const { service, posts } = buildVote({
+      isOp: false,
+      voteCount: 0,
+      communityId: 'community-1',
+      communityArchivedAt: new Date('2026-11-01'),
+    });
+
+    const attempt = service.vote('p1', 'voter-1', 1);
+
+    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toMatchObject({
+      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+    });
+    expect(posts.manager.transaction).not.toHaveBeenCalled();
+  });
+
+  it('refuses clearing a vote in an archived community too', async () => {
+    const { service } = buildVote({
+      isOp: false,
+      voteCount: 1,
+      communityId: 'community-1',
+      communityArchivedAt: new Date('2026-11-01'),
+    });
+
+    await expect(service.vote('p1', 'voter-1', 0)).rejects.toMatchObject({
+      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+    });
+  });
+
+  it('still lets a member vote in a live community', async () => {
+    const { service } = buildVote({
+      isOp: false,
+      voteCount: 0,
+      communityId: 'community-1',
+    });
 
     await expect(service.vote('p1', 'voter-1', 1)).resolves.toEqual({
       voteCount: 1,
@@ -691,6 +944,25 @@ describe('ForumPostsService.searchByText visibility', () => {
       expect(sql).toContain('"t"."community_id" IS NULL');
     });
 
+    it("ANDs the community's own closures on, cross-posted threads included (SEC-166, ENG-745)", async () => {
+      const { service, andWhereCalls } = buildSearch();
+      await service.searchByText('viewer-1', 'gp', 6);
+
+      const closureCall = andWhereCalls().find((call) =>
+        String(call[0]).includes('closure_c'),
+      );
+      expect(closureCall).toBeDefined();
+      const sql = String(closureCall?.[0]);
+      expect(sql).toMatch(
+        /"t"\."community_id" IS NULL\s*OR EXISTS \(\s*SELECT 1 FROM "communities" "closure_c"\s*WHERE "closure_c"\."id" = "t"\."community_id"/,
+      );
+      expect(sql).not.toContain('cross_posted');
+      expect(sql).toContain('"closure_c"."archived_at" IS NULL');
+      expect(sql).toContain('"closure_cm"."subject_id" = "closure_c"."slug"');
+      expect(sql).toContain('"closure_mem"."user_id" = :searchViewerId');
+      expect(closureCall?.[1]).toEqual({ searchViewerId: 'viewer-1' });
+    });
+
     // PRD-407: a cross-posted thread is readable by the whole forum, so its
     // replies are searchable by everyone too, whatever the community's tier.
     it('post search admits replies in a cross-posted thread', async () => {
@@ -733,11 +1005,22 @@ describe('ForumPostsService.searchByText visibility', () => {
     const gateSql = andWhereCalls()
       .map((call) => String(call[0]))
       .find((sql) => sql.includes('published_at'));
-    expect(gateSql).toBe(forumThreadVisibleSql('"t"'));
+    expect(gateSql).toBe(forumThreadLiveSql('"t"'));
+    expect(gateSql).toContain(forumThreadVisibleSql('"t"'));
     expect(gateSql).toContain('"t".published_at <= now()');
     expect(gateSql).toContain(
       `("t".review_state IS NULL OR "t".review_state = 'approved')`,
     );
+  });
+
+  // ENG-765: a scheduled thread its community's archive holds stays out of
+  // the header search box too, as it stays off the forum list.
+  it('post search drops the text of a thread its community archive holds', async () => {
+    const { service, predicates } = buildSearch();
+
+    await service.searchByText('viewer-1', 'gp', 6);
+
+    expect(predicates()).toContain(forumThreadNotHeldByArchiveSql('"t"'));
   });
 
   it('drops both hidden AND removed moderation subjects, under either taxonomy code', async () => {
@@ -992,8 +1275,40 @@ function buildListPosts(options: {
     status: 'active',
     role: options.role ?? 'member',
   };
-  return { service, viewer, posts, queryBuilder, blockFilter };
+  return { service, viewer, posts, queryBuilder, blockFilter, loadOr404 };
 }
+
+// ENG-744: the post list opens on the same terms as the thread detail, so a
+// platform moderator off a gated community's roster reads the replies of a
+// thread `ForumThreadsService.getBySlug` lets them open.
+describe('ForumPostsService.listPosts community bypass (ENG-744)', () => {
+  it('passes the community bypass for a platform moderator', async () => {
+    const { service, viewer, loadOr404 } = buildListPosts({
+      role: 'moderator',
+      rootRows: [],
+    });
+
+    await service.listPosts('hello', viewer, undefined, 20);
+
+    expect(loadOr404).toHaveBeenCalledWith(
+      'hello',
+      'viewer-1',
+      expect.objectContaining({ bypassCommunityAccess: true }),
+    );
+  });
+
+  it('keeps the community gate for a member', async () => {
+    const { service, viewer, loadOr404 } = buildListPosts({ rootRows: [] });
+
+    await service.listPosts('hello', viewer, undefined, 20);
+
+    expect(loadOr404).toHaveBeenCalledWith(
+      'hello',
+      'viewer-1',
+      expect.objectContaining({ bypassCommunityAccess: false }),
+    );
+  });
+});
 
 describe('ForumPostsService.listPosts opening post', () => {
   it('leads page one with the OP and reports it available', async () => {

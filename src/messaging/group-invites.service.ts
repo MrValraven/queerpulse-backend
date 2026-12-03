@@ -53,17 +53,16 @@ import { MessagingCoreService } from './messaging-core.service';
 
 /**
  * Messaging scan section 8 (Groups) coded errors for the invite/link flows:
- * mirrors `GroupsService`'s own `GROUP_FULL_CODE`/`GROUP_DISSOLVED_CODE`/
- * `GROUP_ADD_REFUSED_CODE` string-for-string (same wire contract, kept as
+ * mirrors `GroupsService`'s own `GROUP_FULL_CODE`/`GROUP_DISSOLVED_CODE`
+ * string-for-string (same wire contract, kept as
  * separate literals here rather than an import: `GroupsService` itself
  * imports FROM this file for the seat-or-invite write path, so importing back
  * would be a circular module dependency).
  */
 const GROUP_FULL_CODE = 'GROUP_FULL';
 const GROUP_DISSOLVED_CODE = 'GROUP_DISSOLVED';
-const GROUP_ADD_REFUSED_CODE = 'GROUP_ADD_REFUSED';
 /** Mirrors `GroupsService`'s `MATCHED_GROUP_LOCKED_CODE` (same wire contract,
- *  same reason for a separate literal as the three above). */
+ *  same reason for a separate literal as the two above). */
 const MATCHED_GROUP_LOCKED_CODE = 'MATCHED_GROUP_LOCKED';
 export const INVITE_NOT_FOUND_CODE = 'INVITE_NOT_FOUND';
 export const INVITE_LINK_INVALID_CODE = 'INVITE_LINK_INVALID';
@@ -143,6 +142,7 @@ export class GroupInvitesService {
       activeCounts,
       myActiveConversationIds,
       blockedInviterIds,
+      activeMemberUserIdsByConversation,
     ] = await Promise.all([
       this.conversations.find({ where: { id: In(conversationIds) } }),
       this.profiles.find({ where: { userId: In(inviterIds) } }),
@@ -159,7 +159,22 @@ export class GroupInvitesService {
       // pair's pending invites (`handleMemberBlocked` below); this read
       // gate covers a row that outlived that best-effort revocation.
       this.blockFilter.blockedUserIds(userId, inviterIds),
+      this.activeMemberUserIdsByConversation(conversationIds),
     ]);
+    // SEC-159: `accept` answers a block with any active member like an
+    // unknown invite, so such an invite leaves the Requests tab too; one
+    // that stayed listed after that 404 would tell the caller a block is the
+    // reason. One block read covers every listed group's active members.
+    const activeMemberIds = [
+      ...new Set([...activeMemberUserIdsByConversation.values()].flat()),
+    ];
+    const blockedMemberIds = activeMemberIds.length
+      ? await this.blockFilter.blockedUserIds(userId, activeMemberIds)
+      : new Set<string>();
+    const hasBlockedActiveMember = (conversationId: string): boolean =>
+      (activeMemberUserIdsByConversation.get(conversationId) ?? []).some(
+        (memberUserId) => blockedMemberIds.has(memberUserId),
+      );
     const convoById = new Map(convos.map((c) => [c.id, c]));
     const inviterProfileByUser = new Map(
       inviterProfiles.map((p) => [p.userId, p]),
@@ -169,7 +184,8 @@ export class GroupInvitesService {
         (row) =>
           convoById.has(row.conversationId) &&
           !myActiveConversationIds.has(row.conversationId) &&
-          !(row.inviterId && blockedInviterIds.has(row.inviterId)),
+          !(row.inviterId && blockedInviterIds.has(row.inviterId)) &&
+          !hasBlockedActiveMember(row.conversationId),
       )
       .map((row) => {
         const convo = convoById.get(row.conversationId)!;
@@ -294,10 +310,14 @@ export class GroupInvitesService {
       activeMemberUserIds,
     );
     if (blocked.has(userId)) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        message: 'That member cannot be added to this group right now',
-        code: GROUP_ADD_REFUSED_CODE,
+      // SEC-159: answered exactly like an unknown invite (same 404, code and
+      // message as the checks above), and the invite row is left as it is,
+      // so accepting cannot tell the invitee that someone in the group has a
+      // block with them.
+      throw new NotFoundException({
+        statusCode: 404,
+        message: 'That invite no longer exists',
+        code: INVITE_NOT_FOUND_CODE,
       });
     }
     const existingRow = await this.participants.findOne({
@@ -989,6 +1009,28 @@ export class GroupInvitesService {
     return new Map(rows.map((row) => [row.conversationId, Number(row.count)]));
   }
 
+  /** SEC-159: every listed group's active member user ids, keyed by
+   *  conversation, in one read for `listMyInvites`' block filter above. */
+  private async activeMemberUserIdsByConversation(
+    conversationIds: string[],
+  ): Promise<Map<string, string[]>> {
+    if (!conversationIds.length) {
+      return new Map();
+    }
+    const rows = await this.participants.find({
+      where: { conversationId: In(conversationIds), leftAt: IsNull() },
+      select: { conversationId: true, userId: true },
+    });
+    const memberUserIdsByConversation = new Map<string, string[]>();
+    for (const row of rows) {
+      const memberUserIds =
+        memberUserIdsByConversation.get(row.conversationId) ?? [];
+      memberUserIds.push(row.userId);
+      memberUserIdsByConversation.set(row.conversationId, memberUserIds);
+    }
+    return memberUserIdsByConversation;
+  }
+
   /** The subset of `conversationIds` where `userId` already holds an ACTIVE
    *  participant row, for `listMyInvites`' belt-and-braces filter above. */
   private async myActiveConversationIds(
@@ -1091,6 +1133,9 @@ export class GroupInvitesService {
       id: convo.id,
       type: 'group',
       otherParticipant: null,
+      // Members-only images: the preview renders an image or document by its
+      // message reference on its own (`buildLastMessagePreview`), so this
+      // caller, which passes no identity context, hands out no storage key.
       lastMessage: clearedLastMessage
         ? this.core.buildLastMessagePreview(
             clearedLastMessage,
@@ -1175,12 +1220,17 @@ export class GroupInvitesService {
         !callerRow?.leftAt && !convo.dissolvedAt && isOwnerOrAdmin,
       ),
       canManageInviteLink:
-        !hasCallerLeft && !convo.dissolvedAt && isOwnerOrAdmin,
+        !convo.eventMatchGroupId &&
+        !hasCallerLeft &&
+        !convo.dissolvedAt &&
+        isOwnerOrAdmin,
       canTransferOwnership:
+        !convo.eventMatchGroupId &&
         !hasCallerLeft &&
         !convo.dissolvedAt &&
         callerRow?.role === ConversationRole.Owner,
       canDissolve:
+        !convo.eventMatchGroupId &&
         !hasCallerLeft &&
         !convo.dissolvedAt &&
         callerRow?.role === ConversationRole.Owner,

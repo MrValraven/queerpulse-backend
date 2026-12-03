@@ -337,6 +337,32 @@ export class ListingsController {
     return this.listingOwnerPendingService.getPendingForOwner(ref, user.userId);
   }
 
+  // OWNER OR CO-MANAGER (`loadOwnedOrCoManagedOr404`, the operating-state
+  // write's own gate): ENG-742, the listings the editor offers as a moved
+  // business's new home. Every row passes the same rule the operating-state
+  // write applies to `movedToListingId`, so the picker never offers a listing
+  // the save would refuse. Two segments, so no collision with `@Get(':ref')`.
+  @Get(':ref/moved-to-candidates')
+  @ApiOperation({
+    summary: 'List the listings a moved business can point at as its new home',
+  })
+  @ApiOkResponse({
+    description:
+      'Other live listings the caller owns or co-manages, shown by their owner, sorted by name.',
+  })
+  @ApiNotFoundResponse({
+    description: 'No listing with that reference the caller manages.',
+  })
+  @ApiUnauthorizedResponse({
+    description: 'Not an authenticated active member.',
+  })
+  listMovedToCandidates(
+    @CurrentUser() user: CurrentUserData,
+    @Param('ref') ref: string,
+  ) {
+    return this.listingsService.listMovedToCandidates(ref, user.userId);
+  }
+
   // ── LOC-16: the gatherings other members have attached to this venue ─────
   //
   // OWNER ONLY (`ListingVenueEventsService.loadOwnedOr404`), unlike the

@@ -22,6 +22,7 @@ import {
 import { mediaReferenceVersion } from '../storage/media-reference-version';
 import { StorageService } from '../storage/storage.service';
 import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
 import {
@@ -53,6 +54,8 @@ import { ActivityVisibilityService } from './activity-visibility.service';
 import { LastActiveService } from './last-active.service';
 import { NowInsightsService } from './now-insights.service';
 import { ProfilesService } from './profiles.service';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 
 // A chainable query-builder stub whose terminal methods resolve to [].
 const qbStub = () => {
@@ -117,7 +120,10 @@ describe('ProfilesService.getBySlug visibility', () => {
   let blockFilter: { isBlockedEitherWay: jest.Mock; excludeBlocked: jest.Mock };
   let handles: { rename: jest.Mock; previousProfileOwnerOf: jest.Mock };
   let nowHistory: { create: jest.Mock };
-  let dataSource: { transaction: jest.Mock };
+  let dataSource: { transaction: jest.Mock; query: jest.Mock };
+  // Members-only images: `updateMe` drops the opt-in public page's outdated
+  // public copies after commit. Default: nothing to drop.
+  let publicCopies: { discard: jest.Mock; discardStale: jest.Mock };
   // Board fixtures for the `loadBoardResponses` visibility-gate test below.
   // Defaulted to empty so every OTHER test in this describe (which never
   // touches the board) is unaffected: `loadBoardResponses` short-circuits on
@@ -197,7 +203,15 @@ describe('ProfilesService.getBySlug visibility', () => {
           ({ ...input }) as ProfileNowHistory,
       ),
     };
-    dataSource = { transaction: jest.fn() };
+    // `query` answers the registry read behind dropping every work copy.
+    dataSource = {
+      transaction: jest.fn(),
+      query: jest.fn().mockResolvedValue([]),
+    };
+    publicCopies = {
+      discard: jest.fn().mockResolvedValue(0),
+      discardStale: jest.fn().mockResolvedValue(0),
+    };
     boardPosts = { find: jest.fn().mockResolvedValue([]) };
     boardResponses = { find: jest.fn().mockResolvedValue([]) };
     contentModeration = {
@@ -309,6 +323,14 @@ describe('ProfilesService.getBySlug visibility', () => {
             forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
           },
         },
+        {
+          // ENG-752: delete-on-replace asks the reference check first.
+          provide: SlotPhotoKeysService,
+          useValue: {
+            replacedPhotosSafeToDelete: jest.fn().mockResolvedValue([]),
+          },
+        },
+        { provide: PublicCopiesService, useValue: publicCopies },
       ],
     }).compile();
     service = module.get(ProfilesService);
@@ -930,6 +952,96 @@ describe('ProfilesService.getBySlug visibility', () => {
     // being undefined: `now` omitted means the whole branch is skipped, so
     // nowUpdatedAt must still read the date it carried before the call.
     expect(p.nowUpdatedAt).toEqual(untouchedNowUpdatedAt);
+  });
+
+  // Members-only images: the opt-in public page emits public copies. The
+  // files route stops serving an outdated copy on its own; these hooks free
+  // the objects before the nightly prune.
+  describe('updateMe public copy hygiene', () => {
+    const avatarTarget = {
+      surface: PublicCopySurface.ProfileAvatar,
+      userId: 'owner-1',
+    };
+    const savedProfile = (overrides = {}): Profile => {
+      const p = profile({
+        userId: 'owner-1',
+        visibility: ProfileVisibility.Open,
+        photoVisible: true,
+        avatarUrl: 'https://images.example/old.jpg',
+        ...overrides,
+      });
+      profiles.findOne.mockResolvedValue(p);
+      (profiles as unknown as { save: jest.Mock }).save = jest
+        .fn()
+        .mockResolvedValue(p);
+      return p;
+    };
+
+    it('drops the avatar and every work copy when visibility leaves open', async () => {
+      savedProfile();
+      dataSource.query.mockResolvedValue([
+        { target_ref: 'work-1' },
+        { target_ref: 'work-2' },
+      ]);
+
+      await service.updateMe('owner-1', {
+        visibility: ProfileVisibility.Network,
+      });
+
+      expect(publicCopies.discard).toHaveBeenCalledWith(avatarTarget);
+      expect(publicCopies.discard).toHaveBeenCalledWith({
+        surface: PublicCopySurface.ProfileWork,
+        userId: 'owner-1',
+        targetRef: 'work-1',
+      });
+      expect(publicCopies.discard).toHaveBeenCalledWith({
+        surface: PublicCopySurface.ProfileWork,
+        userId: 'owner-1',
+        targetRef: 'work-2',
+      });
+    });
+
+    it('drops only the avatar copy when the photo is hidden', async () => {
+      savedProfile();
+
+      await service.updateMe('owner-1', { photoVisible: false });
+
+      expect(publicCopies.discard).toHaveBeenCalledTimes(1);
+      expect(publicCopies.discard).toHaveBeenCalledWith(avatarTarget);
+      expect(dataSource.query).not.toHaveBeenCalled();
+    });
+
+    it('drops the outdated avatar copy when the avatar is replaced', async () => {
+      savedProfile();
+      const nextAvatar = 'https://images.example/new.jpg';
+
+      await service.updateMe('owner-1', { avatarUrl: nextAvatar });
+
+      expect(publicCopies.discardStale).toHaveBeenCalledWith(
+        avatarTarget,
+        nextAvatar,
+      );
+      expect(publicCopies.discard).not.toHaveBeenCalled();
+    });
+
+    it('touches no copy for an edit that leaves the photo and visibility alone', async () => {
+      savedProfile();
+
+      await service.updateMe('owner-1', { tagline: 'new tagline' });
+
+      expect(publicCopies.discard).not.toHaveBeenCalled();
+      expect(publicCopies.discardStale).not.toHaveBeenCalled();
+    });
+
+    it('still answers the saved profile when dropping a copy fails', async () => {
+      const p = savedProfile();
+      publicCopies.discard.mockRejectedValue(new Error('storage down'));
+
+      const res = await service.updateMe('owner-1', { photoVisible: false });
+
+      expect(p.photoVisible).toBe(false);
+      expect(res.limited).toBe(false);
+    });
   });
 
   describe('updateMe now history', () => {
@@ -1624,6 +1736,16 @@ describe('ProfilesService replace-list endpoints', () => {
   let service: ProfilesService;
   // SEC-136: the owner-free avatar registry, rebuilt with every `build`.
   let memberStorageKeys: { forgetDeletedKeys: jest.Mock };
+  // ENG-752: the media reference check the avatar delete goes through, and
+  // the bucket it deletes from, both rebuilt with every `build`. By default
+  // the check finds nothing else holding the replaced key.
+  let slotPhotoKeys: { replacedPhotosSafeToDelete: jest.Mock };
+  let storage: { deleteObjectByReference: jest.Mock };
+  // Members-only images: the public copy registry, rebuilt with every
+  // `build`. `publicCopyRegistryQuery` answers the `public_copies` read
+  // `replaceWork` makes after its commit, with no copies by default.
+  let publicCopies: { discard: jest.Mock; discardStale: jest.Mock };
+  let publicCopyRegistryQuery: jest.Mock;
   const findEmpty = () => ({ find: jest.fn().mockResolvedValue([]) });
   type TxManager = {
     delete: jest.Mock;
@@ -1643,6 +1765,7 @@ describe('ProfilesService replace-list endpoints', () => {
     transaction: jest.fn(async (cb: (m: TxManager) => Promise<void>) => {
       await cb(manager);
     }),
+    query: publicCopyRegistryQuery,
   });
 
   beforeEach(() => {
@@ -1674,6 +1797,20 @@ describe('ProfilesService replace-list endpoints', () => {
     memberStorageKeys = {
       forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
     };
+    publicCopies = {
+      discard: jest.fn().mockResolvedValue(0),
+      discardStale: jest.fn().mockResolvedValue(0),
+    };
+    publicCopyRegistryQuery = jest.fn().mockResolvedValue([]);
+    slotPhotoKeys = {
+      replacedPhotosSafeToDelete: jest.fn(
+        (replacedValues: readonly (string | null | undefined)[]) =>
+          Promise.resolve(
+            replacedValues.filter((value): value is string => !!value),
+          ),
+      ),
+    };
+    storage = { deleteObjectByReference: jest.fn().mockResolvedValue(true) };
     const module = await Test.createTestingModule({
       providers: [
         ProfilesService,
@@ -1774,7 +1911,7 @@ describe('ProfilesService replace-list endpoints', () => {
         },
         {
           provide: StorageService,
-          useValue: { deleteObjectByReference: jest.fn() },
+          useValue: storage,
         },
         {
           provide: ContentModerationService,
@@ -1818,6 +1955,16 @@ describe('ProfilesService replace-list endpoints', () => {
           // SEC-136: delete-on-replace forgets an owner-free avatar key.
           provide: MemberStorageKeysService,
           useValue: memberStorageKeys,
+        },
+        {
+          provide: SlotPhotoKeysService,
+          useValue: slotPhotoKeys,
+        },
+        {
+          // Members-only images: public copy hygiene after an avatar change
+          // and after a work list replace.
+          provide: PublicCopiesService,
+          useValue: publicCopies,
         },
       ],
     }).compile();
@@ -1866,6 +2013,68 @@ describe('ProfilesService replace-list endpoints', () => {
     ]);
 
     expect(res[0]?.imageUrl).toBe(`https://api.test/files/${key}`);
+  });
+
+  it('replaceWork discards each work copy keyed on an id the replace retired', async () => {
+    const workItemsRepo = {
+      find: jest.fn().mockResolvedValue([
+        {
+          id: 'work-new',
+          userId: 'u1',
+          category: 'Dev',
+          title: 'X',
+          year: '2022',
+          imageUrl: null,
+          position: 0,
+        },
+      ]),
+    };
+    service = await build({ workItems: workItemsRepo });
+    publicCopyRegistryQuery.mockResolvedValue([
+      { target_ref: 'work-old' },
+      { target_ref: 'work-new' },
+    ]);
+
+    await service.replaceWork('u1', [
+      { category: 'Dev', title: 'X', year: '2022' },
+    ]);
+
+    expect(publicCopyRegistryQuery).toHaveBeenCalledWith(
+      expect.stringContaining('"public_copies"'),
+      ['u1', PublicCopySurface.ProfileWork],
+    );
+    expect(publicCopies.discard).toHaveBeenCalledTimes(1);
+    expect(publicCopies.discard).toHaveBeenCalledWith({
+      surface: PublicCopySurface.ProfileWork,
+      userId: 'u1',
+      targetRef: 'work-old',
+    });
+  });
+
+  it('replaceWork still answers the saved work list when dropping a copy fails', async () => {
+    const workItemsRepo = {
+      find: jest.fn().mockResolvedValue([
+        {
+          id: 'work-new',
+          userId: 'u1',
+          category: 'Dev',
+          title: 'X',
+          year: '2022',
+          imageUrl: null,
+          position: 0,
+        },
+      ]),
+    };
+    service = await build({ workItems: workItemsRepo });
+    publicCopyRegistryQuery.mockResolvedValue([{ target_ref: 'work-old' }]);
+    publicCopies.discard.mockRejectedValue(new Error('storage down'));
+
+    const res = await service.replaceWork('u1', [
+      { category: 'Dev', title: 'X', year: '2022' },
+    ]);
+
+    expect(res).toHaveLength(1);
+    expect(res[0]?.title).toBe('X');
   });
 
   it('updateMe persists an uploaded avatar key to Profile.avatarUrl and returns it as a files URL', async () => {
@@ -1964,6 +2173,14 @@ describe('ProfilesService replace-list endpoints', () => {
 
     const res = await service.updateMe('u1', { avatarUrl: null });
 
+    // ENG-752: the reference check runs first and finds nothing else
+    // holding the key, so the object goes.
+    expect(slotPhotoKeys.replacedPhotosSafeToDelete).toHaveBeenCalledWith([
+      'avatars/11111111-2222-3333-4444-555555555555/old.jpg',
+    ]);
+    expect(storage.deleteObjectByReference).toHaveBeenCalledWith(
+      'avatars/11111111-2222-3333-4444-555555555555/old.jpg',
+    );
     // SEC-136: the replaced object's owner-free registry row goes with it
     // (a no-op for this legacy key, which the registry never held).
     expect(memberStorageKeys.forgetDeletedKeys).toHaveBeenCalledWith([
@@ -1977,6 +2194,55 @@ describe('ProfilesService replace-list endpoints', () => {
       { userId: 'u1' },
       { photoFraming: null },
     );
+    expect(res.avatarUrl).toBeNull();
+  });
+
+  it('updateMe keeps a replaced avatar another row still shows (ENG-752)', async () => {
+    const legacyAvatarKey =
+      'avatars/11111111-2222-3333-4444-555555555555/old.jpg';
+    const p = {
+      userId: 'u1',
+      slug: 'jo',
+      firstName: 'Jo',
+      lastName: 'Lee',
+      pronouns: null,
+      tagline: null,
+      bio: null,
+      location: null,
+      now: null,
+      avatarUrl: legacyAvatarKey,
+      visibility: ProfileVisibility.Open,
+      openTo: [],
+      identities: [],
+      discoverableIdentities: [],
+      lookingFor: [],
+      tags: [],
+      verified: false,
+      joinedAt: new Date('2024-03-01T00:00:00.000Z'),
+    } as unknown as Profile;
+    const profilesRepo = {
+      findOne: jest.fn().mockResolvedValue(p),
+      createQueryBuilder: jest.fn(() => qbStub()),
+      save: jest.fn().mockResolvedValue(p),
+    };
+    service = await build({
+      profiles: profilesRepo,
+      groupMemberships: {
+        find: jest.fn().mockResolvedValue([]),
+        createQueryBuilder: jest.fn(() => qbStub()),
+      },
+    });
+    // The same key is also a forum post photo, so the reference check
+    // finds it still held and returns nothing to delete.
+    slotPhotoKeys.replacedPhotosSafeToDelete.mockResolvedValue([]);
+
+    const res = await service.updateMe('u1', { avatarUrl: null });
+
+    expect(slotPhotoKeys.replacedPhotosSafeToDelete).toHaveBeenCalledWith([
+      legacyAvatarKey,
+    ]);
+    expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+    expect(memberStorageKeys.forgetDeletedKeys).not.toHaveBeenCalled();
     expect(res.avatarUrl).toBeNull();
   });
 

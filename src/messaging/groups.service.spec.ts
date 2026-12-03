@@ -1,14 +1,35 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, IsNull, Repository } from 'typeorm';
 import { ConnectionsService } from '../connections/connections.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import {
   GROUP_ADD_REFUSED_CODE,
+  GROUP_ADMIN_REMOVAL_NEEDS_OWNER_CODE,
   GROUP_DISSOLVED_CODE,
   GROUP_FULL_CODE,
+  GROUP_MEMBER_NOT_FOUND_CODE,
+  GROUP_OWNER_NOT_REMOVABLE_CODE,
+  GROUP_OWNER_ROLE_LOCKED_CODE,
+  GROUP_REMOVE_SELF_CODE,
+  GROUP_ROLE_SELF_CODE,
+  GROUP_ADD_NOT_CONNECTED_CODE,
+  GROUP_CANDIDATE_NOT_FOUND_CODE,
+  GROUP_MEMBERS_REQUIRED_CODE,
+  GROUP_NAME_REQUIRED_CODE,
+  GROUP_NO_NEW_MEMBERS_CODE,
+  GROUP_OWNER_REQUIRED_CODE,
+  GROUP_ROLE_INVALID_CODE,
+  GROUP_TRANSFER_SELF_CODE,
+  NOT_GROUP_CONVERSATION_CODE,
   GroupsService,
 } from './groups.service';
+import { GROUP_MEMBERSHIP_ENDED_CODE } from './messages.service';
+import { GROUP_ROLE_REQUIRED_CODE } from './message-annotations.service';
 import { MessagingCoreService } from './messaging-core.service';
 import {
   CONVERSATION_CREATED,
@@ -896,6 +917,47 @@ describe('GroupsService, section 8 (Groups)', () => {
       expect(core.buildPostResult).not.toHaveBeenCalled();
     });
 
+    // ENG-737: a remove that finds the seat already empty before the
+    // transaction answers the same quiet success as the in-transaction path.
+    it('answers the group quietly when the target already left before the remove, writing and announcing nothing', async () => {
+      participants.findOne.mockResolvedValue(
+        participantRow({
+          userId: MEMBER_ID,
+          role: ConversationRole.Member,
+          leftAt: new Date('2026-12-01T10:00:00Z'),
+        }),
+      );
+
+      const result = await service.removeMember(
+        CONVERSATION_ID,
+        OWNER_ID,
+        MEMBER_ID,
+      );
+
+      expect(result).toBeDefined();
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(manager.update).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+      expect(core.buildPostResult).not.toHaveBeenCalled();
+    });
+
+    it('still answers 404 when the target never had a seat in the group', async () => {
+      participants.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.removeMember(CONVERSATION_ID, OWNER_ID, MEMBER_ID),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(
+        service.removeMember(CONVERSATION_ID, OWNER_ID, MEMBER_ID),
+      ).rejects.toMatchObject({
+        response: expect.objectContaining({
+          code: GROUP_MEMBER_NOT_FOUND_CODE,
+        }),
+      });
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
     it('leaves with a conditional update and posts one member_left pill', async () => {
       core.requireParticipant.mockResolvedValue(
         participantRow({ userId: MEMBER_ID, role: ConversationRole.Member }),
@@ -925,6 +987,275 @@ describe('GroupsService, section 8 (Groups)', () => {
 
       expect(manager.save).not.toHaveBeenCalled();
       expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+  });
+
+  // ENG-748: every member management refusal carries its own reason code so
+  // the frontend can name the cause.
+  describe('ENG-748: member management refusals carry reason codes', () => {
+    const refusalCodeOf = async (attempt: Promise<unknown>) => {
+      const refusal: unknown = await attempt.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      return (refusal as { response?: { code?: string } } | null)?.response
+        ?.code;
+    };
+
+    it('refuses removing yourself with GROUP_REMOVE_SELF', async () => {
+      expect(
+        await refusalCodeOf(
+          service.removeMember(CONVERSATION_ID, OWNER_ID, OWNER_ID),
+        ),
+      ).toBe(GROUP_REMOVE_SELF_CODE);
+    });
+
+    it('refuses removing the owner with GROUP_OWNER_NOT_REMOVABLE', async () => {
+      core.requireParticipant.mockResolvedValue(
+        participantRow({ userId: ADMIN_ID, role: ConversationRole.Admin }),
+      );
+      participants.findOne.mockResolvedValue(
+        participantRow({ userId: OWNER_ID, role: ConversationRole.Owner }),
+      );
+
+      expect(
+        await refusalCodeOf(
+          service.removeMember(CONVERSATION_ID, ADMIN_ID, OWNER_ID),
+        ),
+      ).toBe(GROUP_OWNER_NOT_REMOVABLE_CODE);
+    });
+
+    it('refuses an admin removing another admin with GROUP_ADMIN_REMOVAL_NEEDS_OWNER', async () => {
+      const OTHER_ADMIN_ID = '10000000-0000-4000-8000-000000000004';
+      core.requireParticipant.mockResolvedValue(
+        participantRow({ userId: ADMIN_ID, role: ConversationRole.Admin }),
+      );
+      participants.findOne.mockResolvedValue(
+        participantRow({
+          userId: OTHER_ADMIN_ID,
+          role: ConversationRole.Admin,
+        }),
+      );
+
+      expect(
+        await refusalCodeOf(
+          service.removeMember(CONVERSATION_ID, ADMIN_ID, OTHER_ADMIN_ID),
+        ),
+      ).toBe(GROUP_ADMIN_REMOVAL_NEEDS_OWNER_CODE);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('refuses changing your own role with GROUP_ROLE_SELF', async () => {
+      expect(
+        await refusalCodeOf(
+          service.changeMemberRole(
+            CONVERSATION_ID,
+            OWNER_ID,
+            OWNER_ID,
+            ConversationRole.Admin,
+          ),
+        ),
+      ).toBe(GROUP_ROLE_SELF_CODE);
+    });
+
+    it('refuses a role change for a member who left with GROUP_MEMBER_NOT_FOUND', async () => {
+      participants.findOne.mockResolvedValue(
+        participantRow({
+          userId: MEMBER_ID,
+          leftAt: new Date('2026-12-01T10:00:00Z'),
+        }),
+      );
+
+      expect(
+        await refusalCodeOf(
+          service.changeMemberRole(
+            CONVERSATION_ID,
+            OWNER_ID,
+            MEMBER_ID,
+            ConversationRole.Admin,
+          ),
+        ),
+      ).toBe(GROUP_MEMBER_NOT_FOUND_CODE);
+    });
+
+    it('refuses changing the owner role with GROUP_OWNER_ROLE_LOCKED', async () => {
+      participants.findOne.mockResolvedValue(
+        participantRow({ userId: ADMIN_ID, role: ConversationRole.Owner }),
+      );
+
+      expect(
+        await refusalCodeOf(
+          service.changeMemberRole(
+            CONVERSATION_ID,
+            OWNER_ID,
+            ADMIN_ID,
+            ConversationRole.Member,
+          ),
+        ),
+      ).toBe(GROUP_OWNER_ROLE_LOCKED_CODE);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('refuses an owner transfer to someone without a seat with GROUP_MEMBER_NOT_FOUND', async () => {
+      participants.findOne.mockResolvedValue(null);
+
+      expect(
+        await refusalCodeOf(
+          service.transferOwnership(CONVERSATION_ID, OWNER_ID, MEMBER_ID),
+        ),
+      ).toBe(GROUP_MEMBER_NOT_FOUND_CODE);
+    });
+  });
+
+  // ENG-754: the remaining group refusals carry a reason code too, so the
+  // frontend names the cause for each.
+  describe('ENG-754: group refusals carry reason codes', () => {
+    const refusalCodeOf = async (attempt: Promise<unknown>) => {
+      const refusal: unknown = await attempt.then(
+        () => null,
+        (error: unknown) => error,
+      );
+      return (refusal as { response?: { code?: string } } | null)?.response
+        ?.code;
+    };
+    const UNCONNECTED_ID = '10000000-0000-4000-8000-000000000005';
+
+    it('refuses handing the group to its own owner with GROUP_TRANSFER_SELF', async () => {
+      expect(
+        await refusalCodeOf(
+          service.transferOwnership(CONVERSATION_ID, OWNER_ID, OWNER_ID),
+        ),
+      ).toBe(GROUP_TRANSFER_SELF_CODE);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('refuses a member who left with GROUP_MEMBERSHIP_ENDED', async () => {
+      core.requireParticipant.mockResolvedValue(
+        participantRow({
+          userId: ADMIN_ID,
+          role: ConversationRole.Admin,
+          leftAt: new Date('2026-12-01T10:00:00Z'),
+        }),
+      );
+
+      expect(
+        await refusalCodeOf(
+          service.addMembers(CONVERSATION_ID, ADMIN_ID, ['someone']),
+        ),
+      ).toBe(GROUP_MEMBERSHIP_ENDED_CODE);
+    });
+
+    it('refuses an admin on an owner only action with GROUP_OWNER_REQUIRED', async () => {
+      core.requireParticipant.mockResolvedValue(
+        participantRow({ userId: ADMIN_ID, role: ConversationRole.Admin }),
+      );
+
+      expect(
+        await refusalCodeOf(
+          service.transferOwnership(CONVERSATION_ID, ADMIN_ID, MEMBER_ID),
+        ),
+      ).toBe(GROUP_OWNER_REQUIRED_CODE);
+    });
+
+    it('refuses a plain member on an admin action with GROUP_ROLE_REQUIRED', async () => {
+      core.requireParticipant.mockResolvedValue(
+        participantRow({ userId: MEMBER_ID, role: ConversationRole.Member }),
+      );
+
+      expect(
+        await refusalCodeOf(
+          service.addMembers(CONVERSATION_ID, MEMBER_ID, ['someone']),
+        ),
+      ).toBe(GROUP_ROLE_REQUIRED_CODE);
+      expect(profiles.find).not.toHaveBeenCalled();
+    });
+
+    it('refuses group routes on a direct thread with NOT_GROUP_CONVERSATION', async () => {
+      conversations.findOne.mockResolvedValue({
+        ...activeGroup(),
+        kind: ConversationKind.Direct,
+      });
+
+      expect(
+        await refusalCodeOf(
+          service.addMembers(CONVERSATION_ID, OWNER_ID, ['someone']),
+        ),
+      ).toBe(NOT_GROUP_CONVERSATION_CODE);
+      expect(
+        await refusalCodeOf(service.leaveGroup(CONVERSATION_ID, OWNER_ID)),
+      ).toBe(NOT_GROUP_CONVERSATION_CODE);
+    });
+
+    it('refuses a blank group name with GROUP_NAME_REQUIRED', async () => {
+      expect(
+        await refusalCodeOf(service.createGroup(OWNER_ID, '   ', ['someone'])),
+      ).toBe(GROUP_NAME_REQUIRED_CODE);
+      expect(
+        await refusalCodeOf(
+          service.updateGroup(CONVERSATION_ID, OWNER_ID, { title: '  ' }),
+        ),
+      ).toBe(GROUP_NAME_REQUIRED_CODE);
+    });
+
+    it('refuses a create or add naming nobody with GROUP_MEMBERS_REQUIRED', async () => {
+      expect(
+        await refusalCodeOf(service.createGroup(OWNER_ID, 'Book club', [' '])),
+      ).toBe(GROUP_MEMBERS_REQUIRED_CODE);
+      expect(
+        await refusalCodeOf(service.addMembers(CONVERSATION_ID, OWNER_ID, [])),
+      ).toBe(GROUP_MEMBERS_REQUIRED_CODE);
+    });
+
+    it('refuses a handle that matches no member with GROUP_CANDIDATE_NOT_FOUND', async () => {
+      profiles.find.mockResolvedValueOnce([]);
+
+      expect(
+        await refusalCodeOf(
+          service.addMembers(CONVERSATION_ID, OWNER_ID, ['nobody-here']),
+        ),
+      ).toBe(GROUP_CANDIDATE_NOT_FOUND_CODE);
+    });
+
+    it('refuses an add where everyone is already seated with GROUP_NO_NEW_MEMBERS', async () => {
+      participants.find.mockResolvedValueOnce([
+        participantRow({ userId: OWNER_ID, role: ConversationRole.Owner }),
+        participantRow({ userId: MEMBER_ID }),
+      ]);
+      profiles.find.mockResolvedValueOnce([
+        { userId: MEMBER_ID, slug: 'already-here' },
+      ]);
+
+      expect(
+        await refusalCodeOf(
+          service.addMembers(CONVERSATION_ID, OWNER_ID, ['already-here']),
+        ),
+      ).toBe(GROUP_NO_NEW_MEMBERS_CODE);
+    });
+
+    it('refuses adding someone outside the adder connections with GROUP_ADD_NOT_CONNECTED', async () => {
+      profiles.find.mockResolvedValueOnce([
+        { userId: UNCONNECTED_ID, slug: 'stranger' },
+      ]);
+
+      expect(
+        await refusalCodeOf(
+          service.addMembers(CONVERSATION_ID, OWNER_ID, ['stranger']),
+        ),
+      ).toBe(GROUP_ADD_NOT_CONNECTED_CODE);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('refuses a role other than admin or member with GROUP_ROLE_INVALID', async () => {
+      expect(
+        await refusalCodeOf(
+          service.changeMemberRole(
+            CONVERSATION_ID,
+            OWNER_ID,
+            MEMBER_ID,
+            ConversationRole.Owner,
+          ),
+        ),
+      ).toBe(GROUP_ROLE_INVALID_CODE);
     });
   });
 

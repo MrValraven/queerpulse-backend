@@ -3,8 +3,11 @@ import {
   CreateDateColumn,
   Entity,
   Index,
+  JoinColumn,
+  ManyToOne,
   PrimaryGeneratedColumn,
 } from 'typeorm';
+import { Community } from '../../communities/entities/community.entity';
 
 /**
  * A forum thread's metadata. Its opening post (the "OP") is *not* stored
@@ -45,6 +48,18 @@ export class ForumThread {
   @Index('IDX_forum_thread_community_id')
   @Column({ type: 'uuid', nullable: true })
   communityId!: string | null;
+
+  // The relation behind `communityId`, declared so the entity metadata
+  // carries the migration's FK under its exact name
+  // (`FK_forum_thread_community_id`, `ON DELETE RESTRICT`, ENG-745) and schema
+  // generation never proposes dropping it. Never loaded by any query: callers
+  // read `communityId` and load the community explicitly when they need it.
+  @ManyToOne(() => Community, { nullable: true, onDelete: 'RESTRICT' })
+  @JoinColumn({
+    name: 'community_id',
+    foreignKeyConstraintName: 'FK_forum_thread_community_id',
+  })
+  community?: Community | null;
 
   @Column({ type: 'boolean', default: false })
   isPinned!: boolean;

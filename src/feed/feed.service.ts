@@ -16,7 +16,10 @@ import {
   AccessTier,
   Community,
 } from '../communities/entities/community.entity';
-import { ownRosterRowCountsSql } from '../communities/subcommunity-rules';
+import {
+  ownRosterRowCountsSql,
+  parentStaffOfSpaceSql,
+} from '../communities/subcommunity-rules';
 import {
   CinemaFeedSourceService,
   CinemaNewFilmsGroup,
@@ -38,6 +41,10 @@ import {
 import { ForumPost } from '../forum/entities/forum-post.entity';
 import { ForumPostVote } from '../forum/entities/forum-post-vote.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
+import {
+  forumThreadCommunityOpenSql,
+  forumThreadNotHeldByArchiveSql,
+} from '../forum/forum-community-closure';
 import { FORUM_THREAD_VISIBLE_SQL } from '../forum/forum-threads.service';
 import {
   ArticleLocale,
@@ -978,6 +985,12 @@ export class FeedService {
         // belongs to the space still sees it, on the `communities` tab's
         // membership-scoped branch above, which this predicate never touches.
         //
+        // ENG-758: staff (owner, co-owner, mod) of a space's parent hold full
+        // mod powers in every space with no space roster row, and the board
+        // admits them through that inherited role, so the last arm
+        // (`parentStaffOfSpaceSql`) admits them here too. False for a
+        // top-level community, so it opens nothing outside spaces.
+        //
         // A flat/global post (`community_id IS NULL`, see
         // `CommunityPost.communityId`) is scoped to no community's roster, so
         // no gate applies to it and it stays visible to everyone.
@@ -1023,10 +1036,28 @@ export class FeedService {
                   AND "mem"."user_id" = :viewerId
                   AND ${ownRosterRowCountsSql('cp.community_id', 'viewerId')}
               )
+              OR ${parentStaffOfSpaceSql('cp.community_id', 'viewerId')}
             )`,
             { publicTier: AccessTier.Public, viewerId },
           );
         }
+        // SEC-167: the community's own takedown, archive and parent closures,
+        // the ones `CommunityPostsService.assertViewable` applies to the board
+        // through `assertCommunityInteriorReadable`. The tier gate above opens
+        // a public community to everyone, so without this an archived or
+        // taken-down community's posts kept reaching non-members here while
+        // the board answered 404. Applied on both paths: a taken-down
+        // community closes to its own members too, leaving only its staff.
+        // The predicate reads `<alias>."community_id"` and nothing else of
+        // the row, so the forum's helper serves a post row unchanged, and a
+        // post whose community row is gone fails closed.
+        qb.andWhere(
+          `(
+            cp.community_id IS NULL
+            OR ${forumThreadCommunityOpenSql('cp', 'viewerId')}
+          )`,
+          { viewerId },
+        );
         if (mutedCommunityIds.length) {
           // A muted community is silenced whole: its posts, and (below) its
           // threads, its gatherings and its new-member rows. A flat/global
@@ -1109,6 +1140,10 @@ export class FeedService {
         // scheduled for later or still waiting on review stays off the feed
         // on every tab until it would also show on the forum.
         qb.andWhere(FORUM_THREAD_VISIBLE_SQL);
+        // ENG-765: a thread scheduled for after its community's archive is
+        // held while the archive lasts, so it stays off every tab as a
+        // scheduled thread does (the communities tab reads the roster).
+        qb.andWhere(forumThreadNotHeldByArchiveSql('t'));
         if (membershipScoped) {
           // `communities` tab (Task 6): restrict to threads posted in
           // communities the viewer belongs to.
@@ -1142,6 +1177,13 @@ export class FeedService {
           // community thread with the whole forum. The forum list already
           // shows such a thread to every member, so the general feed admits it
           // on the same terms, whatever the community's tier.
+          //
+          // ENG-758: the last arm admits staff of a space's parent
+          // (`parentStaffOfSpaceSql`), the inherited role that reaches every
+          // space with no space roster row. This predicate is the forum
+          // list's tier gate (`ForumThreadsService.applyCommunityAccessFilter`)
+          // arm for arm, so parent staff see a gated space's threads on the
+          // feed exactly where the forum list shows them.
           qb.andWhere(
             `(
               t.community_id IS NULL
@@ -1158,10 +1200,27 @@ export class FeedService {
                   AND "mem"."user_id" = :viewerId
                   AND ${ownRosterRowCountsSql('t.community_id', 'viewerId')}
               )
+              OR ${parentStaffOfSpaceSql('t.community_id', 'viewerId')}
             )`,
             { publicTier: AccessTier.Public, viewerId },
           );
         }
+        // SEC-167: the community's own takedown, archive and parent closures
+        // (`forumThreadCommunityOpenSql`), the second predicate
+        // `ForumThreadsService.applyCommunityAccessFilter` carries too.
+        // Cross-posting opens the tier gate above and nothing else, so an
+        // archived or taken-down community's thread stays off the feed for
+        // everyone the thread page would answer 404. Applied on both paths,
+        // matching the thread page: an archive keeps the thread readable to
+        // anyone with a role in the community, a takedown only to its staff,
+        // and a thread whose community row is gone fails closed.
+        qb.andWhere(
+          `(
+            t.community_id IS NULL
+            OR ${forumThreadCommunityOpenSql('t', 'viewerId')}
+          )`,
+          { viewerId },
+        );
         if (mutedThreadIds.length) {
           // Per-thread mute: the one conversation, wherever it lives.
           qb.andWhere('t.id NOT IN (:...mutedThreadIds)', { mutedThreadIds });

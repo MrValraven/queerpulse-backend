@@ -24,6 +24,9 @@ import { Mute } from '../social/entities/mute.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { User } from '../users/entities/user.entity';
 import { isForeignKeyViolation } from '../common/db-errors';
+import { toImageUrlByReference } from '../common/image-url';
+import { Event } from '../events/entities/event.entity';
+import { eventCoverPhotoReference } from '../storage/public-media-reference';
 import { Notification, NotificationType } from './entities/notification.entity';
 import { visibleThroughMailboxSeatRules } from './notification-mailbox-block';
 import { visibleThroughActorBlocks } from './notification-actor-block';
@@ -44,6 +47,7 @@ import {
   NotificationResponse,
   actorIdOf,
   communitySlugOf,
+  eventReminderSlugOf,
   toNotificationResponse,
 } from './notification-response';
 import { PAGE_SIZE, Paginated, normalizePage } from '../common/pagination';
@@ -125,6 +129,9 @@ export class NotificationsService {
     private readonly blockFilter: BlockFilterService,
     private readonly notificationPreferences: NotificationPreferencesService,
     private readonly communityKinds: CommunityKindLookupService,
+    // Read-only, for the event reminder tile's cover photo (`eventCoversFor`).
+    @InjectRepository(Event)
+    private readonly events: Repository<Event>,
   ) {}
 
   /**
@@ -441,13 +448,25 @@ export class NotificationsService {
           .filter((slug): slug is string => slug !== null),
       ),
     ];
-    const [profiles, kindsBySlug] = await Promise.all([
+    // Every event a reminder row on the page names resolves to its cover in
+    // one query; a page with no reminder makes no event query at all.
+    const reminderEventSlugs = [
+      ...new Set(
+        rows
+          .map(eventReminderSlugOf)
+          .filter((slug): slug is string => slug !== null),
+      ),
+    ];
+    const [profiles, kindsBySlug, coverUrlsBySlug] = await Promise.all([
       actorIds.length
         ? this.profiles.find({ where: { userId: In(actorIds) } })
         : Promise.resolve([] as Profile[]),
       communitySlugs.length
         ? this.communityKinds.kindsForSlugs(communitySlugs)
         : Promise.resolve(new Map<string, CommunityKind>()),
+      reminderEventSlugs.length
+        ? this.eventCoversFor(reminderEventSlugs)
+        : Promise.resolve(new Map<string, string>()),
     ]);
     const byUserId = new Map(
       profiles.map((profile) => [profile.userId, profile]),
@@ -455,12 +474,48 @@ export class NotificationsService {
     return rows.map((row) => {
       const actorId = actorIdOf(row);
       const communitySlug = communitySlugOf(row);
+      const reminderEventSlug = eventReminderSlugOf(row);
       return toNotificationResponse(
         row,
         actorId ? byUserId.get(actorId) : undefined,
         communitySlug ? kindsBySlug.get(communitySlug) : undefined,
+        reminderEventSlug ? coverUrlsBySlug.get(reminderEventSlug) : undefined,
       );
     });
+  }
+
+  /**
+   * The display URL of each named event's cover photo, keyed by slug, for the
+   * event reminder tile. Resolved at read time from the event's current row,
+   * the way `communityKind` is, so a cover the host changed and a reminder
+   * written before the tile showed covers both get the current photo. The
+   * recipient holds an RSVP to the event and already sees this cover on the
+   * event page the row opens, so it discloses nothing new to them.
+   *
+   * SEC-04: a member storage key names whoever uploaded the cover (the host or
+   * a co-host), so the URL is rendered by the event's opaque reference, the
+   * same `toImageUrlByReference` call every event read makes. An event that is
+   * gone, or has no cover, is left out of the map, so its row carries no
+   * `eventCoverUrl` key at all.
+   */
+  private async eventCoversFor(
+    eventSlugs: string[],
+  ): Promise<Map<string, string>> {
+    const events = await this.events.find({
+      where: { slug: In(eventSlugs) },
+      select: { id: true, slug: true, coverImageUrl: true },
+    });
+    const coverUrlsBySlug = new Map<string, string>();
+    for (const event of events) {
+      const coverUrl = toImageUrlByReference(
+        event.coverImageUrl,
+        eventCoverPhotoReference(event.id),
+      );
+      if (coverUrl) {
+        coverUrlsBySlug.set(event.slug, coverUrl);
+      }
+    }
+    return coverUrlsBySlug;
   }
 
   unreadCount(userId: string): Promise<number> {

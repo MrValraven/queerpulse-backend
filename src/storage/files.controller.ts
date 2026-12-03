@@ -17,6 +17,9 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { buildDocumentDownloadHeaders } from './document-download-headers';
 import { Public } from '../auth/decorators/public.decorator';
+import { storageKeyFromAbsoluteFilesUrl } from '../common/image-url';
+import { isAllowedExternalImage } from '../common/validators/is-image-reference.decorator';
+import { toBareKey } from './bare-key';
 import {
   CurrentUser,
   CurrentUserData,
@@ -34,11 +37,14 @@ import {
   HOMEPAGE_LANDING_SCOPED_KIND_SPEC,
   MEMBER_AVATAR_SCOPED_KIND_SPEC,
   PERSONA_SCOPED_KIND_SPEC,
+  PUBLIC_COPY_SCOPED_KIND_SPEC,
   STUDIO_LANDING_SCOPED_KIND_SPEC,
   STUDIO_SCENE_SCOPED_KIND_SPEC,
   parseStorageKey,
   storageKeyOwnerId,
 } from './storage-key';
+import { isServableHomepageLandingKey } from './homepage-landing-key-route';
+import { isServablePublicCopyKey } from '../public-copies/public-copy-eligibility';
 import { PersonaImageKeysService } from './persona-image-keys.service';
 import { MemberStorageKeysService } from './member-storage-keys.service';
 import { UPLOAD_KIND_SPECS, UploadKindSpec } from './upload-kinds';
@@ -59,7 +65,7 @@ import {
 import { mediaReferenceVersion } from './media-reference-version';
 import {
   findViewableMessageAttachment,
-  isMatchedChatUploaderWithheld,
+  isMessageAttachmentUploaderWithheld,
   messageAttachmentRouteStorageKey,
   viewableMessageAttachmentQuery,
 } from './message-attachment-route';
@@ -69,6 +75,7 @@ import {
   inlineContentDispositionForStorageKey,
 } from './served-object';
 import { Message } from '../messaging/entities/message.entity';
+import { RsvpStatus } from '../events/entities/event-rsvp.entity';
 import { groupJoinHistoryFloorCoversPredicate } from '../messaging/group-join-history-floor';
 import {
   mailboxStaffHistoryFloorCoversPredicate,
@@ -102,12 +109,42 @@ const PUBLIC_IMAGE_MAX_AGE_SECONDS = PRESIGN_EXPIRY_SECONDS - 60;
 // takedown should reach a reader who reopens the thread within a minute.
 const FORUM_REFERENCE_MAX_AGE_SECONDS = 60;
 
-// A row-photo reference (listing, review, event, community) answers the same
-// bytes to every viewer, so a shared cache may keep it: `public`. A URL whose
-// `?v=` token matches the stored photo (`media-reference-version.ts`) names
-// that exact photo, so it may be kept for a day; any other URL gets the
-// short public window, since the slot may hold a newer photo.
+// Members-only images (2026-12-02): a row-photo reference (listing, review,
+// event, community) is served to signed-in active members alone, so only
+// the browser may keep it (`private`) and no `CDN-Cache-Control` is sent. A
+// URL whose `?v=` token matches the stored photo (`media-reference-version.ts`)
+// names that exact photo, so the browser may keep it for a day; any other URL
+// gets the short window, since the slot may hold a newer photo.
 const VERSIONED_REFERENCE_MAX_AGE_SECONDS = 24 * 60 * 60;
+
+// Members-only images: how long a browser may keep a message attachment it
+// fetched by message id. The reference names one message's one attachment,
+// which never changes, so the browser keeps it for the same window as a
+// redirected image (`PUBLIC_IMAGE_MAX_AGE_SECONDS`, 240s).
+const MESSAGE_ATTACHMENT_MAX_AGE_SECONDS = PUBLIC_IMAGE_MAX_AGE_SECONDS;
+
+// Members-only images: whether the viewer (`$2`) takes part in the event
+// whose album holds the gathering photo key `$1` (`event_photos.storage_key`
+// is unique, so the key names one event). A participant is the host, a
+// co-host, or a member whose RSVP is Going: `EventPhotosService.isParticipant`
+// over `EventsService.isOrganizer`, kept in sync by hand.
+export const GATHERING_PHOTO_PARTICIPANT_SQL = `SELECT 1 AS "found"
+  FROM "event_photos" photo
+  JOIN "events" gathering ON gathering."id" = photo."event_id"
+ WHERE photo."storage_key" = $1
+   AND (gathering."host_id" = $2
+     OR EXISTS (
+       SELECT 1 FROM "event_cohosts" cohost
+        WHERE cohost."event_id" = gathering."id"
+          AND cohost."user_id" = $2
+     )
+     OR EXISTS (
+       SELECT 1 FROM "event_rsvps" rsvp
+        WHERE rsvp."event_id" = gathering."id"
+          AND rsvp."user_id" = $2
+          AND rsvp."status" = '${RsvpStatus.Going}'
+     ))
+ LIMIT 1`;
 
 // SEC-128: a presigned PUT stays replayable on its key until the signature
 // expires (`PRESIGN_EXPIRY_SECONDS` after it was minted), and the bucket's
@@ -154,14 +191,27 @@ const ROW_PHOTO_KEY_KIND_SPECS: ReadonlySet<UploadKindSpec> = new Set([
 ]);
 
 // Railway Buckets are private and expose no public URL, so every uploaded image
-// is reached through here. This route does NOT proxy bytes: it authorizes, then
-// 302s to a short-lived presigned GET, and the browser fetches from the bucket
-// directly. No service egress, one signature per image load.
+// is reached through here. Most kinds are not proxied: the route authorizes,
+// then 302s to a short-lived presigned GET, and the browser fetches from the
+// bucket directly. No service egress, one signature per image load.
 //
-// The one exception is a `message-document` (PRD-369): it is streamed through
-// this service with download-only, sandboxed headers, because a presigned GET
-// cannot carry `Content-Security-Policy` or `nosniff`. See
-// `streamMessageDocument`.
+// Members-only images (2026-12-02): every object is served to a signed-in
+// ACTIVE member (platform staff included). A signed-out visitor may load only
+// the `signedOutReadable` kinds (`upload-kinds.ts`): the scoped copies whose
+// keys name nobody (`homepage-landing/`, `studio-landing/`, `public-copies/`),
+// each served only while the surface storing it stays public. Any other kind
+// requested signed out is a bare 401; a caller whose account is not active
+// gets the 404 an unknown key gets, except for their own upload (see
+// `assertMemberReader`). A malformed key is a 404 for everyone.
+//
+// Streamed through this service with no redirect: a `message-document`
+// (PRD-369), with download-only, sandboxed headers, because a presigned GET
+// cannot carry `Content-Security-Policy` or `nosniff` (see
+// `streamMessageDocument`); a `message-image` or `gathering-photo` key, and
+// every opaque reference (`/files/messages/...`, the public media references),
+// because a 302 would put the bucket key, uploader id included, in the
+// redirect's `Location`, and that bucket URL opens for anyone it is pasted to
+// until it expires.
 //
 // It works with a plain `<img src>` because the session travels as an httpOnly
 // cookie (`jwt.strategy.ts`) rather than a Bearer header, and browsers attach
@@ -225,6 +275,21 @@ export class FilesController {
   // after `VALIDATED_KEY_CACHE_TTL_MS`.
   private static readonly VALIDATED_KEY_CACHE_LIMIT = 5000;
   private static readonly validatedKeys = new Map<string, number>();
+
+  // True when `userId` takes part in the event whose album holds the
+  // gathering photo `storageKey` (`GATHERING_PHOTO_PARTICIPANT_SQL`). A key
+  // no album row stores answers false. Read through the `User` repository's
+  // connection, so the route needs no events import beyond the RSVP enum.
+  private async isGatheringPhotoParticipant(
+    storageKey: string,
+    userId: string,
+  ): Promise<boolean> {
+    const rows: unknown = await this.users.query(
+      GATHERING_PHOTO_PARTICIPANT_SQL,
+      [storageKey, userId],
+    );
+    return Array.isArray(rows) && rows.length > 0;
+  }
 
   // True when a message referencing this `message-image` OR `message-document`
   // key lives in a conversation the requester participates in. Shared by both
@@ -390,6 +455,49 @@ export class FilesController {
     return user?.role === UserRole.Admin || user?.role === UserRole.Moderator;
   }
 
+  // Members-only images: whether `user` may read beyond their own uploads, a
+  // signed-in member whose account is active or platform staff. A suspended
+  // or deactivated account reads only what it uploaded itself.
+  private static isActiveMemberOrStaff(user: CurrentUserData): boolean {
+    return (
+      FilesController.isStaffViewer(user) ||
+      (user.status as UserStatus) === UserStatus.Active
+    );
+  }
+
+  // Members-only images (2026-12-02): the reader rule for a key of a kind
+  // that is not `signedOutReadable`. No session is a bare 401, the answer
+  // every session-gated kind gives, so a signed-out probe learns nothing
+  // about which keys exist. A caller whose account is not active (suspended,
+  // banned or deactivated) and who is not platform staff gets the same 404
+  // an unknown key gets, unless `ownerUserId` names them: a member keeps
+  // seeing their own upload whatever their status. `ownerUserId` is the
+  // key's owner segment, or for an owner-free key the owner its registry row
+  // records (`member_storage_keys`, `persona_storage_keys`). A kind that is
+  // `signedOutReadable` passes for every caller: its own surface check runs
+  // in `serve`. The route keeps `@Public()` + `OptionalJwtAuthGuard` and
+  // applies this here, because `ActiveMemberGuard` would refuse the
+  // signed-out-readable kinds too.
+  private static assertMemberReader(
+    kindSpec: UploadKindSpec,
+    user: CurrentUserData | null,
+    ownerUserId: string | null,
+  ): void {
+    if (kindSpec.signedOutReadable) {
+      return;
+    }
+    if (!user) {
+      throw new UnauthorizedException();
+    }
+    if (
+      FilesController.isActiveMemberOrStaff(user) ||
+      (ownerUserId !== null && ownerUserId === user.userId)
+    ) {
+      return;
+    }
+    throw new NotFoundException();
+  }
+
   private readonly logger = new Logger(FilesController.name);
 
   // T17: a persona-scoped key (`persona/<uuid>/<uuid><ext>`) is served only
@@ -397,11 +505,12 @@ export class FilesController {
   // back, or one whose persona was deleted, 404s like an unknown key. The
   // suspension rule every user-scoped key gets from its middle segment is
   // applied to the uploader the row records, with the same exemptions (the
-  // uploader and platform staff) and the same 404.
+  // uploader and platform staff) and the same 404. Answers the uploader the
+  // row records, the owner `assertMemberReader` admits.
   private async assertServablePersonaKey(
     storageKey: string,
     user: CurrentUserData | null,
-  ): Promise<void> {
+  ): Promise<string | null> {
     // One read: the registry row joined to its uploader's status.
     const registration =
       await this.personaImageKeys.findServingRegistration(storageKey);
@@ -414,11 +523,12 @@ export class FilesController {
       uploaderUserId === user?.userId ||
       FilesController.isStaffViewer(user)
     ) {
-      return;
+      return uploaderUserId;
     }
     if (registration.uploaderStatus === UserStatus.Suspended) {
       throw new NotFoundException();
     }
+    return uploaderUserId;
   }
 
   // SEC-136: an owner-free member avatar key
@@ -428,11 +538,12 @@ export class FilesController {
   // segment is applied to the owner the row records, with the same
   // exemptions (the owner and platform staff) and the same 404. A row whose
   // owner was erased keeps serving, as a persona image whose uploader was
-  // erased does.
+  // erased does. Answers the owner the row records, the owner
+  // `assertMemberReader` admits.
   private async assertServableMemberAvatarKey(
     storageKey: string,
     user: CurrentUserData | null,
-  ): Promise<void> {
+  ): Promise<string | null> {
     // One read: the registry row joined to its owner's status.
     const registration =
       await this.memberStorageKeys.findServingRegistration(storageKey);
@@ -445,11 +556,12 @@ export class FilesController {
       ownerUserId === user?.userId ||
       FilesController.isStaffViewer(user)
     ) {
-      return;
+      return ownerUserId;
     }
     if (registration.ownerStatus === UserStatus.Suspended) {
       throw new NotFoundException();
     }
+    return ownerUserId;
   }
 
   // Studio discovery: a scene-scoped key (`studio-scene/<uuid>/<uuid><ext>`)
@@ -486,34 +598,41 @@ export class FilesController {
   }
 
   // Homepage landing: a homepage-landing-scoped key
-  // (`homepage-landing/<uuid>/<uuid><ext>`) is served only while a member
-  // `landing_feature` row stores it as `copy.photoKey` AND that member still
-  // shows their photo and could be featured (consent, open profile, not
-  // hidden, active account). The rule applies to staff viewers too, so a
-  // member who turns `photoVisible` off stops serving the photo on the next
-  // request.
-  // A copy whose write rolled back, or a replaced photo, 404s like an unknown
-  // key. Read through the `User` repository's connection, as the scene check
-  // does, so the route needs no landing import.
-  private async assertServableHomepageLandingPhotoKey(
+  // (`homepage-landing/<uuid>/<uuid><ext>`) is signed-out readable, and is
+  // served only while a `landing_feature` slot stores it and the slot would
+  // show it on the public homepage right now: a member slot's `photoKey`, or
+  // a community, gathering or story slot's `imageKey` whose target still
+  // stores the cover the copy was made from (`isServableHomepageLandingKey`
+  // holds the rules). The rule applies to every viewer, so a member who
+  // turns `photoVisible` off stops serving the photo on the next request.
+  // A member slot must be active, except for platform staff, who preview a
+  // paused slot in the admin editor. A copy whose write rolled back, or a
+  // replaced photo, 404s like an unknown key. Read through the `User`
+  // repository's connection, so the route needs no landing import.
+  private async assertServableHomepageLandingKey(
     storageKey: string,
+    user: CurrentUserData | null,
   ): Promise<void> {
-    const rows: unknown[] = await this.users.query(
-      `SELECT 1 AS "found"
-         FROM "landing_feature" lf
-         JOIN "profiles" p ON p."user_id" = lf."target_id"
-         JOIN "users" u ON u."id" = p."user_id"
-        WHERE lf."section" = 'member'
-          AND lf."copy"->>'photoKey' = $1
-          AND p."photo_visible" = true
-          AND p."featured_consent" = true
-          AND p."visibility" = 'open'
-          AND (p."hidden_until" IS NULL OR p."hidden_until" <= now())
-          AND u."status" = 'active'
-        LIMIT 1`,
-      [storageKey],
-    );
-    if (!rows.length) {
+    if (
+      !(await isServableHomepageLandingKey(
+        this.users,
+        storageKey,
+        FilesController.isStaffViewer(user),
+      ))
+    ) {
+      throw new NotFoundException();
+    }
+  }
+
+  // Members-only images: a public copy key (`public-copies/<uuid>/<uuid><ext>`)
+  // is signed-out readable, and is served only while a `public_copies` row
+  // names it and its surface is still public with the same source
+  // (`isServablePublicCopyKey`). The rule applies to every viewer, staff
+  // included, so a surface that turns private stops serving its copies on
+  // the next request. Read through the `User` repository's connection, so
+  // the route needs no import of the public copies module.
+  private async assertServablePublicCopyKey(storageKey: string): Promise<void> {
+    if (!(await isServablePublicCopyKey(this.users, storageKey))) {
       throw new NotFoundException();
     }
   }
@@ -658,30 +777,32 @@ export class FilesController {
     }
   }
 
-  // Final fix F1 (C1): the bytes of one message's attachment, addressed by
-  // the message (`/files/messages/<messageId>/0`, see
-  // `message-attachment-reference.ts`). Every read renders this URL for an
-  // image or document sent as a business, persona or company, so a customer
-  // never receives the storage key, which names the staff member who uploaded
-  // it. The requester must be able to see that message
-  // (`viewableMessageAttachmentQuery`: a seat in its conversation, the mailbox
-  // seat rules, the staff history floor and the group join floor), and every
-  // refusal is the same 404 an unresolvable key gets. No session is a 401, as
-  // for every session-gated kind.
+  // Final fix F1 (C1), widened by members-only images (2026-12-02): the
+  // bytes of one message's attachment, addressed by the message
+  // (`/files/messages/<messageId>/0`, see `message-attachment-reference.ts`).
+  // Every read renders this URL for every image and document message, in a
+  // personal thread, a group, a matched Go together chat and a business
+  // mailbox alike, so no reader receives a storage key, which names the
+  // member who uploaded it. The requester must be able to see that message
+  // (`viewableMessageAttachmentQuery`: a seat in its conversation, the
+  // mailbox seat rules, the staff history floor and the group join floor),
+  // and every refusal is the same 404 an unresolvable key gets. No session is
+  // a 401, as for every member-only kind, and an account that is not active
+  // gets the 404 unless it is platform staff, both before any read.
   //
   // The bytes are streamed through this service for an image as well as a
-  // document. A 302 to a presigned GET would put the bucket key, owner segment
-  // included, in the redirect's `Location`, which the browser exposes to the
-  // page and its developer tools. For a business, persona or company reply
-  // the uploader's account status is not consulted: the business sent the
+  // document, an image under the constant name `photo.<ext>`. A 302 to a
+  // presigned GET would put the bucket key, owner segment included, in the
+  // redirect's `Location`, which the browser exposes to the page and its
+  // developer tools. A suspended or banned uploader's own photo or document
+  // is withheld from everyone but the uploader and platform staff, as the
+  // key route withholds a member's media (`isMessageAttachmentUploaderWithheld`).
+  // For a business, persona or company reply outside a matched chat the
+  // uploader's account status is not consulted: the business sent the
   // photo, and withholding it for one staff member's suspension would show
   // the customer which of the business's photos came from the same person.
-  // PRD-423: a matched Go together chat renders every member's own photo or
-  // document by reference too, and there the bytes are the member's own
-  // media, so a suspended or banned uploader's are withheld from everyone
-  // but the uploader and platform staff, as the key route withholds them
-  // (`isMatchedChatUploaderWithheld`). A moderator takes a message down
-  // through message moderation, which blanks the attachment on every read.
+  // A moderator takes a message down through message moderation, which
+  // blanks the attachment on every read.
   private async serveMessageAttachment(
     messageId: string,
     user: CurrentUserData | null,
@@ -691,23 +812,25 @@ export class FilesController {
     if (!user) {
       throw new UnauthorizedException();
     }
+    if (!FilesController.isActiveMemberOrStaff(user)) {
+      throw new NotFoundException();
+    }
     const found = await findViewableMessageAttachment(
       viewableMessageAttachmentQuery(this.messages, messageId, user.userId),
     );
     const storageKey = found
       ? messageAttachmentRouteStorageKey(found.message)
       : null;
-    if (!storageKey) {
+    if (!found || !storageKey) {
       throw new NotFoundException();
     }
     if (
-      found &&
-      (await isMatchedChatUploaderWithheld(this.messages.manager, {
-        isInMatchedChat: found.isInMatchedChat,
+      await isMessageAttachmentUploaderWithheld(this.messages.manager, {
+        isUploaderSuspensionApplied: found.isUploaderSuspensionApplied,
         storageKey,
         viewerId: user.userId,
         isStaffViewer: FilesController.isStaffViewer(user),
-      }))
+      })
     ) {
       throw new NotFoundException();
     }
@@ -720,7 +843,8 @@ export class FilesController {
       storageKey,
       response,
       download === '1',
-      'private, no-store',
+      `private, max-age=${MESSAGE_ATTACHMENT_MAX_AGE_SECONDS}`,
+      { fileName: FilesController.referenceFileName(storageKey) },
     );
   }
 
@@ -728,15 +852,18 @@ export class FilesController {
   // (`createPresignedDownload`): the content type forced from the key's
   // extension, an inline disposition, or an attachment one for the viewer's
   // Save button, both naming the file `<uuid>.<ext>`, and `nosniff`. The
-  // caller picks `Cache-Control`: `private, no-store` for a message image,
-  // whose answer depends on who asks. HEAD is answered from `HeadObject`
-  // without opening the body, and a missing object is a 404, as for a
-  // document. Used by every route that must keep the key out of a redirect's
-  // `Location` (message attachments and public media references).
+  // caller picks `Cache-Control`: `private, no-store` for a message image or
+  // gathering photo fetched by key, whose answer depends on who asks, and a
+  // short `private, max-age` for a message attachment fetched by message id
+  // (`serveMessageAttachment`). HEAD is answered from
+  // `HeadObject` without opening the body, and a missing object is a 404, as
+  // for a document. Used by every route that must keep the key out of a
+  // redirect's `Location` (message attachments, gathering photos and public
+  // media references).
   //
-  // `options.fileName` replaces the `<uuid>.<ext>` filename: a reference
-  // response names its file `photo.<ext>`, so even the object's own uuid
-  // stays on the server. `options.extraHeaders` are set alongside.
+  // `options.fileName` replaces the `<uuid>.<ext>` filename: every caller
+  // names its file `photo.<ext>`, so even the object's own uuid stays on the
+  // server. `options.extraHeaders` are set alongside.
   private async streamImage(
     storageKey: string,
     response: Response,
@@ -813,13 +940,15 @@ export class FilesController {
   //
   // Only the kind a reference expects qualifies (`isExpectedReferenceKey`):
   // a member photo of an image type for a photo slot, and a `listing-menu`
-  // PDF or image for the menu. A row-photo reference (listing, review, event,
-  // community) is served to everyone, signed out included, exactly as its
-  // key was, and refused while its surface is withdrawn (a listing out of
-  // `live` or under a takedown, a review takedown), unless the viewer is
-  // staff. The uploader's account status is not consulted, for the reason
-  // the message reference gives: withholding the photos of one suspended
-  // uploader would show which photos came from that person.
+  // PDF or image for the menu. Members-only images (2026-12-02): a row-photo
+  // reference (listing, review, event, community) is served to signed-in
+  // active members and platform staff, as its key is: no session is a 401
+  // and an account that is not active gets the 404, both before any read.
+  // It is refused while its surface is withdrawn (a listing out of `live` or
+  // under a takedown, a review takedown), unless the viewer is staff. The
+  // uploader's account status is not consulted, for the reason the message
+  // reference gives: withholding the photos of one suspended uploader would
+  // show which photos came from that person.
   private async servePublicMediaReference(
     reference: PublicMediaReference,
     user: CurrentUserData | null,
@@ -828,7 +957,13 @@ export class FilesController {
     version: string | undefined,
   ): Promise<void> {
     if (reference.kind === 'forum-post-photo') {
-      const storageKey = await this.servableForumPhotoKey(reference, user);
+      const storedForumValue = await this.servableForumPhotoKey(
+        reference,
+        user,
+      );
+      const storageKey = storedForumValue
+        ? FilesController.referenceStorageKey(storedForumValue)
+        : null;
       if (
         !storageKey ||
         !FilesController.isExpectedReferenceKey(reference, storageKey)
@@ -845,10 +980,20 @@ export class FilesController {
       );
       return;
     }
+    if (!user) {
+      throw new UnauthorizedException();
+    }
+    if (!FilesController.isActiveMemberOrStaff(user)) {
+      throw new NotFoundException();
+    }
     const state = await findRowPhotoState(this.users, reference);
-    const storageKey = state?.value ?? null;
+    const storedValue = state?.value ?? null;
+    const storageKey = storedValue
+      ? FilesController.referenceStorageKey(storedValue)
+      : null;
     if (
       !state ||
+      !storedValue ||
       !storageKey ||
       (state.isWithdrawn && !FilesController.isStaffViewer(user)) ||
       !FilesController.isExpectedReferenceKey(reference, storageKey)
@@ -861,17 +1006,20 @@ export class FilesController {
       await this.streamDocument(storageKey, response, 'menu.pdf');
       return;
     }
+    // The token hashes the value as stored, the input
+    // `toImageUrlByReference` hashed when it wrote the URL (SEC-173).
     const isCurrentVersion =
       version !== undefined &&
       version ===
         mediaReferenceVersion(
-          storageKey,
+          storedValue,
           formatPublicMediaReference(reference),
         );
-    // A withdrawn surface served to staff must not land in a shared cache.
+    // Members-only: the browser alone may keep the answer, and a withdrawn
+    // surface served to staff is kept out of the browser cache as well.
     const cacheControl = state.isWithdrawn
       ? 'private, no-store'
-      : `public, max-age=${
+      : `private, max-age=${
           isCurrentVersion
             ? VERSIONED_REFERENCE_MAX_AGE_SECONDS
             : PUBLIC_IMAGE_MAX_AGE_SECONDS
@@ -881,19 +1029,26 @@ export class FilesController {
       response,
       download === '1',
       cacheControl,
-      {
-        fileName: FilesController.referenceFileName(storageKey),
-        // A shared cache holds even a versioned copy for the short window
-        // only, so a takedown reaches it within minutes; the browser keeps
-        // the longer `Cache-Control` lifetime.
-        ...(state.isWithdrawn
-          ? {}
-          : {
-              extraHeaders: {
-                'CDN-Cache-Control': `public, max-age=${PUBLIC_IMAGE_MAX_AGE_SECONDS}`,
-              },
-            }),
-      },
+      { fileName: FilesController.referenceFileName(storageKey) },
+    );
+  }
+
+  // SEC-173: the storage key a row value names, as this route checks and
+  // streams it. A legacy row can hold the key as `/files/<key>`, or as an
+  // absolute `<origin>/files/<key>` URL written before writes were
+  // normalized or under an earlier `API_URL`. `toImageUrlByReference`
+  // renders such a row by reference, so the value collapses to its key here
+  // and then meets `isExpectedReferenceKey` and every other check exactly as
+  // a bare key does. An `https://` URL on a trusted external image host
+  // stays as stored: a write accepts that form with no ownership check, so a
+  // key its path happens to end in was never proven to be the writer's, and
+  // the slot keeps refusing it.
+  private static referenceStorageKey(storedValue: string): string {
+    if (isAllowedExternalImage(storedValue)) {
+      return storedValue;
+    }
+    return (
+      storageKeyFromAbsoluteFilesUrl(storedValue) ?? toBareKey(storedValue)
     );
   }
 
@@ -905,7 +1060,8 @@ export class FilesController {
 
   // Whether `storageKey` is a key the slot `reference` names may serve: a
   // member key (it names an uploader, the case references exist for) of a
-  // kind public on the key route, of a type the slot renders. A photo slot
+  // kind every active member may read on the key route (not
+  // `requiresSession`), of a type the slot renders. A photo slot
   // follows `isPublicPhotoKey` (`public-photo-key.ts`), the rule the write
   // paths that fill such a slot share; the menu slot keeps its own below.
   private static isExpectedReferenceKey(
@@ -941,6 +1097,11 @@ export class FilesController {
   // except for the masked author of an anonymous thread (a post whose author
   // is the thread's author), whose photos disappearing together with their
   // avatar would link the two.
+  //
+  // SEC-158: a thread posted in a gated community shows its photos only to
+  // the readers the thread page admits (`isForumThreadCommunityReadable`),
+  // so a member who left or was removed gets the same 404. The author and
+  // staff keep their access, as above.
   private async servableForumPhotoKey(
     reference: Extract<PublicMediaReference, { kind: 'forum-post-photo' }>,
     user: CurrentUserData | null,
@@ -956,6 +1117,7 @@ export class FilesController {
       this.users,
       reference.postId,
       reference.photoIndex,
+      user.userId,
     );
     if (!state) {
       return null;
@@ -963,7 +1125,7 @@ export class FilesController {
     if (isStaffViewer || state.postAuthorId === user.userId) {
       return state.storageKey;
     }
-    if (state.isWithdrawn) {
+    if (state.isWithdrawn || !state.isCommunityReadableByViewer) {
       return null;
     }
     const isMaskedAuthor =
@@ -985,14 +1147,20 @@ export class FilesController {
   // read for it. A `work/...` key (the composer's upload kind, also a
   // portfolio image) is checked against the indexed photo rows alone, and
   // one no post holds keeps serving as before.
+  //
+  // SEC-158: a key a post holds in a thread posted in a gated community is
+  // refused to a signed-out caller and to a viewer the thread page refuses
+  // (`isForumThreadCommunityReadable`), with the same 404.
   private async assertServableForumPhotoKey(
     storageKey: string,
     isForumPhotoKind: boolean,
+    user: CurrentUserData | null,
   ): Promise<void> {
     const state = await findForumPhotoKeyState(
       this.users,
       storageKey,
       isForumPhotoKind,
+      user?.userId ?? null,
     );
     if (!state) {
       if (isForumPhotoKind) {
@@ -1000,7 +1168,11 @@ export class FilesController {
       }
       return;
     }
-    if (state.isWithdrawn || state.isThreadAnonymous) {
+    if (
+      state.isWithdrawn ||
+      state.isThreadAnonymous ||
+      !state.isCommunityReadableByViewer
+    ) {
       throw new NotFoundException();
     }
   }
@@ -1080,12 +1252,15 @@ export class FilesController {
 
   // `@Public()` bypasses the global JwtAuthGuard; OptionalJwtAuthGuard then
   // populates the user when a valid cookie is present without rejecting when it
-  // is not. CsrfGuard exempts GET, so no token is needed.
+  // is not, so the signed-out-readable kinds stay reachable signed out. Every
+  // other kind is gated inside the route (`assertMemberReader`). CsrfGuard
+  // exempts GET, so no token is needed.
   @Public()
   @UseGuards(OptionalJwtAuthGuard)
   @Get('*key')
   @ApiOperation({
-    summary: 'Resolve a storage key to a short-lived presigned download (302)',
+    summary:
+      'Serve a stored object to a signed-in active member (signed-out visitors: public scoped copies only)',
   })
   @ApiResponse({
     status: 302,
@@ -1094,14 +1269,15 @@ export class FilesController {
   @ApiResponse({
     status: 200,
     description:
-      'A message document, streamed as a sandboxed attachment download (never redirected).',
+      'Streamed through this service with no redirect: a message document (sandboxed attachment download), a message image, a gathering photo, or an object addressed by an opaque reference.',
   })
   @ApiUnauthorizedResponse({
-    description: 'A session-gated kind was requested without a valid session.',
+    description:
+      'No valid session, for every kind except the signed-out-readable scoped copies (homepage-landing, studio-landing, public-copies).',
   })
   @ApiNotFoundResponse({
     description:
-      'Malformed key, unknown prefix, or a session-gated object owned by another member (never discloses which keys exist).',
+      'Malformed key, unknown prefix, an object the caller may not read, or a caller whose account is not active reading an object they do not own (never discloses which keys exist).',
   })
   async serve(
     // Under Express 5 / path-to-regexp 8, a named wildcard (`*key`) makes Nest
@@ -1157,7 +1333,35 @@ export class FilesController {
     if (!kindSpec) {
       throw new NotFoundException();
     }
+    // Members-only images: a signed-out caller is refused before any read,
+    // so the 401 is the same for a registered key and an unknown one.
+    if (!kindSpec.signedOutReadable && !user) {
+      throw new UnauthorizedException();
+    }
+    // T17 / SEC-136: a persona-scoped key and an owner-free member avatar
+    // key carry no owner segment, so the checks the segment drives below are
+    // made from their registry rows, which also name the owner the reader
+    // rule admits.
+    let registeredOwnerUserId: string | null = null;
+    if (kindSpec === PERSONA_SCOPED_KIND_SPEC) {
+      registeredOwnerUserId = await this.assertServablePersonaKey(
+        storageKey,
+        user,
+      );
+    }
+    if (kindSpec === MEMBER_AVATAR_SCOPED_KIND_SPEC) {
+      registeredOwnerUserId = await this.assertServableMemberAvatarKey(
+        storageKey,
+        user,
+      );
+    }
+    FilesController.assertMemberReader(
+      kindSpec,
+      user,
+      registeredOwnerUserId ?? storageKeyOwnerId(storageKey),
+    );
     if (kindSpec.requiresSession) {
+      // `assertMemberReader` has refused a signed-out caller already.
       if (!user) {
         throw new UnauthorizedException();
       }
@@ -1215,29 +1419,31 @@ export class FilesController {
         if (!hasVjAccess) {
           throw new NotFoundException();
         }
+      } else if (kindSpec === UPLOAD_KIND_SPECS['gathering-photo']) {
+        // Members-only images: a gathering photo is served to its uploader
+        // (the key embeds their id, `storageKeyOwnerId`) and to the members
+        // who take part in the event whose album holds it: the host, a
+        // co-host, or a member whose RSVP is Going
+        // (`isGatheringPhotoParticipant`). The event album emits these keys
+        // as `/files/<key>` URLs, so every participant loads them here. Any
+        // other member who walks `gathering-photos/<anyUserId>/<uuid>.<ext>`
+        // gets the same 404 as an unknown key, which keeps identifiable
+        // photos of people at an event with the people who attended it and
+        // keeps the route from revealing which keys exist.
+        if (
+          storageKeyOwnerId(storageKey) !== user.userId &&
+          !(await this.isGatheringPhotoParticipant(storageKey, user.userId))
+        ) {
+          throw new NotFoundException();
+        }
       } else if (storageKeyOwnerId(storageKey) !== user.userId) {
-        // A session alone is NOT enough for the uploader-only session-gated
+        // A session alone is NOT enough for the remaining session-gated
         // kinds. The key embeds the id of the member who uploaded it
-        // (`storageKeyOwnerId`), and there is no photo↔event table yet that
-        // could scope a gathering photo to an event's participants — so without
-        // an ownership check any logged-in member could walk
-        // `gathering-photos/<anyUserId>/<uuid>.<ext>` and pull identifiable
-        // photos of people at events they never attended (IDOR). Restrict such a
-        // photo to its uploader; 404 (not 403) so the route still never reveals
-        // which keys exist. Widen this to event participants once gathering
-        // photos are linked to an event.
+        // (`storageKeyOwnerId`), and only that member may load it, so a
+        // logged-in member who walks another member's keys gets the same 404
+        // as an unknown key and the route never reveals which keys exist.
         throw new NotFoundException();
       }
-    }
-    // T17: a persona-scoped key carries no owner segment, so the checks the
-    // segment drives below are made from its registry row instead.
-    if (kindSpec === PERSONA_SCOPED_KIND_SPEC) {
-      await this.assertServablePersonaKey(storageKey, user);
-    }
-    // SEC-136: an owner-free member avatar key carries no owner segment
-    // either, so its registry row drives the same checks.
-    if (kindSpec === MEMBER_AVATAR_SCOPED_KIND_SPEC) {
-      await this.assertServableMemberAvatarKey(storageKey, user);
     }
     // Studio discovery: a scene-scoped key names nobody, and is served only
     // while a scene stores it as its cover.
@@ -1250,9 +1456,14 @@ export class FilesController {
       await this.assertServableLandingPhotoKey(storageKey);
     }
     // Homepage landing: a homepage-landing-scoped key names nobody, and is
-    // served only while a member slot stores it and the member shows photos.
+    // served only while a homepage slot stores it and would show it now.
     if (kindSpec === HOMEPAGE_LANDING_SCOPED_KIND_SPEC) {
-      await this.assertServableHomepageLandingPhotoKey(storageKey);
+      await this.assertServableHomepageLandingKey(storageKey, user);
+    }
+    // Members-only images: a public copy key names nobody, and is served
+    // only while its surface is still public with the same source.
+    if (kindSpec === PUBLIC_COPY_SCOPED_KIND_SPEC) {
+      await this.assertServablePublicCopyKey(storageKey);
     }
     // Suspension media safety: a suspended/banned member's media must not keep
     // serving to ordinary viewers. Every key embeds its owner's userId
@@ -1291,6 +1502,7 @@ export class FilesController {
       await this.assertServableForumPhotoKey(
         storageKey,
         kindSpec === UPLOAD_KIND_SPECS['forum-photo'],
+        user,
       );
     }
     // SEC-124 / SEC-125: the surface holding a community post photo, a
@@ -1322,19 +1534,39 @@ export class FilesController {
       await this.streamMessageDocument(storageKey, response);
       return;
     }
+    // Members-only images: a message image and a gathering photo are
+    // streamed too, named `photo.<ext>`, so neither the bucket key (its
+    // uploader segment included) nor a bucket URL anyone could open reaches
+    // the browser. The answer depends on who asks, so nothing may keep it.
+    if (
+      kindSpec === UPLOAD_KIND_SPECS['message-image'] ||
+      kindSpec === UPLOAD_KIND_SPECS['gathering-photo']
+    ) {
+      await this.streamImage(
+        storageKey,
+        response,
+        download === '1',
+        'private, no-store',
+        { fileName: FilesController.referenceFileName(storageKey) },
+      );
+      return;
+    }
     const downloadUrl = await this.storage.createPresignedDownload(storageKey, {
       asAttachment: download === '1',
     });
     // Railway's edge cache once served authenticated responses to the wrong
     // users (incident 2026-03-30), so shared/CDN caches are refused on every
     // kind via `private` — that half is non-negotiable. Browser-local caching
-    // is safe to allow for kinds that never require a session (avatars, work
-    // images, story covers): the response is the same for every viewer, and
-    // caching stops a page of avatars from burning a quarter of the per-IP
-    // rate-limit budget on every view. Session-gated kinds (gathering photos)
-    // keep `no-store` since the response is specific to who is asking.
-    // A withdrawn surface served to staff (SEC-124 / SEC-125) is kept out of
-    // the browser cache as well, as the reference route keeps it.
+    // is allowed for the kinds every active member may read, and for the
+    // signed-out-readable scoped copies: the answer is the same for every
+    // reader who passes the gate above, and caching stops a page of avatars
+    // from burning a quarter of the per-IP rate-limit budget on every view.
+    // The remaining session-gated kinds redirected here (VJ media, whose
+    // clips need the bucket's Range support, and an uploader's own caption
+    // file) keep `no-store`, since the response is specific to who is
+    // asking. A withdrawn surface served to staff
+    // (SEC-124 / SEC-125) is kept out of the browser cache as well, as the
+    // reference route keeps it.
     response.setHeader(
       'Cache-Control',
       kindSpec.requiresSession || isWithdrawnSurface

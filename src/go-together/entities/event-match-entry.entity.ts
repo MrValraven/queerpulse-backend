@@ -79,6 +79,12 @@ export class EventMatchEntry {
   @Column({ type: 'timestamptz', nullable: true })
   unmatchedNotifiedAt!: Date | null;
 
+  /** ENG-739: set on the inviter's entry when the friend got the pair invite
+   *  notification, so it goes out once per invite, whether at opt-in or when
+   *  a dormant invite later goes live. A new invite starts it cleared. */
+  @Column({ type: 'timestamptz', nullable: true })
+  pairInviteNotifiedAt!: Date | null;
+
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt!: Date;
 

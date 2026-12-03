@@ -7,16 +7,21 @@ import {
 } from '@nestjs/common/constants';
 import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { IS_PUBLIC_KEY } from '../auth/decorators/public.decorator';
+import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import {
   ACCOUNT_RESTRICTED_CODE,
   NotRestrictedGuard,
 } from '../auth/guards/not-restricted.guard';
+import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import type { UpdateSubprofileDTO } from './dto/update-subprofile.dto';
 import {
   SubprofileKind,
   SubprofileVisibility,
 } from './entities/subprofile.entity';
-import { SubprofilesController } from './subprofiles.controller';
+import {
+  ProfileSubprofilesController,
+  SubprofilesController,
+} from './subprofiles.controller';
 
 type GuardedHandlerName =
   | 'replaceSection'
@@ -436,6 +441,45 @@ describe('SubprofilesController.listFlashDayEventOptions', () => {
     expect(Reflect.getMetadata(METHOD_METADATA, handler)).toBe(
       RequestMethod.GET,
     );
+  });
+});
+
+describe('members-only images on the persona routes', () => {
+  function handlerOf(
+    controller: { prototype: unknown },
+    name: string,
+  ): () => unknown {
+    const handler = (controller.prototype as Record<string, () => unknown>)[
+      name
+    ];
+    if (!handler) {
+      throw new Error(`The controller has no handler named ${name}`);
+    }
+    return handler;
+  }
+
+  it('closes the nested persona route to signed-out callers', () => {
+    const handler = handlerOf(ProfileSubprofilesController, 'getBySlug');
+
+    expect(Reflect.getMetadata(PATH_METADATA, handler)).toBe(
+      ':slug/subprofiles/:subslug',
+    );
+    expect(Reflect.getMetadata(IS_PUBLIC_KEY, handler)).toBeUndefined();
+    expect(Reflect.getMetadata(GUARDS_METADATA, handler)).toBeUndefined();
+    expect(
+      Reflect.getMetadata(GUARDS_METADATA, ProfileSubprofilesController),
+    ).toEqual([ActiveMemberGuard]);
+  });
+
+  it('keeps the by-handle page and the crawlable handles public', () => {
+    const byHandle = handlerOf(SubprofilesController, 'getByHandle');
+    const publicHandles = handlerOf(SubprofilesController, 'listPublicHandles');
+
+    expect(Reflect.getMetadata(IS_PUBLIC_KEY, byHandle)).toBe(true);
+    expect(Reflect.getMetadata(GUARDS_METADATA, byHandle)).toEqual([
+      OptionalJwtAuthGuard,
+    ]);
+    expect(Reflect.getMetadata(IS_PUBLIC_KEY, publicHandles)).toBe(true);
   });
 });
 

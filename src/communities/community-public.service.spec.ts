@@ -2,7 +2,13 @@ import { NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { In, IsNull } from 'typeorm';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { EventCohost } from '../events/entities/event-cohost.entity';
 import { Event } from '../events/entities/event.entity';
 import { VolunteeringService } from '../volunteering/volunteering.service';
@@ -83,7 +89,8 @@ describe('CommunityPublicService', () => {
     createQueryBuilder: jest.Mock;
     manager: { find: jest.Mock };
   };
-  let contentModeration: { stateFor: jest.Mock };
+  let contentModeration: { stateFor: jest.Mock; statesFor: jest.Mock };
+  let publicCopies: { publicValueFor: jest.Mock };
   let invites: Record<string, never>;
   let joinRequests: { findOne: jest.Mock };
   let volunteering: { pageOpenByCommunity: jest.Mock };
@@ -111,7 +118,13 @@ describe('CommunityPublicService', () => {
     };
     contentModeration = {
       stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
+      // The teaser's takedown gate reads slug and id together. No row is the
+      // default: nothing taken down.
+      statesFor: jest.fn().mockResolvedValue(new Map()),
     };
+    // Members-only images: the teaser emits public copies. No copy is the
+    // default, so tests that do not look at images see null.
+    publicCopies = { publicValueFor: jest.fn().mockResolvedValue(null) };
     // No live invitation is the default caller here, same as `members`
     // defaulting to no roster row: a prospective member off the street. The
     // repository itself is only handed through to the mocked liveness helper.
@@ -138,9 +151,14 @@ describe('CommunityPublicService', () => {
           useValue: joinRequests,
         },
         { provide: VolunteeringService, useValue: volunteering },
+        { provide: PublicCopiesService, useValue: publicCopies },
       ],
     }).compile();
     service = module.get(CommunityPublicService);
+  });
+
+  afterEach(() => {
+    resetImageUrlBaseForTesting();
   });
 
   // Multi-day and overnight gatherings on the tab a PROSPECTIVE member reads.
@@ -697,6 +715,110 @@ describe('CommunityPublicService', () => {
           parentId: IsNull(),
         }) as unknown,
       });
+    });
+
+    const TEASABLE_COMMUNITY = {
+      ...COMMUNITY,
+      name: 'Queer Devs',
+      isPubliclyListed: true,
+      parentId: null,
+      avatarImageUrl:
+        'community-avatars/4a5b6c7d-8e9f-4a0b-9c1d-2e3f4a5b6c7d/5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e.webp',
+      coverImageUrl:
+        'community-covers/6c7d8e9f-0a1b-4c2d-8e3f-4a5b6c7d8e9f/7d8e9f0a-1b2c-4d3e-9f4a-5b6c7d8e9f0a.jpg',
+    };
+    const AVATAR_COPY_KEY =
+      'public-copies/0b8e3f1c-6a2d-4c55-9e0f-2d7a1b3c4d5e/1f2e3d4c-5b6a-4789-8abc-def012345678.webp';
+    const COVER_COPY_KEY =
+      'public-copies/2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f/3d4e5f6a-7b8c-4d9e-8f01-2a3b4c5d6e7f.jpg';
+
+    it('404s a taken-down community with the same answer as every other refusal', async () => {
+      communities.findOne.mockResolvedValue(TEASABLE_COMMUNITY);
+      contentModeration.statesFor.mockResolvedValue(
+        new Map([['queer-devs', { hidden: true, removed: false }]]),
+      );
+
+      await expect(service.getPublicTeaser('queer-devs')).rejects.toThrow(
+        new NotFoundException('Community not found'),
+      );
+      expect(contentModeration.statesFor).toHaveBeenCalledWith('community', [
+        'queer-devs',
+        'community-1',
+      ]);
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+    });
+
+    it('404s a community removed under its id', async () => {
+      communities.findOne.mockResolvedValue(TEASABLE_COMMUNITY);
+      contentModeration.statesFor.mockResolvedValue(
+        new Map([['community-1', { hidden: false, removed: true }]]),
+      );
+
+      await expect(
+        service.getPublicTeaser('queer-devs'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('emits only public copies of the cover and avatar', async () => {
+      setImageUrlBase('https://api.example');
+      communities.findOne.mockResolvedValue(TEASABLE_COMMUNITY);
+      publicCopies.publicValueFor.mockImplementation(
+        (target: { surface: PublicCopySurface }) =>
+          Promise.resolve(
+            target.surface === PublicCopySurface.CommunityAvatar
+              ? AVATAR_COPY_KEY
+              : COVER_COPY_KEY,
+          ),
+      );
+
+      const teaser = await service.getPublicTeaser('queer-devs');
+
+      expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+        {
+          surface: PublicCopySurface.CommunityAvatar,
+          communityId: 'community-1',
+        },
+        TEASABLE_COMMUNITY.avatarImageUrl,
+      );
+      expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+        {
+          surface: PublicCopySurface.CommunityCover,
+          communityId: 'community-1',
+        },
+        TEASABLE_COMMUNITY.coverImageUrl,
+      );
+      expect(teaser.avatarImageUrl).toBe(
+        `https://api.example/files/${AVATAR_COPY_KEY}`,
+      );
+      expect(teaser.coverImageUrl).toBe(
+        `https://api.example/files/${COVER_COPY_KEY}`,
+      );
+      const serialized = JSON.stringify(teaser);
+      expect(serialized).not.toContain(TEASABLE_COMMUNITY.avatarImageUrl);
+      expect(serialized).not.toContain(TEASABLE_COMMUNITY.coverImageUrl);
+      expect(serialized).not.toContain('/files/media/');
+    });
+
+    it('shows no image when a copy cannot be made, and still serves the teaser', async () => {
+      communities.findOne.mockResolvedValue(TEASABLE_COMMUNITY);
+
+      const teaser = await service.getPublicTeaser('queer-devs');
+
+      expect(teaser.avatarImageUrl).toBeNull();
+      expect(teaser.coverImageUrl).toBeNull();
+      expect(teaser.name).toBe('Queer Devs');
+    });
+
+    it('makes no copy for a community that fails the tier gate', async () => {
+      communities.findOne.mockResolvedValue({
+        ...TEASABLE_COMMUNITY,
+        accessTier: AccessTier.Private,
+      });
+
+      await expect(
+        service.getPublicTeaser('queer-devs'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
     });
   });
 

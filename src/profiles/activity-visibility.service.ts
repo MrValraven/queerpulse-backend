@@ -11,7 +11,7 @@ import {
   ConnectionStatus,
 } from '../connections/entities/connection.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
-import { forumThreadVisibleSql } from '../forum/forum-threads.service';
+import { forumThreadLiveSql } from '../forum/forum-threads.service';
 import {
   Event as GatheringEvent,
   EventStatus,
@@ -458,11 +458,13 @@ export class ActivityVisibilityService {
 
   /**
    * Of `slugs`, the forum threads that are still a public fact about their
-   * writer: not deleted, published and through review (the forum's own
-   * `forumThreadVisibleSql` gate), under the writer's own byline (neither
-   * anonymous nor official), and readable forum-wide. Forum-wide means no
-   * community, cross-posted, or a public, top-level, unarchived community,
-   * the same three arms `ForumThreadsService` gates its fan-out on.
+   * writer: not deleted, published, through review and clear of its
+   * community archive's hold (the forum's own `forumThreadLiveSql` gate,
+   * ENG-765: a cross-posted held thread stays off), under the writer's own
+   * byline (neither anonymous nor official), and readable forum-wide.
+   * Forum-wide means no community, cross-posted, or a public, top-level,
+   * unarchived community, the same three arms `ForumThreadsService` gates its
+   * fan-out on.
    */
   private async publicForumThreadSlugs(slugs: string[]): Promise<Set<string>> {
     if (!slugs.length) {
@@ -473,7 +475,7 @@ export class ActivityVisibilityService {
       .select('t.slug', 'slug')
       .where('t.slug IN (:...slugs)', { slugs })
       .andWhere('t.deleted_at IS NULL')
-      .andWhere(forumThreadVisibleSql('t'))
+      .andWhere(forumThreadLiveSql('t'))
       .andWhere('t.is_anonymous = false')
       .andWhere('t.is_official = false')
       .andWhere(

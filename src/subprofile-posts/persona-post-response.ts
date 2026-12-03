@@ -24,16 +24,22 @@ export const EMPTY_PERSONA_POST_PAGE: PersonaPostPage = {
   pageInfo: { nextCursor: null, hasMore: false },
 };
 
-/** The author and the persona id never reach the wire. */
+/**
+ * The author and the persona id never reach the wire. `imageValue` is what
+ * the image emits, wrapped with `toImageUrl`: the stored `imageKey` by
+ * default, or its public copy value for a viewer who is not an active
+ * member (`SubprofilePostsService.listPosts`).
+ */
 export function toPersonaPost(
   post: SubprofilePost,
   canEdit: boolean,
+  imageValue: string | null = post.imageKey,
 ): PersonaPost {
   return {
     id: post.id,
     body: post.body,
     linkUrl: post.linkUrl,
-    imageUrl: toImageUrl(post.imageKey),
+    imageUrl: toImageUrl(imageValue),
     createdAt: post.createdAt.toISOString(),
     editedAt: post.editedAt ? post.editedAt.toISOString() : null,
     canEdit,

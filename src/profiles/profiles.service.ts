@@ -38,7 +38,17 @@ import {
 } from '../storage/public-media-reference';
 import { StorageService } from '../storage/storage.service';
 import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
+import {
+  applyMemberVisibilityGates as applySharedMemberVisibilityGates,
+  excludeTakenDownMembers as excludeSharedTakenDownMembers,
+  findVisibleMemberIds,
+} from '../common/member-visibility-boundary';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
+import { reportBackgroundError } from '../common/report-background-error';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
+import { discardPublicProfileCopies } from '../public-profiles/public-profile-copies';
 import { UserRole, UserStatus } from '../users/entities/user.entity';
 import { VouchService } from '../vouch/vouch.service';
 import {
@@ -247,6 +257,14 @@ export class ProfilesService {
     // SEC-136: a new avatar lives under an owner-free key recorded in
     // `member_storage_keys`; delete-on-replace drops that row with the object.
     private readonly memberStorageKeys: MemberStorageKeysService,
+    // ENG-752: the media reference check, so a replaced avatar is deleted
+    // only when no forum post photo, event cover or community cover still
+    // shows the same key.
+    private readonly slotPhotoKeys: SlotPhotoKeysService,
+    // Members-only images: the opt-in public page emits public copies of the
+    // avatar and work images. `updateMe` drops them once they go out of date
+    // (hygiene only: the files route already stops serving them).
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   /**
@@ -1258,6 +1276,10 @@ export class ProfilesService {
     // Snapshot the avatar the profile pointed at BEFORE `Object.assign` overwrites
     // it, so a replaced/cleared upload can be deleted from the bucket afterwards.
     const previousAvatarUrl = profile.avatarUrl;
+    // Snapshot the two settings the public page's copies depend on, for the
+    // post-commit public copy hygiene below.
+    const wasPhotoVisible = profile.photoVisible;
+    const previousVisibility = profile.visibility;
     // Resolve + validate the featured-community pins BEFORE any write, so an
     // ineligible slug rejects the WHOLE patch (400) rather than half-applying
     // it — the profile fields and the pins move together. `undefined` = the
@@ -1391,17 +1413,32 @@ export class ProfilesService {
       await this.writeFeaturedCommunities(userId, featuredCommunityIds);
     }
     // Delete-on-replace: once the new avatar has committed, the object the old
-    // `avatarUrl` referenced is orphaned (avatar keys are per-upload unique).
-    // Only when it actually changed AND was one of our bucket objects — an
-    // external Google/Unsplash URL is never ours to delete. Best-effort +
-    // post-commit: a storage hiccup must never fail the profile update.
+    // `avatarUrl` referenced may be orphaned. Only when it actually changed
+    // AND was one of our bucket objects: an external Google/Unsplash URL is
+    // never ours to delete. ENG-752: a legacy `avatars/<userId>/` key can
+    // also sit on a forum post photo, event cover or community cover (those
+    // slots keep the key as sent), so the delete goes through the orphan
+    // sweep's reference check and keeps any key another row still shows.
+    // Best-effort + post-commit: a storage hiccup must never fail the
+    // profile update.
     if (previousAvatarUrl && previousAvatarUrl !== profile.avatarUrl) {
       try {
-        await this.storage.deleteObjectByReference(previousAvatarUrl);
+        const deletableAvatarUrls =
+          await this.slotPhotoKeys.replacedPhotosSafeToDelete([
+            previousAvatarUrl,
+          ]);
+        const deletedAvatarUrls: string[] = [];
+        for (const deletableAvatarUrl of deletableAvatarUrls) {
+          await this.storage.deleteObjectByReference(deletableAvatarUrl);
+          deletedAvatarUrls.push(deletableAvatarUrl);
+        }
         // An owner-free avatar key's registry row (and any crop on it) goes
         // with the object, so `GET /files/*` answers it with a 404 at once.
-        // A no-op for a legacy key or an external URL.
-        await this.memberStorageKeys.forgetDeletedKeys([previousAvatarUrl]);
+        // A no-op for a legacy key. Only keys actually deleted: a kept key
+        // keeps its owner.
+        if (deletedAvatarUrls.length > 0) {
+          await this.memberStorageKeys.forgetDeletedKeys(deletedAvatarUrls);
+        }
       } catch (error) {
         this.logger.warn(
           `Failed to delete replaced avatar object for member ${userId}: ${
@@ -1410,8 +1447,68 @@ export class ProfilesService {
         );
       }
     }
+    await this.discardOutdatedPublicProfileCopies(profile, {
+      previousAvatarUrl,
+      wasPhotoVisible,
+      previousVisibility,
+    });
     const vouchCount = await this.vouchService.getVouchCount(userId);
     return this.buildFullProfile(profile, vouchCount, userId);
+  }
+
+  /**
+   * Post-commit hygiene for the opt-in public page's public copies:
+   * - `visibility` left `open`: the page is no longer published, so the
+   *   avatar and every work copy go;
+   * - "Show your photo" turned off: the avatar copy goes;
+   * - the avatar was replaced or cleared: its outdated copy goes.
+   * `GET /files/*` already stops serving each of these the moment the row
+   * changed (`profile.eligibility.ts`), so this only frees the objects
+   * before the nightly prune. Best effort: a failure is reported and never
+   * fails the saved profile.
+   */
+  private async discardOutdatedPublicProfileCopies(
+    profile: Profile,
+    previous: {
+      previousAvatarUrl: string | null;
+      wasPhotoVisible: boolean;
+      previousVisibility: ProfileVisibility;
+    },
+  ): Promise<void> {
+    const hasLeftOpen =
+      previous.previousVisibility === ProfileVisibility.Open &&
+      profile.visibility !== ProfileVisibility.Open;
+    const hasHiddenPhoto = previous.wasPhotoVisible && !profile.photoVisible;
+    try {
+      if (hasLeftOpen) {
+        await discardPublicProfileCopies(
+          this.publicCopies,
+          this.dataSource,
+          profile.userId,
+          'all',
+        );
+        return;
+      }
+      if (hasHiddenPhoto) {
+        await discardPublicProfileCopies(
+          this.publicCopies,
+          this.dataSource,
+          profile.userId,
+          'avatar',
+        );
+        return;
+      }
+      if (previous.previousAvatarUrl !== profile.avatarUrl) {
+        await this.publicCopies.discardStale(
+          { surface: PublicCopySurface.ProfileAvatar, userId: profile.userId },
+          profile.avatarUrl,
+        );
+      }
+    } catch (error) {
+      reportBackgroundError(this.logger, 'profile-public-copy-discard', error, {
+        logErrorClassOnly: true,
+      });
+    }
   }
 
   /**
@@ -1662,6 +1759,10 @@ export class ProfilesService {
       where: { userId },
       order: { position: 'ASC' },
     });
+    await this.discardOrphanedWorkCopies(
+      userId,
+      saved.map((workItem) => workItem.id),
+    );
     return saved.map((workItem) => ({
       category: workItem.category,
       title: workItem.title,
@@ -1670,6 +1771,52 @@ export class ProfilesService {
       links: workItem.links,
       position: workItem.position,
     }));
+  }
+
+  /**
+   * Post-commit hygiene for `replaceWork` (B4). The replace recreates every
+   * work item with a fresh id, so each `profile-work` public copy keyed on an
+   * earlier id is orphaned. The registry itself (`public_copies.target_ref`)
+   * names the copies, so a copy left behind by any earlier replace goes too.
+   * `GET /files/*` already stops serving an orphaned copy
+   * (`profile.eligibility.ts`); this frees the objects before the nightly
+   * prune. Best effort: a failure is reported and never fails the saved work
+   * list.
+   */
+  private async discardOrphanedWorkCopies(
+    userId: string,
+    currentWorkItemIds: string[],
+  ): Promise<void> {
+    const currentWorkItemIdSet = new Set(currentWorkItemIds);
+    try {
+      const workCopyRows = await this.dataSource.query<
+        { target_ref: string | null }[]
+      >(
+        `SELECT "target_ref" FROM "public_copies"
+          WHERE "user_id" = $1 AND "surface" = $2`,
+        [userId, PublicCopySurface.ProfileWork],
+      );
+      for (const workCopyRow of workCopyRows) {
+        if (
+          workCopyRow.target_ref !== null &&
+          currentWorkItemIdSet.has(workCopyRow.target_ref)
+        ) {
+          continue;
+        }
+        await this.publicCopies.discard({
+          surface: PublicCopySurface.ProfileWork,
+          userId,
+          targetRef: workCopyRow.target_ref ?? undefined,
+        });
+      }
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'profile-work-public-copy-discard',
+        error,
+        { logErrorClassOnly: true },
+      );
+    }
   }
 
   async replaceSkills(
@@ -2215,30 +2362,22 @@ export class ProfilesService {
    * `assertNotTakenDown` for a single profile, `dropTakenDown` over a bounded
    * fetched pool, `excludeTakenDownMembers` in SQL for the paginated
    * directory.
+   *
+   * ENG-756: the rule itself lives in `common/member-visibility-boundary.ts`,
+   * which `ConnectionsService` calls too. The owner still fetches their own
+   * profile directly past the self-hide (`getMine`/`getBySlug` own that
+   * exception via `findBySlugOrThrow`).
    */
   private applyMemberVisibilityGates<E extends ObjectLiteral>(
     qb: SelectQueryBuilder<E>,
     viewerUserId: string,
     alias = 'p',
   ): void {
-    const userIdColumn = `"${alias}"."user_id"`;
-    // Blocked-either-way members (in either direction) never surface (spec §2).
-    // `user_id` is snake_case per SnakeNamingStrategy, matching every alias
-    // this is called with.
-    this.blockFilter.excludeBlocked(qb, viewerUserId, userIdColumn);
-    // Hidden-from (member profile v2 Task 5): a candidate who hid THEIR
-    // profile from this viewer never surfaces either, same as a block —
-    // directional, unlike `excludeBlocked` above.
-    this.hiddenFrom.excludeHiddenFrom(qb, viewerUserId, userIdColumn);
-    // Self-hide (member profile v2 Task 6, "Hide me for 24 hours"): a member
-    // with a live `hiddenUntil` excludes themself from EVERY viewer's
-    // results — unlike the block/hidden-from gates above, this is not
-    // viewer-relative, so it applies unconditionally rather than being
-    // scoped to `viewerUserId`. They can still fetch their own profile
-    // directly (`getMine`/`getBySlug` own the owner exception via
-    // `findBySlugOrThrow`).
-    qb.andWhere(
-      `("${alias}"."hidden_until" IS NULL OR "${alias}"."hidden_until" <= now())`,
+    applySharedMemberVisibilityGates(
+      qb,
+      viewerUserId,
+      { blockFilter: this.blockFilter, hiddenFrom: this.hiddenFrom },
+      alias,
     );
   }
 
@@ -2290,20 +2429,13 @@ export class ProfilesService {
    *
    * `alias` is spliced into raw SQL, so pass a fixed alias (never user input).
    * Call at most once per query builder (fixed bound parameter name).
+   * ENG-756: spelled once in `common/member-visibility-boundary.ts`.
    */
   private excludeTakenDownMembers<E extends ObjectLiteral>(
     qb: SelectQueryBuilder<E>,
     alias = 'p',
   ): void {
-    qb.andWhere(
-      `NOT EXISTS (
-        SELECT 1 FROM "content_moderation" "member_takedown"
-        WHERE "member_takedown"."subject_type" = :memberTakedownSubjectType
-          AND "member_takedown"."subject_id" IN ("${alias}"."slug", "${alias}"."user_id"::text)
-          AND ("member_takedown"."hidden_at" IS NOT NULL OR "member_takedown"."removed_at" IS NOT NULL)
-      )`,
-      { memberTakedownSubjectType: ProfilesService.MEMBER_SUBJECT_TYPE },
-    );
+    excludeSharedTakenDownMembers(qb, alias);
   }
 
   /**
@@ -2312,29 +2444,19 @@ export class ProfilesService {
    * either way, hidden-from, "Hide me for 24 hours", moderator takedown), as
    * ONE query for the whole batch. For lists of people that another service
    * builds, such as the vouchers roster, so they hold the same line as
-   * `/members` without a second spelling of any gate.
+   * `/members` without a second spelling of any gate. ENG-756: the same
+   * function backs `ConnectionsService`'s shielded mutual count.
    */
   async visibleMemberIds(
     viewerUserId: string,
     userIds: string[],
   ): Promise<Set<string>> {
-    const candidateIds = [...new Set(userIds)];
-    if (!candidateIds.length) {
-      return new Set();
-    }
-    const qb = this.profiles
-      .createQueryBuilder('p')
-      .innerJoin('p.user', 'u', 'u.status = :active', {
-        active: UserStatus.Active,
-      })
-      .select('p.user_id', 'user_id')
-      .where('p.user_id IN (:...visibleCandidateIds)', {
-        visibleCandidateIds: candidateIds,
-      });
-    this.applyMemberVisibilityGates(qb, viewerUserId);
-    this.excludeTakenDownMembers(qb);
-    const rows = await qb.getRawMany<{ user_id: string }>();
-    return new Set(rows.map((row) => row.user_id));
+    return findVisibleMemberIds(
+      this.profiles,
+      { blockFilter: this.blockFilter, hiddenFrom: this.hiddenFrom },
+      viewerUserId,
+      userIds,
+    );
   }
 
   async searchMembers(

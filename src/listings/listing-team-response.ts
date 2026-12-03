@@ -147,8 +147,8 @@ export interface ListingTeamMemberLinkList {
   accepted: ListingTeamMemberLinkRow[];
 }
 
-/** Public read of one accepted team entry, persona or member. */
-export type ListingTeamMemberPublic =
+/** Members' team read of one accepted team entry, persona or member. */
+export type ListingTeamMemberView =
   | {
       kind: 'persona';
       persona: ListingTeamPersona;
@@ -335,19 +335,19 @@ export function toListingTeamMemberManagerRow(
   return { ...managerRowBaseOf(member), kind: 'member', member: memberProfile };
 }
 
-/** One persona entry of the public team. */
-export function toListingTeamPersonaPublic(
+/** One persona entry of the members' team. */
+export function toListingTeamPersonaView(
   persona: ListingTeamPersona,
   roleLabel: string | null,
-): ListingTeamMemberPublic {
+): ListingTeamMemberView {
   return { kind: 'persona', persona, roleLabel };
 }
 
-/** One member entry of the public team. */
-export function toListingTeamMemberPublic(
+/** One member entry of the members' team. */
+export function toListingTeamMemberView(
   memberProfile: ListingTeamMemberProfile,
   roleLabel: string | null,
-): ListingTeamMemberPublic {
+): ListingTeamMemberView {
   return { kind: 'member', member: memberProfile, roleLabel };
 }
 

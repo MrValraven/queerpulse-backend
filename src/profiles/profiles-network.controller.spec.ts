@@ -30,6 +30,7 @@ describe('ProfilesController.getMutuals', () => {
   let profilesService: {
     findBySlugOrThrow: jest.Mock;
     canViewFull: jest.Mock;
+    visibleMemberIds: jest.Mock;
   };
   let connectionsService: { mutualMembers: jest.Mock };
 
@@ -40,6 +41,7 @@ describe('ProfilesController.getMutuals', () => {
     profilesService = {
       findBySlugOrThrow: jest.fn().mockImplementation(() => target),
       canViewFull: jest.fn().mockResolvedValue(true),
+      visibleMemberIds: jest.fn().mockResolvedValue(new Set(['ana'])),
     };
     connectionsService = {
       mutualMembers: jest.fn().mockResolvedValue(namedMutuals),
@@ -87,6 +89,7 @@ describe('ProfilesController.getMutuals', () => {
     expect(connectionsService.mutualMembers).toHaveBeenCalledWith(
       'viewer-1',
       'member-1',
+      expect.any(Function),
       0,
     );
     expect(response).toEqual({ count: 3, members: [] });
@@ -98,8 +101,30 @@ describe('ProfilesController.getMutuals', () => {
     expect(connectionsService.mutualMembers).toHaveBeenCalledWith(
       'viewer-1',
       'member-1',
+      expect.any(Function),
     );
     expect(response).toEqual(namedMutuals);
+  });
+
+  // SEC-161: the resolver handed to `mutualMembers` is the directory boundary
+  // bound to the caller, so every mutual is checked against what this viewer
+  // may see.
+  it('binds the member visibility boundary to the caller', async () => {
+    await controller.getMutuals(viewer, 'sam');
+
+    const [, , visibleMemberIds] = connectionsService.mutualMembers.mock
+      .calls[0] as [
+      string,
+      string,
+      (userIds: string[]) => Promise<Set<string>>,
+    ];
+    const visibleIds = await visibleMemberIds(['ana', 'bea']);
+
+    expect(profilesService.visibleMemberIds).toHaveBeenCalledWith('viewer-1', [
+      'ana',
+      'bea',
+    ]);
+    expect(visibleIds).toEqual(new Set(['ana']));
   });
 
   it('short-circuits on the viewer own profile', async () => {

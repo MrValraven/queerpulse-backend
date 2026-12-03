@@ -115,6 +115,10 @@ export class MyMediaService {
       kind: entry.kind,
       size: entry.size,
       lastModified: entry.lastModified,
+      // Members-only images: every key listed here is the caller's own
+      // upload, so the raw key route is fine; the owner's own message image
+      // streams there with no presigned redirect. `key` stays too, since the
+      // client reads it.
       fileUrl: `/files/${entry.key}`,
       references: referencesByKey.get(entry.key) ?? [],
       crop: cropsByKey.get(entry.key) ?? null,

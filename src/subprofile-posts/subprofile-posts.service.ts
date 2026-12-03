@@ -9,6 +9,8 @@ import {
 } from 'typeorm';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { NotificationType } from '../notifications/entities/notification.entity';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
 import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import {
@@ -19,6 +21,7 @@ import {
 import { isPrivateMessageKey } from '../storage/upload-kinds';
 import { SubprofileMember } from '../subprofiles/entities/subprofile-member.entity';
 import { Subprofile } from '../subprofiles/entities/subprofile.entity';
+import { isPublicCopyAudience } from '../subprofiles/persona-public-images';
 import { SubprofilePublicReadService } from '../subprofiles/subprofile-public-read.service';
 import { CreatePersonaPostDto } from './dto/create-persona-post.dto';
 import { UpdatePersonaPostDto } from './dto/update-persona-post.dto';
@@ -86,7 +89,10 @@ export async function deletePersonaPostNotifications(
  * alert throttle count the 24 hour ledger, which a delete leaves alone. A
  * photo is always stored as a fresh persona-scoped copy, so the post shares
  * no object with the persona's other images and deleting it deletes only
- * its own. Edits never alert.
+ * its own. Edits never alert. Members-only images: a reader who is not an
+ * active member (`isPublicCopyAudience`) gets each post photo as its public
+ * copy (`persona-post`, keyed by the post id); the stored key stays on the
+ * server.
  */
 @Injectable()
 export class SubprofilePostsService {
@@ -102,6 +108,7 @@ export class SubprofilePostsService {
     // SEC-136: an owner-free member avatar key names no owner; its
     // `member_storage_keys` row does.
     private readonly memberStorageKeys: MemberStorageKeysService,
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   async listPosts(
@@ -140,8 +147,23 @@ export class SubprofilePostsService {
     const hasMore = rows.length > pageSize;
     const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
     const lastPost = pageRows[pageRows.length - 1];
+    // `resolveReadablePersona` passed, so for this audience the persona is
+    // an Open, published, unlinked page. The page's copies are read with
+    // one query (`publicValuesFor`).
+    const imageValues = isPublicCopyAudience(viewer, isOwner)
+      ? await this.publicCopies.publicValuesFor(
+          pageRows.map((post) => ({
+            surface: PublicCopySurface.PersonaPost,
+            subprofileId: persona.id,
+            targetRef: post.id,
+          })),
+          pageRows.map((post) => post.imageKey),
+        )
+      : pageRows.map((post) => post.imageKey);
     return {
-      items: pageRows.map((post) => toPersonaPost(post, isOwner)),
+      items: pageRows.map((post, index) =>
+        toPersonaPost(post, isOwner, imageValues[index]),
+      ),
       pageInfo: {
         hasMore,
         nextCursor:

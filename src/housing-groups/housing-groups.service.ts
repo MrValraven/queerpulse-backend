@@ -169,21 +169,13 @@ type GroupListingRiskFields = Pick<
 >;
 
 /**
- * One answer to `GET /housing-groups/:slug/listings`, plus whether that answer
- * is the same for every caller (ENG-172).
- *
- * `isCallerAgnostic` is true only for an OPEN group read anonymously. On an
- * access-gated group the same URL answers 200 to a member and 403 to everyone
- * else, and since PRD-443 a signed-in reader's answer names each room's poster
- * and marks their own rooms, so the controller has to keep both of those out
- * of every shared cache. The service states the fact and the
- * controller decides the header, which keeps HTTP out of here and keeps the
- * cache decision from being re-derived from a flag the controller would have to
- * fetch a second time.
+ * One answer to `GET /housing-groups/:slug/listings`. Members-only images:
+ * the route admits signed-in active members alone, and since PRD-443 the
+ * answer names each room's poster and marks the reader's own rooms, so it is
+ * specific to the caller every time.
  */
 export interface GroupListingsReadResult {
   listings: PublicGroupListingDTO[];
-  isCallerAgnostic: boolean;
 }
 
 @Injectable()
@@ -318,7 +310,6 @@ export class HousingGroupsService {
           viewerId,
         ),
       ),
-      isCallerAgnostic: !group.isAccessGated && viewerId === null,
     };
   }
 

@@ -42,6 +42,7 @@ import { CreateLandingFeatureDto } from './dto/create-landing-feature.dto';
 import { ReorderLandingFeaturesDto } from './dto/reorder-landing-features.dto';
 import { UpdateLandingFeatureDto } from './dto/update-landing-feature.dto';
 import {
+  LandingBlurbCopy,
   LandingCopy,
   LandingFeature,
   LandingMemberCopy,
@@ -54,10 +55,20 @@ import {
 } from './landing-audit';
 import { validateLandingCopy } from './landing-copy.validator';
 import { landingError } from './landing-errors';
+import {
+  copiedKeyOf,
+  HomepageImageCopyResult,
+  slotImageFieldsAfterCopy,
+  slotImageFieldsOf,
+  withoutSlotImageFields,
+} from './landing-image-source';
 import { LandingMemberPhotoService } from './landing-member-photo.service';
 import {
+  LandingAvatarPhoto,
   LandingMemberPhotoChange,
   nextMemberCopy,
+  planMemberAvatarPhoto,
+  withAvatarPhoto,
 } from './landing-member-overrides';
 import {
   AdminEligibleEntityDTO,
@@ -69,6 +80,7 @@ import {
   toAdminEligibleEntityDTO,
   toAdminLandingFeatureDTO,
   toLandingChangemakerFeatureDTO,
+  toLandingCommunityFace,
   toLandingCommunityFeatureDTO,
   toLandingGatheringFeatureDTO,
   toLandingMemberFeatureDTO,
@@ -97,6 +109,11 @@ const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
  *  `EVENT_MODERATION_SUBJECT_TYPE` in `event-reminders.service.ts` use. */
 const GATHERING_MODERATION_SUBJECT_TYPE = 'event';
 
+/** The `content_moderation.subject_type` a community is taken down under,
+ *  keyed by its slug as `CommunitiesService` writes it, or by its id: the
+ *  same value `community.eligibility.ts` in `public-copies` reads. */
+const COMMUNITY_MODERATION_SUBJECT_TYPE = 'community';
+
 /** Result of resolving a single `(section, targetId)` pair against its source
  *  entity: whether it currently exists, whether it is eligible to be
  *  featured, why it is hidden if not, and the summary the admin UI renders it
@@ -108,6 +125,10 @@ interface TargetState {
   /** The featured member's profile, for a member target that resolved; it
    *  fills the admin DTO's `memberOverrides`. Null for every other section. */
   memberProfile: Profile | null;
+  /** The stored cover value of a community, gathering or story target (the
+   *  slot copies it to a homepage-landing key). Null for every other
+   *  section and for a target with no cover. */
+  imageSourceValue: string | null;
 }
 
 /** The state of a target whose row no longer exists. */
@@ -116,7 +137,16 @@ const DELETED_TARGET_STATE: TargetState = Object.freeze({
   hiddenReason: 'deleted',
   summary: null,
   memberProfile: null,
+  imageSourceValue: null,
 });
+
+/** Sections whose slot carries a homepage-landing copy of the target's
+ *  cover (`imageKey`). */
+const SLOT_IMAGE_SECTIONS: ReadonlySet<LandingSection> = new Set([
+  LandingSection.Community,
+  LandingSection.Gathering,
+  LandingSection.Story,
+]);
 
 // ---- Canonical eligibility (Global Constraints): the ONLY place these
 // rules are expressed. `getPublicFeatures`, `listEligible`, `createFeature`,
@@ -150,15 +180,21 @@ function isMemberEligible(profile: Profile): boolean {
   );
 }
 
-/** JS form of the community eligibility rule (Public accessTier, not
- *  archived, not a space, and of kind community). Keep in sync with
- *  `communityEligibilityQuery`'s SQL. */
-function isCommunityEligible(community: Community): boolean {
+/** JS form of the community eligibility rule (publicly listed, Public
+ *  accessTier, unarchived, top-level, of kind community, and clear of any
+ *  moderator takedown). Keep in sync with `communityEligibilityQuery`'s
+ *  SQL and the community branch of `SERVABLE_HOMEPAGE_LANDING_KEY_SQL`. */
+function isCommunityEligible(
+  community: Community,
+  isTakenDown: boolean,
+): boolean {
   return (
+    community.isPubliclyListed === true &&
     community.accessTier === AccessTier.Public &&
     community.archivedAt === null &&
     community.parentId === null &&
-    community.kind === CommunityKind.Community
+    community.kind === CommunityKind.Community &&
+    !isTakenDown
   );
 }
 
@@ -195,9 +231,14 @@ function memberHiddenReason(profile: Profile): LandingHiddenReason {
 }
 
 /** `AdminLandingFeatureDTO.hiddenReason` has no dedicated "archived" value:
- *  an archived community is, like a non-public one, simply no longer visible
- *  to the public, so both map to `not_public`. */
-function communityHiddenReason(community: Community): LandingHiddenReason {
+ *  an archived, unlisted or taken-down community is, like a non-public one,
+ *  simply no longer visible to the public, so each maps to `not_public`. */
+function communityHiddenReason(
+  community: Community,
+  isTakenDown: boolean,
+): LandingHiddenReason {
+  if (isTakenDown) return 'not_public';
+  if (community.isPubliclyListed !== true) return 'not_public';
   if (community.accessTier !== AccessTier.Public) return 'not_public';
   if (community.archivedAt !== null) return 'not_public';
   if (community.kind !== CommunityKind.Community) return 'not_public';
@@ -284,6 +325,7 @@ function memberTargetState(profile: Profile | null): TargetState {
     hiddenReason: memberHiddenReason(profile),
     summary: memberSummary(profile),
     memberProfile: profile,
+    imageSourceValue: null,
   };
 }
 
@@ -420,16 +462,20 @@ export class LandingService {
     // `ownerId` is a `User.id`, which is exactly the key `getProfilesByIds`
     // maps on (`Profile.userId`). The featured stories' bylines: one query
     // for every story on the page.
-    const [ownerProfilesByUserId, authorsById] = await Promise.all([
-      this.getProfilesByIds(
-        [...communitiesById.values()]
-          .map((community) => community.ownerId)
-          .filter((ownerId): ownerId is string => ownerId !== null),
-      ),
-      this.getAuthorsByIds(
-        [...storiesById.values()].map((article) => article.authorId),
-      ),
-    ]);
+    // The featured communities' takedowns ride in the same wave: a takedown
+    // is keyed by the community slug, which only the loaded row carries.
+    const [ownerProfilesByUserId, authorsById, takenDownCommunityIds] =
+      await Promise.all([
+        this.getProfilesByIds(
+          [...communitiesById.values()]
+            .map((community) => community.ownerId)
+            .filter((ownerId): ownerId is string => ownerId !== null),
+        ),
+        this.getAuthorsByIds(
+          [...storiesById.values()].map((article) => article.authorId),
+        ),
+        this.getTakenDownCommunityIds([...communitiesById.values()]),
+      ]);
 
     const members = memberFeatures.flatMap((feature) => {
       const profile = profilesById.get(feature.targetId);
@@ -439,7 +485,11 @@ export class LandingService {
 
     const communities = communityFeatures.flatMap((feature) => {
       const community = communitiesById.get(feature.targetId);
-      if (!community || !isCommunityEligible(community)) return [];
+      if (
+        !community ||
+        !isCommunityEligible(community, takenDownCommunityIds.has(community.id))
+      )
+        return [];
       // A community that hides its roster leaks no member faces on the public
       // card: it leans on the count alone.
       const faces = community.rosterVisible
@@ -561,15 +611,19 @@ export class LandingService {
 
     if (section === LandingSection.Community) {
       const communitiesById = await this.getCommunitiesByIds(targetIds);
+      const takenDownCommunityIds = await this.getTakenDownCommunityIds([
+        ...communitiesById.values(),
+      ]);
       return features.map((feature) => {
         const community = communitiesById.get(feature.targetId);
         if (!community)
           return toAdminLandingFeatureDTO(feature, null, false, 'deleted');
+        const isTakenDown = takenDownCommunityIds.has(community.id);
         return toAdminLandingFeatureDTO(
           feature,
           communitySummary(community),
-          isCommunityEligible(community),
-          communityHiddenReason(community),
+          isCommunityEligible(community, isTakenDown),
+          communityHiddenReason(community, isTakenDown),
         );
       });
     }
@@ -826,8 +880,9 @@ export class LandingService {
       );
   }
 
-  /** SQL form of `isCommunityEligible` (Public accessTier + not archived + not
-   *  a space + kind community). Keep in sync with `isCommunityEligible`. */
+  /** SQL form of `isCommunityEligible` (publicly listed + Public accessTier +
+   *  not archived + not a space + kind community + not taken down). Keep in
+   *  sync with `isCommunityEligible`. */
   private communityEligibilityQuery(): SelectQueryBuilder<Community> {
     return ofKind(
       topLevelOnly(
@@ -836,7 +891,18 @@ export class LandingService {
           .where('community.accessTier = :accessTier', {
             accessTier: AccessTier.Public,
           })
-          .andWhere('community.archivedAt IS NULL'),
+          .andWhere('community.archivedAt IS NULL')
+          .andWhere('"community"."is_publicly_listed" = true')
+          .andWhere(
+            `NOT EXISTS (
+              SELECT 1 FROM "content_moderation" "community_moderation"
+              WHERE "community_moderation"."subject_type" = :communitySubjectType
+                AND "community_moderation"."subject_id" IN ("community"."slug", "community"."id"::text)
+                AND ("community_moderation"."hidden_at" IS NOT NULL
+                  OR "community_moderation"."removed_at" IS NOT NULL)
+            )`,
+            { communitySubjectType: COMMUNITY_MODERATION_SUBJECT_TYPE },
+          ),
         'community',
       ),
       'community',
@@ -898,12 +964,20 @@ export class LandingService {
    * currently eligible, and, via the unique index on `(section, targetId)`,
    * a duplicate feature for the same target. The `mod_audit_logs` row naming
    * the creator is written in the same transaction (ENG-714).
+   *
+   * A created slot is active, so it gets its homepage image now, before the
+   * transaction: a member slot a homepage-landing copy of the member's
+   * avatar, a community, gathering or story slot a copy of the target's
+   * cover. The public homepage never emits the target's own storage key. A
+   * copy whose write does not commit is deleted; a copy that could not be
+   * made leaves the slot without one and `LandingImageSyncService` tries
+   * again.
    */
   async createFeature(
     adminUserId: string,
     dto: CreateLandingFeatureDto,
   ): Promise<AdminLandingFeatureDTO> {
-    const copy = validateLandingCopy(dto.section, dto.copy);
+    const validatedCopy = validateLandingCopy(dto.section, dto.copy);
     const targetState = await this.loadTargetState(dto.section, dto.targetId);
     if (!targetState.eligible) {
       throw landingError('landing_target_ineligible', {
@@ -911,8 +985,16 @@ export class LandingService {
       });
     }
 
+    const { copy, freshCopyKey } = await this.copyWithHomepageImage(
+      dto.section,
+      validatedCopy,
+      targetState,
+      adminUserId,
+    );
+
+    let saved: LandingFeature;
     try {
-      const saved = await this.dataSource.transaction(async (manager) => {
+      saved = await this.dataSource.transaction(async (manager) => {
         // Lock this section's existing rows before reading MAX(position), so
         // a concurrent create in the same section can't read the same max and
         // collide on position: it blocks here until this transaction commits
@@ -957,19 +1039,78 @@ export class LandingService {
         });
         return createdFeature;
       });
-      return toAdminLandingFeatureDTO(
-        saved,
-        targetState.summary,
-        true,
-        null,
-        targetState.memberProfile,
-      );
     } catch (error) {
+      // The write did not commit, so no row names the fresh copy.
+      await this.memberPhotos.discardUnusedCopy(freshCopyKey);
       if (isUniqueViolation(error, 'UQ_landing_feature_section_target')) {
         throw landingError('landing_target_already_featured');
       }
       throw error;
     }
+    return toAdminLandingFeatureDTO(
+      saved,
+      targetState.summary,
+      true,
+      null,
+      targetState.memberProfile,
+    );
+  }
+
+  /**
+   * The validated copy of a new slot with its homepage image fields, and the
+   * fresh homepage-landing key the copy minted (null when none). A member
+   * slot follows the member's avatar (`withAvatarPhoto`, consent stamped by
+   * the creating staff member); a community, gathering or story slot holds
+   * a copy of the target's cover; a changemaker slot has no image.
+   */
+  private async copyWithHomepageImage(
+    section: LandingSection,
+    validatedCopy: LandingCopy,
+    targetState: TargetState,
+    staffUserId: string,
+  ): Promise<{ copy: LandingCopy; freshCopyKey: string | null }> {
+    if (section === LandingSection.Member && targetState.memberProfile) {
+      const avatarPhoto = await this.avatarPhotoOf(
+        targetState.memberProfile,
+        staffUserId,
+      );
+      return {
+        copy: withAvatarPhoto(validatedCopy as LandingMemberCopy, avatarPhoto),
+        freshCopyKey: copiedKeyOf(avatarPhoto.copyResult),
+      };
+    }
+    if (SLOT_IMAGE_SECTIONS.has(section)) {
+      const sourceValue = targetState.imageSourceValue;
+      const copyResult: HomepageImageCopyResult = sourceValue
+        ? await this.memberPhotos.copySlotImage(sourceValue)
+        : { kind: 'no-copy' };
+      return {
+        copy: {
+          ...(validatedCopy as LandingBlurbCopy),
+          ...slotImageFieldsAfterCopy(copyResult, sourceValue),
+        },
+        freshCopyKey: copiedKeyOf(copyResult),
+      };
+    }
+    return { copy: validatedCopy, freshCopyKey: null };
+  }
+
+  /** Copies the member's current avatar for their slot: the value, the copy
+   *  attempt and the profile framing `withAvatarPhoto` stores. A profile
+   *  that is gone, or has no avatar, gives a slot with no photo. */
+  private async avatarPhotoOf(
+    profile: Profile | null,
+    staffUserId: string,
+  ): Promise<LandingAvatarPhoto> {
+    const sourceValue = profile?.avatarUrl ?? null;
+    return {
+      copyResult: sourceValue
+        ? await this.memberPhotos.copyAvatar(sourceValue)
+        : null,
+      sourceValue,
+      profileFraming: profile?.photoFraming ?? null,
+      consent: { staffUserId, now: new Date() },
+    };
   }
 
   /**
@@ -985,6 +1126,13 @@ export class LandingService {
    * same transaction writes a `mod_audit_logs` row naming the staff member
    * and the NAMES of the fields that changed (ENG-714); a member quote's text
    * never enters the trail.
+   *
+   * On a member slot, `photo: null` makes the slot follow the member's own
+   * profile photo: a fresh homepage-landing copy of the current avatar
+   * replaces the staff upload. Activating a member slot (`active` false to
+   * true) whose avatar copy is missing or stale makes one too, unless the
+   * locked row holds a staff photo by then. A community, gathering or story
+   * slot keeps its server image fields across a text save.
    */
   async updateFeature(
     id: string,
@@ -1014,19 +1162,36 @@ export class LandingService {
       );
     }
 
-    // The framing is stored against the photo the slot shows, which is the
-    // profile avatar while no landing photo is stored.
+    // The avatar copy and the framing both read the member's profile.
     const memberProfile = isMemberSlot
       ? await this.profiles.findOne({
           where: { userId: feature.targetId },
           relations: { user: true },
         })
       : null;
-    const freshCopyKey = dto.photo
+    const profileAvatarValue = memberProfile?.avatarUrl ?? null;
+    const isActivating = dto.active === true && !feature.active;
+    const isProfilePhotoRequested = isMemberSlot && dto.photo === null;
+    const isActivationAvatarCandidate =
+      isMemberSlot &&
+      dto.photo === undefined &&
+      isActivating &&
+      planMemberAvatarPhoto(
+        feature.copy as LandingMemberCopy,
+        profileAvatarValue,
+      ) !== 'keep';
+    const avatarPhoto =
+      isProfilePhotoRequested || isActivationAvatarCandidate
+        ? await this.avatarPhotoOf(memberProfile, staffUserId)
+        : null;
+    const freshUploadKey = dto.photo
       ? await this.memberPhotos.copyUpload(dto.photo.imageKey)
       : null;
+    const freshCopyKey =
+      freshUploadKey ?? copiedKeyOf(avatarPhoto?.copyResult ?? null);
 
     let replacedKey: string | null = null;
+    let unusedCopyKey: string | null = null;
     let saved: LandingFeature;
     try {
       saved = await this.dataSource.transaction(async (manager) => {
@@ -1045,11 +1210,24 @@ export class LandingService {
 
         if (isMemberSlot) {
           const storedCopy = lockedFeature.copy as LandingMemberCopy;
+          // An activation copy is applied only while the locked row still
+          // needs one: a staff photo saved meanwhile keeps its place.
+          const shouldFollowAvatar =
+            avatarPhoto !== null &&
+            (isProfilePhotoRequested ||
+              planMemberAvatarPhoto(storedCopy, profileAvatarValue) !== 'keep');
+          if (avatarPhoto !== null && !shouldFollowAvatar) {
+            unusedCopyKey = copiedKeyOf(avatarPhoto.copyResult);
+          }
           const nextCopy = nextMemberCopy(storedCopy, {
             text: validatedCopy as LandingMemberCopy | undefined,
-            photo: this.photoChangeOf(dto, freshCopyKey, staffUserId),
+            photo: this.photoChangeOf(
+              freshUploadKey,
+              shouldFollowAvatar ? avatarPhoto : null,
+              staffUserId,
+            ),
             framing: dto.photoFraming,
-            profileAvatarValue: memberProfile?.avatarUrl ?? null,
+            profileAvatarValue,
           });
           // The copy the write replaced is the one the locked row held, so a
           // live copy is never the one deleted.
@@ -1061,7 +1239,12 @@ export class LandingService {
           }
           lockedFeature.copy = nextCopy;
         } else if (validatedCopy !== undefined) {
-          lockedFeature.copy = validatedCopy;
+          // The validated text carries no server field; the stored image
+          // copy and its source ride over unchanged.
+          lockedFeature.copy = {
+            ...withoutSlotImageFields(validatedCopy),
+            ...slotImageFieldsOf(lockedFeature.copy as LandingBlurbCopy),
+          };
         }
         if (dto.active !== undefined) {
           lockedFeature.active = dto.active;
@@ -1085,6 +1268,7 @@ export class LandingService {
       throw error;
     }
     await this.memberPhotos.deleteLandingCopy(replacedKey);
+    await this.memberPhotos.discardUnusedCopy(unusedCopyKey);
 
     // A member slot reuses the profile read above: the PATCH writes only the
     // slot, never the profile, so that read is still the current state.
@@ -1100,22 +1284,23 @@ export class LandingService {
     );
   }
 
-  /** The photo change a PATCH asks for: a replace with the fresh copy, a
-   *  clear for `photo: null`, or none when `photo` is absent. */
+  /** The photo change a PATCH makes: a replace with the fresh copy of the
+   *  staff upload, the member's profile photo for `photo: null` or an
+   *  activation that needs it, or none. */
   private photoChangeOf(
-    dto: UpdateLandingFeatureDto,
-    freshCopyKey: string | null,
+    freshUploadKey: string | null,
+    avatarPhoto: LandingAvatarPhoto | null,
     staffUserId: string,
   ): LandingMemberPhotoChange | undefined {
-    if (freshCopyKey !== null) {
+    if (freshUploadKey !== null) {
       return {
         kind: 'replace',
-        key: freshCopyKey,
+        key: freshUploadKey,
         staffUserId,
         now: new Date(),
       };
     }
-    return dto.photo === null ? { kind: 'clear' } : undefined;
+    return avatarPhoto ? { kind: 'avatar', avatarPhoto } : undefined;
   }
 
   /**
@@ -1174,16 +1359,16 @@ export class LandingService {
     return this.listAdminFeatures(dto.section);
   }
 
-  /** Deletes a slot, then after commit its homepage photo copy (best effort,
-   *  logged): the files route stops serving the copy the moment no slot
-   *  stores it. The `mod_audit_logs` row naming the staff member commits
-   *  with the delete. */
+  /** Deletes a slot, then after commit its homepage-landing copy, a member
+   *  photo or a cover image (best effort, logged): the files route stops
+   *  serving the copy the moment no slot stores it. The `mod_audit_logs` row
+   *  naming the staff member commits with the delete. */
   async deleteFeature(id: string, staffUserId: string): Promise<void> {
     // The row is read under the same row lock `updateFeature` takes, so a
     // PATCH racing this delete either commits first (and the photo key read
     // here is the one it stored) or waits and then finds no row (and discards
     // its fresh copy). Either way no copy is left behind unnamed.
-    const deletedPhotoKey = await this.dataSource.transaction(
+    const deletedCopyKey = await this.dataSource.transaction(
       async (manager) => {
         const lockedFeature = await manager
           .createQueryBuilder(LandingFeature, 'feature')
@@ -1201,12 +1386,13 @@ export class LandingService {
           featureId: lockedFeature.id,
           targetId: lockedFeature.targetId,
         });
-        return lockedFeature.section === LandingSection.Member
-          ? ((lockedFeature.copy as LandingMemberCopy).photoKey ?? null)
-          : null;
+        if (lockedFeature.section === LandingSection.Member) {
+          return (lockedFeature.copy as LandingMemberCopy).photoKey ?? null;
+        }
+        return (lockedFeature.copy as LandingBlurbCopy).imageKey ?? null;
       },
     );
-    await this.memberPhotos.deleteLandingCopy(deletedPhotoKey);
+    await this.memberPhotos.deleteLandingCopy(deletedCopyKey);
   }
 
   // ---- batch loaders (a fixed one query per entity type) -------------------
@@ -1232,6 +1418,34 @@ export class LandingService {
       where: { id: In(communityIds) },
     });
     return new Map(communities.map((community) => [community.id, community]));
+  }
+
+  /** The ids of `loadedCommunities` a moderator has hidden or removed. A
+   *  takedown names the community by slug (as `CommunitiesService` writes
+   *  it) or by id, so both are matched. One query for the whole batch. */
+  private async getTakenDownCommunityIds(
+    loadedCommunities: Community[],
+  ): Promise<Set<string>> {
+    if (!loadedCommunities.length) return new Set();
+    const communityIdBySubjectId = new Map<string, string>();
+    for (const community of loadedCommunities) {
+      communityIdBySubjectId.set(community.id, community.id);
+      communityIdBySubjectId.set(community.slug, community.id);
+    }
+    const rows = await this.contentModeration.find({
+      where: {
+        subjectType: COMMUNITY_MODERATION_SUBJECT_TYPE,
+        subjectId: In([...communityIdBySubjectId.keys()]),
+      },
+      select: { subjectId: true, hiddenAt: true, removedAt: true },
+    });
+    const takenDownCommunityIds = new Set<string>();
+    for (const row of rows) {
+      if (row.hiddenAt === null && row.removedAt === null) continue;
+      const communityId = communityIdBySubjectId.get(row.subjectId);
+      if (communityId !== undefined) takenDownCommunityIds.add(communityId);
+    }
+    return takenDownCommunityIds;
   }
 
   private async getChangemakersByIds(
@@ -1326,6 +1540,9 @@ export class LandingService {
    * ever sees eligible rows, so the strip fills with the next eligible member
    * and never leaves a gap. This is the SQL twin of `isPublicFace`; keep both
    * in sync by hand.
+   *
+   * A face carries the name alone (`toLandingCommunityFace`): these members
+   * never agreed to be on the homepage, so no avatar is read or emitted.
    */
   private async getCommunityRosterFaces(
     communityIds: string[],
@@ -1336,21 +1553,15 @@ export class LandingService {
         communityId: string;
         firstName: string;
         lastName: string;
-        avatarUrl: string | null;
-        photoVisible: boolean;
       }[]
     >(
       `SELECT ranked.community_id AS "communityId",
               ranked.first_name AS "firstName",
-              ranked.last_name AS "lastName",
-              ranked.avatar_url AS "avatarUrl",
-              ranked.photo_visible AS "photoVisible"
+              ranked.last_name AS "lastName"
          FROM (
            SELECT m.community_id,
                   p.first_name,
                   p.last_name,
-                  p.avatar_url,
-                  p.photo_visible,
                   ROW_NUMBER() OVER (
                     PARTITION BY m.community_id ORDER BY m.joined_at ASC
                   ) AS rn
@@ -1370,13 +1581,7 @@ export class LandingService {
     const facesByCommunity = new Map<string, LandingCommunityFaceDTO[]>();
     for (const row of rows) {
       const faces = facesByCommunity.get(row.communityId) ?? [];
-      faces.push({
-        name: `${row.firstName} ${row.lastName}`,
-        avatarUrl: toVisibleAvatarUrl({
-          avatarUrl: row.avatarUrl,
-          photoVisible: row.photoVisible,
-        }),
-      });
+      faces.push(toLandingCommunityFace(row));
       facesByCommunity.set(row.communityId, faces);
     }
     return facesByCommunity;
@@ -1404,11 +1609,16 @@ export class LandingService {
         where: { id: targetId },
       });
       if (!community) return DELETED_TARGET_STATE;
+      const takenDownCommunityIds = await this.getTakenDownCommunityIds([
+        community,
+      ]);
+      const isTakenDown = takenDownCommunityIds.has(community.id);
       return {
-        eligible: isCommunityEligible(community),
-        hiddenReason: communityHiddenReason(community),
+        eligible: isCommunityEligible(community, isTakenDown),
+        hiddenReason: communityHiddenReason(community, isTakenDown),
         summary: communitySummary(community),
         memberProfile: null,
+        imageSourceValue: community.coverImageUrl,
       };
     }
 
@@ -1425,6 +1635,7 @@ export class LandingService {
         hiddenReason: gatheringHiddenReason(event, isTakenDown, now),
         summary: gatheringSummary(event),
         memberProfile: null,
+        imageSourceValue: event.coverImageUrl,
       };
     }
 
@@ -1437,6 +1648,7 @@ export class LandingService {
         hiddenReason: storyHiddenReason(article, now),
         summary: storySummary(article),
         memberProfile: null,
+        imageSourceValue: article.heroImageKey || null,
       };
     }
 
@@ -1449,6 +1661,7 @@ export class LandingService {
       hiddenReason: changemakerHiddenReason(changemaker),
       summary: changemakerSummary(changemaker),
       memberProfile: null,
+      imageSourceValue: null,
     };
   }
 }

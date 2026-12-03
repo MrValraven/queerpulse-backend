@@ -153,12 +153,7 @@ export class EventPhotosService {
       );
     }
     const crops = await this.mediaCropService.getMany([saved.storageKey]);
-    const [view] = await toEventPhotoViews(
-      [saved],
-      this.storage,
-      this.memberLookup,
-      crops,
-    );
+    const [view] = await toEventPhotoViews([saved], this.memberLookup, crops);
     // invariant: toEventPhotoViews returns one view per input row, and exactly
     // one row (`saved`) was passed in.
     return view!;
@@ -198,12 +193,7 @@ export class EventPhotosService {
     const crops = await this.mediaCropService.getMany(
       rows.map((row) => row.storageKey),
     );
-    const photos = await toEventPhotoViews(
-      rows,
-      this.storage,
-      this.memberLookup,
-      crops,
-    );
+    const photos = await toEventPhotoViews(rows, this.memberLookup, crops);
     return { photos };
   }
 

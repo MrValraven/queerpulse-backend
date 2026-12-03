@@ -79,8 +79,10 @@ All files are in [references/](references/). Open the one(s) that match:
 
 Full product/data spec:
 [docs/superpowers/specs/2026-06-29-queerpulse-backend-mvp-design.md](../../../docs/superpowers/specs/2026-06-29-queerpulse-backend-mvp-design.md).
-Modules to build: `auth`, `users`/`profiles`, `membership`, `vouch`,
-`connections`, `messaging`, `events`, `notifications`.
+The backend is a full domain application: well over a hundred feature modules
+live one per `src/<feature>/` directory and are registered in
+`src/app.module.ts`. Follow the existing modules; read the neighbouring module
+before adding or changing one.
 
 ## Quick Reference — pick the right primitive
 

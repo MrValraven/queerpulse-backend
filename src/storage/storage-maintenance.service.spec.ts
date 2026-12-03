@@ -369,6 +369,74 @@ describe('StorageMaintenanceService.sweepOrphanedObjects', () => {
       expect(keepParameters).toEqual([[LIVE_PHOTO_KEY]]);
       expect(storage.deleteObjectByKey.mock.calls).toEqual([[LIVE_PHOTO_KEY]]);
     });
+
+    it('orphan sweep keeps a homepage-landing key a community, event or story slot stores as imageKey', async () => {
+      storage.listObjects.mockResolvedValue({
+        objects: [object(LIVE_PHOTO_KEY, OLD), object(REPLACED_PHOTO_KEY, OLD)],
+        nextContinuationToken: null,
+      });
+      dataSource.query.mockImplementation((sql: string) => {
+        if (sql.includes(`'imageKey'`)) {
+          return Promise.resolve([{ image_key: LIVE_PHOTO_KEY }]);
+        }
+        return Promise.resolve([]);
+      });
+
+      await service.sweepOrphanedObjects();
+
+      expect(dataSource.query).toHaveBeenCalledWith(
+        `SELECT lf."copy"->>'imageKey' AS "image_key" FROM "landing_feature" lf WHERE lf."copy"->>'imageKey' = ANY($1)`,
+        [[LIVE_PHOTO_KEY, REPLACED_PHOTO_KEY]],
+      );
+      expect(storage.deleteObjectByKey.mock.calls).toEqual([
+        [REPLACED_PHOTO_KEY],
+      ]);
+    });
+  });
+
+  describe('public copies', () => {
+    const LIVE_COPY_KEY =
+      'public-copies/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
+    const ROWLESS_COPY_KEY =
+      'public-copies/11111111-2222-4333-8444-555555555555/88888888-7777-4888-9999-000000000000.png';
+
+    it('keeps a copy a public_copies row names and reclaims one whose row is gone', async () => {
+      storage.listObjects.mockResolvedValue({
+        objects: [object(LIVE_COPY_KEY, OLD), object(ROWLESS_COPY_KEY, OLD)],
+        nextContinuationToken: null,
+      });
+      dataSource.query.mockImplementation((sql: string) => {
+        if (sql.includes('"public_copies"')) {
+          return Promise.resolve([{ public_key: LIVE_COPY_KEY }]);
+        }
+        return Promise.resolve([]);
+      });
+
+      await service.sweepOrphanedObjects();
+
+      expect(dataSource.query).toHaveBeenCalledWith(
+        `SELECT "public_key" FROM "public_copies" WHERE "public_key" = ANY($1)`,
+        [[LIVE_COPY_KEY, ROWLESS_COPY_KEY]],
+      );
+      expect(storage.deleteObjectByKey.mock.calls).toEqual([
+        [ROWLESS_COPY_KEY],
+      ]);
+    });
+
+    it('asks the public_copies table nothing when a batch holds no public copy', async () => {
+      storage.listObjects.mockResolvedValue({
+        objects: [object('avatars/u/f.jpg', OLD)],
+        nextContinuationToken: null,
+      });
+
+      await service.sweepOrphanedObjects();
+
+      expect(
+        dataSource.query.mock.calls.some(([sql]) =>
+          String(sql).includes('"public_copies"'),
+        ),
+      ).toBe(false);
+    });
   });
 
   describe('owner-free member avatar keys (SEC-136)', () => {

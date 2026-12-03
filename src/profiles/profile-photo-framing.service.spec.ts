@@ -17,6 +17,8 @@ import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
 import { StorageService } from '../storage/storage.service';
 import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import { VouchService } from '../vouch/vouch.service';
 import { ActivityVisibilityService } from './activity-visibility.service';
@@ -268,6 +270,20 @@ describe('ProfilesService photo framing', () => {
           provide: MemberStorageKeysService,
           useValue: {
             forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
+          },
+        },
+        {
+          // ENG-752: delete-on-replace asks the reference check first.
+          provide: SlotPhotoKeysService,
+          useValue: {
+            replacedPhotosSafeToDelete: jest.fn().mockResolvedValue([]),
+          },
+        },
+        {
+          provide: PublicCopiesService,
+          useValue: {
+            discard: jest.fn().mockResolvedValue(0),
+            discardStale: jest.fn().mockResolvedValue(0),
           },
         },
       ],

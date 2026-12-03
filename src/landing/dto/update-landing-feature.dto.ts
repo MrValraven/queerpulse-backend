@@ -20,8 +20,9 @@ export class UpdateLandingFeatureDto {
   @IsBoolean()
   active?: boolean;
 
-  /** Member slots only. Absent: keep. null: clear the landing photo.
-   *  Object: replace it with a copy of the caller's own upload. */
+  /** Member slots only. Absent: keep. null: use a fresh copy of the
+   *  member's own profile photo as the homepage photo. Object: replace it
+   *  with a copy of the caller's own upload. */
   @IsOptional()
   @IsObject()
   @ValidateNested()

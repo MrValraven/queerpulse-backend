@@ -1,8 +1,11 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { DataSource, In, Repository } from 'typeorm';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import { reportBackgroundError } from '../common/report-background-error';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
+import { discardPublicProfileCopies } from '../public-profiles/public-profile-copies';
 import { PublicEligibilityService } from '../public-eligibility/public-eligibility.service';
 import { UpdatePublicProfileDto } from './dto/update-public-profile.dto';
 import { UpdateWorkPreferencesDto } from './dto/update-work-preferences.dto';
@@ -77,7 +80,14 @@ export class PreferencesService {
     private readonly preferences: Repository<MemberPreferences>,
     private readonly publicEligibility: PublicEligibilityService,
     private readonly eventEmitter: EventEmitter2,
+    // Members-only images: turning the public page off drops its public
+    // copies (avatar and work images) after the save commits. The registry
+    // read behind the work copies runs on `dataSource`.
+    private readonly publicCopies: PublicCopiesService,
+    private readonly dataSource: DataSource,
   ) {}
+
+  private readonly logger = new Logger(PreferencesService.name);
 
   // The unsaved shape a member who has never opened either settings page gets.
   // Reads NEVER persist this — a GET must not create rows, or every member who
@@ -186,7 +196,35 @@ export class PreferencesService {
     const row = await this.loadOrDefault(user.userId);
     row.publicProfileEnabled = dto.enabled;
 
-    return toPublicProfileDTO(await this.preferences.save(row));
+    const saved = await this.preferences.save(row);
+    // Every OFF save drops the copies, a repeat one included: it is cheap, and
+    // it also clears a copy a lazy read made just before an earlier OFF.
+    if (!dto.enabled) {
+      await this.discardPublicProfileCopiesQuietly(user.userId);
+    }
+    return toPublicProfileDTO(saved);
+  }
+
+  // Post-commit hygiene once the public page turns off: its avatar and work
+  // image copies go. `GET /files/*` already stopped serving them with the
+  // save (`profile.eligibility.ts` requires `public_profile_enabled`), so
+  // this only frees the objects before the nightly prune. Best effort: a
+  // failure is reported and the un-publish still answers as saved.
+  private async discardPublicProfileCopiesQuietly(
+    userId: string,
+  ): Promise<void> {
+    try {
+      await discardPublicProfileCopies(
+        this.publicCopies,
+        this.dataSource,
+        userId,
+        'all',
+      );
+    } catch (error) {
+      reportBackgroundError(this.logger, 'public-profile-copy-discard', error, {
+        logErrorClassOnly: true,
+      });
+    }
   }
 
   // --- Account security -----------------------------------------------------

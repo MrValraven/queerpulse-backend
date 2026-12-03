@@ -4,22 +4,23 @@ import {
   Community,
   CommunityType,
 } from '../communities/entities/community.entity';
-import { toImageUrl, toImageUrlByReference } from '../common/image-url';
-import {
-  communityCoverPhotoReference,
-  eventCoverPhotoReference,
-} from '../storage/public-media-reference';
-import { toVisibleAvatarUrl } from '../common/member-ref';
+import { toImageUrl } from '../common/image-url';
 import { Event } from '../events/entities/event.entity';
 import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
 import { MemberPhotoFraming } from '../profiles/member-photo-framing';
 import { Profile } from '../users/entities/profile.entity';
 import {
+  LandingBlurbCopy,
   LandingFeature,
   LandingMemberCopy,
+  LandingMemberPhotoSource,
   LandingSection,
 } from './entities/landing-feature.entity';
+import {
+  landingSlotImageUrl,
+  withoutSlotImageFields,
+} from './landing-image-source';
 import {
   memberTextCopy,
   resolveMemberPhoto,
@@ -34,8 +35,10 @@ export interface LandingMemberFeatureDTO {
   name: string;
   /** The slot's subtitle override, else the profile tagline. */
   tagline: string | null;
-  /** Null while the member hides their photo. Else the slot's landing photo,
-   *  else the profile avatar. */
+  /** Null while the member hides their photo. Else the slot's own
+   *  homepage-landing copy (a staff upload, or the copy of the avatar made
+   *  when staff activated the slot), else an external avatar URL as it is,
+   *  else null. Never the profile's private avatar key. */
   avatarUrl: string | null;
   quote: string;
   /** The member's own public profile tags: the same set shown on their card
@@ -48,13 +51,14 @@ export interface LandingMemberFeatureDTO {
 }
 
 /** A single roster face on a featured-community card: the community's owner
- *  ("kept by") or one of its members. Name (for the avatar's initials fallback)
- *  + a resolved avatar URL, nothing more: the public homepage needs no slug or
- *  contact detail, and omitting them keeps the payload from leaking a member
- *  directory. */
+ *  ("kept by") or one of its members. The name, for the initials the card
+ *  renders, and nothing more: the public homepage needs no slug or contact
+ *  detail, and omitting them keeps the payload from leaking a member
+ *  directory. `avatarUrl` is always null: these members never agreed to be
+ *  on the homepage, so their photos stay members-only. */
 export interface LandingCommunityFaceDTO {
   name: string;
-  avatarUrl: string | null;
+  avatarUrl: null;
 }
 
 export interface LandingCommunityFeatureDTO {
@@ -63,8 +67,8 @@ export interface LandingCommunityFeatureDTO {
   name: string;
   memberCount: number;
   blurb: string | null;
-  /** Resolved (`toImageUrl`) cover image, or null → the card renders a tinted
-   *  placeholder instead (communities without a cover). */
+  /** The slot's homepage-landing copy of the cover, an external cover URL as
+   *  it is, or null → the card renders a tinted placeholder instead. */
   coverImageUrl: string | null;
   /** The 6-value community `type`, shown as the card's category badge. */
   category: CommunityType;
@@ -112,7 +116,8 @@ export interface LandingGatheringFeatureDTO {
   /** The neighbourhood name, or null when the host gave none. */
   area: string | null;
   isOnline: boolean;
-  /** Resolved (`toImageUrl`) cover image, or null. */
+  /** The slot's homepage-landing copy of the cover, an external cover URL as
+   *  it is, or null. */
   coverImageUrl: string | null;
   /** The admin's optional kicker line, shown above the title. */
   blurb: string | null;
@@ -126,7 +131,8 @@ export interface LandingStoryFeatureDTO {
   slug: string;
   title: string;
   dek: string;
-  /** Resolved (`toImageUrl`) lead art, or null when the desk set none. */
+  /** The slot's homepage-landing copy of the lead art, an external URL as it
+   *  is, or null. */
   coverImageUrl: string | null;
   authorName: string;
   readMinutes: number;
@@ -176,10 +182,15 @@ export interface AdminLandingMemberOverridesDTO {
   isProfilePhotoHidden: boolean;
   /** The homepage-only subtitle, or null. */
   subtitle: string | null;
-  /** A landing photo is stored (true even while the member hides photos). */
+  /** A homepage-landing copy is stored, staff upload or avatar copy (true
+   *  even while the member hides photos). */
   hasLandingPhoto: boolean;
-  /** `toImageUrl(photoKey)`; null when none or while the member hides their
-   *  photo. */
+  /** `staff` while the slot shows a staff upload; `avatar` while it follows
+   *  the member's own profile photo. */
+  photoSource: LandingMemberPhotoSource;
+  /** The photo the public homepage shows for this slot: its homepage-landing
+   *  copy, or an external avatar URL. Null when none or while the member
+   *  hides their photo. */
   landingPhotoUrl: string | null;
   /** Effective framing (null when none, when its photoFramedKey no longer
    *  matches, or when no photo renders). */
@@ -220,11 +231,10 @@ export function toLandingMemberFeatureDTO(
   profile: Profile,
 ): LandingMemberFeatureDTO {
   const copy = feature.copy as LandingMemberCopy;
-  // The landing photo wins over the stored avatar (a private storage key for
-  // uploaded photos, an absolute URL for Google avatars), each resolved into
-  // a fetchable URL. The member's own `photoVisible` toggle gates both, so a
-  // spotlighted member who has turned their photo off ships a null avatar
-  // and a null framing here, even with a landing photo stored.
+  // The slot's homepage-landing copy, else an external avatar URL; the
+  // profile's private avatar key is never emitted here. The member's own
+  // `photoVisible` toggle gates both, so a spotlighted member who has turned
+  // their photo off ships a null avatar and a null framing here.
   const resolvedPhoto = resolveMemberPhoto(copy, profile);
   return {
     id: feature.id,
@@ -238,13 +248,14 @@ export function toLandingMemberFeatureDTO(
   };
 }
 
-/** A community owner/member resolved to a public roster face. */
+/** A community owner/member resolved to a public roster face: the name
+ *  alone, so the card renders initials. */
 export function toLandingCommunityFace(
-  profile: Profile,
+  profile: Pick<Profile, 'firstName' | 'lastName'>,
 ): LandingCommunityFaceDTO {
   return {
     name: `${profile.firstName} ${profile.lastName}`,
-    avatarUrl: toVisibleAvatarUrl(profile),
+    avatarUrl: null,
   };
 }
 
@@ -255,19 +266,16 @@ export function toLandingCommunityFeatureDTO(
   owner: Profile | null,
   faces: LandingCommunityFaceDTO[],
 ): LandingCommunityFeatureDTO {
-  const copy = feature.copy as { blurb?: string };
+  const copy = feature.copy as LandingBlurbCopy;
   return {
     id: feature.id,
     slug: community.slug,
     name: community.name,
     memberCount,
     blurb: copy.blurb ?? null,
-    // SEC-04: a member storage key names its uploader, so this public read
-    // renders the row's opaque reference (`toImageUrlByReference`).
-    coverImageUrl: toImageUrlByReference(
-      community.coverImageUrl,
-      communityCoverPhotoReference(community.id),
-    ),
+    // The slot's own homepage-landing copy while the community still stores
+    // the cover it was made from: the stored key stays members-only.
+    coverImageUrl: landingSlotImageUrl(copy, community.coverImageUrl),
     category: community.type,
     accessTier: community.accessTier,
     foundedYear: community.createdAt.getFullYear(),
@@ -300,7 +308,7 @@ export function toLandingGatheringFeatureDTO(
   feature: LandingFeature,
   event: Event,
 ): LandingGatheringFeatureDTO {
-  const copy = feature.copy as { blurb?: string };
+  const copy = feature.copy as LandingBlurbCopy;
   return {
     id: feature.id,
     slug: event.slug,
@@ -309,12 +317,9 @@ export function toLandingGatheringFeatureDTO(
     timezone: event.timezone,
     area: event.neighbourhood,
     isOnline: event.isOnline,
-    // SEC-04: a member storage key names its uploader, so this public read
-    // renders the row's opaque reference (`toImageUrlByReference`).
-    coverImageUrl: toImageUrlByReference(
-      event.coverImageUrl,
-      eventCoverPhotoReference(event.id),
-    ),
+    // The slot's own homepage-landing copy while the gathering still stores
+    // the cover it was made from: the stored key stays members-only.
+    coverImageUrl: landingSlotImageUrl(copy, event.coverImageUrl),
     blurb: copy.blurb ?? null,
   };
 }
@@ -324,13 +329,13 @@ export function toLandingStoryFeatureDTO(
   article: MagazineArticle,
   author: MagazineAuthor,
 ): LandingStoryFeatureDTO {
-  const copy = feature.copy as { blurb?: string };
+  const copy = feature.copy as LandingBlurbCopy;
   return {
     id: feature.id,
     slug: article.slug,
     title: article.title,
     dek: article.dek,
-    coverImageUrl: toImageUrl(article.heroImageKey),
+    coverImageUrl: landingSlotImageUrl(copy, article.heroImageKey),
     authorName: author.name,
     readMinutes: article.readMinutes,
     blurb: copy.blurb ?? null,
@@ -340,9 +345,9 @@ export function toLandingStoryFeatureDTO(
 /** `memberProfile` is the featured member's profile, given for a member slot
  *  whose profile resolved; it fills `memberOverrides`, where `eligible` also
  *  gates the landing photo URL (the files route serves it only to an
- *  eligible member's slot). A member slot's `copy`
- *  is its text alone, so the server-managed photo fields never reach the
- *  editor and never come back on a save. */
+ *  eligible member's slot). Every slot's `copy` is its text alone, so the
+ *  server-managed photo and image fields never reach the editor and never
+ *  come back on a save. */
 export function toAdminLandingFeatureDTO(
   feature: LandingFeature,
   target: AdminTargetSummary | null,
@@ -360,7 +365,7 @@ export function toAdminLandingFeatureDTO(
     active: feature.active,
     copy: isMemberSlot
       ? memberTextCopy(memberCopy)
-      : (feature.copy as Record<string, unknown>),
+      : withoutSlotImageFields(feature.copy),
     target,
     eligible,
     hiddenReason,

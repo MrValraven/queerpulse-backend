@@ -12,6 +12,7 @@ import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
 import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { FEATURE_KEY } from '../common/feature.decorator';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { PERSONA_SCOPED_KEY_HANDLERS } from '../storage/shared-upload-handlers';
 import { UserRole } from '../users/entities/user.entity';
 import { AdminPersonaPostsController } from './admin-persona-posts.controller';
@@ -45,6 +46,12 @@ describe('Persona post controllers', () => {
       PersonaPostEditsController,
       AdminPersonaPostsController,
     ]);
+  });
+
+  it('imports the public copies a signed-out reader sees for post photos', () => {
+    expect(
+      Reflect.getMetadata(MODULE_METADATA.IMPORTS, SubprofilePostsModule),
+    ).toEqual(expect.arrayContaining([PublicCopiesModule]));
   });
 
   it('mounts the contract paths', () => {

@@ -579,6 +579,61 @@ describe('StorageKeyOwnershipInterceptor', () => {
     });
   });
 
+  // Members-only images: a public copy key names no uploader, and only
+  // `PublicCopiesService` mints and stores one, so no route may carry it.
+  describe('public copy keys', () => {
+    const PUBLIC_COPY_KEY = `public-copies/${FILE_SEGMENT}/${FILE_SEGMENT}.jpg`;
+    const BASE = 'https://api.test';
+    const EVERY_ROUTE = [
+      { controller: 'ProfilesController', method: 'update' },
+      { controller: 'AdminLandingController', method: 'updateFeature' },
+      { controller: 'AdminStudioLandingController', method: 'putPhoto' },
+      { controller: 'AdminStudioScenesController', method: 'update' },
+      { controller: 'SubprofilesController', method: 'replaceSection' },
+      { controller: 'CommunitiesController', method: 'update' },
+      { controller: 'AdminVjController', method: 'createClip' },
+      { controller: 'UploadsController', method: 'confirm' },
+      { controller: 'UploadsController', method: 'saveCrop' },
+    ];
+
+    beforeEach(() => setImageUrlBase(BASE));
+    afterEach(() => resetImageUrlBaseForTesting());
+
+    // The refusal one request draws, or undefined when it passes.
+    const refusalOf = (context: ExecutionContext): unknown => {
+      try {
+        interceptor.intercept(context, nextHandler());
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    };
+
+    it('refuses a public copy key on every route, bare or as a resolved URL', () => {
+      const bodies = [
+        { avatarUrl: PUBLIC_COPY_KEY },
+        { avatarUrl: `${BASE}/files/${PUBLIC_COPY_KEY}` },
+        { photo: { imageKey: PUBLIC_COPY_KEY, consent: true } },
+        { copy: { quote: 'hello', photoKey: PUBLIC_COPY_KEY } },
+        { items: [{ imageUrl: PUBLIC_COPY_KEY }] },
+      ];
+      for (const route of EVERY_ROUTE) {
+        for (const body of bodies) {
+          for (const user of [{ userId: OWN_USER_ID }, undefined]) {
+            const refusal = refusalOf(
+              httpContext('PATCH', structuredClone(body), user, route),
+            );
+            expect(refusal).toBeInstanceOf(ForbiddenException);
+            expect((refusal as ForbiddenException).getResponse()).toEqual({
+              code: 'UPLOAD_NOT_YOURS',
+              message: 'Referenced upload does not belong to you',
+            });
+          }
+        }
+      }
+    });
+  });
+
   // VJ: a clip or thumbnail key names no uploader, so it is refused
   // everywhere but the clip create.
   describe('VJ keys', () => {

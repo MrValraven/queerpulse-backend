@@ -1114,20 +1114,25 @@ export class ConversationsService {
         // matching fields: owner/admin only, active, not dissolved for
         // `canManageInviteLink`; owner only, active, not dissolved for the
         // other two (an admin manages the invite link but never ends or
-        // hands off the group). `false` outright for a DM (`isGroup` false).
+        // hands off the group). `false` outright for a DM (`isGroup` false)
+        // and for a Go together matched group, whose roster and settings
+        // Go together keeps (ENG-755).
         canManageInviteLink:
           isGroup &&
+          !convo.eventMatchGroupId &&
           !part.leftAt &&
           !convo.dissolvedAt &&
           (part.role === ConversationRole.Owner ||
             part.role === ConversationRole.Admin),
         canTransferOwnership:
           isGroup &&
+          !convo.eventMatchGroupId &&
           !part.leftAt &&
           !convo.dissolvedAt &&
           part.role === ConversationRole.Owner,
         canDissolve:
           isGroup &&
+          !convo.eventMatchGroupId &&
           !part.leftAt &&
           !convo.dissolvedAt &&
           part.role === ConversationRole.Owner,
@@ -2306,6 +2311,9 @@ export class ConversationsService {
       id: convo.id,
       type: convo.isOfficial ? 'group' : 'dm',
       otherParticipant: toAuthorSummary(profileByUser.get(otherUserId)),
+      // Members-only images: the preview renders an image or document by its
+      // message reference on its own (`buildLastMessagePreview`), so this
+      // caller, which passes no identity context, hands out no storage key.
       lastMessage: clearedLastMessage
         ? this.core.buildLastMessagePreview(
             clearedLastMessage,

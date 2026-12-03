@@ -11,9 +11,14 @@ import { Conversation } from './entities/conversation.entity';
 import { ConversationParticipant } from './entities/conversation-participant.entity';
 import { ConversationPinnedMessage } from './entities/conversation-pinned-message.entity';
 import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
+import {
   DocumentAttachment,
   GifAttachment,
   Message,
+  MessageKind,
 } from './entities/message.entity';
 import { MessageReaction } from './entities/message-reaction.entity';
 import { MessageStar } from './entities/message-star.entity';
@@ -337,4 +342,62 @@ describe('MessagingCoreService.postMessage — document attachment ownership (PR
     ).rejects.toThrow(BadRequestException);
     expect(buildPostResult).not.toHaveBeenCalled();
   });
+});
+
+// Members-only images (2026-12-02): an inbox row previews an image or
+// document by its message reference whichever context its caller passes.
+// `toConversationResponse`, the group list row and the invite preview pass
+// no identity context at all.
+describe('MessagingCoreService.buildLastMessagePreview: attachment route', () => {
+  const PREVIEW_MESSAGE_ID = '55555555-5555-4555-8555-555555555555';
+  const API_BASE_URL = 'https://api.example';
+  beforeAll(() => setImageUrlBase(API_BASE_URL));
+  afterAll(() => resetImageUrlBaseForTesting());
+
+  function previewMessage(
+    kind: MessageKind,
+    attachment: GifAttachment | DocumentAttachment,
+  ): Message {
+    return {
+      id: PREVIEW_MESSAGE_ID,
+      conversationId: 'conversation-1',
+      senderId: OTHER_UPLOADER,
+      senderIdentityId: null,
+      body: '',
+      kind,
+      attachment,
+      systemEvent: null,
+      createdAt: new Date('2026-12-01T10:00:00.000Z'),
+      editedAt: null,
+      clientMessageId: null,
+      forwarded: false,
+    } as unknown as Message;
+  }
+
+  it.each([
+    ['an image', MessageKind.Image, imageAttachment(FOREIGN_KEY)],
+    [
+      'a document',
+      MessageKind.Document,
+      documentAttachment(FOREIGN_DOCUMENT_KEY),
+    ],
+  ] as const)(
+    'previews %s by reference for a caller with no identity context',
+    (_label, kind, attachment) => {
+      const { service } = build(0);
+
+      const preview = service.buildLastMessagePreview(
+        previewMessage(kind, attachment),
+        'conversation-1',
+        new Map(),
+        [],
+        SENDER,
+      );
+
+      expect(preview.attachment?.url).toBe(
+        `${API_BASE_URL}/files/messages/${PREVIEW_MESSAGE_ID}/0`,
+      );
+      expect(JSON.stringify(preview.attachment)).not.toContain(OTHER_UPLOADER);
+    },
+  );
 });

@@ -475,12 +475,11 @@ describe('HousingGroupsService', () => {
       photoVisible: true,
     };
 
-    it('names nobody to an anonymous reader, so the open answer stays cacheable', async () => {
+    it('names nobody to an anonymous reader', async () => {
       listingQuery.getMany.mockResolvedValue([liveRoom]);
 
       const read = await service.listVisibleListings('sunset-house', null);
 
-      expect(read.isCallerAgnostic).toBe(true);
       expect(read.listings[0]).toMatchObject({
         id: 'group-listing-1',
         poster: null,
@@ -489,7 +488,7 @@ describe('HousingGroupsService', () => {
       expect(profiles.find).not.toHaveBeenCalled();
     });
 
-    it('names the poster to a signed-in reader and keeps that answer private', async () => {
+    it('names the poster to a signed-in reader', async () => {
       listingQuery.getMany.mockResolvedValue([liveRoom]);
       profiles.find.mockResolvedValue([posterProfile]);
 
@@ -498,7 +497,6 @@ describe('HousingGroupsService', () => {
         'reader-1',
       );
 
-      expect(read.isCallerAgnostic).toBe(false);
       expect(read.listings[0]).toMatchObject({
         poster: { slug: 'rui', firstName: 'Rui' },
         isOwnListing: false,

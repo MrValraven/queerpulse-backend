@@ -23,6 +23,8 @@ import { MessagingService } from '../messaging/messaging.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ReportsService } from '../reports/reports.service';
 import { SafeSpaceVisitsService } from '../safe-space-vouches/safe-space-visits.service';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { allowsSharedUploads } from '../storage/shared-upload-handlers';
 import { StorageService } from '../storage/storage.service';
 import { ReviewReplyNotifier } from '../submissions/review-reply-notifier.service';
@@ -296,6 +298,26 @@ describe('ListingsService.adminUpdate', () => {
         {
           provide: SafeSpaceVisitsService,
           useValue: { countIndependentVisits: jest.fn() },
+        },
+        // SEC-160: copy on write hands every photo back as it is here.
+        {
+          provide: SlotPhotoKeysService,
+          useValue: {
+            adoptPhotoKeyForSlot: jest.fn((value: string) =>
+              Promise.resolve(value),
+            ),
+            // ENG-743: nothing else references a replaced photo here.
+            replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
+              Promise.resolve(values),
+            ),
+            discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
+          },
+        },
+        {
+          provide: ContentModerationService,
+          useValue: {
+            statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+          },
         },
       ],
     }).compile();

@@ -5,6 +5,7 @@ import {
   isHomepageLandingScopedKey,
   isMemberAvatarKey,
   isPersonaScopedKey,
+  isPublicCopyKey,
   isStudioLandingScopedKey,
   isStudioSceneScopedKey,
   storageKeyOwnerId,
@@ -55,12 +56,14 @@ export function assertNoForeignUploadIntroduced(
   // T17: a persona-scoped key names no uploader (`storageKeyOwnerId` is null
   // for it), so it is allowed only where it is already stored. Studio
   // discovery: so is a scene-scoped key, and so is a landing-scoped key.
-  // Homepage landing: so is a homepage-landing-scoped key.
+  // Homepage landing: so is a homepage-landing-scoped key. Members-only
+  // images: so is a public copy key, which only the server mints.
   if (
     isPersonaScopedKey(incoming) ||
     isStudioSceneScopedKey(incoming) ||
     isStudioLandingScopedKey(incoming) ||
-    isHomepageLandingScopedKey(incoming)
+    isHomepageLandingScopedKey(incoming) ||
+    isPublicCopyKey(incoming)
   ) {
     if (alreadyStored.includes(incoming)) {
       return;

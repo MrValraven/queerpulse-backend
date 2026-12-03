@@ -1,5 +1,4 @@
 import { toImageUrl } from '../common/image-url';
-import { toVisibleAvatarUrl } from '../common/member-ref';
 import { Activity } from '../profiles/entities/activity.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { SocialLink } from '../profiles/entities/social-link.entity';
@@ -29,6 +28,23 @@ export interface PublicWorkView {
   title: string;
   year: string;
   imageUrl: string | null;
+}
+
+/**
+ * The image values the public page emits, resolved by
+ * `PublicProfilesService.getBySlug` through
+ * `PublicCopiesService.publicValueFor` after the publish and takedown gates
+ * passed. Each one is a `public-copies/...` key, an allowed external
+ * `https://` URL, or null. Every `/files/*` object is served to signed-in
+ * active members only, so a raw `avatar_url` or `image_url` column value
+ * would show a signed-out visitor a broken image and name the member's
+ * private key. The mapper never reads those columns: it emits only these.
+ */
+export interface PublicProfileImages {
+  /** Null when `photoVisible` is off: the caller never asks for a copy. */
+  avatarValue: string | null;
+  /** Keyed by `WorkItem.id`, the `targetRef` of the work copy. */
+  workImageValueByItemId: ReadonlyMap<string, string | null>;
 }
 
 /**
@@ -110,6 +126,7 @@ export function toPublicProfile(
   socials: SocialLink[],
   work: WorkItem[],
   activity: Activity[],
+  images: PublicProfileImages,
 ): PublicProfileResponse {
   return {
     slug: profile.slug,
@@ -141,7 +158,11 @@ export function toPublicProfile(
     // anonymous, so there is no viewer to be the owner. The member previews
     // their own published page through `PublicProfileOwnPreview` (FE), which
     // is a signed-in read of their own profile.
-    avatarUrl: toVisibleAvatarUrl(profile),
+    //
+    // The service applies that toggle before it asks for a copy, and hands in
+    // only the public copy (or an external URL): `profile.avatarUrl` is a
+    // member-only key and is never read here.
+    avatarUrl: toImageUrl(images.avatarValue),
     bio: profile.bio,
     socials: socials.map((s) => ({
       platform: s.platform,
@@ -151,7 +172,10 @@ export function toPublicProfile(
       category: workItem.category,
       title: workItem.title,
       year: workItem.year,
-      imageUrl: toImageUrl(workItem.imageUrl),
+      // The work item's public copy; its stored `imageUrl` key stays private.
+      imageUrl: toImageUrl(
+        images.workImageValueByItemId.get(workItem.id) ?? null,
+      ),
     })),
     // Named-field projection, no `toLink`: the open web gets the fact of the
     // action, never the in-app path (see `PublicActivityView`).

@@ -207,10 +207,11 @@ export class MemberSuggestionsService {
       return [];
     }
 
-    const mutualCounts = await this.connectionsService.mutualCountsByUserIds(
-      viewerUserId,
-      allowed.map((profile) => profile.userId),
-    );
+    const mutualCounts =
+      await this.connectionsService.visibleMutualCountsByUserIds(
+        viewerUserId,
+        allowed.map((profile) => profile.userId),
+      );
 
     const scored: ScoredCandidate[] = [];
     for (const profile of allowed) {
@@ -368,9 +369,10 @@ export class MemberSuggestionsService {
    * The far ends of the viewer's connections' own accepted connections.
    *
    * This is the id pool only. The COUNT that scores and explains comes from
-   * `ConnectionsService.mutualCountsByUserIds`, which is already batched and
-   * already the platform's single definition of "mutual connection", so this
-   * method deliberately does not compute one of its own.
+   * `ConnectionsService.visibleMutualCountsByUserIds`, which is already
+   * batched, already the platform's single definition of "mutual
+   * connection", and leaves out the mutuals the viewer may not see
+   * (SEC-164), so this method deliberately does not compute one of its own.
    */
   private async friendsOfFriends(
     connectionUserIds: string[],

@@ -1479,9 +1479,10 @@ describe('StudioCatalogService', () => {
         PERSONA_ID.toUpperCase(),
       );
 
-      expect(followers.loadFollowerCountsFor).toHaveBeenCalledWith([
-        PERSONA_ID,
-      ]);
+      expect(followers.loadFollowerCountsFor).toHaveBeenCalledWith(
+        [PERSONA_ID],
+        VIEWER_ID,
+      );
       expect(followers.viewerFollowingFor).toHaveBeenCalledWith(VIEWER_ID, [
         PERSONA_ID,
       ]);

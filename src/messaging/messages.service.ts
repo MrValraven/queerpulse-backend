@@ -82,6 +82,7 @@ import {
   CAPTION_EDIT_MESSAGE_KINDS,
   MAX_ATTACHMENT_CAPTION_LENGTH,
   UNEDITABLE_MESSAGE_KINDS,
+  GROUP_MEMBERSHIP_ENDED_CODE,
 } from './messaging.constants';
 import {
   MESSAGE_DELETED,
@@ -174,7 +175,9 @@ export const OFFICIAL_THREAD_READ_ONLY_CODE = 'OFFICIAL_THREAD_READ_ONLY';
  *   sender never learns a block exists.
  */
 export const SENDER_ACCOUNT_INACTIVE_CODE = 'SENDER_ACCOUNT_INACTIVE';
-export const GROUP_MEMBERSHIP_ENDED_CODE = 'GROUP_MEMBERSHIP_ENDED';
+// ENG-762: defined in `messaging.constants.ts`, so the shared write gate
+// `MessagingCoreService.requireActiveParticipant` answers with the same code.
+export { GROUP_MEMBERSHIP_ENDED_CODE };
 export const RECIPIENT_NOT_CONNECTED_CODE = 'RECIPIENT_NOT_CONNECTED';
 export const RECIPIENT_UNAVAILABLE_CODE = 'RECIPIENT_UNAVAILABLE';
 

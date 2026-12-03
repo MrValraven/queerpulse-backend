@@ -2,6 +2,7 @@ import { isGatedTier } from '../communities/community-gate';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import { AccessTier } from '../communities/entities/community.entity';
 import { resolveEffectiveRole } from '../communities/subcommunity-rules';
+import { forumThreadCommunityOpenSql } from '../forum/forum-community-closure';
 import { normalizeListingShopItems } from '../listings/listing-shop-items';
 import { PublicMediaReference } from './public-media-reference';
 
@@ -36,6 +37,159 @@ export interface ForumPhotoServingState {
    * refuses their bytes as well, since the bytes are kept for a restore.
    */
   isWithdrawn: boolean;
+  /**
+   * SEC-158: the viewer the lookup was asked for may read the community the
+   * post's thread was posted in, by the thread page's own community gate
+   * (`isForumThreadCommunityReadable`). Always true for a thread posted in
+   * no community. A lookup asked with no viewer answers for a signed-out
+   * caller, so a gated thread reads false.
+   */
+  isCommunityReadableByViewer: boolean;
+}
+
+/**
+ * SEC-158: the community a forum thread was posted in, with the roster roles
+ * of the viewer a lookup was asked for (none for a signed-out caller).
+ */
+export interface ForumThreadCommunityAccess {
+  /** `forum_thread.community_id`: `null` for a flat (global) thread. */
+  communityId: string | null;
+  /** The author carried the thread out to the whole forum (PRD-407). */
+  isThreadCrossPosted: boolean;
+  /** False when the thread names a community whose row is gone. */
+  hasCommunityRow: boolean;
+  /**
+   * SEC-168: the community's takedown, archive and parent closures
+   * (`forumThreadCommunityOpenSql`) admit the viewer. False for a thread
+   * whose community row is gone.
+   */
+  isCommunityOpenToViewer: boolean;
+  accessTier: string | null;
+  isSpace: boolean;
+  /** The viewer's own roster role in the community, if any. */
+  viewerOwnRole: string | null;
+  /** The viewer's roster role in the space's parent, if any. */
+  viewerParentRole: string | null;
+}
+
+/**
+ * SEC-158: whether the viewer may read a thread posted in a community, the
+ * rule the thread page applies (`ForumThreadsService.assertVisibleOr404`
+ * through `isCommunityThreadHiddenFrom`, and the browse lists through
+ * `applyCommunityAccessFilter`):
+ *
+ * - a flat thread belongs to no roster and is readable by everyone;
+ * - a thread whose community row is gone is readable by nobody (ENG-745:
+ *   the thread page fails closed on a missing row);
+ * - the community's takedown, archive and parent closures
+ *   (`isCommunityOpenToViewer`, SEC-168) close it to everyone they close the
+ *   thread page to, a cross-posted thread included: a takedown leaves only
+ *   the community's staff, an archive or a closed parent only viewers with a
+ *   role in it;
+ * - a cross-posted thread then skips the tier gate (PRD-407);
+ * - a gated tier (`isGatedTier`, every tier but `public`) is readable only
+ *   with an effective role: a top-level community's own roster row, inside a
+ *   space a space row backed by a parent row, or parent staff standing
+ *   (`resolveEffectiveRole`, which reads the two roster rows exactly as
+ *   `ownRosterRowCountsSql` and `parentStaffOfSpaceSql` do).
+ */
+export function isForumThreadCommunityReadable(
+  access: ForumThreadCommunityAccess,
+): boolean {
+  if (access.communityId === null) return true;
+  if (!access.hasCommunityRow) return false;
+  if (!access.isCommunityOpenToViewer) return false;
+  if (access.isThreadCrossPosted) return true;
+  if (
+    access.accessTier !== null &&
+    !isGatedTier(access.accessTier as AccessTier)
+  ) {
+    return true;
+  }
+  const effectiveRole = resolveEffectiveRole({
+    isSpace: access.isSpace,
+    ownRole: asRosterRole(access.viewerOwnRole),
+    parentRole: asRosterRole(access.viewerParentRole),
+  });
+  return effectiveRole !== null;
+}
+
+// The viewer's roster role in the community aliased `community` and in its
+// parent, for the viewer id bound as `viewerParameter` (a `$n` placeholder).
+// A NULL viewer matches no row, so a signed-out caller holds no role.
+function viewerRosterRolesSql(viewerParameter: string): string {
+  return `(
+          SELECT "own_member"."role"::text FROM "community_members" "own_member"
+          WHERE "own_member"."community_id" = "community"."id"
+            AND "own_member"."user_id" = ${viewerParameter}::uuid
+          LIMIT 1
+        ) AS "viewerOwnRole",
+        (
+          SELECT "parent_member"."role"::text FROM "community_members" "parent_member"
+          WHERE "parent_member"."community_id" = "community"."parent_id"
+            AND "parent_member"."user_id" = ${viewerParameter}::uuid
+          LIMIT 1
+        ) AS "viewerParentRole"`;
+}
+
+// `forumThreadCommunityOpenSql` writes the viewer as a named `:<parameter>`,
+// which these raw `$n` queries never bind, so it is called with this
+// placeholder and every `:<placeholder>` is then swapped for the `$n` the
+// viewer is bound to (the technique `funding-saver-visibility.ts` uses).
+const CLOSURE_VIEWER_PLACEHOLDER = 'forumPhotoClosureViewerId';
+
+// SEC-168: the community's takedown, archive and parent closures for the
+// thread aliased `t` and the viewer bound as `viewerParameter`. A NULL
+// viewer holds no role, so a signed-out caller is closed out of an archived
+// or taken-down community, and a missing community row reads false.
+function forumThreadCommunityOpenForViewerSql(viewerParameter: string): string {
+  return forumThreadCommunityOpenSql('t', CLOSURE_VIEWER_PLACEHOLDER)
+    .split(`:${CLOSURE_VIEWER_PLACEHOLDER}`)
+    .join(`${viewerParameter}::uuid`);
+}
+
+// SEC-158: the thread's community columns a forum photo lookup selects, read
+// off the `communities` row aliased `community` (LEFT JOINed on the thread
+// aliased `t`) and the viewer bound as `viewerParameter`.
+function forumThreadCommunitySelectSql(viewerParameter: string): string {
+  return `t."community_id" AS "threadCommunityId",
+        t."cross_posted" AS "isThreadCrossPosted",
+        ("community"."id" IS NOT NULL) AS "hasCommunityRow",
+        ${forumThreadCommunityOpenForViewerSql(viewerParameter)} AS "isCommunityOpenToViewer",
+        "community"."access_tier" AS "communityAccessTier",
+        ("community"."parent_id" IS NOT NULL) AS "isCommunitySpace",
+        ${viewerRosterRolesSql(viewerParameter)}`;
+}
+
+const FORUM_THREAD_COMMUNITY_JOIN_SQL = `LEFT JOIN "communities" "community" ON "community"."id" = t."community_id"`;
+
+/** The community columns `forumThreadCommunitySelectSql` selects. */
+interface ForumThreadCommunityRow {
+  threadCommunityId?: string | null;
+  isThreadCrossPosted?: boolean | null;
+  hasCommunityRow?: boolean | null;
+  isCommunityOpenToViewer?: boolean | null;
+  communityAccessTier?: string | null;
+  isCommunitySpace?: boolean | null;
+  viewerOwnRole?: string | null;
+  viewerParentRole?: string | null;
+}
+
+function isForumRowCommunityReadable(row: ForumThreadCommunityRow): boolean {
+  return isForumThreadCommunityReadable({
+    communityId: row.threadCommunityId ?? null,
+    isThreadCrossPosted: row.isThreadCrossPosted === true,
+    // A NULL here can only come from a malformed row; read it as a present
+    // community, so the tier gate still applies.
+    hasCommunityRow: row.hasCommunityRow !== false,
+    // A NULL here can only come from a malformed row; read it as closed, the
+    // refusing answer.
+    isCommunityOpenToViewer: row.isCommunityOpenToViewer === true,
+    accessTier: row.communityAccessTier ?? null,
+    isSpace: row.isCommunitySpace === true,
+    viewerOwnRole: row.viewerOwnRole ?? null,
+    viewerParentRole: row.viewerParentRole ?? null,
+  });
 }
 
 // The forum's moderation subject types (`ForumPostsService.SUBJECT_TYPES`): a
@@ -57,7 +211,7 @@ const FORUM_POST_WITHDRAWN_SQL = `(
     )
   )`;
 
-interface ForumPhotoRow {
+interface ForumPhotoRow extends ForumThreadCommunityRow {
   storageKey: string | null;
   postAuthorId: string;
   postAuthorStatus: string | null;
@@ -75,11 +229,15 @@ function firstRow<Row>(rows: unknown): Row | null {
  * `toPostPhotoViews` reconciles it: the `forum_post_photo` rows in `position`
  * order whenever the post has any, otherwise the legacy `forum_post.image`
  * column as a one-photo gallery. `null` when the post does not exist.
+ *
+ * SEC-158: `viewerId` is the member asking, whose roster roles decide
+ * `isCommunityReadableByViewer`; `null` answers for a signed-out caller.
  */
 export async function findForumPhotoByReference(
   runner: RawQueryRunner,
   postId: string,
   photoIndex: number,
+  viewerId: string | null = null,
 ): Promise<ForumPhotoServingState | null> {
   const rows = await runner.query(
     `SELECT
@@ -101,13 +259,15 @@ export async function findForumPhotoByReference(
         "post_author"."status" AS "postAuthorStatus",
         t."is_anonymous" AS "isThreadAnonymous",
         t."author_id" AS "threadAuthorId",
-        ${FORUM_POST_WITHDRAWN_SQL} AS "isWithdrawn"
+        ${FORUM_POST_WITHDRAWN_SQL} AS "isWithdrawn",
+        ${forumThreadCommunitySelectSql('$3')}
       FROM "forum_post" p
       INNER JOIN "forum_thread" t ON t."id" = p."thread_id"
       LEFT JOIN "users" "post_author" ON "post_author"."id" = p."author_id"
+      ${FORUM_THREAD_COMMUNITY_JOIN_SQL}
       WHERE p."id" = $1
       LIMIT 1`,
-    [postId, photoIndex],
+    [postId, photoIndex, viewerId],
   );
   const row = firstRow<ForumPhotoRow>(rows);
   if (!row) return null;
@@ -118,11 +278,20 @@ export async function findForumPhotoByReference(
     isThreadAnonymous: row.isThreadAnonymous === true,
     threadAuthorId: row.threadAuthorId ?? null,
     isWithdrawn: row.isWithdrawn === true,
+    isCommunityReadableByViewer: isForumRowCommunityReadable(row),
   };
 }
 
 /** What the raw key route needs about the forum post a key belongs to. */
 export interface ForumPhotoKeyState {
+  isThreadAnonymous: boolean;
+  isWithdrawn: boolean;
+  /** SEC-158: as on `ForumPhotoServingState`, for the viewer the lookup was
+   *  asked for (a signed-out caller when none). */
+  isCommunityReadableByViewer: boolean;
+}
+
+interface ForumPhotoKeyRow extends ForumThreadCommunityRow {
   isThreadAnonymous: boolean;
   isWithdrawn: boolean;
 }
@@ -139,32 +308,39 @@ export interface ForumPhotoKeyState {
  * read hands out any more (every reader receives the reference), so it is the
  * rare path of an old copied URL. A key of another kind (the composer uploads
  * as `work-image`) is checked against the indexed photo rows alone.
+ *
+ * SEC-158: `viewerId` is the caller, whose roster roles decide
+ * `isCommunityReadableByViewer`; `null` answers for a signed-out caller.
  */
 export async function findForumPhotoKeyState(
   runner: RawQueryRunner,
   storageKey: string,
   isLegacyColumnRead = true,
+  viewerId: string | null = null,
 ): Promise<ForumPhotoKeyState | null> {
   const selectSql = `SELECT
         t."is_anonymous" AS "isThreadAnonymous",
-        ${FORUM_POST_WITHDRAWN_SQL} AS "isWithdrawn"
+        ${FORUM_POST_WITHDRAWN_SQL} AS "isWithdrawn",
+        ${forumThreadCommunitySelectSql('$2')}
       FROM "forum_post" p
-      INNER JOIN "forum_thread" t ON t."id" = p."thread_id"`;
-  const fromPhotoRow = firstRow<ForumPhotoKeyState>(
+      INNER JOIN "forum_thread" t ON t."id" = p."thread_id"
+      ${FORUM_THREAD_COMMUNITY_JOIN_SQL}`;
+  const fromPhotoRow = firstRow<ForumPhotoKeyRow>(
     await runner.query(
       `${selectSql}
       INNER JOIN "forum_post_photo" "keyed_photo" ON "keyed_photo"."post_id" = p."id"
       WHERE "keyed_photo"."storage_key" = $1
       LIMIT 1`,
-      [storageKey],
+      [storageKey, viewerId],
     ),
   );
   const row =
     fromPhotoRow ??
     (isLegacyColumnRead
-      ? firstRow<ForumPhotoKeyState>(
+      ? firstRow<ForumPhotoKeyRow>(
           await runner.query(`${selectSql} WHERE p."image" = $1 LIMIT 1`, [
             storageKey,
+            viewerId,
           ]),
         )
       : null);
@@ -172,6 +348,7 @@ export async function findForumPhotoKeyState(
   return {
     isThreadAnonymous: row.isThreadAnonymous === true,
     isWithdrawn: row.isWithdrawn === true,
+    isCommunityReadableByViewer: isForumRowCommunityReadable(row),
   };
 }
 
@@ -618,18 +795,7 @@ export async function findCommunityPostPhotoKeyHolders(
         ("community"."parent_id" IS NOT NULL) AS "isSpace",
         ${COMMUNITY_TAKEN_DOWN_SQL} AS "isCommunityTakenDown",
         ${COMMUNITY_PARENT_CLOSED_SQL} AS "isParentClosed",
-        (
-          SELECT "own_member"."role"::text FROM "community_members" "own_member"
-          WHERE "own_member"."community_id" = "community"."id"
-            AND "own_member"."user_id" = $2::uuid
-          LIMIT 1
-        ) AS "viewerOwnRole",
-        (
-          SELECT "parent_member"."role"::text FROM "community_members" "parent_member"
-          WHERE "parent_member"."community_id" = "community"."parent_id"
-            AND "parent_member"."user_id" = $2::uuid
-          LIMIT 1
-        ) AS "viewerParentRole"
+        ${viewerRosterRolesSql('$2')}
       FROM "community_posts" p
       LEFT JOIN "communities" "community" ON "community"."id" = p."community_id"
       WHERE p."image" = $1 AND p."image" IS NOT NULL`,

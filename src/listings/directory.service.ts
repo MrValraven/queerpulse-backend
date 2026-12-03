@@ -23,6 +23,8 @@ import { ContentModerationService } from '../content-moderation/content-moderati
 import { toImageUrl } from '../common/image-url';
 import { StorageService } from '../storage/storage.service';
 import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
+import { planSlotPhotoAdoption } from '../storage/slot-photo-adoption';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { codedErrorBody } from '../common/coded-error';
 import { isUniqueViolation } from '../common/db-errors';
 import { escapeLikeTerm } from '../common/like-escape';
@@ -78,6 +80,12 @@ import {
   isAdultListing,
 } from './listing-categories';
 import {
+  LISTING_MODERATION_SUBJECT_TYPES,
+  PUBLIC_LINK_COLUMNS,
+  publiclyLinkableListings,
+  takenDownListingSlugs,
+} from './listing-public-link';
+import {
   ListingAttributeVocabularyDTO,
   toListingAttributeVocabularyDTO,
 } from './listing-attributes';
@@ -103,6 +111,7 @@ import {
   DirectoryCardDTO,
   DirectoryDetailDTO,
   DirectoryPartnerCardDTO,
+  DirectoryReviewDTO,
   MovedToListingView,
   PartnerSpaceDTO,
   RemovedSpaceCardDTO,
@@ -122,7 +131,7 @@ import {
   toSafeSpaceCard,
   toSafeSpaceDetail,
 } from './listing-response';
-import { loadPublicTeam } from './listing-team-public-team';
+import { loadMemberViewTeam } from './listing-team-member-view';
 
 /**
  * The owner photo one card should render, out of the page's ONE batched
@@ -246,6 +255,9 @@ export class DirectoryService {
     // in one place and no card path re-derives "open means lifted_at IS NULL"
     // for itself.
     private readonly safeSpaceBadges: SafeSpaceBadgeService,
+    // SEC-160: copy on write, so a review photo is always a listing-kind key,
+    // which the raw key route's review holder check covers.
+    private readonly slotPhotoKeys: SlotPhotoKeysService,
   ) {}
 
   private readonly logger = new Logger(DirectoryService.name);
@@ -253,7 +265,7 @@ export class DirectoryService {
   // A directory business is reported (and taken down) under either the
   // `business` code (what the directory's own report control sends) or the
   // `listing` code, both keyed by the listing slug. Reads check both.
-  private static readonly SUBJECT_TYPES = ['business', 'listing'];
+  private static readonly SUBJECT_TYPES = [...LISTING_MODERATION_SUBJECT_TYPES];
 
   // A review is reported (and taken down) under the `review` code, keyed by the
   // review's uuid. A hidden OR removed review is dropped from every public
@@ -344,11 +356,13 @@ export class DirectoryService {
 
   // `find()`-option twin of `excludeHiddenFromDirectory` and of the 18+
   // exclusion in `buildDirectoryQuery`, for the read paths that do not build a
-  // query builder (`listPartnerSpaces`, `listByMemberSlug`, `listSafeSpaces`,
-  // `resolveMovedToListing`). Spread into the `where` object so the filters
-  // are applied IN the query, keeping any `take` honest. Every one of those
-  // reads is public and CDN-cached, so an 18+ listing appears in none of them,
-  // signed in or out.
+  // query builder (`listPartnerSpaces`, `listByMemberSlug`, `listSafeSpaces`).
+  // Spread into the `where` object so the filters are applied IN the query,
+  // keeping any `take` honest. Every one of those reads is public and
+  // CDN-cached, so an 18+ listing appears in none of them, signed in or out.
+  // `resolveMovedToListing` reads one row and applies the same filters
+  // through `isPubliclyLinkableListing` (`listing-public-link.ts`), which the
+  // owner's successor save shares.
   private static readonly PUBLICLY_LISTED = {
     operatingState: Not(ListingOperatingState.PermanentlyClosed),
     isHiddenByOwner: false,
@@ -399,17 +413,7 @@ export class DirectoryService {
    * list reports a moderated partner as `moderated`.
    */
   async moderatedListingSlugs(slugs: readonly string[]): Promise<Set<string>> {
-    if (!slugs.length) return new Set();
-    const states = await this.contentModeration.statesForAnyType(
-      DirectoryService.SUBJECT_TYPES,
-      slugs,
-    );
-    return new Set(
-      slugs.filter((slug) => {
-        const state = states.get(slug);
-        return state !== undefined && (state.hidden || state.removed);
-      }),
-    );
+    return takenDownListingSlugs(this.contentModeration, slugs);
   }
 
   // TRUE for a listing with an OPEN safe-space badge suspension against it.
@@ -453,10 +457,10 @@ export class DirectoryService {
   // same as one with a single gathering, served by
   // `IDX_events_run_by_listing_id` and `IDX_events_listing_venue_confirmation`.
   //
-  // Only `public` gatherings count. Every card is CDN-cached and identical for
-  // every caller, so a members, invite-only, network or community gathering
-  // must not reveal itself through this flag: the audience rule the detail's
-  // Upcoming block applies to an anonymous viewer. A venue attachment counts
+  // Only `public` gatherings count. A card is the same for every member who
+  // reads it, so a members, invite-only, network or community gathering does
+  // not reveal itself through this flag (kept as it was when the grid was
+  // public; widening it is a product call). A venue attachment counts
   // once the listing's owner confirmed it; a "run by" link needs no
   // confirmation, since only the listing's own team can set it. A gathering a
   // moderator took down (hidden OR removed, `$6`) never counts.
@@ -647,8 +651,8 @@ export class DirectoryService {
    */
   private buildDirectoryQuery(
     query: DirectoryFilterQuery,
-    // `exclude` for every public read, which is anonymous-readable and
-    // CDN-cached. `only` for the members-only `GET /directory/adult`.
+    // `exclude` for every grid read, which leaves the 18+ listings to their
+    // own chip. `only` for `GET /directory/adult`.
     adultListings: 'exclude' | 'only' = 'exclude',
   ): SelectQueryBuilder<Listing> {
     const qb = this.buildDirectoryFilters(query, adultListings, null);
@@ -1083,39 +1087,38 @@ export class DirectoryService {
    * members wrote points here, and answering those with a 404 would erase the
    * record instead of correcting it. The page renders the closure notice from
    * `operatingState` and stops being somewhere the directory sends people.
+   *
+   * Members only since 2026-12-02: the one caller is
+   * `DirectoryController.getDirectoryListing`, behind the class-level
+   * `ActiveMemberGuard`, so the viewer is always a signed-in active member.
+   * An 18+ listing reads like any other, the `upcoming` block carries
+   * `public` and `members` gatherings with pending venue attachments
+   * flagged, and the `team` block reads the member variant.
    */
   async getDirectoryBySlug(
     slug: string,
     /**
-     * True only when the caller is a signed-in ACTIVE member (the controller
-     * reads `CurrentUserData.status`, matching `ActiveMemberGuard`). It widens
-     * the `upcoming` block from public-only to public + members. Defaults to
-     * false so any future caller that forgets to pass it gets the anonymous,
-     * safe answer rather than the wider one.
+     * The signed-in member's user id. Two blocks read it. The `team` block is
+     * the one block-aware block on this page: it drops each persona or member
+     * that has a block with this caller either way, and each member who hid
+     * their profile from them. The embedded `reviews` read it for `hasVoted`,
+     * this member's own helpful vote on each review. The route sends
+     * `private, no-store`, so the per-viewer answer never reaches a shared
+     * cache.
      */
-    isActiveMemberViewer = false,
-    /**
-     * The signed-in caller's user id, `null` for an anonymous caller. Only the
-     * `team` block reads it: the team is the one block-aware block on this
-     * page, and it drops each persona or member that has a block with this
-     * caller either way, and each member who hid their profile from them. Any signed-in caller already gets `private, no-store` from
-     * `AnonymousNoStaleCacheInterceptor`, so the per-viewer answer never
-     * reaches a shared cache. Defaults to `null`, which reads the anonymous team.
-     */
-    viewerUserId: string | null = null,
+    viewerUserId: string,
   ): Promise<DirectoryDetailDTO> {
     const listing = await this.loadLiveOr404(slug);
-    this.assertAdultListingReadable(listing, isActiveMemberViewer);
     // "Meet the team": two queries and one crop lookup, the second query and
     // the lookup only when the listing has a visible member. It reads nothing
     // the other loads produce, so it starts now and runs beside them. The
     // no-op catch keeps a failure here from going unhandled when an earlier
     // await throws first; the `await` below still surfaces it.
-    const teamPromise = loadPublicTeam(
+    const teamPromise = loadMemberViewTeam(
       this.dataSource.manager,
       this.mediaCropService,
       listing.id,
-      { isActiveMember: isActiveMemberViewer, userId: viewerUserId },
+      { userId: viewerUserId },
     );
     void teamPromise.catch(() => undefined);
     // Bounded: the detail card embeds the review list AND derives its rating
@@ -1135,52 +1138,29 @@ export class DirectoryService {
     // stays short. `new Date()` here is server "now" at request time (not a
     // cached value), which is exactly the cutoff we want.
     //
-    // The `visibility` predicate is the point of this query, not a detail.
-    // Without it a gathering scoped `invite_only`, `network`,
-    // `extended_network` or `community` was published, with its title, slug and
-    // start time, on a `@Public()`, CDN-cached endpoint: "Trans peer support,
-    // Tuesday 19:00" leaking to the open web from a venue page. The audience
-    // rules those tiers encode are per-viewer computations
-    // (`EventAudienceGateService`), and a cached venue page cannot do a
-    // per-viewer computation, so this read simply never carries them.
+    // The `visibility` predicate is the point of this query. The tiers
+    // `invite_only`, `network`, `extended_network` and `community` encode
+    // per-viewer audience rules (`EventAudienceGateService`) a venue page
+    // does not compute, so this read never carries them: "Trans peer support,
+    // Tuesday 19:00" must never surface on a venue page for a member outside
+    // its audience. `public` and `members` are the two tiers every active
+    // member may see.
     //
-    // `members` is the one tier that widens, and only for a signed-in active
-    // member. That makes the response caller-dependent, which is why the route
-    // serves the authenticated variant `private, no-store` — see the comment on
-    // `DirectoryController.getDirectoryListing`.
-    //
-    // VENUE CONSENT (LOC-16) is the SECOND axis this query narrows on, and it
-    // narrows the anonymous variant only. An attachment starts `pending`: the
-    // host picked this business out of the directory and its owner has not
-    // answered yet.
-    //
-    // The two obvious answers are both wrong. Showing a pending attachment
-    // everywhere is the harm itself: a bar owner wakes up to a party
-    // advertised on their business's page, to the open web, with no say in it.
-    // Hiding every pending attachment until an owner acts is worse in the
-    // other direction: most listings are unclaimed or belong to somebody who
-    // may never sign in, so gatherings that really are happening at that venue
-    // would be undiscoverable indefinitely, and event discovery is what this
-    // block exists for.
-    //
-    // So the split is by AUDIENCE, matching where the harm actually lands. The
-    // anonymous, CDN-cached, search-indexable page carries only what the
-    // business has confirmed, because that page reads to a stranger as the
-    // business speaking about itself. A signed-in member gets the pending ones
-    // too, flagged `venueConfirmed: false` so the card can say a member listed
-    // this and the venue has not confirmed it: inside the community, an
-    // unconfirmed listing is legible as one member's claim, which is exactly
-    // what it is.
-    //
-    // This keeps the anonymous variant STRICTLY the narrowest one on both
-    // axes (public-only visibility AND confirmed-only attachments), which is
-    // what makes it safe for it to be the shared-cacheable variant.
+    // VENUE CONSENT (LOC-16): an attachment starts `pending`, since the host
+    // picked this business out of the directory and its owner has not
+    // answered yet. Hiding every pending attachment until an owner acts would
+    // leave gatherings that really are happening at that venue undiscoverable
+    // indefinitely (most listings are unclaimed or belong to somebody who may
+    // never sign in), so the member page carries them, flagged
+    // `venueConfirmed: false` so the card can say a member listed this and the
+    // venue has not confirmed it. Inside the community an unconfirmed listing
+    // is legible as one member's claim, which is exactly what it is.
     //
     // The scope is lifted into its own object so the two schedule arms below
     // cannot drift apart. Every narrowing condition (listing, published,
-    // visibility tier, and for a stranger the confirmed-only rule) is carried
-    // by both venue arms, so the OR stays a conjunct of this scope and can
-    // widen nothing: the venue arms differ only in which timestamp they test.
+    // visibility tier) is carried by both venue arms, so the OR stays a
+    // conjunct of this scope and can widen nothing: the venue arms differ only
+    // in which timestamp they test.
     //
     // A gathering a moderator took down never shows, on either pair of arms.
     // Both scopes spread this one object so no arm can lose the exclusion.
@@ -1189,12 +1169,7 @@ export class DirectoryService {
       ...notTakenDownScope,
       listingId: listing.id,
       status: EventStatus.Published,
-      visibility: isActiveMemberViewer
-        ? In([EventVisibility.Public, EventVisibility.Members])
-        : EventVisibility.Public,
-      ...(isActiveMemberViewer
-        ? {}
-        : { venueConfirmation: EventVenueConfirmation.Confirmed }),
+      visibility: In([EventVisibility.Public, EventVisibility.Members]),
     };
     // A gathering that is UNDERWAY is still upcoming, matching browse's
     // 'upcoming' predicate in `EventsService.list`: a venue's page kept
@@ -1204,9 +1179,9 @@ export class DirectoryService {
     const now = new Date();
     // "Run by" (this listing's business runs the gathering) is a second pair
     // of arms. It carries every narrowing condition of the venue arms
-    // (published, the viewer's visibility tier) apart from the confirmed-venue
-    // rule: only the listing's own team can name it as running a gathering
-    // (`ListingRunByService`), so nothing waits on a venue owner's consent.
+    // (published, the visibility tier). Only the listing's own team can name
+    // it as running a gathering (`ListingRunByService`), so a run-by item
+    // never waits on a venue owner's consent.
     // It never names `listingId`, so it cannot pull a gathering in through
     // its venue. A gathering matching both pairs is one row, which
     // `toListingUpcomingEvent` reads as `runBy`.
@@ -1233,6 +1208,9 @@ export class DirectoryService {
       where: { subjectType: SavedKind.Listing, subjectId: listing.slug },
     });
     const reviewAuthors = await this.resolveReviewAuthors(reviews);
+    // The same one-query vote lookup `listReviews` makes, so the embedded
+    // review list and the paginated one agree on `hasVoted`.
+    const votedReviewIds = await this.loadVotedReviewIds(reviews, viewerUserId);
     const ownerIdentity = await this.resolveOwnerIdentity(listing);
     const memberVouches = await this.loadSafeSpaceMemberVouches(listing.id);
     const crops = await this.mediaCropService.getMany(
@@ -1251,6 +1229,7 @@ export class DirectoryService {
       reviews,
       upcoming,
       savedCount,
+      votedReviewIds,
       reviewAuthors,
       ownerIdentity.slug,
       ownerIdentity.avatarUrl,
@@ -1274,6 +1253,12 @@ export class DirectoryService {
    * worse than no link. The owner-side write check
    * (`ListingsService.resolveSuccessorListingId`) cannot cover this, since the
    * successor can be taken down or shut long after the move was recorded.
+   *
+   * ENG-742. The rule is `isPubliclyLinkableListing` (`listing-public-link.ts`):
+   * live, shown by its owner, still trading (permanently closed is out), outside the 18+
+   * category, and not taken down by a moderator (the link would lead to a
+   * 404, see `assertNotModerated`). The save check and the editor's picker
+   * read the same rule, so an owner can only pick a successor this link shows.
    */
   private async resolveMovedToListing(
     listing: Listing,
@@ -1285,17 +1270,14 @@ export class DirectoryService {
       return null;
     }
     const successor = await this.listings.findOne({
-      where: {
-        id: listing.movedToListingId,
-        status: ListingStatus.Live,
-        ...DirectoryService.PUBLICLY_LISTED,
-      },
-      select: { slug: true, name: true },
+      where: { id: listing.movedToListingId },
+      select: ['name', ...PUBLIC_LINK_COLUMNS],
     });
     if (!successor) return null;
-    // A moderator takedown on the successor hides it from the directory too,
-    // so the link would lead to a 404 (`assertNotModerated`).
-    const survivingSuccessors = await this.dropModeratedListings([successor]);
+    const survivingSuccessors = await publiclyLinkableListings(
+      this.contentModeration,
+      [successor],
+    );
     const survivingSuccessor = survivingSuccessors[0];
     if (!survivingSuccessor) return null;
     return {
@@ -1434,6 +1416,27 @@ export class DirectoryService {
   }
 
   /**
+   * The ids of the given reviews that this member has marked helpful, for the
+   * `hasVoted` flag on each review in `listReviews` and `getDirectoryBySlug`.
+   * One `IN (...)` query on `listing_review_helpful_votes` covers the whole
+   * page, and the lookup is skipped when the page holds no reviews.
+   */
+  private async loadVotedReviewIds(
+    reviews: ListingReview[],
+    viewerUserId: string,
+  ): Promise<Set<string>> {
+    if (reviews.length === 0) return new Set();
+    const votes = await this.helpfulVotes.find({
+      where: {
+        voterId: viewerUserId,
+        reviewId: In(reviews.map((review) => review.id)),
+      },
+      select: { reviewId: true },
+    });
+    return new Set(votes.map((vote) => vote.reviewId));
+  }
+
+  /**
    * The active member-written vouches for a space, resolved to the raw
    * `SafeSpaceVouch` display shape so `toDirectoryDetail`/`toSafeSpaceDetail`
    * can merge them alongside the moderator-curated jsonb vouches. Anonymous
@@ -1484,15 +1487,17 @@ export class DirectoryService {
     });
   }
 
-  /** Paginated reviews for one live listing. An 18+ listing 404s for an
-   * anonymous caller, as its detail page does. */
+  /** Paginated reviews for one live listing. Members only: the one caller,
+   * `DirectoryController.listReviews`, sits behind the class-level
+   * `ActiveMemberGuard`, so an 18+ listing's reviews load like any other.
+   * Each review comes back with `hasVoted`, the reading member's own helpful
+   * vote on it, read in one batched query per page. */
   async listReviews(
     slug: string,
+    viewerUserId: string,
     page?: number,
-    isActiveMemberViewer = false,
-  ): Promise<Paginated<ReviewDTO>> {
+  ): Promise<Paginated<DirectoryReviewDTO>> {
     const listing = await this.loadLiveOr404(slug);
-    this.assertAdultListingReadable(listing, isActiveMemberViewer);
     const qb = this.reviews
       .createQueryBuilder('review')
       .where('review.listing_id = :listingId', { listingId: listing.id })
@@ -1502,13 +1507,17 @@ export class DirectoryService {
     // (under OFFSET) permanently skip the review just past a taken-down one.
     this.excludeModeratedReviews(qb, 'review.id');
     return paginate(qb, normalizePage(page), async (rows) => {
-      const authors = await this.resolveReviewAuthors(rows);
-      return rows.map((review) =>
-        toReviewDTO(
+      const [authors, votedReviewIds] = await Promise.all([
+        this.resolveReviewAuthors(rows),
+        this.loadVotedReviewIds(rows, viewerUserId),
+      ]);
+      return rows.map((review) => ({
+        ...toReviewDTO(
           review,
           review.reviewerId ? (authors.get(review.reviewerId) ?? null) : null,
         ),
-      );
+        hasVoted: votedReviewIds.has(review.id),
+      }));
     });
   }
 
@@ -1556,11 +1565,20 @@ export class DirectoryService {
     // The review photo is served by public photo reference, which 404s any
     // key outside `isPublicPhotoKey`. Nothing is stored yet, so such a key is
     // refused with its reason code before the insert.
-    assertPublicPhotoKey(dto.photo, []);
+    assertPublicPhotoKey(dto.photo, [], { isCopiedToSlotKind: true });
     const profile = await this.profiles.findOne({ where: { userId } });
     const reviewerName = profile
       ? `${profile.firstName} ${profile.lastName}`.trim()
       : 'A QueerPulse member';
+    // SEC-160: a library photo of another kind (an avatar, a story cover) is
+    // stored as a `listing-photo` copy, so the review's read rules apply to it.
+    // ENG-747: copied last, right before the insert, so only the insert can
+    // fail after it, and that failure removes the copy below.
+    const photo = await this.slotPhotoKeys.adoptPhotoKeyForSlot(
+      dto.photo ?? '',
+      'listing-photo',
+      userId,
+    );
     let saved: ListingReview;
     try {
       saved = await this.reviews.save(
@@ -1575,11 +1593,18 @@ export class DirectoryService {
           // field here; the global `StorageKeyOwnershipInterceptor` has already
           // normalised a resolved `/files/<key>` URL back to a bare key and
           // rejected any key the caller did not upload.
-          photo: dto.photo ?? '',
+          photo,
           helpful: 0,
         }),
       );
     } catch (error) {
+      // ENG-747: the review did not land (a duplicate answered 409 below, or
+      // any other failed insert), so the copy made for it would stay as an
+      // orphan with its crop row. Best effort, and the insert's own error
+      // still decides the answer below.
+      if (photo !== (dto.photo ?? '')) {
+        await this.slotPhotoKeys.discardSlotPhotoCopies([photo]);
+      }
       // One member gets one review per listing, guarded by the partial unique
       // index `UQ_listing_reviews_reviewer` (member reviews only). A duplicate
       // submit — a double-tap or a rating-spam attempt — surfaces as a clean 409
@@ -1689,25 +1714,49 @@ export class DirectoryService {
     const previousPhoto = review.photo;
     // Same rule as `addReview`; the stored photo passes as it is, so a review
     // whose photo already fails to show can still be edited.
-    assertPublicPhotoKey(photo, [previousPhoto]);
+    assertPublicPhotoKey(photo, [previousPhoto], { isCopiedToSlotKind: true });
+    // SEC-160: a library photo of another kind is stored as a
+    // `listing-photo` copy; the photo the review already holds passes as it is.
+    const storedPhoto = await this.slotPhotoKeys.adoptPhotoKeyForSlot(
+      photo,
+      'listing-photo',
+      userId,
+      [previousPhoto],
+    );
     const isChanged =
       review.stars !== dto.stars ||
       review.text !== text ||
-      previousPhoto !== photo;
+      previousPhoto !== storedPhoto;
 
     review.stars = dto.stars;
     review.text = text;
-    review.photo = photo;
+    review.photo = storedPhoto;
     if (isChanged) {
       review.editedAt = new Date();
     }
-    const saved = await this.reviews.save(review);
+    let saved: ListingReview;
+    try {
+      saved = await this.reviews.save(review);
+    } catch (error) {
+      // ENG-747: the edit did not land, so a copy made for it is removed
+      // (best effort) and the save's own error goes on unchanged.
+      if (storedPhoto !== photo) {
+        await this.slotPhotoKeys.discardSlotPhotoCopies([storedPhoto]);
+      }
+      throw error;
+    }
 
     // The superseded object would otherwise keep serving from the bucket with
     // nothing referencing it. Best-effort and post-commit, mirroring
     // `ListingsService.deleteOrphanedObjects`: the row already committed, and a
     // stranded object is a storage cost rather than a correctness problem.
-    if (previousPhoto && previousPhoto !== photo) {
+    // SEC-160: a previous photo of another kind predates copy on write and is
+    // the member's own library photo, so it is left for the orphan sweep.
+    if (
+      previousPhoto &&
+      previousPhoto !== storedPhoto &&
+      planSlotPhotoAdoption(previousPhoto, 'listing-photo').action === 'keep'
+    ) {
       await this.deleteOrphanedReviewPhoto(previousPhoto, saved.id);
     }
 
@@ -1727,13 +1776,22 @@ export class DirectoryService {
   }
 
   /** Best-effort delete of a review photo no row references any more. Never
-   * throws: the review write it follows has already committed. */
+   * throws: the review write it follows has already committed.
+   *
+   * ENG-743: a `listing-photo` key can be a library photo the member also
+   * shows on a listing, another review or a forum post, so it is deleted
+   * only when the reference check finds nothing else holding it, and kept
+   * when that check cannot run. */
   private async deleteOrphanedReviewPhoto(
     reference: string,
     reviewId: string,
   ): Promise<void> {
     try {
-      await this.storage.deleteObjectByReference(reference);
+      const deletableReferences =
+        await this.slotPhotoKeys.replacedPhotosSafeToDelete([reference]);
+      for (const deletableReference of deletableReferences) {
+        await this.storage.deleteObjectByReference(deletableReference);
+      }
     } catch (error) {
       this.logger.warn(
         `Failed to delete superseded photo for review ${reviewId}: ${
@@ -2059,22 +2117,6 @@ export class DirectoryService {
       memberVouches,
       suspendedBadges.has(listing.id),
     );
-  }
-
-  /**
-   * An 18+ listing answers an anonymous caller with the very 404 a missing
-   * slug gets, so the open web cannot even learn it exists. A signed-in active
-   * member reads it. Every route that calls this varies its cache headers by
-   * caller (`AnonymousNoStaleCacheInterceptor`), so a member's 200 is never
-   * stored for anyone else.
-   */
-  private assertAdultListingReadable(
-    listing: Pick<Listing, 'cats'>,
-    isActiveMemberViewer: boolean,
-  ): void {
-    if (!isActiveMemberViewer && isAdultListing(listing.cats)) {
-      throw new NotFoundException('Listing not found');
-    }
   }
 
   // Shared detail-page load for `getDirectoryBySlug`, `listReviews` and

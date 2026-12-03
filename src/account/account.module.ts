@@ -57,6 +57,7 @@ import { Block } from '../social/entities/block.entity';
 import { HiddenFromMember } from '../social/entities/hidden-from.entity';
 import { Mute } from '../social/entities/mute.entity';
 import { StorageModule } from '../storage/storage.module';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { Subprofile } from '../subprofiles/entities/subprofile.entity';
 import { SubprofilesModule } from '../subprofiles/subprofiles.module';
 import { Profile } from '../users/entities/profile.entity';
@@ -203,6 +204,11 @@ import { SubprofileAffiliation } from '../subprofiles/entities/subprofile-affili
     // The account-erasure sweep uses StorageService to delete an erased member's
     // uploaded objects from bucket storage (see AccountDeletionProcessorService).
     StorageModule,
+    // `PublicCopiesService.keysOfUser`: the erasure sweep reads the public
+    // copies of the member's own images before the user row cascades their
+    // registry rows, then deletes the objects after commit. Imports only
+    // `StorageModule`, so no cycle.
+    PublicCopiesModule,
     // `CommunityOwnerOrphanService.handleOwnerErasure` — called from
     // `AccountDeletionProcessorService.eraseAccount` right before the `User`
     // row is hard-deleted, so an erased owner's communities get a new owner

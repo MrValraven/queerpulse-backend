@@ -30,9 +30,10 @@ export interface PressContactDTO {
   description: string;
   languages: string;
   email: string;
-  /** A URL the browser can load, never the raw column: an uploaded avatar is
-   *  stored as a bare storage key and `toPressContactDTO` resolves it through
-   *  `toImageUrl`. `null` when there is no photo. */
+  /** A URL the browser can load, resolved from the stored column. On the
+   *  public payload it names the contact's public copy (`PressKitService`
+   *  resolves it); on the admin rows it is `toImageUrl` of the stored value.
+   *  `null` when there is no photo. */
   avatarUrl: string | null;
 }
 
@@ -127,7 +128,17 @@ export function toAdminPressCoverageDTO(
   };
 }
 
-export function toPressContactDTO(row: PressContact): PressContactDTO {
+/**
+ * The public contact card. `avatarUrl` arrives already resolved to a
+ * fetchable URL: `PressKitService.getPressKit` hands in the URL of the
+ * contact's public copy, because every `/files/*` object of an ordinary kind
+ * is served to signed-in active members only and this page is read signed
+ * out.
+ */
+export function toPressContactDTO(
+  row: PressContact,
+  avatarUrl: string | null,
+): PressContactDTO {
   return {
     id: row.id,
     name: row.name,
@@ -135,16 +146,7 @@ export function toPressContactDTO(row: PressContact): PressContactDTO {
     description: row.description,
     languages: row.languages,
     email: row.email,
-    // `avatar_url` holds EITHER one of our storage keys (an admin uploaded the
-    // photo) or an `https://` URL on a trusted host — that is what
-    // `@IsImageReference()` on the create/update bodies accepts. A key is not
-    // fetchable by a browser (Railway Buckets are private), so echoing the
-    // column verbatim, as this mapper used to, renders as a broken image on the
-    // public press kit. `toImageUrl` turns a key into the `/files/<key>` URL
-    // our own route serves and passes a trusted absolute URL through unchanged.
-    // The `avatar` upload kind is `requiresSession: false` (`upload-kinds.ts`),
-    // so that URL also loads for the unauthenticated visitor this page is for.
-    avatarUrl: toImageUrl(row.avatarUrl),
+    avatarUrl,
   };
 }
 
@@ -152,7 +154,13 @@ export function toAdminPressContactDTO(
   row: PressContact,
 ): AdminPressContactDTO {
   return {
-    ...toPressContactDTO(row),
+    // `avatar_url` holds EITHER one of our storage keys (an admin uploaded the
+    // photo) or an `https://` URL on a trusted host, which is what
+    // `@IsImageReference()` on the create/update bodies accepts. `toImageUrl`
+    // turns a key into the `/files/<key>` URL our own route serves to the
+    // signed-in staff member reading this row, and passes a trusted absolute
+    // URL through unchanged.
+    ...toPressContactDTO(row, toImageUrl(row.avatarUrl)),
     position: row.position,
     active: row.active,
   };

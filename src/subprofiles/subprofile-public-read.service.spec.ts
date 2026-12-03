@@ -16,7 +16,17 @@ import {
 import { Handle, HandleOwnerKind } from '../handles/entities/handle.entity';
 import { HandlesService } from '../handles/handles.service';
 import { notAdultListingSql } from '../listings/listing-team-visibility';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+  toImageUrl,
+} from '../common/image-url';
 import { MediaCropService } from '../media-crops/media-crops.service';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import {
+  PublicCopiesService,
+  type PublicCopyTarget,
+} from '../public-copies/public-copies.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { Profile } from '../users/entities/profile.entity';
@@ -158,6 +168,27 @@ function findFrom<Row extends object>(rows: Row[]) {
 
 // Resolves to whatever the promise rejected with, so a test can read the
 // thrown response body directly. Fails the test if the promise resolves.
+// A fixed uuid per number, for storage keys in fixtures.
+function uuidOf(sequence: number): string {
+  return `00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}`;
+}
+
+// The copy key the `publicValueFor` mock (and `publicValuesFor`, which
+// resolves each target of its batch through it) answers for a target: one fixed
+// `public-copies/` key per surface, persona and target ref.
+function publicCopyKeyFor(target: PublicCopyTarget): string {
+  const seed = [
+    target.surface,
+    target.subprofileId ?? '',
+    target.targetRef ?? '',
+  ].join('|');
+  let hash = 0;
+  for (const character of seed) {
+    hash = (hash * 31 + character.charCodeAt(0)) % 1_000_000_007;
+  }
+  return `public-copies/${uuidOf(hash)}/${uuidOf(seed.length)}.webp`;
+}
+
 async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
   try {
     await promise;
@@ -336,6 +367,10 @@ describe('SubprofilePublicReadService', () => {
     eligibleTargetKeys: jest.Mock;
     resolveFlashDayEvents: jest.Mock;
   };
+  // Members-only images: the public copy lookup. Answers a fixed copy key per
+  // target, so a test can tell which target each image came from.
+  let publicCopies: { publicValueFor: jest.Mock; publicValuesFor: jest.Mock };
+  let mediaCropService: { getMany: jest.Mock };
   let module: TestingModule;
 
   beforeEach(async () => {
@@ -400,6 +435,22 @@ describe('SubprofilePublicReadService', () => {
       eligibleTargetKeys: jest.fn().mockResolvedValue(new Set<string>()),
       resolveFlashDayEvents: jest.fn().mockResolvedValue(new Map()),
     };
+    const publicValueFor = jest.fn(
+      (target: PublicCopyTarget, sourceValue: string | null) =>
+        Promise.resolve(sourceValue ? publicCopyKeyFor(target) : null),
+    );
+    publicCopies = {
+      publicValueFor,
+      publicValuesFor: jest.fn(
+        (targets: PublicCopyTarget[], sourceValues: (string | null)[]) =>
+          Promise.all(
+            targets.map((target, index) =>
+              publicValueFor(target, sourceValues[index] ?? null),
+            ),
+          ),
+      ),
+    };
+    mediaCropService = { getMany: jest.fn().mockResolvedValue(new Map()) };
 
     module = await Test.createTestingModule({
       providers: [
@@ -446,15 +497,13 @@ describe('SubprofilePublicReadService', () => {
         },
         { provide: SubprofileFollowersService, useValue: followersService },
         { provide: SubprofileMembershipService, useValue: membership },
-        {
-          provide: MediaCropService,
-          useValue: { getMany: jest.fn().mockResolvedValue(new Map()) },
-        },
+        { provide: MediaCropService, useValue: mediaCropService },
         {
           provide: SubprofileAffiliationEligibilityService,
           useValue: affiliationEligibility,
         },
         { provide: SubprofileCreditGraphService, useValue: creditGraph },
+        { provide: PublicCopiesService, useValue: publicCopies },
       ],
     }).compile();
 
@@ -775,10 +824,11 @@ describe('SubprofilePublicReadService', () => {
       // ONE grouped call per batch, over every row id on the page — never a
       // per-card call.
       expect(followersService.loadFollowerCountsFor).toHaveBeenCalledTimes(1);
-      expect(followersService.loadFollowerCountsFor).toHaveBeenCalledWith([
-        'sp-a',
-        'sp-b',
-      ]);
+      // SEC-162: gated for the viewer, like the followers list.
+      expect(followersService.loadFollowerCountsFor).toHaveBeenCalledWith(
+        ['sp-a', 'sp-b'],
+        'viewer-1',
+      );
       // Owner identity resolution is batched over ONLY the linked rows'
       // userIds, and pulls the name parts on the SAME query as the slug — the
       // card's "Owner Name | Poet" title must never cost an extra read.
@@ -1277,11 +1327,10 @@ describe('SubprofilePublicReadService', () => {
       });
 
       expect(followersService.loadFollowerCountsFor).toHaveBeenCalledTimes(1);
-      expect(followersService.loadFollowerCountsFor).toHaveBeenCalledWith([
-        'sp-b',
-        'sp-a',
-        'sp-f1',
-      ]);
+      expect(followersService.loadFollowerCountsFor).toHaveBeenCalledWith(
+        ['sp-b', 'sp-a', 'sp-f1'],
+        'viewer-1',
+      );
     });
 
     it('applies no block filter and reads cards as nobody when no viewer is given', async () => {
@@ -1882,6 +1931,204 @@ describe('SubprofilePublicReadService', () => {
           'subprofile',
           'nightform',
         );
+      });
+    });
+
+    describe('members-only images', () => {
+      const AVATAR_KEY = `persona/${uuidOf(1)}/${uuidOf(2)}.webp`;
+      const COVER_KEY = `persona/${uuidOf(3)}/${uuidOf(4)}.webp`;
+      const ITEM_KEY = `persona/${uuidOf(5)}/${uuidOf(6)}.webp`;
+      const BEFORE_KEY = `persona/${uuidOf(7)}/${uuidOf(8)}.webp`;
+      const SESSION_KEY = `persona/${uuidOf(9)}/${uuidOf(10)}.webp`;
+      const suspendedViewer: CurrentUserData = {
+        userId: 'viewer-2',
+        email: 'suspended@example.com',
+        status: UserStatus.Suspended,
+        role: 'member',
+      };
+
+      function firstOf<T>(values: readonly T[]): T {
+        const [firstValue] = values;
+        if (firstValue === undefined) {
+          throw new Error('Expected the list to hold at least one entry');
+        }
+        return firstValue;
+      }
+
+      beforeAll(() => setImageUrlBase('https://api.test'));
+      afterAll(() => resetImageUrlBaseForTesting());
+
+      beforeEach(() => {
+        personaRows.push(
+          makeSubprofile({
+            id: 'sp-unlinked',
+            userId: 'creator-1',
+            slug: 'nightform',
+            handle: 'nightform',
+            avatarUrl: AVATAR_KEY,
+            coverUrl: COVER_KEY,
+          }),
+        );
+        items.find.mockResolvedValue([
+          makeTattooItem({
+            id: 'item-gallery',
+            subprofileId: 'sp-unlinked',
+            section: SubprofileSection.Gallery,
+            imageUrl: ITEM_KEY,
+            structured: {
+              coverUp: { beforeImageUrl: BEFORE_KEY },
+              sessions: [{ imageUrl: '' }, { imageUrl: SESSION_KEY }],
+            } as SubprofileItem['structured'],
+          }),
+        ]);
+      });
+
+      it('gives a signed-out visitor public copies of the avatar, cover and every item image', async () => {
+        const view = await service.getByHandle('nightform', undefined);
+
+        const avatarTarget = {
+          surface: PublicCopySurface.PersonaAvatar,
+          subprofileId: 'sp-unlinked',
+        };
+        const coverTarget = {
+          surface: PublicCopySurface.PersonaCover,
+          subprofileId: 'sp-unlinked',
+        };
+        const itemTarget = (targetRef: string) => ({
+          surface: PublicCopySurface.PersonaItem,
+          subprofileId: 'sp-unlinked',
+          targetRef,
+        });
+        expect(view.avatarUrl).toBe(toImageUrl(publicCopyKeyFor(avatarTarget)));
+        expect(view.coverUrl).toBe(toImageUrl(publicCopyKeyFor(coverTarget)));
+        const item = firstOf(view.items);
+        expect(item.imageUrl).toBe(
+          toImageUrl(publicCopyKeyFor(itemTarget('item-gallery'))),
+        );
+        expect(item.structured?.coverUp?.beforeImageUrl).toBe(
+          toImageUrl(publicCopyKeyFor(itemTarget('item-gallery:before'))),
+        );
+        expect(item.structured?.sessions?.[0]?.imageUrl).toBe('');
+        expect(item.structured?.sessions?.[1]?.imageUrl).toBe(
+          toImageUrl(publicCopyKeyFor(itemTarget('item-gallery:session-1'))),
+        );
+        expect(publicCopies.publicValuesFor).toHaveBeenCalledTimes(1);
+        expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+          avatarTarget,
+          AVATAR_KEY,
+        );
+        expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+          itemTarget('item-gallery:session-1'),
+          SESSION_KEY,
+        );
+        const serializedView = JSON.stringify(view);
+        for (const storedKey of [
+          AVATAR_KEY,
+          COVER_KEY,
+          ITEM_KEY,
+          BEFORE_KEY,
+          SESSION_KEY,
+        ]) {
+          expect(serializedView).not.toContain(storedKey);
+        }
+      });
+
+      it('carries each crop over to its public copy', async () => {
+        const crop = { x: 0.1, y: 0.2, width: 0.5, height: 0.5, aspect: '1:1' };
+        mediaCropService.getMany.mockResolvedValue(
+          new Map([[AVATAR_KEY, crop]]),
+        );
+
+        const view = await service.getByHandle('nightform', undefined);
+
+        expect(view.avatarCrop).toEqual(crop);
+      });
+
+      it('gives a signed-out visitor a flash day linked event with no cover image', async () => {
+        const EVENT_COVER_URL = `https://api.test/files/media/${uuidOf(11)}.webp`;
+        firstOf(personaRows).kind = SubprofileKind.TattooArtist;
+        items.find.mockResolvedValue([
+          makeTattooItem({
+            subprofileId: 'sp-unlinked',
+            structured: { flashDay: { eventSlug: 'members-night' } },
+          }),
+        ]);
+        affiliationEligibility.resolveFlashDayEvents.mockResolvedValue(
+          new Map([
+            ['item-1', { ...FLASH_DAY_EVENT_REF, imageUrl: EVENT_COVER_URL }],
+          ]),
+        );
+
+        const signedOutView = await service.getByHandle('nightform', undefined);
+
+        expect(firstOf(signedOutView.items).linkedEvent).toEqual({
+          ...FLASH_DAY_EVENT_REF,
+          imageUrl: null,
+        });
+        expect(JSON.stringify(signedOutView)).not.toContain(EVENT_COVER_URL);
+
+        const memberView = await service.getByHandle('nightform', activeViewer);
+
+        expect(firstOf(memberView.items).linkedEvent?.imageUrl).toBe(
+          EVENT_COVER_URL,
+        );
+      });
+
+      it('gives a signed-in member who is not active public copies too', async () => {
+        const view = await service.getByHandle('nightform', suspendedViewer);
+
+        expect(view.avatarUrl).toBe(
+          toImageUrl(
+            publicCopyKeyFor({
+              surface: PublicCopySurface.PersonaAvatar,
+              subprofileId: 'sp-unlinked',
+            }),
+          ),
+        );
+      });
+
+      it('keeps the stored keys for an active member and makes no copy', async () => {
+        const view = await service.getByHandle('nightform', activeViewer);
+
+        expect(view.avatarUrl).toBe(toImageUrl(AVATAR_KEY));
+        expect(view.coverUrl).toBe(toImageUrl(COVER_KEY));
+        expect(firstOf(view.items).imageUrl).toBe(toImageUrl(ITEM_KEY));
+        expect(publicCopies.publicValuesFor).not.toHaveBeenCalled();
+        expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+      });
+
+      it('keeps the stored keys for an owner whose account is not active', async () => {
+        membership.isMember.mockResolvedValue(true);
+
+        const view = await service.getByHandle('nightform', suspendedViewer);
+
+        expect(view.avatarUrl).toBe(toImageUrl(AVATAR_KEY));
+        expect(publicCopies.publicValuesFor).not.toHaveBeenCalled();
+        expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+      });
+
+      it('makes no copy for a persona the signed-out visitor may not see', async () => {
+        firstOf(personaRows).visibility = SubprofileVisibility.Network;
+
+        const error = await rejectionOf(
+          service.getByHandle('nightform', undefined),
+        );
+
+        expect(error).toBeInstanceOf(ForbiddenException);
+        expect(publicCopies.publicValuesFor).not.toHaveBeenCalled();
+        expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+      });
+
+      it('shows no image when the copy fails', async () => {
+        publicCopies.publicValueFor.mockResolvedValue(null);
+
+        const view = await service.getByHandle('nightform', undefined);
+
+        expect(view.avatarUrl).toBeNull();
+        expect(view.coverUrl).toBeNull();
+        const item = firstOf(view.items);
+        expect(item.imageUrl).toBeNull();
+        expect(item.structured?.coverUp?.beforeImageUrl).toBe('');
       });
     });
 

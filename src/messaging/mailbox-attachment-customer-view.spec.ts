@@ -290,7 +290,7 @@ describe('Final fix F1 (C1): a business attachment on every read surface', () =>
     expect(colleagueView?.attachment).toEqual(customerView?.attachment);
   });
 
-  it('keeps a personal image on its storage key, exactly as before', async () => {
+  it('members-only images: renders a personal image by message reference too', async () => {
     const personalImage = messageRow({
       id: PERSONAL_MESSAGE_ID,
       senderId: CUSTOMER_ID,
@@ -306,8 +306,9 @@ describe('Final fix F1 (C1): a business attachment on every read surface', () =>
 
     const [response] = await renderThreadFor(STAFF_ID, [personalImage]);
 
-    expect(response?.attachment?.url).toBe(
-      `${API_BASE_URL}/files/message-images/${CUSTOMER_ID}/${FILE_SEGMENT}.jpg`,
+    expect(response?.attachment?.url).toBe(routeUrl(PERSONAL_MESSAGE_ID));
+    expect(JSON.stringify(response)).not.toContain(
+      `message-images/${CUSTOMER_ID}`,
     );
   });
 
@@ -514,6 +515,8 @@ describe('Final fix F1 (C1): forwarding a business attachment', () => {
     sourceOwnerStatus?: UserStatus;
     // PRD-423: the source sits in a matched Go together chat.
     isSourceInMatchedChat?: boolean;
+    // Members-only images: the source was sent by a member as themself.
+    isSourceSentAsMember?: boolean;
   }) {
     const core = Object.create(
       MessagingCoreService.prototype,
@@ -525,13 +528,22 @@ describe('Final fix F1 (C1): forwarding a business attachment', () => {
     sourceQuery.getOne = jest
       .fn()
       .mockResolvedValue(options.isSourceVisible ? staffImage() : null);
-    // PRD-423: the viewability query also reads the matched chat flag.
+    // PRD-423: the viewability query also reads the matched chat flag, and
+    // whether the uploader's suspension applies (a matched chat source, or
+    // one sent by a member as themself).
     sourceQuery.addSelect = jest.fn(() => sourceQuery);
     sourceQuery.getRawAndEntities = jest.fn().mockResolvedValue(
       options.isSourceVisible
         ? {
             entities: [staffImage()],
-            raw: [{ is_in_matched_chat: !!options.isSourceInMatchedChat }],
+            raw: [
+              {
+                is_in_matched_chat: !!options.isSourceInMatchedChat,
+                is_uploader_suspension_applied:
+                  !!options.isSourceInMatchedChat ||
+                  !!options.isSourceSentAsMember,
+              },
+            ],
           }
         : { entities: [], raw: [] },
     );
@@ -708,6 +720,54 @@ describe('Final fix F1 (C1): forwarding a business attachment', () => {
     ).rejects.toThrow(ForbiddenException);
     expect(storage.copyObjectToOwner).not.toHaveBeenCalled();
     expect(persisted).toHaveLength(0);
+  });
+
+  it('members-only images: refuses to forward a personal photo whose uploader is suspended, as its download is refused', async () => {
+    const { core, storage, persisted } = buildSendingCore({
+      isSourceVisible: true,
+      senderIdentityKind: IdentityKind.Profile,
+      sourceOwnerStatus: UserStatus.Suspended,
+      isSourceSentAsMember: true,
+    });
+
+    await expect(
+      core.postMessage(
+        'personal-conversation',
+        CUSTOMER_ID,
+        '',
+        undefined,
+        undefined,
+        true,
+        'image',
+        forwardedAttachment,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+    expect(storage.copyObjectToOwner).not.toHaveBeenCalled();
+    expect(persisted).toHaveLength(0);
+  });
+
+  it('members-only images: copies a personal photo of an active uploader into the forward', async () => {
+    const { core, storage } = buildSendingCore({
+      isSourceVisible: true,
+      senderIdentityKind: IdentityKind.Profile,
+      isSourceSentAsMember: true,
+    });
+
+    await core.postMessage(
+      'personal-conversation',
+      CUSTOMER_ID,
+      '',
+      undefined,
+      undefined,
+      true,
+      'image',
+      forwardedAttachment,
+    );
+
+    expect(storage.copyObjectToOwner).toHaveBeenCalledWith(
+      STAFF_IMAGE_KEY,
+      CUSTOMER_ID,
+    );
   });
 
   it('PRD-423: copies a matched chat photo of an active uploader into the forward', async () => {

@@ -6,7 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 QueerPulse backend — a [NestJS](https://nestjs.com/) (v11) + TypeScript API for an
 invite-only community platform. It is a full domain application (not a scaffold):
-Google OAuth + JWT cookie auth, invite-gated membership and vouching, profiles,
+Google OAuth and emailed sign-in codes (`src/auth/email-code/`) with JWT cookie
+auth, invite-gated membership and vouching, profiles,
 connections, messaging (REST + socket.io chat), events with RSVPs, notifications,
 Railway Buckets uploads, and Mux-backed video ("cinema").
 
@@ -64,20 +65,23 @@ NestJS dependency-injection structure:
 - `src/app.module.ts` — root module. Loads config (`@nestjs/config`, validated),
   event emitter, scheduler, throttler, `DatabaseModule`, and the feature modules.
   Register new feature modules here.
-- `src/config/*` — namespaced config factories (`app`, `database`, `auth`,
-  `storage`, `mux`) plus `env.validation.ts` (class-validator, fails fast at boot).
+- `src/config/*`: namespaced config factories, one `*.config.ts` per area, plus
+  `env.validation.ts` (class-validator, fails fast at boot).
 - `src/database/database.module.ts` — TypeORM async root config: snake naming,
   `autoLoadEntities`, TLS (secure by default; see README) and pg pool/timeout
   tuning. `src/data-source.ts` backs the TypeORM CLI in both dev (ts-node/`src`)
   and prod (compiled `dist`).
-- **Global guard chain** (bound via `APP_GUARD`): **Throttler → CSRF → JWT** —
-  rate-limit first, then the double-submit CSRF check (`src/security`), then JWT
-  auth (`src/auth`). `@Public()` opts a route out of auth; state-changing routes
-  require a CSRF token.
-- Feature modules (each with controllers, `@Injectable` services, TypeORM
-  entities, and DTOs): `auth`, `users`, `profiles`, `membership`, `vouch`,
-  `connections`, `messaging`, `chat` (socket.io gateway), `events`,
-  `notifications`, `cinema`, `storage`, `security`, `health`. Cross-feature
+- **Global guard chain** (bound via `APP_GUARD` in `src/app.module.ts`, run in
+  registration order): `HttpThrottlerGuard` → `LaunchedFeaturesGuard` →
+  `CsrfGuard` (double-submit, `src/security`) → `JwtAuthGuard` (`src/auth`) →
+  `EarlyAccessGuard` → `PlatformLockdownGuard`. The comment above that list
+  explains the order. `@Public()` opts a route out of auth; state-changing
+  routes require a CSRF token.
+- Feature modules live one per `src/<feature>/` directory (well over a
+  hundred; e.g. `auth`, `users`, `profiles`, `membership`, `messaging`, `chat`
+  (socket.io gateway), `events`, `notifications`, `cinema`, `storage`,
+  `security`, `health`), each with controllers, `@Injectable` services, TypeORM
+  entities, and DTOs. Cross-feature
   reactions go through `@nestjs/event-emitter` (e.g. notifications listen to
   domain events).
 
@@ -118,9 +122,9 @@ see the test-database safety guard below.
   the migration has run. Leaving it on an applied file turns every banner into
   noise that readers learn to skip, and believing an applied file is pending is
   one step from renaming or renumbering it, which the bullet above explains is
-  the most damaging thing you can do in this directory. As of 2026-12-02 only
-  the pending files listed by `grep -rln "^// PENDING: merging this migration"
-  src/migrations` carry the banner.
+  the most damaging thing you can do in this directory. The files that still
+  carry the banner are listed by
+  `grep -rln "^// PENDING: merging this migration" src/migrations`.
 - Guarding migration DDL with `IF [NOT] EXISTS` is **not** the fix for an
   "already exists" failure. It writes a second ledger row for work already
   recorded (making `down()` runnable twice against one application) and hides
@@ -134,8 +138,9 @@ see the test-database safety guard below.
   (`test/db-safety.ts`, wired from `test/jest-e2e.json`) throws unless the target
   DB name ends in `_test` or `TEST_DATABASE_URL` is set. Use `.env.test` (see
   `.env.test.example`).
-- CI (`.github/workflows/ci.yml`) runs lint → build → unit → e2e against a
-  Postgres service container. Multi-stage `Dockerfile` + `docker-compose.yml`
+- `.github/workflows/ci.yml` defines lint → build → unit → e2e against a
+  Postgres service container. `.github` is git-ignored, so this workflow never
+  runs on the remote. Multi-stage `Dockerfile` + `docker-compose.yml`
   build and run the app; deploy order is preflight (`migration:preflight`) →
   reconcile ledger (`migration:reconcile:prod`) → migrate (`migration:run:prod`)
   → bucket CORS (`storage:cors`) → start. The first three all take the same

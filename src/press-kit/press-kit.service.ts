@@ -26,6 +26,9 @@ import {
   COMMUNITIES_ONLY_WHERE,
   TOP_LEVEL_WHERE,
 } from '../communities/subcommunity-rules';
+import { toImageUrl } from '../common/image-url';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { UsersService } from '../users/users.service';
 import { CreatePressContactDto } from './dto/create-press-contact.dto';
 import { CreatePressCoverageDto } from './dto/create-press-coverage.dto';
@@ -81,6 +84,7 @@ export class PressKitService {
     private readonly communities: Repository<Community>,
     private readonly usersService: UsersService,
     private readonly dataSource: DataSource,
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   /**
@@ -154,8 +158,29 @@ export class PressKitService {
     return {
       facts,
       coverage: activeCoverageRows.map(toPressCoverageDTO),
-      contacts: activeContactRows.map(toPressContactDTO),
+      contacts: await Promise.all(
+        activeContactRows.map(async (row) =>
+          toPressContactDTO(row, await this.publicContactAvatarUrl(row)),
+        ),
+      ),
     };
+  }
+
+  /**
+   * Members-only images: the press kit is read signed out, so a contact's
+   * photo goes out as its public copy (`press-contact-avatar`, keyed by the
+   * contact id), served only while the contact stays published with the same
+   * photo. An allowed external `https://` photo passes through unchanged.
+   * Best effort: a failed copy answers null and the card shows no photo.
+   */
+  private async publicContactAvatarUrl(
+    row: PressContact,
+  ): Promise<string | null> {
+    const publicAvatarValue = await this.publicCopies.publicValueFor(
+      { surface: PublicCopySurface.PressContactAvatar, targetRef: row.id },
+      row.avatarUrl,
+    );
+    return toImageUrl(publicAvatarValue);
   }
 
   // ---- Admin: press coverage ----------------------------------------------

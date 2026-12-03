@@ -14,6 +14,8 @@ import { HandlesService } from '../handles/handles.service';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { StorageService } from '../storage/storage.service';
 import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
 import { Community } from '../communities/entities/community.entity';
@@ -300,6 +302,20 @@ describe('ProfilesService board responses', () => {
           provide: MemberStorageKeysService,
           useValue: {
             forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
+          },
+        },
+        {
+          // ENG-752: delete-on-replace asks the reference check first.
+          provide: SlotPhotoKeysService,
+          useValue: {
+            replacedPhotosSafeToDelete: jest.fn().mockResolvedValue([]),
+          },
+        },
+        {
+          provide: PublicCopiesService,
+          useValue: {
+            discard: jest.fn().mockResolvedValue(0),
+            discardStale: jest.fn().mockResolvedValue(0),
           },
         },
       ],

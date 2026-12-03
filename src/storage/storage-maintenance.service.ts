@@ -11,6 +11,7 @@ import { MemberStorageKeysService } from './member-storage-keys.service';
 import {
   isHomepageLandingScopedKey,
   isMemberAvatarKey,
+  isPublicCopyKey,
   isStudioAudioKey,
   isStudioKeptAudioKey,
   isStudioLandingScopedKey,
@@ -31,8 +32,9 @@ const REFERENCE_RESOLVE_BATCH_SIZE = 200;
  *   must delete nothing (the same rule the orphan sweep follows).
  * - `isDegraded: false`: `unreferencedKeys` holds the bare form of every
  *   asked key that nothing references (no image column the resolver reads,
- *   no message attachment, Studio track, scene cover, Studio landing photo or
- *   homepage landing photo). A key absent from it is still referenced.
+ *   no message attachment, Studio track, scene cover, Studio landing photo,
+ *   homepage landing photo or slot image, or public copy row). A key absent
+ *   from it is still referenced.
  */
 export interface UnreferencedKeysResult {
   isDegraded: boolean;
@@ -207,8 +209,9 @@ export class StorageMaintenanceService {
   /**
    * SEC-136: which of `storageKeys` nothing references, by the same checks
    * the orphan sweep runs before a delete (the reference resolver plus the
-   * message, Studio track, scene cover, Studio landing photo and homepage
-   * landing photo lookups), in batches of `REFERENCE_RESOLVE_BATCH_SIZE`.
+   * message, Studio track, scene cover, Studio landing photo, homepage
+   * landing photo and slot image, and public copy lookups), in batches of
+   * `REFERENCE_RESOLVE_BATCH_SIZE`.
    * Keys may be bare or in `/files/<key>` form; the result holds bare keys.
    * No grace window and no age check: the caller (the member avatar re-key
    * CLI's `--delete-old`) decides what it asks about. When the resolver is
@@ -278,6 +281,8 @@ export class StorageMaintenanceService {
       await this.keysReferencedByStudioLandingPhotos(bareKeys);
     const homepageLandingPhotoReferencedKeys =
       await this.keysReferencedByHomepageLandingPhotos(bareKeys);
+    const publicCopyReferencedKeys =
+      await this.keysReferencedByPublicCopies(bareKeys);
     const referencedKeys = new Set<string>();
     for (const bareKey of bareKeys) {
       if (
@@ -286,7 +291,8 @@ export class StorageMaintenanceService {
         studioTrackReferencedKeys.has(bareKey) ||
         sceneCoverReferencedKeys.has(bareKey) ||
         landingPhotoReferencedKeys.has(bareKey) ||
-        homepageLandingPhotoReferencedKeys.has(bareKey)
+        homepageLandingPhotoReferencedKeys.has(bareKey) ||
+        publicCopyReferencedKeys.has(bareKey)
       ) {
         referencedKeys.add(bareKey);
       }
@@ -414,6 +420,12 @@ export class StorageMaintenanceService {
   // replaced or cleared, are left unreferenced and reclaimed. A slot keeps
   // its photo only while the featured member's profile still exists, so a
   // deleted member's homepage photo is reclaimed as well.
+  //
+  // A community, event or story slot stores its own homepage-landing copy
+  // of the target's image as `landing_feature.copy.imageKey` (the landing
+  // image sync keeps it in step with the source). Any slot row that stores
+  // the key keeps it; a copy a later sync replaced is left unreferenced and
+  // reclaimed.
   private async keysReferencedByHomepageLandingPhotos(
     bareKeys: string[],
   ): Promise<Set<string>> {
@@ -427,7 +439,36 @@ export class StorageMaintenanceService {
       `SELECT lf."copy"->>'photoKey' AS "photo_key" FROM "landing_feature" lf JOIN "profiles" p ON p."user_id" = lf."target_id" WHERE lf."section" = 'member' AND lf."copy"->>'photoKey' = ANY($1)`,
       [homepageLandingScopedKeys],
     );
-    return new Set(rows.map((row) => row.photo_key));
+    const slotImageRows: { image_key: string }[] = await this.dataSource.query(
+      `SELECT lf."copy"->>'imageKey' AS "image_key" FROM "landing_feature" lf WHERE lf."copy"->>'imageKey' = ANY($1)`,
+      [homepageLandingScopedKeys],
+    );
+    return new Set([
+      ...rows.map((row) => row.photo_key),
+      ...slotImageRows.map((row) => row.image_key),
+    ]);
+  }
+
+  // Members-only images: a public copy (`public-copies/...`) is referenced
+  // only by its `public_copies` row, which has no `MediaReferenceSource`, so
+  // without this check the sweep would delete a live copy. Only public copy
+  // keys are asked about. A copy whose row is gone (pruned, replaced, or
+  // cascaded away with its member, community or persona) is answered by no
+  // row and reclaimed.
+  private async keysReferencedByPublicCopies(
+    bareKeys: string[],
+  ): Promise<Set<string>> {
+    const publicCopyKeys = bareKeys.filter((bareKey) =>
+      isPublicCopyKey(bareKey),
+    );
+    if (publicCopyKeys.length === 0) {
+      return new Set();
+    }
+    const rows: { public_key: string }[] = await this.dataSource.query(
+      `SELECT "public_key" FROM "public_copies" WHERE "public_key" = ANY($1)`,
+      [publicCopyKeys],
+    );
+    return new Set(rows.map((row) => row.public_key));
   }
 
   private logSummary(

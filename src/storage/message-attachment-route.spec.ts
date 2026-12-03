@@ -9,7 +9,6 @@ import {
   setImageUrlBase,
   toImageUrl,
 } from '../common/image-url';
-import { IdentityKind } from '../identities/entities/identity.entity';
 import { Message, MessageKind } from '../messaging/entities/message.entity';
 import { groupJoinHistoryFloorCoversPredicate } from '../messaging/group-join-history-floor';
 import {
@@ -46,15 +45,15 @@ const API_BASE_URL = 'https://api.example';
 const MESSAGE_ID = '50000000-0000-4000-8000-000000000001';
 const STAFF_ID = '10000000-0000-4000-8000-000000000001';
 const VIEWER_ID = '10000000-0000-4000-8000-000000000011';
+// Members-only images: the reference route reads for signed-in active
+// members, so every caller below is one unless a test says otherwise.
+const ACTIVE_VIEWER = { userId: VIEWER_ID, status: UserStatus.Active };
+const ACTIVE_UPLOADER = { userId: STAFF_ID, status: UserStatus.Active };
 const FILE_SEGMENT = '66666666-7777-4888-9999-000000000000';
 const IMAGE_KEY = `message-images/${STAFF_ID}/${FILE_SEGMENT}.jpg`;
 const DOCUMENT_KEY = `message-documents/${STAFF_ID}/${FILE_SEGMENT}.pdf`;
 const LISTING_IDENTITY_ID = 'identity-listing';
 const PROFILE_IDENTITY_ID = 'identity-profile';
-const IDENTITY_KINDS = new Map([
-  [LISTING_IDENTITY_ID, IdentityKind.Listing],
-  [PROFILE_IDENTITY_ID, IdentityKind.Profile],
-]);
 
 const imageAttachment = {
   url: IMAGE_KEY,
@@ -133,7 +132,7 @@ describe('withMessageAttachmentRoute', () => {
   it('renders an image sent as a business by reference, preview included, without touching the row', () => {
     const message = row({});
 
-    const rendered = withMessageAttachmentRoute(message, IDENTITY_KINDS);
+    const rendered = withMessageAttachmentRoute(message);
 
     expect(rendered.attachment).toEqual({
       ...imageAttachment,
@@ -146,7 +145,6 @@ describe('withMessageAttachmentRoute', () => {
   it('renders a document sent as a business by reference, keeping its name', () => {
     const rendered = withMessageAttachmentRoute(
       row({ kind: MessageKind.Document, attachment: documentAttachment }),
-      IDENTITY_KINDS,
     );
 
     expect(rendered.attachment).toEqual({
@@ -155,42 +153,40 @@ describe('withMessageAttachmentRoute', () => {
     });
   });
 
-  it('leaves a personal message, a gif and a sticker as they are', () => {
+  it('members-only images: renders a personal or group image and document by reference too, whoever sent it', () => {
     const personal = row({ senderIdentityId: PROFILE_IDENTITY_ID });
-    const gif = row({ kind: MessageKind.Gif });
-    const sticker = row({ kind: MessageKind.Sticker });
-
-    expect(withMessageAttachmentRoute(personal, IDENTITY_KINDS)).toBe(personal);
-    expect(withMessageAttachmentRoute(gif, IDENTITY_KINDS)).toBe(gif);
-    expect(withMessageAttachmentRoute(sticker, IDENTITY_KINDS)).toBe(sticker);
-  });
-
-  it('PRD-423: renders any image or document in a matched chat by reference, whoever sent it', () => {
-    const personal = row({ senderIdentityId: PROFILE_IDENTITY_ID });
+    const withNoIdentity = row({ senderIdentityId: null });
     const document = row({
       senderIdentityId: PROFILE_IDENTITY_ID,
       kind: MessageKind.Document,
       attachment: documentAttachment,
     });
-    const gif = row({ kind: MessageKind.Gif });
 
-    expect(
-      withMessageAttachmentRoute(personal, IDENTITY_KINDS, {
-        isMatchedChat: true,
-      }).attachment,
-    ).toEqual({
+    expect(withMessageAttachmentRoute(personal).attachment).toEqual({
       ...imageAttachment,
       url: `messages/${MESSAGE_ID}/0`,
       previewUrl: `messages/${MESSAGE_ID}/0`,
     });
-    expect(
-      withMessageAttachmentRoute(document, IDENTITY_KINDS, {
-        isMatchedChat: true,
-      }).attachment,
-    ).toEqual({ ...documentAttachment, url: `messages/${MESSAGE_ID}/0` });
-    expect(
-      withMessageAttachmentRoute(gif, IDENTITY_KINDS, { isMatchedChat: true }),
-    ).toBe(gif);
+    expect(withMessageAttachmentRoute(withNoIdentity).attachment).toEqual({
+      ...imageAttachment,
+      url: `messages/${MESSAGE_ID}/0`,
+      previewUrl: `messages/${MESSAGE_ID}/0`,
+    });
+    expect(withMessageAttachmentRoute(document).attachment).toEqual({
+      ...documentAttachment,
+      url: `messages/${MESSAGE_ID}/0`,
+    });
+    expect(JSON.stringify(withMessageAttachmentRoute(personal))).not.toContain(
+      STAFF_ID,
+    );
+  });
+
+  it('leaves a gif and a sticker as they are', () => {
+    const gif = row({ kind: MessageKind.Gif });
+    const sticker = row({ kind: MessageKind.Sticker });
+
+    expect(withMessageAttachmentRoute(gif)).toBe(gif);
+    expect(withMessageAttachmentRoute(sticker)).toBe(sticker);
   });
 
   it('serves the stored key of the claimed kind only', () => {
@@ -239,8 +235,10 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
   let controller: FilesController;
   let managerFindOne: jest.Mock;
   // PRD-423: the matched chat flag the viewability query reads alongside
-  // the message (`findViewableMessageAttachment`).
+  // the message (`findViewableMessageAttachment`), and the members-only
+  // images flag saying whether the uploader's suspension applies.
   let isInMatchedChat: boolean;
+  let isUploaderSuspensionApplied: boolean;
 
   beforeEach(() => {
     (
@@ -272,13 +270,18 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
       andWhere: jest.fn().mockReturnThis(),
       getOne: jest.fn().mockResolvedValue(null),
       addSelect: jest.fn().mockReturnThis(),
-      // Reads whatever `getOne` is set to resolve, plus the matched flag.
+      // Reads whatever `getOne` is set to resolve, plus both flags.
       getRawAndEntities: jest.fn(async () => {
         const message: unknown = await messageQuery.getOne();
         return message
           ? {
               entities: [message],
-              raw: [{ is_in_matched_chat: isInMatchedChat }],
+              raw: [
+                {
+                  is_in_matched_chat: isInMatchedChat,
+                  is_uploader_suspension_applied: isUploaderSuspensionApplied,
+                },
+              ],
             }
           : { entities: [], raw: [] };
       }),
@@ -289,6 +292,9 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
       getRawOne: jest.fn().mockResolvedValue({ fileName: 'menu.pdf' }),
     };
     isInMatchedChat = false;
+    // By default the message is a business reply, whose uploader's status
+    // is never read.
+    isUploaderSuspensionApplied = false;
     managerFindOne = jest.fn((entity: unknown) =>
       Promise.resolve(
         entity === User
@@ -367,17 +373,50 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
   it('refuses with 404 when the requester may not see the message, and reads no bytes', async () => {
     const { response } = streamingResponse();
 
-    await expect(
-      serveReference({ userId: VIEWER_ID }, response),
-    ).rejects.toThrow(NotFoundException);
+    await expect(serveReference(ACTIVE_VIEWER, response)).rejects.toThrow(
+      NotFoundException,
+    );
     expect(storage.validateImageMagicBytes).not.toHaveBeenCalled();
     expect(storage.openObjectStream).not.toHaveBeenCalled();
+  });
+
+  it('members-only images: refuses an account that is not active with 404 before any read', async () => {
+    messageQuery.getOne.mockResolvedValue({
+      id: MESSAGE_ID,
+      kind: MessageKind.Image,
+      attachment: imageAttachment,
+    });
+    for (const status of [UserStatus.Suspended, UserStatus.Deactivated]) {
+      const { response } = streamingResponse();
+
+      await expect(
+        serveReference({ userId: VIEWER_ID, status }, response),
+      ).rejects.toThrow(NotFoundException);
+    }
+    expect(messageQuery.getRawAndEntities).not.toHaveBeenCalled();
+    expect(storage.openObjectStream).not.toHaveBeenCalled();
+  });
+
+  it('members-only images: serves platform staff whatever their own account status', async () => {
+    messageQuery.getOne.mockResolvedValue({
+      id: MESSAGE_ID,
+      kind: MessageKind.Image,
+      attachment: imageAttachment,
+    });
+    const { response, body } = streamingResponse();
+
+    await serveReference(
+      { userId: VIEWER_ID, status: UserStatus.Suspended, role: 'moderator' },
+      response,
+    );
+
+    expect(body().toString()).toBe('image-bytes');
   });
 
   it('asks for that one message under the seat rules, the staff history floor and the group join floor', async () => {
     const { response } = streamingResponse();
 
-    await serveReference({ userId: VIEWER_ID }, response).catch(() => null);
+    await serveReference(ACTIVE_VIEWER, response).catch(() => null);
 
     expect(messageQuery.where).toHaveBeenCalledWith('message.id = :messageId', {
       messageId: MESSAGE_ID,
@@ -400,23 +439,21 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
     expect(clauses).toContain(
       '(participant.left_at IS NULL OR message.created_at <= participant.left_at)',
     );
-    // Fix round N1: a taken-down message and a personal message are refused.
+    // Fix round N1: a taken-down message is refused.
     expect(messageQuery.andWhere).toHaveBeenCalledWith(
       notModeratedMessagePredicate('message'),
       { messageSubjectType: MESSAGE_SUBJECT_TYPE },
     );
-    // PRD-423: a message in a matched Go together chat qualifies too, in
-    // the same clause, since its readers render every attachment by
-    // reference.
-    const ownerClause = clauses.find((clause) =>
-      clause.includes('"attachment_sender_identity"'),
-    );
-    expect(ownerClause).toContain('message.sender_identity_id IS NOT NULL');
-    expect(ownerClause).toContain(`"kind" = 'profile'`);
-    expect(ownerClause).toContain('NOT EXISTS');
-    expect(ownerClause).toContain('"attachment_matched_chat"');
-    expect(ownerClause).toContain('"is_go_together_chat"');
-    expect(ownerClause).toContain(' OR EXISTS');
+    // Members-only images: a personal or group message qualifies too, so
+    // no clause filters on who sent it or which conversation holds it.
+    expect(
+      clauses.some(
+        (clause) =>
+          typeof clause === 'string' &&
+          (clause.includes('"attachment_sender_identity"') ||
+            clause.includes('"attachment_matched_chat"')),
+      ),
+    ).toBe(false);
     expect(messageQuery.innerJoin).toHaveBeenCalledWith(
       'conversation_participants',
       'participant',
@@ -433,16 +470,18 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
     });
     const { response, headers, body } = streamingResponse();
 
-    await serveReference({ userId: VIEWER_ID }, response);
+    await serveReference(ACTIVE_VIEWER, response);
 
     expect(body().toString()).toBe('image-bytes');
     expect(response.redirect).not.toHaveBeenCalled();
     expect(storage.createPresignedDownload).not.toHaveBeenCalled();
     expect(headers['Content-Type']).toBe('image/jpeg');
-    expect(headers['Content-Disposition']).toBe(
-      `inline; filename="${FILE_SEGMENT}.jpg"`,
-    );
-    expect(headers['Cache-Control']).toBe('private, no-store');
+    // A constant name: the object's uuid stays on the server.
+    expect(headers['Content-Disposition']).toBe('inline; filename="photo.jpg"');
+    expect(JSON.stringify(headers)).not.toContain(FILE_SEGMENT);
+    // The reference names one message's one attachment, which never
+    // changes, so the browser alone may keep it for the redirect window.
+    expect(headers['Cache-Control']).toBe('private, max-age=240');
     expect(headers['X-Content-Type-Options']).toBe('nosniff');
     expect(JSON.stringify(headers)).not.toContain(STAFF_ID);
     // The uploader's account status is not consulted, see the route's doc.
@@ -459,6 +498,7 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
 
     function seatInMatchedChat(uploaderStatus: UserStatus) {
       isInMatchedChat = true;
+      isUploaderSuspensionApplied = true;
       managerFindOne.mockImplementation((entity: unknown) =>
         Promise.resolve(
           entity === User ? { id: STAFF_ID, status: uploaderStatus } : null,
@@ -467,16 +507,20 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
       messageQuery.getOne.mockResolvedValue(matchedChatImage);
     }
 
-    it('reads nothing more for a message outside a matched chat', async () => {
+    it('reads nothing more for a business reply outside a matched chat', async () => {
       messageQuery.getOne.mockResolvedValue(matchedChatImage);
       const { response } = streamingResponse();
 
-      await serveReference({ userId: VIEWER_ID }, response);
+      await serveReference(ACTIVE_VIEWER, response);
 
-      // The flag rides the viewability query itself.
+      // Both flags ride the viewability query itself.
       expect(messageQuery.addSelect).toHaveBeenCalledWith(
         expect.stringContaining('"attachment_matched_chat"'),
         'is_in_matched_chat',
+      );
+      expect(messageQuery.addSelect).toHaveBeenCalledWith(
+        expect.stringContaining('"attachment_sender_identity"'),
+        'is_uploader_suspension_applied',
       );
       expect(managerFindOne).not.toHaveBeenCalled();
     });
@@ -485,22 +529,72 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
       seatInMatchedChat(UserStatus.Suspended);
       const { response } = streamingResponse();
 
-      await expect(
-        serveReference({ userId: VIEWER_ID }, response),
-      ).rejects.toThrow(NotFoundException);
+      await expect(serveReference(ACTIVE_VIEWER, response)).rejects.toThrow(
+        NotFoundException,
+      );
       expect(storage.openObjectStream).not.toHaveBeenCalled();
     });
 
     it('serves an active uploader photo, and a suspended one to the uploader themself', async () => {
       seatInMatchedChat(UserStatus.Active);
       const first = streamingResponse();
-      await serveReference({ userId: VIEWER_ID }, first.response);
+      await serveReference(ACTIVE_VIEWER, first.response);
       expect(first.body().toString()).toBe('image-bytes');
 
       seatInMatchedChat(UserStatus.Suspended);
       const second = streamingResponse();
-      await serveReference({ userId: STAFF_ID }, second.response);
+      await serveReference(ACTIVE_UPLOADER, second.response);
       expect(second.body().toString()).toBe('image-bytes');
+    });
+  });
+
+  describe('members-only images: a personal or group message attachment', () => {
+    const personalImage = {
+      id: MESSAGE_ID,
+      conversationId: 'conversation-2',
+      kind: MessageKind.Image,
+      attachment: imageAttachment,
+    };
+
+    function sentAsMember(uploaderStatus: UserStatus) {
+      isInMatchedChat = false;
+      isUploaderSuspensionApplied = true;
+      managerFindOne.mockImplementation((entity: unknown) =>
+        Promise.resolve(
+          entity === User ? { id: STAFF_ID, status: uploaderStatus } : null,
+        ),
+      );
+      messageQuery.getOne.mockResolvedValue(personalImage);
+    }
+
+    it('streams it to a participant, with no redirect', async () => {
+      sentAsMember(UserStatus.Active);
+      const { response, body } = streamingResponse();
+
+      await serveReference(ACTIVE_VIEWER, response);
+
+      expect(body().toString()).toBe('image-bytes');
+      expect(response.redirect).not.toHaveBeenCalled();
+      expect(storage.createPresignedDownload).not.toHaveBeenCalled();
+    });
+
+    it('withholds a suspended or banned uploader photo from other members, as the key route does', async () => {
+      sentAsMember(UserStatus.Suspended);
+      const { response } = streamingResponse();
+
+      await expect(serveReference(ACTIVE_VIEWER, response)).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(storage.openObjectStream).not.toHaveBeenCalled();
+    });
+
+    it('serves a suspended uploader photo to the uploader themself', async () => {
+      sentAsMember(UserStatus.Suspended);
+      const { response, body } = streamingResponse();
+
+      await serveReference(ACTIVE_UPLOADER, response);
+
+      expect(body().toString()).toBe('image-bytes');
     });
   });
 
@@ -512,10 +606,10 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
     });
     const { response, headers } = streamingResponse();
 
-    await serveReference({ userId: VIEWER_ID }, response, '1');
+    await serveReference(ACTIVE_VIEWER, response, '1');
 
     expect(headers['Content-Disposition']).toBe(
-      `attachment; filename="${FILE_SEGMENT}.jpg"`,
+      'attachment; filename="photo.jpg"',
     );
   });
 
@@ -527,7 +621,7 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
     });
     const { response, headers } = streamingResponse('HEAD');
 
-    await serveReference({ userId: VIEWER_ID }, response);
+    await serveReference(ACTIVE_VIEWER, response);
 
     expect(storage.openObjectStream).not.toHaveBeenCalled();
     expect(headers['Content-Length']).toBe('11');
@@ -545,7 +639,7 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
     );
     const { response, headers, body } = streamingResponse();
 
-    await serveReference({ userId: VIEWER_ID }, response);
+    await serveReference(ACTIVE_VIEWER, response);
 
     expect(body().toString()).toBe('%PDF-1.7');
     expect(headers['Content-Disposition']).toMatch(/^attachment;/);
@@ -560,9 +654,9 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
     });
     const { response } = streamingResponse();
 
-    await expect(
-      serveReference({ userId: VIEWER_ID }, response),
-    ).rejects.toThrow(NotFoundException);
+    await expect(serveReference(ACTIVE_VIEWER, response)).rejects.toThrow(
+      NotFoundException,
+    );
   });
 
   it('refuses bytes that fail the magic-byte check', async () => {
@@ -574,9 +668,9 @@ describe('FilesController: GET /files/messages/:messageId/0', () => {
     storage.validateImageMagicBytes.mockResolvedValue('mismatch');
     const { response } = streamingResponse();
 
-    await expect(
-      serveReference({ userId: VIEWER_ID }, response),
-    ).rejects.toThrow(NotFoundException);
+    await expect(serveReference(ACTIVE_VIEWER, response)).rejects.toThrow(
+      NotFoundException,
+    );
     expect(storage.openObjectStream).not.toHaveBeenCalled();
   });
 });

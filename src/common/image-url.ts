@@ -1,4 +1,6 @@
 import { InternalServerErrorException, Logger } from '@nestjs/common';
+import { isAvatarStorageKey } from '../storage/avatar-storage-key';
+import { FILES_PREFIX, toBareKey } from '../storage/bare-key';
 import { isStorageKey, storageKeyOwnerId } from '../storage/storage-key';
 import { isMessageAttachmentReference } from '../storage/message-attachment-reference';
 import { mediaReferenceVersion } from '../storage/media-reference-version';
@@ -176,10 +178,86 @@ export function publicMediaReferenceFromImageUrl(value: string): string | null {
   return isPublicMediaReference(reference) ? reference : null;
 }
 
+// SEC-173: how many times a legacy absolute URL's path is percent-decoded
+// before its tail is read, so `%252F` (an encoded `%2F`) still decodes to `/`.
+const ABSOLUTE_FILES_URL_DECODE_LIMIT = 3;
+
+// A storage key is always three path segments (`<prefix>/<uuid>/<uuid><ext>`).
+const STORAGE_KEY_SEGMENT_COUNT = 3;
+
+/**
+ * SEC-173: the storage key an ABSOLUTE `/files/` URL ends in, under ANY
+ * origin, or `null` when the value is no such URL.
+ *
+ * `storageKeyFromImageUrl` collapses this environment's own
+ * `<apiBaseUrl>/files/<key>` on every write. A row written before that
+ * normalization, or under an earlier `API_URL`, can still hold
+ * `https://<old-host>/files/avatars/<uploaderUserId>/...`, which
+ * `storageKeyOwnerId` does not read as a key, so a public read would publish
+ * it raw with the uploader id inside. This reads the key out of it so the
+ * owner test sees the key itself.
+ *
+ * Reading is deliberately loose, since a false match only renders a photo by
+ * reference: the query string and fragment are dropped, the path is
+ * percent-decoded (a bounded number of times) and backslashes read as
+ * slashes, and the key is the last three path segments, whatever `..`
+ * segments or repeated `/files/` come before them. The tail must still parse
+ * as a storage key (`isStorageKey`, hex and dashes only), and the path must
+ * hold a `/files/` segment, so an external URL with no `/files/` path, or one
+ * whose tail is no key of ours, returns `null` and keeps passing through.
+ */
+export function storageKeyFromAbsoluteFilesUrl(value: string): string | null {
+  const absoluteUrlMatch = /^https?:\/\/[^/?#\\]*([^?#]*)/i.exec(value);
+  const rawPath = absoluteUrlMatch?.[1];
+  if (!rawPath) {
+    return null;
+  }
+  let decodedPath = rawPath;
+  for (
+    let decodeCount = 0;
+    decodeCount < ABSOLUTE_FILES_URL_DECODE_LIMIT;
+    decodeCount += 1
+  ) {
+    let nextPath: string;
+    try {
+      nextPath = decodeURIComponent(decodedPath);
+    } catch {
+      break;
+    }
+    if (nextPath === decodedPath) {
+      break;
+    }
+    decodedPath = nextPath;
+  }
+  const normalizedPath = decodedPath.replace(/\\/g, '/');
+  if (!normalizedPath.toLowerCase().includes(FILES_PREFIX)) {
+    return null;
+  }
+  const candidateKey = normalizedPath
+    .split('/')
+    .slice(-STORAGE_KEY_SEGMENT_COUNT)
+    .join('/');
+  return isStorageKey(candidateKey) ? candidateKey : null;
+}
+
 /** `value` up to its first `?`. */
 function withoutQuery(value: string): string {
   const queryStart = value.indexOf('?');
   return queryStart === -1 ? value : value.slice(0, queryStart);
+}
+
+/** How `toImageUrlByReference` treats a value that names no member. */
+export interface ImageUrlByReferenceOptions {
+  /**
+   * SEC-170: also render a member AVATAR key by reference, in any stored
+   * form (bare key, `/files/<key>`, `<apiBaseUrl>/files/<key>`), the
+   * owner-free `member-avatars/` shape included. The profile avatar is
+   * rendered as that same raw `/files/<key>` URL everywhere, so a slot that
+   * must not be tied to its author (a forum post photo on an anonymous
+   * thread) passes `true`. Unset, an owner-free key passes through
+   * `toImageUrl` as before.
+   */
+  shouldRenderAvatarKeysByReference?: boolean;
 }
 
 /**
@@ -191,13 +269,31 @@ function withoutQuery(value: string): string {
  * reference and the stored value (`storage/media-reference-version.ts`), so
  * replacing the photo gives a new URL and one key on two surfaces gets two
  * tokens. An external URL, or a key that names nobody, passes through
- * `toImageUrl` unchanged, since it identifies no one.
+ * `toImageUrl` unchanged, since it identifies no one. With
+ * `shouldRenderAvatarKeysByReference`, an avatar key of either shape is
+ * rendered by reference too (SEC-170).
+ *
+ * SEC-173: a value stored as an absolute `/files/` URL, under this origin or
+ * any other, is tested by the key it ends in
+ * (`storageKeyFromAbsoluteFilesUrl`), so a legacy absolute member key is
+ * rendered by reference as well. The version token still hashes the value
+ * as stored, which is what the reference route reads off the row.
  */
 export function toImageUrlByReference(
   storedValue: string | null | undefined,
   reference: string | null,
+  options: ImageUrlByReferenceOptions = {},
 ): string | null {
-  if (!storedValue || storageKeyOwnerId(storedValue) === null) {
+  if (!storedValue) {
+    return toImageUrl(storedValue);
+  }
+  const comparableValue =
+    storageKeyFromAbsoluteFilesUrl(storedValue) ?? storedValue;
+  const isRenderedByReference =
+    storageKeyOwnerId(comparableValue) !== null ||
+    (options.shouldRenderAvatarKeysByReference === true &&
+      isAvatarStorageKey(storageKeyFromImageUrl(toBareKey(comparableValue))));
+  if (!isRenderedByReference) {
     return toImageUrl(storedValue);
   }
   const url = toImageUrl(reference);

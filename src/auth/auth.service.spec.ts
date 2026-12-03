@@ -378,10 +378,12 @@ describe('AuthService.rotateRefreshToken', () => {
     );
   });
 
-  it('detects reuse of an already-revoked token: revokes the whole family and throws', async () => {
+  it('detects reuse of an already-rotated token: revokes the whole family and throws', async () => {
+    // Rotated (`replacedBy` set) and outside the grace window: theft.
     mocks.repo.findOne.mockResolvedValue({
       ...liveRow(),
-      revokedAt: new Date(),
+      revokedAt: new Date(Date.now() - 60_000),
+      replacedBy: 'newer-row',
     });
 
     await expect(
@@ -427,6 +429,50 @@ describe('AuthService.rotateRefreshToken', () => {
         sessionStartedAt: new Date('2026-08-01T10:00:00Z'),
       }),
     );
+  });
+
+  it('answers a session ended on purpose as ended: 401 SESSION_ENDED, no global revoke (ENG-741)', async () => {
+    // Logout, sign out everywhere and admin revokes stamp `revokedAt` only,
+    // so `replacedBy` stays null: the family has no live descendant.
+    mocks.repo.findOne.mockResolvedValue({
+      ...liveRow(),
+      revokedAt: new Date(Date.now() - 60_000),
+      replacedBy: null,
+    });
+
+    const refusal: unknown = await service
+      .rotateRefreshToken('raw-token', 'agent')
+      .catch((error: unknown) => error);
+
+    expect(refusal).toBeInstanceOf(UnauthorizedException);
+    expect((refusal as UnauthorizedException).getResponse()).toEqual(
+      expect.objectContaining({ code: 'SESSION_ENDED' }),
+    );
+    // No sign-out everywhere and no dropped sockets.
+    expect(mocks.repo.update).not.toHaveBeenCalled();
+    expect(mocks.events.emit).not.toHaveBeenCalledWith(
+      'user.session.revoked',
+      expect.anything(),
+    );
+    expect(mocks.dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  it('answers a session ended moments ago as ended too, never through the grace mint', async () => {
+    mocks.repo.findOne.mockResolvedValue({
+      ...liveRow(),
+      revokedAt: new Date(Date.now() - 1_000),
+      replacedBy: null,
+    });
+
+    const refusal: unknown = await service
+      .rotateRefreshToken('raw-token', 'agent')
+      .catch((error: unknown) => error);
+
+    expect((refusal as UnauthorizedException).getResponse()).toEqual(
+      expect.objectContaining({ code: 'SESSION_ENDED' }),
+    );
+    expect(mocks.repo.save).not.toHaveBeenCalled();
+    expect(mocks.repo.update).not.toHaveBeenCalled();
   });
 
   it('still treats a token revoked long ago as reuse', async () => {
@@ -902,6 +948,51 @@ describe('AuthService.revokeRefreshToken / revokeAllForUser', () => {
     mocks.repo.update.mockResolvedValue({ affected: 0 });
 
     await expect(service.revokeRefreshToken('raw-token')).resolves.toBeNull();
+    expect(mocks.events.emit).not.toHaveBeenCalled();
+  });
+
+  it('findPresentedSession names the user and family of a known token, live or ended', async () => {
+    mocks.repo.findOne.mockResolvedValue({
+      id: 'r1',
+      userId: 'u1',
+      familyId: 'fam-1',
+      revokedAt: new Date(),
+    });
+    await expect(service.findPresentedSession('raw-token')).resolves.toEqual({
+      userId: 'u1',
+      familyId: 'fam-1',
+    });
+    expect(mocks.repo.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { tokenHash: sha256('raw-token') },
+      }),
+    );
+  });
+
+  it('findPresentedSession resolves null for an unknown token', async () => {
+    mocks.repo.findOne.mockResolvedValue(null);
+    await expect(service.findPresentedSession('raw-token')).resolves.toBeNull();
+  });
+
+  it('revokeNamedSessionOfUser revokes only that member family and drops the sockets (ENG-741)', async () => {
+    mocks.repo.update.mockResolvedValue({ affected: 2 });
+    await expect(
+      service.revokeNamedSessionOfUser('u1', 'fam-old'),
+    ).resolves.toBe(true);
+    expect(mocks.repo.update).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'u1', familyId: 'fam-old' }),
+      expect.objectContaining({ revokedAt: expect.any(Date) as unknown }),
+    );
+    expect(mocks.events.emit).toHaveBeenCalledWith('user.session.revoked', {
+      userId: 'u1',
+    });
+  });
+
+  it('revokeNamedSessionOfUser emits nothing when no live row of that member matched', async () => {
+    mocks.repo.update.mockResolvedValue({ affected: 0 });
+    await expect(
+      service.revokeNamedSessionOfUser('u1', 'fam-other'),
+    ).resolves.toBe(false);
     expect(mocks.events.emit).not.toHaveBeenCalled();
   });
 

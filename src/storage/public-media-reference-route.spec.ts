@@ -1,10 +1,15 @@
 import {
   CommunityPostPhotoKeyHolder,
   CommunityPostPhotoViewer,
+  ForumThreadCommunityAccess,
   findCommunityPostPhotoKeyState,
+  findForumPhotoByReference,
+  findForumPhotoKeyState,
   findRowPhotoKeyState,
   isCommunityPostPhotoReadable,
+  isForumThreadCommunityReadable,
 } from './public-media-reference-route';
+import { forumThreadCommunityOpenSql } from '../forum/forum-community-closure';
 
 const STORAGE_KEY =
   'work/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
@@ -148,6 +153,315 @@ describe('isCommunityPostPhotoReadable', () => {
         VIEWER,
       ),
     ).toBe(false);
+  });
+});
+
+// SEC-158: the thread page's community gate, applied to a forum post photo.
+describe('isForumThreadCommunityReadable', () => {
+  const access = (
+    overrides: Partial<ForumThreadCommunityAccess> = {},
+  ): ForumThreadCommunityAccess => ({
+    communityId: 'cccccccc-1111-4111-8111-cccccccccccc',
+    isThreadCrossPosted: false,
+    hasCommunityRow: true,
+    isCommunityOpenToViewer: true,
+    accessTier: 'invite',
+    isSpace: false,
+    viewerOwnRole: null,
+    viewerParentRole: null,
+    ...overrides,
+  });
+
+  it('reads a thread posted in no community', () => {
+    expect(
+      isForumThreadCommunityReadable(
+        access({ communityId: null, hasCommunityRow: false, accessTier: null }),
+      ),
+    ).toBe(true);
+  });
+
+  it('reads a public community thread and a cross-posted one off the roster', () => {
+    expect(
+      isForumThreadCommunityReadable(access({ accessTier: 'public' })),
+    ).toBe(true);
+    expect(
+      isForumThreadCommunityReadable(access({ isThreadCrossPosted: true })),
+    ).toBe(true);
+  });
+
+  it.each(['private', 'request', 'invite'])(
+    'admits only the roster on a %s community',
+    (accessTier) => {
+      expect(isForumThreadCommunityReadable(access({ accessTier }))).toBe(
+        false,
+      );
+      for (const role of ['member', 'mod', 'co_owner', 'owner']) {
+        expect(
+          isForumThreadCommunityReadable(
+            access({ accessTier, viewerOwnRole: role }),
+          ),
+        ).toBe(true);
+      }
+    },
+  );
+
+  it('reads a gated space through the effective role', () => {
+    // A leftover space row with no parent row grants nothing.
+    expect(
+      isForumThreadCommunityReadable(
+        access({ isSpace: true, viewerOwnRole: 'member' }),
+      ),
+    ).toBe(false);
+    expect(
+      isForumThreadCommunityReadable(
+        access({
+          isSpace: true,
+          viewerOwnRole: 'member',
+          viewerParentRole: 'member',
+        }),
+      ),
+    ).toBe(true);
+    // Parent staff read every space with no space row of their own; a plain
+    // parent member does not.
+    expect(
+      isForumThreadCommunityReadable(
+        access({ isSpace: true, viewerParentRole: 'mod' }),
+      ),
+    ).toBe(true);
+    expect(
+      isForumThreadCommunityReadable(
+        access({ isSpace: true, viewerParentRole: 'member' }),
+      ),
+    ).toBe(false);
+  });
+
+  // SEC-168: the thread page fails closed on a missing community row
+  // (ENG-745), so the photo does too, cross-posted or not.
+  it('refuses a thread whose community row is gone, as the thread page does', () => {
+    expect(
+      isForumThreadCommunityReadable(
+        access({
+          hasCommunityRow: false,
+          isCommunityOpenToViewer: false,
+          accessTier: null,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isForumThreadCommunityReadable(
+        access({
+          hasCommunityRow: false,
+          isCommunityOpenToViewer: false,
+          accessTier: null,
+          isThreadCrossPosted: true,
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  // SEC-168: an archived or taken-down community, or a space under a closed
+  // parent, reads `isCommunityOpenToViewer` false for this viewer; that
+  // outranks the public tier, the cross-post and a plain roster seat.
+  it('refuses a thread whose community closures shut this viewer out', () => {
+    const closed = { isCommunityOpenToViewer: false };
+    expect(
+      isForumThreadCommunityReadable(
+        access({ ...closed, accessTier: 'public' }),
+      ),
+    ).toBe(false);
+    expect(
+      isForumThreadCommunityReadable(
+        access({ ...closed, isThreadCrossPosted: true }),
+      ),
+    ).toBe(false);
+    expect(
+      isForumThreadCommunityReadable(
+        access({ ...closed, viewerOwnRole: 'member' }),
+      ),
+    ).toBe(false);
+  });
+});
+
+// SEC-168: the closures ride along in the lookup as one SQL column, the
+// forum's own predicate with the viewer swapped for its `$n` placeholder.
+describe('forum photo lookups carry the community closures', () => {
+  it.each([
+    ['findForumPhotoByReference', '$3'],
+    ['findForumPhotoKeyState', '$2'],
+  ])(
+    '%s selects the shared closure for the viewer bound as %s',
+    async (lookup, viewerParameter) => {
+      const query = jest.fn().mockResolvedValue([]);
+      if (lookup === 'findForumPhotoByReference') {
+        await findForumPhotoByReference({ query }, 'post-1', 0, VIEWER.userId);
+      } else {
+        await findForumPhotoKeyState(
+          { query },
+          STORAGE_KEY,
+          false,
+          VIEWER.userId,
+        );
+      }
+      const [sql] = query.mock.calls[0] as [string, unknown[]];
+      const expectedClosure = forumThreadCommunityOpenSql('t', 'closureViewer')
+        .split(':closureViewer')
+        .join(`${viewerParameter}::uuid`);
+      expect(sql).toContain(`${expectedClosure} AS "isCommunityOpenToViewer"`);
+      expect(sql).not.toMatch(/:\w+ViewerId/);
+      // Archive, takedown and missing row, each inside the one EXISTS.
+      expect(sql).toContain('"closure_c"."archived_at" IS NULL');
+      expect(sql).toContain('FROM "content_moderation" "closure_cm"');
+      expect(sql).toMatch(
+        /EXISTS \(\s*SELECT 1 FROM "communities" "closure_c"\s*WHERE "closure_c"\."id" = t\."community_id"/,
+      );
+    },
+  );
+
+  it('reads a closed community as unreadable, for a member and on a cross-post', async () => {
+    const closedRow = {
+      storageKey: STORAGE_KEY,
+      postAuthorId: 'author-1',
+      postAuthorStatus: 'active',
+      isThreadAnonymous: false,
+      threadAuthorId: 'author-1',
+      isWithdrawn: false,
+      threadCommunityId: 'cccccccc-1111-4111-8111-cccccccccccc',
+      isThreadCrossPosted: true,
+      hasCommunityRow: true,
+      isCommunityOpenToViewer: false,
+      communityAccessTier: 'public',
+      isCommunitySpace: false,
+      viewerOwnRole: 'member',
+      viewerParentRole: null,
+    };
+    const query = jest.fn().mockResolvedValue([closedRow]);
+    await expect(
+      findForumPhotoByReference({ query }, 'post-1', 0, VIEWER.userId),
+    ).resolves.toMatchObject({ isCommunityReadableByViewer: false });
+    await expect(
+      findForumPhotoKeyState({ query }, STORAGE_KEY, false, VIEWER.userId),
+    ).resolves.toMatchObject({ isCommunityReadableByViewer: false });
+  });
+
+  it('reads a NULL closure column as closed', async () => {
+    const query = jest.fn().mockResolvedValue([
+      {
+        isThreadAnonymous: false,
+        isWithdrawn: false,
+        threadCommunityId: 'cccccccc-1111-4111-8111-cccccccccccc',
+        isThreadCrossPosted: false,
+        hasCommunityRow: true,
+        isCommunityOpenToViewer: null,
+        communityAccessTier: 'public',
+        isCommunitySpace: false,
+        viewerOwnRole: null,
+        viewerParentRole: null,
+      },
+    ]);
+    await expect(
+      findForumPhotoKeyState({ query }, STORAGE_KEY, false, VIEWER.userId),
+    ).resolves.toMatchObject({ isCommunityReadableByViewer: false });
+  });
+});
+
+describe('findForumPhotoByReference', () => {
+  const POST_ID = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+  const forumRow = (overrides: Record<string, unknown> = {}) => ({
+    storageKey: STORAGE_KEY,
+    postAuthorId: 'author-1',
+    postAuthorStatus: 'active',
+    isThreadAnonymous: false,
+    threadAuthorId: 'author-1',
+    isWithdrawn: false,
+    threadCommunityId: 'cccccccc-1111-4111-8111-cccccccccccc',
+    isThreadCrossPosted: false,
+    hasCommunityRow: true,
+    isCommunityOpenToViewer: true,
+    communityAccessTier: 'invite',
+    isCommunitySpace: false,
+    viewerOwnRole: null,
+    viewerParentRole: null,
+    ...overrides,
+  });
+
+  it('asks with the viewer and joins the thread community', async () => {
+    const query = jest.fn().mockResolvedValue([forumRow()]);
+    const state = await findForumPhotoByReference(
+      { query },
+      POST_ID,
+      0,
+      VIEWER.userId,
+    );
+    expect(state?.isCommunityReadableByViewer).toBe(false);
+    const [sql, parameters] = query.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain(
+      'LEFT JOIN "communities" "community" ON "community"."id" = t."community_id"',
+    );
+    expect(parameters).toEqual([POST_ID, 0, VIEWER.userId]);
+  });
+
+  it('opens a gated thread to a member and leaves a flat thread readable', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce([forumRow({ viewerOwnRole: 'member' })])
+      .mockResolvedValueOnce([
+        forumRow({ threadCommunityId: null, hasCommunityRow: false }),
+      ]);
+    await expect(
+      findForumPhotoByReference({ query }, POST_ID, 0, VIEWER.userId),
+    ).resolves.toMatchObject({ isCommunityReadableByViewer: true });
+    await expect(
+      findForumPhotoByReference({ query }, POST_ID, 0),
+    ).resolves.toMatchObject({ isCommunityReadableByViewer: true });
+    expect(query).toHaveBeenLastCalledWith(expect.any(String), [
+      POST_ID,
+      0,
+      null,
+    ]);
+  });
+});
+
+describe('findForumPhotoKeyState', () => {
+  const keyRow = (overrides: Record<string, unknown> = {}) => ({
+    isThreadAnonymous: false,
+    isWithdrawn: false,
+    threadCommunityId: 'cccccccc-1111-4111-8111-cccccccccccc',
+    isThreadCrossPosted: false,
+    hasCommunityRow: true,
+    isCommunityOpenToViewer: true,
+    communityAccessTier: 'private',
+    isCommunitySpace: false,
+    viewerOwnRole: null,
+    viewerParentRole: null,
+    ...overrides,
+  });
+
+  it('refuses a gated thread to a signed-out caller', async () => {
+    const query = jest.fn().mockResolvedValue([keyRow()]);
+    await expect(
+      findForumPhotoKeyState({ query }, STORAGE_KEY, false),
+    ).resolves.toEqual({
+      isThreadAnonymous: false,
+      isWithdrawn: false,
+      isCommunityReadableByViewer: false,
+    });
+    expect(query).toHaveBeenCalledWith(expect.any(String), [STORAGE_KEY, null]);
+  });
+
+  it('opens a gated thread to a member, through the legacy column read too', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([keyRow({ viewerOwnRole: 'member' })]);
+    await expect(
+      findForumPhotoKeyState({ query }, STORAGE_KEY, true, VIEWER.userId),
+    ).resolves.toMatchObject({ isCommunityReadableByViewer: true });
+    const [legacySql, legacyParameters] = query.mock.calls[1] as [
+      string,
+      unknown[],
+    ];
+    expect(legacySql).toContain('WHERE p."image" = $1');
+    expect(legacyParameters).toEqual([STORAGE_KEY, VIEWER.userId]);
   });
 });
 

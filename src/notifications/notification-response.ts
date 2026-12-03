@@ -113,6 +113,10 @@ export const ACTOR_PAYLOAD_KEY: Partial<Record<NotificationType, string>> = {
   [NotificationType.VolunteerApplicationReceived]: 'actorId',
   // SEC-112. The poster who named the member on their team.
   [NotificationType.VolunteerTeamInvite]: 'actorId',
+  // ENG-740. The invitee who answered, resolved for the poster's bell.
+  [NotificationType.VolunteerTeamAccepted]: 'actorId',
+  [NotificationType.VolunteerTeamDeclined]: 'actorId',
+  [NotificationType.VolunteerTeamLeft]: 'actorId',
   // Lineup invites. The organizer who sent the invite, resolved for the
   // performer's bell, and the performer who answered, resolved for the
   // organizer's bell. Each emit site passes the same id as `create`'s
@@ -751,6 +755,19 @@ const PAYLOAD_ALLOWLIST: Partial<Record<NotificationType, readonly string[]>> =
       'opportunitySlug',
       'opportunityRole',
     ],
+    // ENG-740. The poster's own opportunity, so the row says which team.
+    [NotificationType.VolunteerTeamAccepted]: [
+      'opportunitySlug',
+      'opportunityRole',
+    ],
+    [NotificationType.VolunteerTeamDeclined]: [
+      'opportunitySlug',
+      'opportunityRole',
+    ],
+    [NotificationType.VolunteerTeamLeft]: [
+      'opportunitySlug',
+      'opportunityRole',
+    ],
     [NotificationType.VolunteerApplicationDecided]: [
       'status',
       'opportunitySlug',
@@ -1355,14 +1372,40 @@ export function communitySlugOf(notification: Notification): string | null {
 }
 
 /**
+ * The slug of the event an `event_reminder` row is about, or `null` for any
+ * other type or a payload with no usable `eventSlug`. Only reminder rows
+ * resolve a cover photo (see `toNotificationResponse`), so the list read
+ * collects slugs through this and loads no event for any other row.
+ */
+export function eventReminderSlugOf(notification: Notification): string | null {
+  if (notification.type !== NotificationType.EventReminder) {
+    return null;
+  }
+  const eventSlug = notification.payload?.eventSlug;
+  return typeof eventSlug === 'string' && eventSlug.length > 0
+    ? eventSlug
+    : null;
+}
+
+/**
  * `communityKind` is resolved at read time and handed in. It stays out of
  * `COMMON_PAYLOAD_KEYS`, so a value stored in the payload is never forwarded,
  * and it is added only beside a `communitySlug` the payload projection kept.
+ *
+ * `eventCoverUrl` follows the same rule: the event reminder tile shows the
+ * event's cover photo, and the caller resolves it at read time from the
+ * event's current row, so a cover the host changed and a reminder written
+ * before this field existed both show the current photo. It is in no
+ * allowlist, so a value stored in a payload is never forwarded, and it is
+ * added to `event_reminder` rows only. The recipient holds an RSVP to the
+ * event and already sees this cover on the event page the row opens, so the
+ * photo discloses nothing new to them.
  */
 export function toNotificationResponse(
   notification: Notification,
   actorProfile: Profile | undefined,
   communityKind?: CommunityKind,
+  eventCoverUrl?: string,
 ): NotificationResponse {
   // PRD-423: a mention written inside a Go together chat names the mentioner
   // the way the chat does, by first name alone, and with an empty `slug` the
@@ -1377,6 +1420,12 @@ export function toNotificationResponse(
     clientPayload.communitySlug !== undefined
   ) {
     clientPayload.communityKind = communityKind;
+  }
+  if (
+    eventCoverUrl !== undefined &&
+    notification.type === NotificationType.EventReminder
+  ) {
+    clientPayload.eventCoverUrl = eventCoverUrl;
   }
   return {
     id: notification.id,

@@ -61,13 +61,17 @@ import {
 } from '../social/social.events';
 import { toVisibleAvatarUrl } from '../common/member-ref';
 import {
+  MEMBER_TAKEDOWN_SUBJECT_TYPE,
+  findVisibleMemberIds,
+} from '../common/member-visibility-boundary';
+import {
   Notification,
   NotificationType,
 } from '../notifications/entities/notification.entity';
 import { MemberPreferences } from '../preferences/entities/member-preferences.entity';
 import { Profile, ProfileVisibility } from '../users/entities/profile.entity';
 import { UserRole, UserStatus } from '../users/entities/user.entity';
-import { VouchService } from '../vouch/vouch.service';
+import { VisibleMemberIdsResolver, VouchService } from '../vouch/vouch.service';
 import {
   ConnectionCounts,
   ConnectionListItem,
@@ -145,12 +149,6 @@ const DECLINE_COOLDOWN_DAYS = [14, 90] as const;
 const DECLINE_REQUEST_CAP = 3;
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
-
-/**
- * The `content_moderation.subject_type` a member takedown is filed under, the
- * same value `ProfilesService` reads for its profile-read takedown gate.
- */
-const MEMBER_TAKEDOWN_SUBJECT_TYPE = 'member';
 
 /** The relationship for a member the viewer shares nothing with (yet). */
 const NO_RELATIONSHIP: ConnectionRelationship = {
@@ -1301,7 +1299,9 @@ export class ConnectionsService {
       .addOrderBy('connection.id', 'ASC')
       .limit(MUTUAL_SORT_MAX);
     const candidates = await ranking.getMany();
-    const mutualCounts = await this.mutualCountsByUserIds(
+    // SEC-164: ranked by the same shielded count each card prints, so the
+    // order never hints at a mutual the cards leave out.
+    const mutualCounts = await this.visibleMutualCountsByUserIds(
       userId,
       candidates.map((c) => this.otherId(c, userId)),
     );
@@ -1750,6 +1750,13 @@ export class ConnectionsService {
    *     count over `status = 'pending'` alone let a member at the cap block
    *     their own addressees, watch the counter fall, send a fresh batch and
    *     unblock everyone, holding far more open requests than the cap allows.
+   *     SEC-165: only a stash the REQUESTER's own block holds
+   *     (`blocked_by` = requester) counts. A request the ADDRESSEE's block
+   *     stashed is out of the requester's hands (they cannot withdraw it and
+   *     only the addressee can lift the block), and a slot it took would hint
+   *     at a block that is never shown to the person blocked. A handover in
+   *     `restoreConnectionAfterUnblock` moves `blocked_by`, so the row counts
+   *     against the requester exactly while their own block holds it.
    *
    * Checked before the request is written, so two requests racing at the very
    * edge can both pass; the per-minute throttle on both request routes bounds
@@ -1776,6 +1783,7 @@ export class ConnectionsService {
                OR (
                  outgoing."status" = '${ConnectionStatus.Blocked}'
                  AND outgoing."status_before_block" = '${ConnectionStatus.Pending}'
+                 AND outgoing."blocked_by" = $1
                )
              )
          )::int AS "pendingCount"`,
@@ -1971,7 +1979,7 @@ export class ConnectionsService {
       return relationships;
     }
     const [mutualCounts, vouchBadges] = await Promise.all([
-      this.mutualCountsByUserIds(viewerUserId, otherIds),
+      this.visibleMutualCountsByUserIds(viewerUserId, otherIds),
       this.vouchBadgesByUserIds(viewerUserId, otherIds),
     ]);
     for (const otherId of new Set(otherIds)) {
@@ -2003,14 +2011,116 @@ export class ConnectionsService {
    * the same query shape (edges touching the other side, then intersected
    * against the viewer's own connections), reused rather than re-derived —
    * but a different question is being asked.
+   *
+   * SEC-164: this is the RAW graph count, for the access gate above. Every
+   * count a person reads (connection cards, member suggestions, applicant
+   * review, lineup, co-host and community invites) goes through
+   * {@link visibleMutualCountsByUserIds}, which drops shielded mutuals so a
+   * card never shows more than the profile chip names.
    */
   async mutualCountsByUserIds(
     viewerUserId: string,
     otherIds: string[],
   ): Promise<Map<string, number>> {
     const counts = new Map<string, number>();
-    if (!otherIds.length) {
+    const mutualUserIdsByOtherId = await this.mutualUserIdsByUserIds(
+      viewerUserId,
+      otherIds,
+    );
+    for (const [otherId, mutualUserIds] of mutualUserIdsByOtherId) {
+      counts.set(otherId, mutualUserIds.size);
+    }
+    return counts;
+  }
+
+  /**
+   * SEC-164: the shared-connection counts a viewer may READ, for every card
+   * and invite that prints "N mutual connections". Same walk as
+   * {@link mutualCountsByUserIds}, then every mutual passes the shield the
+   * profile chip applies ({@link nameableMutualUserIds}, SEC-161): a member
+   * hidden from this viewer (inactive, blocked either way, hidden from them,
+   * "Hide me for 24 hours", taken down) or one who keeps their own trust
+   * network private leaves the count. Without it a card showing 3 next to a
+   * chip naming 2 told the viewer a shielded shared connection exists.
+   *
+   * Batched whatever the page size: the union of every member's mutuals is
+   * shielded in one visibility query and one `privateNetwork` lookup, so the
+   * cost is two reads on top of the raw count.
+   */
+  async visibleMutualCountsByUserIds(
+    viewerUserId: string,
+    otherIds: string[],
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    const mutualUserIdsByOtherId = await this.mutualUserIdsByUserIds(
+      viewerUserId,
+      otherIds,
+    );
+    if (!mutualUserIdsByOtherId.size) {
       return counts;
+    }
+    const everyMutualUserId = new Set<string>();
+    for (const mutualUserIds of mutualUserIdsByOtherId.values()) {
+      for (const mutualUserId of mutualUserIds) {
+        everyMutualUserId.add(mutualUserId);
+      }
+    }
+    const nameableUserIds = new Set(
+      await this.nameableMutualUserIds([...everyMutualUserId], (userIds) =>
+        this.memberIdsVisibleTo(viewerUserId, userIds),
+      ),
+    );
+    for (const [otherId, mutualUserIds] of mutualUserIdsByOtherId) {
+      let nameableCount = 0;
+      for (const mutualUserId of mutualUserIds) {
+        if (nameableUserIds.has(mutualUserId)) {
+          nameableCount += 1;
+        }
+      }
+      if (nameableCount) {
+        counts.set(otherId, nameableCount);
+      }
+    }
+    return counts;
+  }
+
+  /**
+   * SEC-164: which of `userIds` may appear in a list `viewerUserId` reads:
+   * active account, block either way, hidden from this viewer, "Hide me for
+   * 24 hours", moderator takedown keyed by slug or user id, as one query for
+   * the batch. ENG-756: the boundary is `findVisibleMemberIds`
+   * (`common/member-visibility-boundary.ts`), the same function behind
+   * `ProfilesService.visibleMemberIds`, so the two cannot drift.
+   * `ProfilesModule` imports this module, so injecting `ProfilesService`
+   * would close a dependency cycle (the same reason as
+   * {@link assertTargetVisibleOrNotFound}).
+   */
+  private async memberIdsVisibleTo(
+    viewerUserId: string,
+    userIds: string[],
+  ): Promise<Set<string>> {
+    return findVisibleMemberIds(
+      this.profiles,
+      { blockFilter: this.blockFilter, hiddenFrom: this.hiddenFrom },
+      viewerUserId,
+      userIds,
+    );
+  }
+
+  /**
+   * The walk behind both mutual counts: for each of `otherIds`, the set of
+   * accepted connections it shares with the viewer. Loads every accepted edge
+   * touching an other member, collects the far ends, then asks in one bounded
+   * query which far ends are the viewer's own connections. Members with no
+   * mutual are absent.
+   */
+  private async mutualUserIdsByUserIds(
+    viewerUserId: string,
+    otherIds: string[],
+  ): Promise<Map<string, Set<string>>> {
+    const mutualUserIdsByOtherId = new Map<string, Set<string>>();
+    if (!otherIds.length) {
+      return mutualUserIdsByOtherId;
     }
     const otherSet = new Set(otherIds);
     const edges = await this.connections.find({
@@ -2037,7 +2147,7 @@ export class ConnectionsService {
       [...candidateFarEnds],
     );
     if (!viewerConnections.size) {
-      return counts;
+      return mutualUserIdsByOtherId;
     }
     for (const edge of edges) {
       for (const candidate of [edge.requesterId, edge.addresseeId]) {
@@ -2047,11 +2157,14 @@ export class ConnectionsService {
         const farEnd =
           candidate === edge.requesterId ? edge.addresseeId : edge.requesterId;
         if (viewerConnections.has(farEnd)) {
-          counts.set(candidate, (counts.get(candidate) ?? 0) + 1);
+          const mutualUserIds =
+            mutualUserIdsByOtherId.get(candidate) ?? new Set<string>();
+          mutualUserIds.add(farEnd);
+          mutualUserIdsByOtherId.set(candidate, mutualUserIds);
         }
       }
     }
-    return counts;
+    return mutualUserIdsByOtherId;
   }
 
   /**
@@ -2160,10 +2273,16 @@ export class ConnectionsService {
    * final profile lookup by mapping `top` to a userId->Profile lookup rather
    * than trusting `Repository.find`'s row order (unstable for an `IN (...)`
    * with no `ORDER BY`).
+   *
+   * SEC-161: every mutual passes the per-person shield of
+   * {@link nameableMutualUserIds} first, and the count is taken AFTER it, so
+   * a shielded mutual leaves the count as well as the names. See that method
+   * for why the count drops them too.
    */
   async mutualMembers(
     viewerUserId: string,
     otherUserId: string,
+    visibleMemberIds: VisibleMemberIdsResolver,
     limit = 2,
   ): Promise<{
     count: number;
@@ -2174,9 +2293,9 @@ export class ConnectionsService {
       avatarUrl: string | null;
     }[];
   }> {
-    const mutualUserIds = await this.mutualUserIdsBetween(
-      viewerUserId,
-      otherUserId,
+    const mutualUserIds = await this.nameableMutualUserIds(
+      await this.mutualUserIdsBetween(viewerUserId, otherUserId),
+      visibleMemberIds,
     );
     const top = mutualUserIds.slice(0, limit);
     const profiles = top.length
@@ -2206,6 +2325,61 @@ export class ConnectionsService {
         avatarUrl: toVisibleAvatarUrl(p),
       }));
     return { count: mutualUserIds.length, members };
+  }
+
+  /**
+   * SEC-161: of `mutualUserIds` (in order), the mutuals the chip may show to
+   * the viewer `visibleMemberIds` is bound to. Two shields, the same two the
+   * vouchers roster (`VouchService.listVouchers`) and the related-member
+   * closeness chip (`closenessFor`'s `theirNetworkPrivate`) apply:
+   *
+   *  - the viewer-relative member-set boundary: an inactive account, a block
+   *    either way, a hide from this viewer, "Hide me for 24 hours" and a
+   *    moderator takedown all drop the mutual, the line `/members` holds;
+   *  - the mutual's own "Keep my trust network private" (`privateNetwork`,
+   *    SEC-17): a connection is a row in both members' networks, so a mutual
+   *    who keeps theirs private is never shown as connected to anyone.
+   *
+   * A shielded mutual leaves the count too. The viewer knows their own
+   * connection list, so a count above the names shown is itself a partial
+   * roster: "1 mutual" with no name, to a viewer with few connections, points
+   * at the one person who hid. The mutual-voucher cue
+   * (`ProfilesService.loadMutualVoucherCount`) counts only visible,
+   * non-private vouchers for the same reason. The target's OWN
+   * `privateNetwork` keeps the count and withholds the names
+   * (`ProfilesController.getMutuals`), and that count is already shielded
+   * here.
+   *
+   * Two batched reads whatever the mutual count: one resolver call and one
+   * flag lookup over the visible ids (`userId` and `privateNetwork` only, so
+   * no name is read for a mutual beyond the `limit` slice).
+   */
+  private async nameableMutualUserIds(
+    mutualUserIds: string[],
+    visibleMemberIds: VisibleMemberIdsResolver,
+  ): Promise<string[]> {
+    if (!mutualUserIds.length) {
+      return [];
+    }
+    const visibleIds = await visibleMemberIds(mutualUserIds);
+    const visibleMutualUserIds = mutualUserIds.filter((userId) =>
+      visibleIds.has(userId),
+    );
+    if (!visibleMutualUserIds.length) {
+      return [];
+    }
+    const networkFlagRows = await this.profiles.find({
+      where: { userId: In(visibleMutualUserIds) },
+      select: { userId: true, privateNetwork: true },
+    });
+    const privateNetworkUserIds = new Set(
+      networkFlagRows
+        .filter((row) => row.privateNetwork === true)
+        .map((row) => row.userId),
+    );
+    return visibleMutualUserIds.filter(
+      (userId) => !privateNetworkUserIds.has(userId),
+    );
   }
 
   /**

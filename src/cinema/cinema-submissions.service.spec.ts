@@ -43,6 +43,7 @@ const VALID_UPLOAD_BODY: CinemaSubmissionVideoUploadDto = {
 };
 
 const validBody = {
+  personaId: PERSONA_ID,
   title: 'Lavender Hours',
   directorName: 'Ines Rocha',
   runtimeMinutes: 14,
@@ -328,6 +329,40 @@ describe('CinemaSubmissionsService', () => {
       }),
     );
     expect(errors.map((error) => error.property)).toEqual(['contentNotes']);
+  });
+
+  it('answers 422 cinema_submission_persona_required without a persona, before any database read', async () => {
+    for (const personaId of [undefined, null, '']) {
+      await expect(
+        service.create('member-1', { ...validBody, personaId }, NOW),
+      ).rejects.toMatchObject({
+        response: {
+          code: 'cinema_submission_persona_required',
+          statusCode: 422,
+        },
+      });
+    }
+    expect(dataSource.query).not.toHaveBeenCalled();
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  it('accepts a body without a persona at the DTO layer so the service names the cause', async () => {
+    const errors = await validate(
+      plainToInstance(CreateCinemaSubmissionDto, {
+        ...validBody,
+        personaId: undefined,
+      }),
+    );
+    expect(errors).toEqual([]);
+  });
+
+  it('stores the credited persona after checking the caller owns it', async () => {
+    await service.create('member-1', validBody, NOW);
+    expect(dataSource.query).toHaveBeenCalledWith(CINEMA_PERSONA_OWNER_SQL, [
+      PERSONA_ID,
+      'member-1',
+    ]);
+    expect(insertedSubmission()).toMatchObject({ personaId: PERSONA_ID });
   });
 
   it('answers 403 cinema_not_persona_owner for a persona the caller does not run', async () => {

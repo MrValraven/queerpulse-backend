@@ -10,10 +10,8 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
-  Res,
   UseGuards,
 } from '@nestjs/common';
-import { Response } from 'express';
 import { Throttle, seconds } from '@nestjs/throttler';
 import {
   ApiBadRequestResponse,
@@ -25,13 +23,12 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiTags,
+  ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
-import { Public } from '../auth/decorators/public.decorator';
 import {
   CurrentUser,
   CurrentUserData,
 } from '../auth/decorators/current-user.decorator';
-import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
 import { Feature } from '../common/feature.decorator';
@@ -40,47 +37,26 @@ import { CreateGroupListingDto } from './dto/create-group-listing.dto';
 import { CreateGroupListingEnquiryDto } from './dto/create-group-listing-enquiry.dto';
 import { UpdateGroupListingDto } from './dto/update-group-listing.dto';
 import { HousingGroupsService } from './housing-groups.service';
-import {
-  PUBLIC_READ_CACHE,
-  PUBLIC_READ_CDN_CACHE,
-} from '../common/public-read-cache';
 
 /**
- * The listings read on an OPEN group (`isAccessGated: false`), whose answer is
- * the same for every caller. Member-submitted housing content, so the CDN
- * window is deliberately much tighter than the group metadata beside it and
- * carries NO `stale-while-revalidate` (BE-HSG-01): with a 30s freshness plus a
- * 120s stale window, a listing a moderator had just taken down kept being
- * served for up to another two and a half minutes. 15s with no stale tail caps
- * the takedown-propagation delay while still absorbing a burst on a busy group.
+ * Both cache headers of every group read: nothing stores a member response.
+ * `private` bars a shared cache and `no-store` bars holding it anywhere, so no
+ * CDN can hand one member's answer to the next caller. The listings read on an
+ * ACCESS-GATED group also answers 200 to one member and 403 to another
+ * (ENG-172), which this header keeps out of every cache as well.
  */
-const GROUP_LISTINGS_PUBLIC_CACHE = 'public, s-maxage=15';
+const MEMBER_ONLY_READ_CACHE = 'private, no-store';
 
 /**
- * The listings read on an ACCESS-GATED group, where the same URL answers 200 to
- * a member and 403 to everyone else (ENG-172). Two variants under one URL must
- * never share a shared-cache entry: one stored member response handed to the
- * next visitor would publish exactly what the gate exists to keep in. `private`
- * bars a shared cache, and `no-store` bars holding it anywhere at all, so there
- * is nothing left to hand to a different viewer.
- */
-const GATED_LISTINGS_CACHE = 'private, no-store';
-
-/**
- * Set on BOTH branches of that read, and not optional. A shared cache keyed on
- * the URL alone would store one caller's answer and serve it to the next
- * request for the same URL regardless of its cookie. It costs the open branch
- * some cache-key cardinality, which is a fair price on a 15-second window, and
- * it keeps the gated branch honest for any intermediary that caches despite
- * `no-store`. Same reasoning as `AnonymousPublicCacheInterceptor`, which states
- * the edge incident behind it.
- */
-const VARY_ON_SESSION = 'Cookie';
-
-/**
- * Public directory of vetted housing groups. Static segments (`listings`,
- * `join-requests`) sit under the `:slug` prefix, so route matching resolves
- * them literally.
+ * Directory of vetted housing groups, for active members only since
+ * 2026-12-02. The class carries no guard because `join-requests/mine` is
+ * deliberately open to any signed-in caller (see its comment); every group
+ * read carries `ActiveMemberGuard` itself, and none is `@Public()`. A
+ * signed-out caller gets the global `JwtAuthGuard`'s 401; a signed-in account
+ * that is not active gets the coded 403 `ACTIVE_MEMBERSHIP_REQUIRED`.
+ *
+ * Static segments (`listings`, `join-requests`) sit under the `:slug` prefix,
+ * so route matching resolves them literally.
  *
  * Join requests come from signed-in active members (ENG-472). The group's
  * screening still collects a `name` and a community-relationship answer, and
@@ -93,12 +69,16 @@ const VARY_ON_SESSION = 'Cookie';
 export class HousingGroupsController {
   constructor(private readonly groups: HousingGroupsService) {}
 
-  @Public()
+  @UseGuards(ActiveMemberGuard)
   @Get()
-  @Header('Cache-Control', PUBLIC_READ_CACHE)
-  @Header('CDN-Cache-Control', PUBLIC_READ_CDN_CACHE)
-  @ApiOperation({ summary: 'List published vetted housing groups' })
+  @Header('Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @Header('CDN-Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @ApiOperation({
+    summary: 'List published vetted housing groups (members only)',
+  })
   @ApiOkResponse({ description: 'All published groups.' })
+  @ApiUnauthorizedResponse({ description: 'Not signed in.' })
+  @ApiForbiddenResponse({ description: 'Not an active member.' })
   listGroups() {
     return this.groups.listPublished();
   }
@@ -131,76 +111,54 @@ export class HousingGroupsController {
     return this.groups.listMyJoinRequests(user.userId);
   }
 
-  @Public()
+  @UseGuards(ActiveMemberGuard)
   @Get(':slug')
-  @Header('Cache-Control', PUBLIC_READ_CACHE)
-  @Header('CDN-Cache-Control', PUBLIC_READ_CDN_CACHE)
-  @ApiOperation({ summary: 'Get one published group by slug' })
+  @Header('Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @Header('CDN-Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @ApiOperation({ summary: 'Get one published group by slug (members only)' })
   @ApiOkResponse({ description: 'The group.' })
   @ApiNotFoundResponse({ description: 'No published group with that slug.' })
+  @ApiUnauthorizedResponse({ description: 'Not signed in.' })
+  @ApiForbiddenResponse({ description: 'Not an active member.' })
   getGroup(@Param('slug') slug: string) {
     return this.groups.getPublishedBySlug(slug);
   }
 
   // ENG-172. What a group holds is for the people it has let in. An OPEN group
-  // (`isAccessGated: false`) is an open reading room and stays exactly as
-  // public as it has always been. An ACCESS-GATED group answers this read only
-  // to a member, which is the flag's documented meaning finally applied to the
-  // read side: ENG-171 stopped a stranger POSTING into a screened group while
-  // leaving its rooms, their rents and their count readable by anyone with the
-  // slug. A stranger still sees the group, its blurb and its norms, which is
-  // what the join flow needs.
+  // (`isAccessGated: false`) shows its rooms to every active member. An
+  // ACCESS-GATED group answers this read only to a member of that group, which
+  // is the flag's documented meaning applied to the read side: ENG-171 stopped
+  // a stranger POSTING into a screened group while leaving its rooms, their
+  // rents and their count readable by anyone with the slug. A stranger still
+  // sees the group, its blurb and its norms, which is what the join flow needs.
   //
-  // `@Public()` + `OptionalJwtAuthGuard` is what makes that decidable at all.
-  // `@Public()` alone (this route until now) means the global `JwtAuthGuard`
-  // steps aside and NOTHING else populates `request.user`, so every caller
-  // would look anonymous and every gated group would refuse everyone,
-  // members included. The optional guard attaches the caller when a valid
-  // session cookie is present and never rejects one who has none, so an
-  // anonymous visitor still reaches the handler and still gets the open
-  // group's list.
-  //
-  // The cache headers are set HERE rather than by the `@Header` decorator
-  // every sibling read uses, because they now differ per branch. Nest applies
-  // decorator headers before the handler runs, which would stamp
-  // `public, s-maxage=15` onto the gated 403 as well and invite an edge to
-  // hold it. The conservative header goes on FIRST, so a throw from the
-  // service (the 404 for an unknown slug, the 403 from the gate) inherits it,
-  // and only the open-group success path relaxes it.
-  @Public()
-  @UseGuards(OptionalJwtAuthGuard)
+  // The `@Header` pair also covers the gated 403 and the 404 for an unknown
+  // slug, so no answer from this route is held by a shared cache.
+  @UseGuards(ActiveMemberGuard)
   @Get(':slug/listings')
+  @Header('Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @Header('CDN-Cache-Control', MEMBER_ONLY_READ_CACHE)
   @ApiOperation({
-    summary: "A group's listings (approved, non-hidden; members only if gated)",
+    summary:
+      "A group's listings (approved, non-hidden; group members only if gated)",
   })
   @ApiOkResponse({ description: 'The listings.' })
+  @ApiUnauthorizedResponse({ description: 'Not signed in.' })
   @ApiForbiddenResponse({
     description:
-      'The group is access-gated and the caller holds no approved join request.',
+      'Not an active member, or the group is access-gated and the caller holds no approved join request.',
   })
   @ApiNotFoundResponse({ description: 'No published group with that slug.' })
   async listListings(
     @Param('slug') slug: string,
-    // Populated best-effort by `OptionalJwtAuthGuard`; undefined when anonymous.
-    @CurrentUser() user: CurrentUserData | undefined,
-    @Res({ passthrough: true }) response: Response,
+    @CurrentUser() user: CurrentUserData,
   ) {
-    response.setHeader('Cache-Control', GATED_LISTINGS_CACHE);
-    // `res.vary()` APPENDS rather than replacing, so the `Vary: Origin` the
-    // CORS layer already set survives alongside it.
-    response.vary(VARY_ON_SESSION);
-    const read = await this.groups.listVisibleListings(
-      slug,
-      user?.userId ?? null,
-    );
-    if (read.isCallerAgnostic) {
-      response.setHeader('Cache-Control', GROUP_LISTINGS_PUBLIC_CACHE);
-    }
+    const read = await this.groups.listVisibleListings(slug, user.userId);
     return read.listings;
   }
 
   // The poster's OWN rooms in this group, in whatever state each is in
-  // (LOC-19). The public read above shows only what a moderator has cleared,
+  // (LOC-19). The group read above shows only what a moderator has cleared,
   // so a member who submitted a room watched it disappear with no surface
   // anywhere that could say it was waiting, had gone up, had a question
   // against it, or had been refused. Member-private, so no cache header: this

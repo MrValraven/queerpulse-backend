@@ -6,6 +6,7 @@ import {
   Community,
 } from '../../communities/entities/community.entity';
 import { ForumThread } from '../../forum/entities/forum-thread.entity';
+import { forumThreadNotHeldByArchiveSql } from '../../forum/forum-community-closure';
 import {
   applyPlatformLogWindow,
   exactTimeSql,
@@ -31,7 +32,8 @@ interface ForumThreadRow {
  * read: the same gate `ForumThreadsService.isThreadForumWide` uses before it
  * emits `FORUM_THREAD_CREATED`. Anonymous, official, held, scheduled, deleted
  * and gated-community threads never appear, except a community thread its own
- * author also cross-posted to the town square, which still shows.
+ * author also cross-posted to the town square, which still shows. A thread
+ * its community's archive holds (ENG-765) stays out as a scheduled one does.
  */
 @Injectable()
 export class ForumThreadSource implements PlatformLogSource {
@@ -67,6 +69,7 @@ export class ForumThreadSource implements PlatformLogSource {
         `("e"."review_state" IS NULL OR "e"."review_state" = 'approved')`,
       )
       .andWhere('"e"."published_at" <= now()')
+      .andWhere(forumThreadNotHeldByArchiveSql('"e"'))
       .andWhere(
         '("e"."community_id" IS NULL OR "e"."cross_posted" = true OR ("c"."access_tier" = :publicTier AND "c"."parent_id" IS NULL AND "c"."archived_at" IS NULL))',
         { publicTier: AccessTier.Public },

@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ContentModerationModule } from '../content-moderation/content-moderation.module';
 import { HandlesModule } from '../handles/handles.module';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { MemberPreferences } from '../preferences/entities/member-preferences.entity';
 import { ActivityVisibilityService } from '../profiles/activity-visibility.service';
 import { Activity } from '../profiles/entities/activity.entity';
@@ -66,6 +67,11 @@ import { PublicProfilesService } from './public-profiles.service';
     // write methods all take an `EntityManager` from their caller, so nothing
     // on this route can reach the registry except to read it.
     HandlesModule,
+    // `PublicCopiesService`: the avatar and work images this page emits are
+    // public copies (`public-copies/...`), because every `/files/*` object is
+    // served to signed-in active members only. It holds no member data: it
+    // copies the image it is handed and records the copy.
+    PublicCopiesModule,
   ],
   controllers: [PublicProfilesController],
   providers: [

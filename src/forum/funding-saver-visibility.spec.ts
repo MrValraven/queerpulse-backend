@@ -1,6 +1,8 @@
 import { RosterRole } from '../communities/entities/community-member.entity';
+import { forumThreadNotHeldByArchiveSql } from './forum-community-closure';
 import {
   forumOpNotTakenDownSql,
+  forumThreadLiveSql,
   forumThreadVisibleSql,
 } from './forum-threads.service';
 import { fundingSaverVisibleSql } from './funding-saver-visibility';
@@ -19,6 +21,12 @@ describe('fundingSaverVisibleSql', () => {
     expect(saverGateSql).toContain(
       '"block"."blocked_id" = "saved"."user_id" AND "block"."blocker_id" = "thread"."author_id"',
     );
+  });
+
+  // ENG-765: a call its community's archive holds reaches no saver either.
+  it('leaves out a call its community archive holds', () => {
+    expect(saverGateSql).toContain(forumThreadLiveSql('"thread"'));
+    expect(saverGateSql).toContain(forumThreadNotHeldByArchiveSql('"thread"'));
   });
 
   it('lets flat and cross-posted threads skip the community gate', () => {
@@ -67,6 +75,21 @@ describe('fundingSaverVisibleSql', () => {
     expect(saverGateSql).toContain(
       `"staff_pm"."role" IN ('${RosterRole.Owner}', '${RosterRole.CoOwner}', '${RosterRole.Mod}')`,
     );
+  });
+
+  it("holds a saved call to the community's own closures for the saver, cross-posted calls included (SEC-166, ENG-745)", () => {
+    expect(saverGateSql).toMatch(
+      /"thread"\."community_id" IS NULL\s*OR EXISTS \(\s*SELECT 1 FROM "communities" "closure_c"\s*WHERE "closure_c"\."id" = "thread"\."community_id"/,
+    );
+    expect(saverGateSql).toContain('"closure_c"."archived_at" IS NULL');
+    expect(saverGateSql).toContain(`"closure_cm"."subject_type" = 'community'`);
+    expect(saverGateSql).toContain(
+      '"closure_mem"."user_id" = "saved"."user_id"',
+    );
+    expect(saverGateSql).toContain(
+      '"closure_staff_mem"."user_id" = "saved"."user_id"',
+    );
+    expect(saverGateSql).toContain('"closure_parent"."archived_at" IS NULL');
   });
 
   it('binds no parameters, named or numbered, so callers keep their own numbering', () => {

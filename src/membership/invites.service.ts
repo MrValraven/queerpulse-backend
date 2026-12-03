@@ -27,6 +27,9 @@ import {
 import { User, UserStatus } from '../users/entities/user.entity';
 import { UsersService } from '../users/users.service';
 import { SignupRejectedError } from '../auth/errors/signup-rejected.error';
+import { toImageUrl } from '../common/image-url';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { Invite, InviteStatus } from './entities/invite.entity';
 import {
   InviteQuotaView,
@@ -132,6 +135,7 @@ export class InvitesService {
     private readonly config: ConfigService,
     private readonly recognitionEntitlements: RecognitionEntitlementsService,
     private readonly ambassadorStatus: AmbassadorStatusService,
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   async createInvite(
@@ -344,20 +348,52 @@ export class InvitesService {
       this.usersService.findByIdWithProfile(invite.inviterId),
       this.usersService.countActiveMembers(),
     ]);
-    // The ambassador line rides on the inviter card, which only a usable
-    // invite from an active inviter carries, so nothing else asks.
-    const isInviterAmbassador =
+    // The ambassador line and the photo ride on the inviter card, which only
+    // a usable invite from an active inviter carries, so nothing else asks.
+    let isInviterAmbassador = false;
+    let inviterAvatarUrl: string | null = null;
+    if (
       inviter?.status === UserStatus.Active &&
       resolveInviteStatus(invite, now) === 'valid'
-        ? await this.ambassadorStatus.isVisibleAmbassador(inviter.id)
-        : false;
+    ) {
+      [isInviterAmbassador, inviterAvatarUrl] = await Promise.all([
+        this.ambassadorStatus.isVisibleAmbassador(inviter.id),
+        this.publicInviterAvatarUrl(invite, inviter),
+      ]);
+    }
     return toPublicInviteView(
       invite,
       inviter,
       memberCount,
       now,
       isInviterAmbassador,
+      inviterAvatarUrl,
     );
+  }
+
+  /**
+   * Members-only images: the invite link is read signed out, so the
+   * inviter's photo goes out as a public copy (`invite-inviter-avatar`, keyed
+   * by the inviter and this invite), served only while this link still shows
+   * the inviter card. Null while the inviter hides their photo ("Show your
+   * photo" off, the `toVisibleAvatarUrl` gate) or has none. Best effort: a
+   * failed copy answers null and the card shows initials.
+   */
+  private async publicInviterAvatarUrl(
+    invite: Invite,
+    inviter: User,
+  ): Promise<string | null> {
+    const profile = inviter.profile;
+    if (!profile?.photoVisible || !profile.avatarUrl) return null;
+    const publicAvatarValue = await this.publicCopies.publicValueFor(
+      {
+        surface: PublicCopySurface.InviteInviterAvatar,
+        userId: inviter.id,
+        targetRef: invite.id,
+      },
+      profile.avatarUrl,
+    );
+    return toImageUrl(publicAvatarValue);
   }
 
   // Returns a mapped view (never raw entities): whitelisted fields only, plus a

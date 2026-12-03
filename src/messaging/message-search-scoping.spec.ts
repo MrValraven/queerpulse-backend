@@ -1,6 +1,10 @@
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
 import { escapeLikeTerm } from '../common/like-escape';
 import { ConnectionsService } from '../connections/connections.service';
 import { IdentityKind } from '../identities/entities/identity.entity';
@@ -547,17 +551,24 @@ describe('MessagesService.searchMessages scoping (ENG-268 / ENG-252 / ENG-251)',
   });
 
   describe('hit mapping', () => {
-    it('carries kind and the resolved attachment on an image hit', async () => {
+    beforeAll(() => setImageUrlBase('https://api.test'));
+    afterAll(() => resetImageUrlBaseForTesting());
+
+    it('carries kind and the message reference attachment on an image hit', async () => {
+      const imageMessageId = 'ab000000-0000-4000-8000-000000000001';
+      const uploaderId = 'ab000000-0000-4000-8000-000000000002';
+      const imageKey = `message-images/${uploaderId}/ab000000-0000-4000-8000-000000000003.jpg`;
+      const attachmentRouteUrl = `https://api.test/files/messages/${imageMessageId}/0`;
       qb.getMany.mockResolvedValueOnce([
         buildMessageRow({
-          id: 'm1',
+          id: imageMessageId,
           conversationId: 'c1',
           senderId: 'u2',
           body: 'check this photo',
           kind: MessageKind.Image,
           attachment: {
-            url: 'https://cdn.example.com/photo.jpg',
-            previewUrl: 'https://cdn.example.com/photo-preview.jpg',
+            url: imageKey,
+            previewUrl: imageKey,
             width: 800,
             height: 600,
             provider: 'upload',
@@ -575,17 +586,18 @@ describe('MessagesService.searchMessages scoping (ENG-268 / ENG-252 / ENG-251)',
       const result = await service.searchMessages('me', 'photo');
       expect(result.hits).toHaveLength(1);
       expect(result.hits[0]).toMatchObject({
-        id: 'm1',
+        id: imageMessageId,
         conversationId: 'c1',
         kind: 'image',
         attachment: {
-          url: 'https://cdn.example.com/photo.jpg',
-          previewUrl: 'https://cdn.example.com/photo-preview.jpg',
+          url: attachmentRouteUrl,
+          previewUrl: attachmentRouteUrl,
           width: 800,
           height: 600,
           provider: 'upload',
         },
       });
+      expect(JSON.stringify(result.hits[0])).not.toContain(uploaderId);
     });
 
     it('carries a null attachment on a plain-text hit', async () => {

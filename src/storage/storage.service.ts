@@ -35,6 +35,7 @@ import {
   HOMEPAGE_LANDING_SCOPED_PREFIX,
   MEMBER_AVATAR_PREFIX,
   PERSONA_SCOPED_PREFIX,
+  PUBLIC_COPY_PREFIX,
   STUDIO_LANDING_SCOPED_PREFIX,
   STUDIO_SCENE_SCOPED_PREFIX,
   isPersonaScopedExtension,
@@ -42,6 +43,7 @@ import {
   isHomepageLandingScopedKey,
   isMemberAvatarKey,
   isMemberScopedKey,
+  isPublicCopyKey,
   isStorageKey,
   STUDIO_KEPT_AUDIO_PREFIX,
   isStudioAudioKey,
@@ -655,20 +657,79 @@ export class StorageService {
     // carry one.
     // A scene-scoped key names no owner either (Studio discovery), nor does a
     // landing-scoped key (Studio page photos), nor a homepage-landing-scoped
-    // key (homepage member photos), nor (SEC-136) an owner-free member
-    // avatar key, whose copy would land under `member-avatars/<userId>/…`.
+    // key (homepage images), nor a public copy key (members-only images),
+    // nor (SEC-136) an owner-free member avatar key, whose copy would land
+    // under `member-avatars/<userId>/…`.
     if (
       !kindSpec ||
       isPersonaScopedKey(sourceKey) ||
       isMemberAvatarKey(sourceKey) ||
       isStudioSceneScopedKey(sourceKey) ||
       isStudioLandingScopedKey(sourceKey) ||
-      isHomepageLandingScopedKey(sourceKey)
+      isHomepageLandingScopedKey(sourceKey) ||
+      isPublicCopyKey(sourceKey)
     ) {
       throw new BadRequestException('Invalid storage key');
     }
     const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
     const key = `${kindSpec.prefix}/${ownerUserId}/${randomUUID()}${extension}`;
+    const bucket = this.requireConfig('storage.bucket');
+    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
+    // `CopySource` needs no URL encoding.
+    await this.storageClient().send(
+      new CopyObjectCommand({
+        Bucket: bucket,
+        CopySource: `${bucket}/${sourceKey}`,
+        Key: key,
+      }),
+    );
+    return key;
+  }
+
+  /**
+   * SEC-160: copies one member image upload to a fresh key of ANOTHER kind,
+   * `targetKind`, owned by `ownerUserId`, inside the bucket, and returns the
+   * new key. A photo slot (a community post, a listing slot) that is saved
+   * with one of the member's own photos of another kind (an avatar or a
+   * story cover reused from Your photos) stores this copy, so the raw key
+   * route serves it under the slot's own rules (`SlotPhotoKeysService`).
+   * The source is left in place: it still belongs to the member's library.
+   *
+   * The source is a legacy member key (`<prefix>/<userId>/<uuid><ext>`) or
+   * an owner-free member avatar key (`member-avatars/<uuid>/<uuid><ext>`).
+   * Refused with `Invalid storage key`: any other key (persona, scene,
+   * landing, VJ, Studio audio), a session-gated source (a DM image, an event
+   * photo), whose bytes must never land under a public prefix, an extension
+   * the target kind does not accept, and the targets this copy must never
+   * mint (`avatar`, whose new keys are owner-free, and every session-gated
+   * kind). The extension is kept, so the copy's served content type is the
+   * source's. Throws when the source object is missing (`NoSuchKey`), which
+   * `isMissingObjectError` recognises.
+   */
+  async copyObjectToOwnerAsKind(
+    sourceKey: string,
+    ownerUserId: string,
+    targetKind: UploadKind,
+  ): Promise<string> {
+    const sourceKindSpec = parseStorageKey(sourceKey);
+    const targetKindSpec = UPLOAD_KIND_SPECS[targetKind];
+    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
+    const isAcceptedExtension = Object.values(
+      StorageService.contentTypeTableFor(targetKind),
+    ).some((typeSpec) => typeSpec.extension === extension);
+    if (
+      !sourceKindSpec ||
+      sourceKindSpec.requiresSession ||
+      !isMemberScopedKey(sourceKey) ||
+      !isPersonaScopedExtension(extension) ||
+      !targetKindSpec ||
+      targetKindSpec.requiresSession ||
+      targetKind === 'avatar' ||
+      !isAcceptedExtension
+    ) {
+      throw new BadRequestException('Invalid storage key');
+    }
+    const key = `${targetKindSpec.prefix}/${ownerUserId}/${randomUUID()}${extension}`;
     const bucket = this.requireConfig('storage.bucket');
     // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
     // `CopySource` needs no URL encoding.
@@ -696,7 +757,9 @@ export class StorageService {
    * `allowsPersonaScopedSource`: the unlink gives every image a fresh key,
    * including ones the persona showed while it was linked, and a persona
    * copied from another persona never shares a key with it. Everywhere else
-   * a persona-scoped key is already where it belongs.
+   * a persona-scoped key is already where it belongs. A public copy key is
+   * refused: it is a server-made copy for a signed-out surface, owned by the
+   * `public_copies` registry, and never a persona's source image.
    */
   async copyObjectToPersonaScope(
     sourceKey: string,
@@ -705,6 +768,7 @@ export class StorageService {
     const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
     if (
       !parseStorageKey(sourceKey) ||
+      isPublicCopyKey(sourceKey) ||
       (isPersonaScopedKey(sourceKey) && !options.allowsPersonaScopedSource) ||
       !isPersonaScopedExtension(extension)
     ) {
@@ -786,21 +850,33 @@ export class StorageService {
   }
 
   /**
-   * Homepage landing: copies a member-scoped image upload (a staff member's
-   * `work-image` homepage photo for a featured member) to a fresh
-   * HOMEPAGE-LANDING-SCOPED key (`homepage-landing/<uuid>/<uuid><ext>`, see
+   * Homepage landing: copies an image to a fresh HOMEPAGE-LANDING-SCOPED key
+   * (`homepage-landing/<uuid>/<uuid><ext>`, see
    * `HOMEPAGE_LANDING_SCOPED_PREFIX`) inside the bucket and returns the new
-   * key, so the public homepage never publishes the uploader's user id. The
-   * source object is left in place for the orphan sweep. Throws when the
-   * source object is missing (`NoSuchKey`), which `isMissingObjectError`
-   * recognises. A session-gated source (a DM image, an event photo) is
-   * refused as well: its bytes must never land under a public prefix.
+   * key, so the public homepage never publishes a members-only key. The
+   * source object is left in place: the caller decides what still points at
+   * it. Throws when the source object is missing (`NoSuchKey`), which
+   * `isMissingObjectError` recognises.
+   *
+   * Accepted sources, each an image key: a legacy member key that names its
+   * uploader (a staff member's `work-image` homepage photo, a community or
+   * gathering cover, a story cover), an owner-free member avatar key (a
+   * featured member's own avatar) and a persona-scoped key. Refused with
+   * `Invalid storage key`: a restricted source (a DM image, an event photo),
+   * whose bytes must never land under a signed-out readable prefix, every
+   * scoped copy (`homepage-landing`, `studio-landing`, `public-copies`), and
+   * any other key (scene, VJ, Studio audio).
    */
   async copyObjectToHomepageLandingScope(sourceKey: string): Promise<string> {
     const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
+    const isAllowedSourceShape =
+      storageKeyOwnerId(sourceKey) !== null ||
+      isMemberAvatarKey(sourceKey) ||
+      isPersonaScopedKey(sourceKey);
     if (
-      storageKeyOwnerId(sourceKey) === null ||
-      parseStorageKey(sourceKey)?.requiresSession === true ||
+      !isAllowedSourceShape ||
+      StorageService.isScopedCopyKey(sourceKey) ||
+      parseStorageKey(sourceKey)?.requiresSession !== false ||
       !isPersonaScopedExtension(extension)
     ) {
       throw new BadRequestException('Invalid storage key');
@@ -817,6 +893,58 @@ export class StorageService {
       }),
     );
     return key;
+  }
+
+  /**
+   * Members-only images: copies an image to a fresh PUBLIC COPY key
+   * (`public-copies/<uuid>/<uuid><ext>`, see `PUBLIC_COPY_PREFIX`) inside the
+   * bucket and returns the new key. `PublicCopiesService` calls it when a
+   * surface that stays reachable signed out (an opt-in public profile, a
+   * community teaser, an Open persona page, a council seat) needs one of its
+   * members-only images, records the copy in `public_copies`, and the files
+   * route serves it only while that surface stays public. The source object
+   * is left in place. Throws when the source object is missing (`NoSuchKey`),
+   * which `isMissingObjectError` recognises.
+   *
+   * Accepts an image key of any kind whose reads are open to every signed-in
+   * active member. Refused with `Invalid storage key`: a key that does not
+   * parse, a restricted source (a DM image, an event photo, VJ and Studio
+   * audio), whose bytes must never land under a signed-out readable prefix, a
+   * scoped copy (`homepage-landing`, `studio-landing`, `public-copies`), which
+   * already names nobody, and a non-image extension (a listing menu PDF).
+   */
+  async copyObjectToPublicCopyScope(sourceKey: string): Promise<string> {
+    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
+    if (
+      parseStorageKey(sourceKey)?.requiresSession !== false ||
+      StorageService.isScopedCopyKey(sourceKey) ||
+      !isPersonaScopedExtension(extension)
+    ) {
+      throw new BadRequestException('Invalid storage key');
+    }
+    const key = `${PUBLIC_COPY_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
+    const bucket = this.requireConfig('storage.bucket');
+    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
+    // `CopySource` needs no URL encoding.
+    await this.storageClient().send(
+      new CopyObjectCommand({
+        Bucket: bucket,
+        CopySource: `${bucket}/${sourceKey}`,
+        Key: key,
+      }),
+    );
+    return key;
+  }
+
+  /** Whether a key is a server-made copy for a signed-out surface
+   *  (`homepage-landing`, `studio-landing`, `public-copies`). A copy names
+   *  nobody already, so the copy helpers never take one as a source. */
+  private static isScopedCopyKey(key: string): boolean {
+    return (
+      isHomepageLandingScopedKey(key) ||
+      isStudioLandingScopedKey(key) ||
+      isPublicCopyKey(key)
+    );
   }
 
   /**

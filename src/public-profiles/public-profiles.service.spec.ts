@@ -3,8 +3,17 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { SelectQueryBuilder } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
 import { HandlesService } from '../handles/handles.service';
 import { MemberPreferences } from '../preferences/entities/member-preferences.entity';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import {
+  PublicCopiesService,
+  PublicCopyTarget,
+} from '../public-copies/public-copies.service';
 import { Activity } from '../profiles/entities/activity.entity';
 import { ActivityVisibilityService } from '../profiles/activity-visibility.service';
 import { SocialLink } from '../profiles/entities/social-link.entity';
@@ -143,12 +152,40 @@ class FakeQueryBuilder {
 
 type Params = Record<string, unknown>;
 
+const AVATAR_COPY_KEY =
+  'public-copies/0b8e3f1c-6a2d-4c55-9e0f-2d7a1b3c4d5e/1f2e3d4c-5b6a-4789-8abc-def012345678.webp';
+const WORK_COPY_KEY =
+  'public-copies/2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f/3d4e5f6a-7b8c-4d9e-8f01-2a3b4c5d6e7f.jpg';
+
+/**
+ * A stand-in for `PublicCopiesService.publicValueFor` that behaves like it:
+ * an external `https://` value passes through, a storage key answers the
+ * copy key for its surface, and an empty value answers null.
+ */
+function fakePublicValueFor(
+  target: PublicCopyTarget,
+  sourceValue: string | null,
+): Promise<string | null> {
+  if (!sourceValue) {
+    return Promise.resolve(null);
+  }
+  if (sourceValue.startsWith('https://')) {
+    return Promise.resolve(sourceValue);
+  }
+  return Promise.resolve(
+    target.surface === PublicCopySurface.ProfileAvatar
+      ? AVATAR_COPY_KEY
+      : WORK_COPY_KEY,
+  );
+}
+
 describe('PublicProfilesService', () => {
   let service: PublicProfilesService;
   let builder: FakeQueryBuilder;
   let fixtures: Fixture[];
   let socialRows: SocialLink[];
   let workRows: WorkItem[];
+  let publicCopies: { publicValueFor: jest.Mock; publicValuesFor: jest.Mock };
 
   // Every field on the entity is populated, including the ones that must never
   // be published — a fixture with `identities: []` would let a leak pass
@@ -222,6 +259,21 @@ describe('PublicProfilesService', () => {
         return builder as unknown as SelectQueryBuilder<Profile>;
       }),
     };
+    // `publicValuesFor` resolves each target of its batch through the
+    // `publicValueFor` stand-in, so the per-target assertions below read
+    // every target the batch held.
+    const publicValueFor = jest.fn(fakePublicValueFor);
+    publicCopies = {
+      publicValueFor,
+      publicValuesFor: jest.fn(
+        (targets: PublicCopyTarget[], sourceValues: (string | null)[]) =>
+          Promise.all(
+            targets.map((target, index) =>
+              publicValueFor(target, sourceValues[index] ?? null),
+            ),
+          ),
+      ),
+    };
     const socialLinks = { find: jest.fn(() => Promise.resolve(socialRows)) };
     const workItems = { find: jest.fn(() => Promise.resolve(workRows)) };
     const activities = { find: jest.fn(() => Promise.resolve([])) };
@@ -264,10 +316,17 @@ describe('PublicProfilesService', () => {
             previousProfileOwnerOf: jest.fn().mockResolvedValue(null),
           },
         },
+        // Members-only images: the page emits public copies. The fake
+        // answers like the real service (external URLs pass through).
+        { provide: PublicCopiesService, useValue: publicCopies },
       ],
     }).compile();
 
     service = module.get(PublicProfilesService);
+  });
+
+  afterEach(() => {
+    resetImageUrlBaseForTesting();
   });
 
   describe('a published, active member', () => {
@@ -375,6 +434,106 @@ describe('PublicProfilesService', () => {
         where: { userId: 'u1' },
         order: { position: 'ASC' },
       });
+    });
+  });
+
+  // Members-only images: every `/files/*` object is served to signed-in
+  // active members only, so the open web gets public copies that name
+  // nobody, made only after the gates passed.
+  describe('public image copies', () => {
+    beforeEach(() => {
+      setImageUrlBase('https://api.example');
+    });
+
+    it('emits only the avatar public copy', async () => {
+      const privateKey =
+        'member-avatars/4a5b6c7d-8e9f-4a0b-9c1d-2e3f4a5b6c7d/5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e.webp';
+      fixtures = [published({ avatarUrl: privateKey })];
+
+      const result = await service.getBySlug('ada');
+
+      expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+        { surface: PublicCopySurface.ProfileAvatar, userId: 'u1' },
+        privateKey,
+      );
+      expect(result.avatarUrl).toBe(
+        `https://api.example/files/${AVATAR_COPY_KEY}`,
+      );
+      expect(JSON.stringify(result)).not.toContain(privateKey);
+    });
+
+    it('asks for no avatar copy while photoVisible is off', async () => {
+      fixtures = [
+        published({ avatarUrl: 'avatars/u1/a.webp', photoVisible: false }),
+      ];
+
+      const result = await service.getBySlug('ada');
+
+      expect(result.avatarUrl).toBeNull();
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalledWith(
+        expect.objectContaining({ surface: PublicCopySurface.ProfileAvatar }),
+        expect.anything(),
+      );
+    });
+
+    it('emits each work image as its own copy keyed by the work item id', async () => {
+      const privateWorkKey = 'work-images/u1/w1.jpg';
+      const [workRow] = workRows;
+      if (!workRow) throw new Error('Expected the fixture to hold a work item');
+      workRow.imageUrl = privateWorkKey;
+
+      const result = await service.getBySlug('ada');
+
+      expect(publicCopies.publicValuesFor).toHaveBeenCalledTimes(1);
+      expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+        {
+          surface: PublicCopySurface.ProfileWork,
+          userId: 'u1',
+          targetRef: 'w1',
+        },
+        privateWorkKey,
+      );
+      expect(result.work[0]?.imageUrl).toBe(
+        `https://api.example/files/${WORK_COPY_KEY}`,
+      );
+      expect(JSON.stringify(result)).not.toContain(privateWorkKey);
+    });
+
+    it('shows no image when a copy cannot be made, and still serves the page', async () => {
+      fixtures = [published({ avatarUrl: 'avatars/u1/a.webp' })];
+      publicCopies.publicValueFor.mockResolvedValue(null);
+
+      const result = await service.getBySlug('ada');
+
+      expect(result.avatarUrl).toBeNull();
+      expect(result.displayName).toBe('Ada Lovelace');
+    });
+
+    it('makes no copy for a page that fails the gate', async () => {
+      fixtures = [{ ...published(), publicEnabled: false }];
+
+      await expect(service.getBySlug('ada')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+
+      expect(publicCopies.publicValuesFor).not.toHaveBeenCalled();
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+    });
+
+    it('makes no copy for a taken-down member', async () => {
+      (
+        service as unknown as {
+          contentModeration: { statesForAnyType: jest.Mock };
+        }
+      ).contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['u1', { hidden: true, removed: false }]]),
+      );
+
+      await expect(service.getBySlug('ada')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
     });
   });
 

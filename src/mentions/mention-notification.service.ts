@@ -22,6 +22,7 @@ import { Listing } from '../listings/entities/listing.entity';
 import { Event, EventStatus } from '../events/entities/event.entity';
 import { EventAudienceGateService } from '../events/event-audience-gate.service';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
+import { isThreadHeldByArchive } from '../forum/forum-community-closure';
 import { ConversationParticipant } from '../messaging/entities/conversation-participant.entity';
 import { seatExcludedFromMailboxPredicate } from '../messaging/mailbox-seats';
 import {
@@ -91,10 +92,15 @@ export function threadPassesPublishGate(
  * their threads reach a reader through that reader's standing in them.
  *
  * `community` is the thread's own community row. A global or cross-posted
- * thread answers true without one, so callers pass `undefined` to ask that
- * cheaper question before loading it. For any other community thread,
+ * thread answers true without one. For any other community thread,
  * `undefined` (not loaded, or not found) answers false, the privacy-safe
  * reading.
+ *
+ * The tier half of the gate only. It reads no takedown, no archive of a
+ * cross-posted thread's community and no space parent, so a caller applies
+ * those closures first and asks this only for a thread past them
+ * (`forumThreadCommunityReaders` here, `isCommunityThreadReadable` in
+ * `mention-name-resolve.service.ts`, SEC-169).
  */
 export function isThreadOpenToEveryMember(
   thread: Pick<ForumThread, 'communityId' | 'crossPosted'>,
@@ -115,7 +121,7 @@ export function isThreadOpenToEveryMember(
  * communities module's own effective-role rule (`resolveEffectiveRole`): at
  * top level, any roster row; inside a space, a space roster row that still
  * sits under a parent roster row, or staff standing in the parent. Exactly the
- * readers the forum's `isCommunityHiddenFrom` and a community board's
+ * readers the forum's `isCommunityThreadHiddenFrom` and a community board's
  * `assertViewable` admit past a gated tier.
  */
 export function holdsEffectiveCommunityRole(
@@ -794,10 +800,18 @@ export class MentionNotificationService {
    * 1. The publish gate (`threadPassesPublishGate`). A scheduled thread, or
    *    one pending or refused in review, is readable by its author and
    *    platform staff alone, so a reply written in it notifies nobody else.
-   * 2. The community audience (`isThreadOpenToEveryMember`). A thread in no
-   *    community, a cross-posted one, or one in a top-level live public
-   *    community reaches every member; any other community thread reaches
-   *    that community's effective roster.
+   *    A thread its community's archive holds (`isThreadHeldByArchive`,
+   *    ENG-765) is narrowed the same way once its community row is in.
+   * 2. The community audience (`forumThreadCommunityReaders`). A thread in
+   *    no community reaches every member, and a thread whose community row
+   *    is gone reaches nobody (ENG-745). Otherwise the community's own
+   *    closures come first, as on the thread page (SEC-168): a community a
+   *    moderator hid or removed reaches its effective staff alone, and an
+   *    archived community or a space under a gone, archived or taken-down
+   *    parent reaches its effective roster alone, a cross-posted thread
+   *    included. Past those, a cross-posted thread or one in a top-level
+   *    public community reaches every member (`isThreadOpenToEveryMember`);
+   *    any other community thread reaches the effective roster.
    * 3. The author block. Anyone blocked either way with the thread's author
    *    is dropped (`BlockFilterService.blockedUserIds`), platform staff
    *    included: the forum 404s the thread for that pair with no staff
@@ -807,10 +821,12 @@ export class MentionNotificationService {
    * through `getBySlug`, which lets them read an unpublished thread and a
    * gated community's thread with no seat in it.
    *
-   * Two queries for any candidate count (thread, then its community), plus
-   * one roster read when the community is gated, one role read only when a
-   * gate would otherwise drop somebody, and one block read when the thread
-   * has an author and anybody is left.
+   * For a community thread, three queries for any candidate count (thread,
+   * its community, the community's takedown state), two more for the parent
+   * of a cross-posted space thread, plus one roster read when the audience
+   * is the roster or the staff, one role read only when a gate would
+   * otherwise drop somebody, and one block read when the thread has an
+   * author and anybody is left.
    */
   private async forumThreadReaders(
     threadSlug: unknown,
@@ -828,6 +844,7 @@ export class MentionNotificationService {
         crossPosted: true,
         publishedAt: true,
         reviewState: true,
+        fannedOutAt: true,
         isAnonymous: true,
         isOfficial: true,
       },
@@ -868,7 +885,12 @@ export class MentionNotificationService {
   private async forumThreadGateReaders(
     thread: Pick<
       ForumThread,
-      'authorId' | 'communityId' | 'crossPosted' | 'publishedAt' | 'reviewState'
+      | 'authorId'
+      | 'communityId'
+      | 'crossPosted'
+      | 'publishedAt'
+      | 'reviewState'
+      | 'fannedOutAt'
     >,
     candidateUserIds: string[],
   ): Promise<Set<string>> {
@@ -893,33 +915,103 @@ export class MentionNotificationService {
     if (!publishGateReaders.length) {
       return new Set();
     }
-    // A thread in no community, or a cross-posted one, needs no community
-    // row to answer; the call below reads one only for the rest.
-    if (isThreadOpenToEveryMember(thread, undefined)) {
+    if (thread.communityId === null) {
       return new Set(publishGateReaders);
     }
-    const community = thread.communityId
-      ? await this.communities.findOne({ where: { id: thread.communityId } })
-      : null;
+    // A cross-posted thread reads its community row too: an archive or a
+    // takedown closes it with the rest of the community (SEC-168), and a
+    // missing row fails closed, as the thread page does.
+    const community = await this.communities.findOne({
+      where: { id: thread.communityId },
+    });
     if (!community) {
       return new Set();
     }
-    if (isThreadOpenToEveryMember(thread, community)) {
-      return new Set(publishGateReaders);
+    // ENG-765: a thread its community's archive holds stays unpublished, so
+    // it reaches its author and platform staff alone, as a scheduled one.
+    if (isThreadHeldByArchive(thread, community.archivedAt)) {
+      const hasNonAuthorCandidate = publishGateReaders.some(
+        (userId) => userId !== thread.authorId,
+      );
+      const staffUserIds = hasNonAuthorCandidate
+        ? await loadPlatformStaff()
+        : new Set<string>();
+      publishGateReaders = publishGateReaders.filter(
+        (userId) => userId === thread.authorId || staffUserIds.has(userId),
+      );
+      if (!publishGateReaders.length) {
+        return new Set();
+      }
     }
-    const rosterReaders = await this.effectiveRosterOf(
+    const communityReaders = await this.forumThreadCommunityReaders(
+      thread,
       community,
       publishGateReaders,
     );
-    if (rosterReaders.size === publishGateReaders.length) {
-      return rosterReaders;
+    if (communityReaders.size === publishGateReaders.length) {
+      return communityReaders;
     }
     const staffUserIds = await loadPlatformStaff();
     return new Set(
       publishGateReaders.filter(
-        (userId) => rosterReaders.has(userId) || staffUserIds.has(userId),
+        (userId) => communityReaders.has(userId) || staffUserIds.has(userId),
       ),
     );
+  }
+
+  /**
+   * Gate 2 of `forumThreadReaders` for a thread in a loaded community, before
+   * the platform staff bypass: the readers the thread page's
+   * `isCommunityThreadHiddenFrom` admits, in its order. The community's
+   * takedown closes it to everyone but its effective staff; an archive, or a
+   * space whose parent is gone, archived or taken down, closes it to
+   * everyone with no effective role; past those closures a cross-posted
+   * thread or one in a top-level public community reaches everyone
+   * (`isThreadOpenToEveryMember`), and any other thread its effective
+   * roster. A read that throws propagates, so the caller drops the
+   * notification (fails closed).
+   */
+  private async forumThreadCommunityReaders(
+    thread: Pick<ForumThread, 'communityId' | 'crossPosted'>,
+    community: Community,
+    candidateUserIds: string[],
+  ): Promise<Set<string>> {
+    const moderation = await this.contentModeration.stateFor(
+      COMMUNITY_MODERATION_SUBJECT_TYPE,
+      community.slug,
+    );
+    if (moderation.hidden || moderation.removed) {
+      return this.effectiveStaffOf(community, candidateUserIds);
+    }
+    const isOpenToEveryMember =
+      !community.archivedAt &&
+      isThreadOpenToEveryMember(thread, community) &&
+      !(await this.isSpaceParentClosed(community));
+    if (isOpenToEveryMember) {
+      return new Set(candidateUserIds);
+    }
+    return this.effectiveRosterOf(community, candidateUserIds);
+  }
+
+  /**
+   * True when `community` is a space whose parent row is gone, archived or
+   * taken down: the parent closure of `assertCommunityInteriorReadable`,
+   * which leaves the space to the viewers with a role in it. False for a
+   * top-level community, with no read.
+   */
+  private async isSpaceParentClosed(
+    community: Pick<Community, 'parentId'>,
+  ): Promise<boolean> {
+    if (!community.parentId) return false;
+    const parent = await this.communities.findOne({
+      where: { id: community.parentId },
+    });
+    if (!parent || parent.archivedAt) return true;
+    const parentModeration = await this.contentModeration.stateFor(
+      COMMUNITY_MODERATION_SUBJECT_TYPE,
+      parent.slug,
+    );
+    return parentModeration.hidden || parentModeration.removed;
   }
 
   /**

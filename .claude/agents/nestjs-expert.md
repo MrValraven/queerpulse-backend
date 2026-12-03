@@ -58,9 +58,10 @@ implementing a feature.
 
 1. **Ground in the reference + spec.** Confirm the exact Nest API and the
    project's decided behavior before writing code.
-2. **Follow the modular structure.** One feature module per domain
-   (`auth`, `users`/`profiles`, `membership`, `vouch`, `connections`,
-   `messaging`, `events`, `notifications`). Controller → service → repository.
+2. **Follow the existing modules.** The backend is a full domain app with one
+   feature module per `src/<feature>/` directory, registered in
+   `src/app.module.ts`; read the neighbouring module and match its shape.
+   Controller → service → repository.
    Register providers/exports correctly; avoid circular deps (use `forwardRef`
    only when unavoidable).
 3. **DTOs + validation always.** Every request body gets a DTO with

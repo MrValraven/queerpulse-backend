@@ -14,6 +14,7 @@ import {
   CINEMA_SUBMISSION_OPEN_STATUSES,
   type CinemaSubmissionStatus,
   type CinemaSubmissionVideoStatus,
+  type CinemaVideoFailureReason,
 } from './cinema.constants';
 import { CinemaSubmission } from './entities/cinema-submission.entity';
 import { MuxService, type AssetState } from './mux.service';
@@ -23,6 +24,9 @@ export interface SubmissionAssetReadyMeta {
   playbackId: string | null;
   durationSeconds: number | null;
   aspectRatio: string | null;
+  /** Whether the asset carries a picture. Null when the event did not carry
+   *  the track list: `onAssetReady` then reads it from Mux before deciding. */
+  hasVideoTrack: boolean | null;
 }
 
 // An error name is the only part of a Mux failure safe to log: messages can
@@ -188,6 +192,7 @@ export class CinemaSubmissionVideoService {
         playbackId: asset.playbackId,
         durationSeconds: asset.durationSeconds,
         aspectRatio: asset.aspectRatio,
+        hasVideoTrack: asset.hasVideoTrack,
       });
     } else if (asset.status === 'errored') {
       await this.onAssetErrored(assetId);
@@ -206,23 +211,27 @@ export class CinemaSubmissionVideoService {
     if (!submission || submission.videoStatus !== 'processing') {
       return;
     }
+    const hasVideoTrack =
+      meta.hasVideoTrack ?? (await this.readHasVideoTrackOrNull(assetId));
+    if (hasVideoTrack === null) {
+      // Mux no longer knows the asset (404), or sent no track list. Nothing
+      // is refused on missing data: the row stays processing for sweep step 2.
+      return;
+    }
+    if (!hasVideoTrack) {
+      // An audio-only file declared as video: it would play as a black screen.
+      await this.refuseReadyAsset(
+        submission,
+        assetId,
+        'cinema_video_no_picture',
+      );
+      return;
+    }
     const isTooLong =
       meta.durationSeconds !== null &&
       meta.durationSeconds > CINEMA_LIMITS.submissionVideoMaxDurationSeconds;
     if (isTooLong) {
-      // D7: the asset id is kept when Mux does not confirm the deletion, so
-      // the next upload, a decision or the sweep retries it.
-      const hasDeletedAsset = await this.deleteAssetReportingSuccess(
-        assetId,
-        submission.id,
-      );
-      await this.transitionOpen('muxAssetId', assetId, ['processing'], {
-        videoStatus: 'failed',
-        videoFailureReason: 'cinema_video_too_long',
-        muxUploadId: null,
-        muxPlaybackId: null,
-        ...(hasDeletedAsset ? { muxAssetId: null } : {}),
-      });
+      await this.refuseReadyAsset(submission, assetId, 'cinema_video_too_long');
       return;
     }
     const isClaimed = await this.transitionOpen(
@@ -566,8 +575,8 @@ export class CinemaSubmissionVideoService {
     });
   }
 
-  // D7 retry: a too-long or errored file whose deletion failed keeps its id on
-  // a failed row; it is never played, so it is deleted here.
+  // D7 retry: a too-long, no-picture or errored file whose deletion failed
+  // keeps its id on a failed row; it is never played, so it is deleted here.
   private async sweepFailedAssets(): Promise<void> {
     const rows = await this.submissions.find({
       where: {
@@ -715,6 +724,37 @@ export class CinemaSubmissionVideoService {
       { submissionId: submission.id, uploadId },
     );
     return true;
+  }
+
+  // Deletes a ready asset the submission cannot keep, then fails the file with
+  // `reason`. D7: the asset id is kept when Mux does not confirm the deletion,
+  // so the next upload, a decision or the sweep retries it.
+  private async refuseReadyAsset(
+    submission: CinemaSubmission,
+    assetId: string,
+    reason: CinemaVideoFailureReason,
+  ): Promise<void> {
+    const hasDeletedAsset = await this.deleteAssetReportingSuccess(
+      assetId,
+      submission.id,
+    );
+    await this.transitionOpen('muxAssetId', assetId, ['processing'], {
+      videoStatus: 'failed',
+      videoFailureReason: reason,
+      muxUploadId: null,
+      muxPlaybackId: null,
+      ...(hasDeletedAsset ? { muxAssetId: null } : {}),
+    });
+  }
+
+  // Reads the track list of a ready asset whose event did not carry it. An
+  // asset Mux no longer knows (404) answers null; other failures throw, so
+  // Mux retries the webhook.
+  private async readHasVideoTrackOrNull(
+    assetId: string,
+  ): Promise<boolean | null> {
+    const asset = await this.readAssetOrNull(assetId);
+    return asset === null ? null : asset.hasVideoTrack;
   }
 
   // An asset Mux no longer knows (404) answers null.

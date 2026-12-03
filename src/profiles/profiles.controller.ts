@@ -339,7 +339,7 @@ export class ProfilesController {
   })
   @ApiOkResponse({
     description:
-      'The shared accepted-connection count and up to 2 of their names. A zero count and no names when the viewer only gets the limited profile card; the count with no names when the member keeps their trust network private.',
+      'The shared accepted-connection count and up to 2 of their names. A mutual the caller cannot see in the member directory, or who keeps their own trust network private, is left out of both. A zero count and no names when the viewer only gets the limited profile card; the count with no names when the member keeps their trust network private.',
   })
   @ApiUnauthorizedResponse({ description: 'Missing or invalid session.' })
   @ApiForbiddenResponse({ description: 'Caller is not an active member.' })
@@ -369,17 +369,29 @@ export class ProfilesController {
     if (!(await this.profilesService.canViewFull(target, user.userId))) {
       return { count: 0, members: [] };
     }
+    // SEC-161: each mutual passes the member-set boundary `/members` holds
+    // for this viewer (account status, blocks, hidden from viewer, "Hide me
+    // for 24 hours", takedown) and their own `privateNetwork`, before the
+    // count is taken. Bound here because `ProfilesService` depends on
+    // `ConnectionsService`, as on the vouchers roster below.
+    const visibleMemberIds = (userIds: string[]) =>
+      this.profilesService.visibleMemberIds(user.userId, userIds);
     // "Keep my trust network private" (`privateNetwork`, SEC-17) withholds
-    // the names the way the voucher roster does: the true count stays, and a
-    // zero name limit means no mutual profile is ever read.
+    // the names the way the voucher roster does: the shielded count stays,
+    // and a zero name limit means no mutual's name is ever read.
     if (target.privateNetwork) {
       return this.connectionsService.mutualMembers(
         user.userId,
         target.userId,
+        visibleMemberIds,
         0,
       );
     }
-    return this.connectionsService.mutualMembers(user.userId, target.userId);
+    return this.connectionsService.mutualMembers(
+      user.userId,
+      target.userId,
+      visibleMemberIds,
+    );
   }
 
   // Declared AFTER ':slug'; Express matches this two-segment path on its own,

@@ -64,3 +64,10 @@ export const MAX_GROUP_MEMBERS = 256;
  * invite-link panel. Seven days, the owner's decision of 2026-09-29.
  */
 export const GROUP_INVITE_LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * PRD-511: the reason code of a write refused because the caller left the
+ * group or was removed from it. Lives here so `MessagingCoreService`
+ * (`requireActiveParticipant`, ENG-762) and `MessagesService` (the send gate,
+ * which re-exports it) share one value without importing each other.
+ */
+export const GROUP_MEMBERSHIP_ENDED_CODE = 'GROUP_MEMBERSHIP_ENDED';

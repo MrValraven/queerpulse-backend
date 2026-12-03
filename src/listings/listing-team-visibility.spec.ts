@@ -1,6 +1,4 @@
 import {
-  anonymousVisibleMemberSql,
-  anonymousVisiblePersonaSql,
   eligibleMemberSql,
   eligiblePersonaSql,
   LISTING_MODERATION_SUBJECT_TYPES,
@@ -26,12 +24,6 @@ describe('listing team visibility SQL', () => {
     expect(sql).toContain('EXISTS (SELECT 1 FROM "users"');
     expect(sql).toContain(`"status" = 'active'`);
     expect(sql).toContain(`= "persona"."user_id"`);
-  });
-
-  it('shows anonymous viewers open unlinked personas alone', () => {
-    expect(anonymousVisiblePersonaSql('persona')).toBe(
-      `"persona"."visibility" = 'open' AND "persona"."link_visibility" <> 'linked'`,
-    );
   });
 
   it('checks a block in both directions against the given column', () => {
@@ -60,16 +52,6 @@ describe('listing team visibility SQL', () => {
     expect(sql).toContain(`"hidden_at" IS NOT NULL OR`);
     expect(sql).toContain(`"removed_at" IS NOT NULL)`);
     expect(MEMBER_MODERATION_SUBJECT_TYPE).toBe('member');
-  });
-
-  it('adds the public profile switch for anonymous viewers', () => {
-    const sql = anonymousVisibleMemberSql('member_profile', 'member_user');
-    expect(
-      sql.startsWith(eligibleMemberSql('member_profile', 'member_user')),
-    ).toBe(true);
-    expect(sql).toContain('EXISTS (SELECT 1 FROM "member_preferences"');
-    expect(sql).toContain(`"user_id" = "member_profile"."user_id"`);
-    expect(sql).toContain(`"public_profile_enabled" = true`);
   });
 
   it('checks the member did not hide from the viewer', () => {
@@ -108,13 +90,13 @@ describe('listing team visibility SQL', () => {
       expect(secondAliases).not.toContain(alias);
     }
     const firstMemberAliases = innerAliases(
-      anonymousVisibleMemberSql('first', 'first_user'),
+      eligibleMemberSql('first', 'first_user'),
     );
     const secondMemberAliases = innerAliases(
-      anonymousVisibleMemberSql('second', 'second_user'),
+      eligibleMemberSql('second', 'second_user'),
     );
-    expect(firstMemberAliases.length).toBe(2);
-    expect(secondMemberAliases.length).toBe(2);
+    expect(firstMemberAliases.length).toBe(1);
+    expect(secondMemberAliases.length).toBe(1);
     for (const alias of firstMemberAliases) {
       expect(secondMemberAliases).not.toContain(alias);
     }

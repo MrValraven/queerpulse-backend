@@ -14,6 +14,7 @@ import {
 } from 'typeorm';
 import { ReauthResult } from '../account/account-response';
 import { isUniqueViolation } from '../common/db-errors';
+import { codedErrorBody } from '../common/coded-error';
 import { REAUTH_TTL_MS } from '../account/account.constants';
 import { AccountReauthToken } from '../account/entities/account-reauth-token.entity';
 import { User, UserStatus } from '../users/entities/user.entity';
@@ -123,6 +124,20 @@ const EMAIL_SIGNUP_NAME_MAX_LENGTH = 100;
 export interface TokenPair {
   accessToken: string;
   refreshToken: string;
+}
+
+/**
+ * ENG-741: `POST /auth/refresh` answers 401 with this code when the presented
+ * refresh token belongs to a session that was ended on purpose (logout, sign
+ * out everywhere, an admin or moderation revoke). The refresh route clears the
+ * cookies on that 401, the same as on every other refresh refusal.
+ */
+const SESSION_ENDED_CODE = 'SESSION_ENDED';
+
+/** The session a presented refresh cookie belongs to. */
+export interface PresentedSession {
+  userId: string;
+  familyId: string;
 }
 
 /**
@@ -1126,7 +1141,9 @@ export class AuthService {
     //    is the signature of two of the member's own clients refreshing the
     //    same expiring cookie at once (a tab plus the installed PWA; the
     //    frontend's single-flight refresh is per tab). See
-    //    `REFRESH_ROTATION_GRACE_MS`.
+    //    `REFRESH_ROTATION_GRACE_MS`. A row that was revoked without being
+    //    rotated is a session ended on purpose and is answered as ended
+    //    (`refuseEndedSession`, ENG-741).
     if (row.revokedAt) {
       if (this.withinRotationGrace(row)) {
         const replacement = await this.issueGraceReplacement(row, userAgent);
@@ -1134,6 +1151,7 @@ export class AuthService {
           return replacement;
         }
       }
+      this.refuseEndedSession(row);
       await this.revokeAllUserSessions(row.userId, 'reuse-detected', {
         rowId: row.id,
         userAgent,
@@ -1207,6 +1225,9 @@ export class AuthService {
           return replacement;
         }
       }
+      // A logout that stamped this row between the read above and the claim
+      // ended the session: the same answer as a row read already ended.
+      if (rotated) this.refuseEndedSession(rotated);
       await this.revokeAllUserSessions(row.userId, 'reuse-detected', {
         rowId: row.id,
         userAgent,
@@ -1236,6 +1257,34 @@ export class AuthService {
       userId,
       at: new Date(),
     } satisfies SessionRefreshedEvent);
+  }
+
+  /**
+   * ENG-741: a revoked row that was never rotated (`replaced_by` null) belongs
+   * to a session ended on purpose, so it is answered as ended (401
+   * `SESSION_ENDED`) and never as theft. Only rotation sets `replaced_by`;
+   * logout, sign out everywhere, admin and moderation revokes and the theft
+   * response itself set `revoked_at` alone. The grace branch before this call
+   * only ever applies to rotated rows (`withinRotationGrace` requires
+   * `replaced_by`), so this sees every ended row that reaches it.
+   *
+   * Why this is sound: reuse detection exists to protect a live descendant of
+   * a stolen token, and a family ended by logout or a revoke has no live
+   * descendant left to protect. Answering it as theft did harm only. Logout
+   * now keeps the dead refresh cookie in the jar, and before this change
+   * anyone holding an old dead cookie could present it and sign the member
+   * out everywhere, including sessions created after it. A rotated row
+   * (`replaced_by` set) outside the grace window keeps the theft response
+   * exactly as before. Returns normally for a rotated or live row.
+   */
+  private refuseEndedSession(row: RefreshToken): void {
+    if (!row.revokedAt || row.replacedBy) return;
+    this.logger.log(
+      `Refresh refused, session already ended: userId=${row.userId} rowId=${row.id} familyId=${row.familyId}`,
+    );
+    throw new UnauthorizedException(
+      codedErrorBody(SESSION_ENDED_CODE, 'This session has ended.'),
+    );
   }
 
   /**
@@ -1404,6 +1453,49 @@ export class AuthService {
       userId: row.userId,
     } satisfies UserSessionRevokedEvent);
     return row.userId;
+  }
+
+  /**
+   * ENG-741: the session a raw refresh cookie belongs to, live or ended, or
+   * `null` for an unknown token. A hash match proves the caller holds the
+   * exact token this server issued. `AuthController.logout` reads it to check
+   * that the session a logout names is the one this browser still holds.
+   */
+  async findPresentedSession(
+    rawRefreshToken: string,
+  ): Promise<PresentedSession | null> {
+    const row = await this.refreshTokens.findOne({
+      select: { id: true, userId: true, familyId: true },
+      where: { tokenHash: this.hashToken(rawRefreshToken) },
+    });
+    return row ? { userId: row.userId, familyId: row.familyId } : null;
+  }
+
+  /**
+   * ENG-741: end one named session (refresh-token family) of `userId`, for a
+   * logout that names a session this browser no longer holds (a newer sign-in
+   * replaced its cookie). The `userId` filter means a caller can only ever end
+   * a session of the member whose refresh cookie it presented. Resolves true
+   * when a live row was revoked; emits `USER_SESSION_REVOKED` only then, so
+   * naming an already-ended or unknown session drops no sockets.
+   */
+  async revokeNamedSessionOfUser(
+    userId: string,
+    familyId: string,
+  ): Promise<boolean> {
+    const result = await this.refreshTokens.update(
+      { userId, familyId, revokedAt: IsNull() },
+      { revokedAt: new Date() },
+    );
+    const revokedRowCount = result.affected ?? 0;
+    if (revokedRowCount === 0) return false;
+    this.logger.log(
+      `Revoked ${revokedRowCount} refresh token(s) of a named earlier session on logout: userId=${userId} familyId=${familyId}`,
+    );
+    this.eventEmitter.emit(USER_SESSION_REVOKED, {
+      userId,
+    } satisfies UserSessionRevokedEvent);
+    return true;
   }
 
   /**

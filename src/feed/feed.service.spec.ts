@@ -30,7 +30,12 @@ import { emptyAccessibilityAnswers } from '../listings/listing-accessibility';
 import { ConnectionsService } from '../connections/connections.service';
 import { ConnectionStatus } from '../connections/entities/connection.entity';
 import { ForumPost } from '../forum/entities/forum-post.entity';
+import { parentStaffOfSpaceSql } from '../communities/subcommunity-rules';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
+import {
+  forumThreadCommunityOpenSql,
+  forumThreadNotHeldByArchiveSql,
+} from '../forum/forum-community-closure';
 import { FORUM_THREAD_VISIBLE_SQL } from '../forum/forum-threads.service';
 import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
@@ -1423,6 +1428,174 @@ describe('FeedService', () => {
         /"com"\."access_tier" = :publicTier\s*AND "com"\."parent_id" IS NULL/,
       );
     });
+
+    // ENG-758: staff of a space's parent hold full mod powers in every space
+    // with no space roster row. The forum list (`applyCommunityAccessFilter`)
+    // and the board admit them, so the general feed's tier gate carries the
+    // same inherited-role arm on both sources.
+    const parentStaffCases: ReadonlyArray<
+      [
+        string,
+        () => Promise<{ sql: string; parameters: Record<string, unknown> }>,
+        string,
+      ]
+    > = [
+      ['post', communityPostGate, 'cp.community_id'],
+      ['thread', forumThreadGate, 't.community_id'],
+    ];
+
+    it.each(parentStaffCases)(
+      "shows a gated space's %s to staff of the space's parent",
+      async (_label, gate, communityIdSql) => {
+        const { sql } = await gate();
+
+        expect(sql).toContain(
+          `OR ${parentStaffOfSpaceSql(communityIdSql, 'viewerId')}`,
+        );
+      },
+    );
+
+    it.each(parentStaffCases)(
+      'admits only owner, co-owner and mod standing in the parent through the parent-staff arm (%s)',
+      async (_label, gate, communityIdSql) => {
+        const { sql } = await gate();
+
+        expect(sql).toMatch(
+          new RegExp(
+            `"staff_pm"\\."community_id" = "staff_sc"\\."parent_id"\\s*WHERE "staff_sc"\\."id" = ${communityIdSql.replace('.', '\\.')}\\s*AND "staff_pm"\\."user_id" = :viewerId\\s*AND "staff_pm"\\."role" IN \\('owner', 'co_owner', 'mod'\\)`,
+          ),
+        );
+      },
+    );
+
+    it.each(parentStaffCases)(
+      "still keeps a gated space's %s away from a plain non-member",
+      async (_label, gate) => {
+        const { sql, parameters } = await gate();
+
+        // The parent-staff arm adds no tier test, so a viewer with no roster
+        // row and no staff role in the parent still meets only the public
+        // arm, which a space never opens.
+        expect(tiersAdmittedForNonMember(sql, parameters)).toEqual([
+          AccessTier.Public,
+        ]);
+        expect(sql.match(/"access_tier"/g)).toHaveLength(1);
+        expect(parameters).toEqual({
+          publicTier: AccessTier.Public,
+          viewerId: 'viewer-1',
+        });
+      },
+    );
+  });
+
+  // SEC-167: the tier gate above opens a public community, and a cross-post
+  // opens any tier, but neither may reopen a community its own closures
+  // shut. The thread page and the community board answer 404 for an
+  // archived community off the roster, a taken-down community off its staff
+  // and a missing community row, so the feed must drop the same cards.
+  describe('community closures on the feed (SEC-167)', () => {
+    const closureCall = (
+      qb: QbStub,
+    ): { sql: string; parameters: Record<string, unknown> } => {
+      const call = qb.andWhere.mock.calls.find(
+        (andWhereCall) =>
+          typeof andWhereCall[0] === 'string' &&
+          andWhereCall[0].includes('"closure_c"'),
+      );
+      expect(call).toBeDefined();
+      return {
+        sql: String(call?.[0]),
+        parameters: (call?.[1] ?? {}) as Record<string, unknown>,
+      };
+    };
+
+    const sourceCases: ReadonlyArray<
+      [string, 'thread' | 'post', FeedTab, string]
+    > = [
+      ['forum thread', 'thread', 'posts', 't'],
+      ['forum thread', 'thread', 'communities', 't'],
+      ['community post', 'post', 'posts', 'cp'],
+      ['community post', 'post', 'communities', 'cp'],
+    ];
+
+    const closureFor = async (
+      source: 'thread' | 'post',
+      tab: FeedTab,
+    ): Promise<{ sql: string; parameters: Record<string, unknown> }> => {
+      const qb = qbStub([]);
+      if (source === 'thread') {
+        forumThreads.createQueryBuilder.mockReturnValue(qb);
+      } else {
+        communityPosts.createQueryBuilder.mockReturnValue(qb);
+      }
+      await service.getFeed('viewer-1', tab, undefined);
+      return closureCall(qb);
+    };
+
+    it.each(sourceCases)(
+      'ANDs the shared community closure onto the %s (%s source, %s tab)',
+      async (_label, source, tab, alias) => {
+        const { sql, parameters } = await closureFor(source, tab);
+
+        expect(sql).toContain(`${alias}.community_id IS NULL`);
+        expect(sql).toContain(forumThreadCommunityOpenSql(alias, 'viewerId'));
+        expect(parameters).toEqual({ viewerId: 'viewer-1' });
+      },
+    );
+
+    it.each(sourceCases)(
+      'keeps an archived community’s %s to viewers with a role in it (%s source, %s tab)',
+      async (_label, source, tab) => {
+        const { sql } = await closureFor(source, tab);
+
+        expect(sql).toMatch(
+          /"closure_c"\."archived_at" IS NULL\s*OR \(\s*EXISTS \(\s*SELECT 1 FROM "community_members" "closure_mem"/,
+        );
+      },
+    );
+
+    it.each(sourceCases)(
+      'keeps a taken-down community’s %s to its staff (%s source, %s tab)',
+      async (_label, source, tab) => {
+        const { sql } = await closureFor(source, tab);
+
+        expect(sql).toMatch(
+          /NOT EXISTS \(\s*SELECT 1 FROM "content_moderation" "closure_cm"/,
+        );
+        expect(sql).toContain('"closure_cm"."hidden_at" IS NOT NULL');
+        expect(sql).toContain('"closure_cm"."removed_at" IS NOT NULL');
+        expect(sql).toMatch(
+          /"closure_staff_mem"\."role" IN \('owner', 'co_owner', 'mod'\)/,
+        );
+      },
+    );
+
+    it.each(sourceCases)(
+      'drops a %s whose community row is gone (%s source, %s tab)',
+      async (_label, source, tab, alias) => {
+        const { sql } = await closureFor(source, tab);
+
+        // Past the `IS NULL` arm, the only way through is an EXISTS on the
+        // community row itself, so a missing row admits nobody.
+        expect(sql).toMatch(
+          new RegExp(
+            `${alias}\\.community_id IS NULL\\s*OR EXISTS \\(\\s*SELECT 1 FROM "communities" "closure_c"\\s*WHERE "closure_c"\\."id" = ${alias}\\."community_id"`,
+          ),
+        );
+      },
+    );
+
+    it('applies the closure to a cross-posted thread too, as a separate predicate', async () => {
+      const qb = qbStub([]);
+      forumThreads.createQueryBuilder.mockReturnValue(qb);
+      await service.getFeed('viewer-1', 'posts', undefined);
+
+      const tierGate = accessTierGateCall(qb).sql;
+      const { sql } = closureCall(qb);
+      expect(tierGate).toContain('t.cross_posted = true');
+      expect(tierGate).not.toContain('"closure_c"');
+      expect(sql).not.toContain('cross_posted');
+    });
   });
 
   describe('"people" tab / new_member items', () => {
@@ -2746,6 +2919,36 @@ describe('FeedService', () => {
           expect({ tab, gateCount: gateCalls.length }).toEqual({
             tab,
             gateCount: 1,
+          });
+        }
+      }
+    });
+
+    it('keeps a thread its community archive holds off every tab, communities included (ENG-765)', async () => {
+      connectionsService.allAcceptedConnectionUserIds.mockResolvedValue([
+        'author-2',
+      ]);
+      for (const tab of threadTabs) {
+        const threadQbs: QbStub[] = [];
+        forumThreads.createQueryBuilder.mockImplementation(() => {
+          const threadQb = qbStub([]);
+          threadQbs.push(threadQb);
+          return threadQb;
+        });
+
+        await service.getFeed('viewer-1', tab, undefined);
+
+        expect({ tab, hasQueried: threadQbs.length > 0 }).toEqual({
+          tab,
+          hasQueried: true,
+        });
+        for (const threadQb of threadQbs) {
+          const holdCalls = threadQb.andWhere.mock.calls.filter(
+            (call) => call[0] === forumThreadNotHeldByArchiveSql('t'),
+          );
+          expect({ tab, holdCount: holdCalls.length }).toEqual({
+            tab,
+            holdCount: 1,
           });
         }
       }

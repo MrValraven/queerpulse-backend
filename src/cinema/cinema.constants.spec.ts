@@ -102,17 +102,22 @@ describe('cinema constants', () => {
     });
   });
 
-  it('lists all 69 error codes: the v1 contract codes, the plan additions (D4, D20), the 12 follow-up codes (C5) and the self-review refusal (SEC-145)', () => {
-    expect(CINEMA_ERROR_CODES).toHaveLength(69);
+  it('lists all 71 error codes: the v1 contract codes, the plan additions (D4, D20), the 12 follow-up codes (C5), the self-review refusal (SEC-145), the required submission persona and the no-picture film file', () => {
+    expect(CINEMA_ERROR_CODES).toHaveLength(71);
     expect(CINEMA_ERROR_CODES).toEqual(
       expect.arrayContaining([
         'cinema_takedown_report_mismatch',
         'cinema_takedown_report_not_open',
         'cinema_captions_file_missing',
         'cinema_submission_self_review',
+        'cinema_submission_persona_required',
+        'cinema_video_no_picture',
       ]),
     );
     expect(cinemaError('cinema_captions_file_missing').getStatus()).toBe(422);
+    expect(cinemaError('cinema_submission_persona_required').getStatus()).toBe(
+      422,
+    );
     expect(cinemaError('cinema_submission_self_review').getStatus()).toBe(403);
   });
 
@@ -130,6 +135,7 @@ describe('cinema constants', () => {
       'cinema_video_upload_expired',
       'cinema_video_upload_failed',
       'cinema_video_processing_failed',
+      'cinema_video_no_picture',
     ]);
     expect(CINEMA_LANDING_JOIN_SOURCE).toBe('cinema_landing');
   });
@@ -152,6 +158,7 @@ describe('cinema constants', () => {
     ['cinema_video_wrong_type', 422],
     ['cinema_video_too_large', 422],
     ['cinema_video_too_long', 422],
+    ['cinema_video_no_picture', 422],
     ['cinema_video_upload_expired', 409],
     ['cinema_video_upload_failed', 409],
     ['cinema_video_processing_failed', 409],
@@ -173,6 +180,7 @@ describe('cinema constants', () => {
       expect(CINEMA_ERROR_CODES).toContain(reason);
     }
     expect(isCinemaVideoFailureReason('cinema_video_too_long')).toBe(true);
+    expect(isCinemaVideoFailureReason('cinema_video_no_picture')).toBe(true);
     expect(isCinemaVideoFailureReason('cinema_video_too_large')).toBe(false);
     expect(isCinemaVideoFailureReason(null)).toBe(false);
   });

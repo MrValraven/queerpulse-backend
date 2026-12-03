@@ -7,6 +7,13 @@ import { BlockFilterService } from '../social/block-filter.service';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { CommunityKindLookupService } from '../communities/community-kind-lookup.service';
 import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+  toImageUrlByReference,
+} from '../common/image-url';
+import { Event } from '../events/entities/event.entity';
+import { eventCoverPhotoReference } from '../storage/public-media-reference';
+import {
   Community,
   CommunityKind,
 } from '../communities/entities/community.entity';
@@ -47,6 +54,7 @@ describe('NotificationsService', () => {
   let communityRepo: { findOne: jest.Mock };
   let communityMemberRepo: { find: jest.Mock };
   let communityKinds: { kindsForSlugs: jest.Mock };
+  let eventRepo: { find: jest.Mock };
   let notificationPreferences: {
     isInAppEnabled: jest.Mock;
     recipientsInAppEnabled: jest.Mock;
@@ -80,6 +88,8 @@ describe('NotificationsService', () => {
         .fn()
         .mockResolvedValue(new Map<string, CommunityKind>()),
     };
+    // Default: no event resolves, so no reminder row gains an eventCoverUrl.
+    eventRepo = { find: jest.fn().mockResolvedValue([]) };
     emit = jest.fn();
     blockFilter = {
       isBlockedEitherWay: jest.fn().mockResolvedValue(false),
@@ -114,6 +124,7 @@ describe('NotificationsService', () => {
           useValue: notificationPreferences,
         },
         { provide: CommunityKindLookupService, useValue: communityKinds },
+        { provide: getRepositoryToken(Event), useValue: eventRepo },
       ],
     }).compile();
     service = module.get(NotificationsService);
@@ -645,6 +656,155 @@ describe('NotificationsService', () => {
 
     expect(communityKinds.kindsForSlugs).not.toHaveBeenCalled();
     expect(page.items[0]!.payload).not.toHaveProperty('communityKind');
+  });
+
+  describe('event reminder cover photo', () => {
+    const COVERED_EVENT_ID = '11111111-1111-4111-8111-111111111111';
+    const UNCOVERED_EVENT_ID = '22222222-2222-4222-8222-222222222222';
+    const UPLOADER_ID = '33333333-3333-4333-8333-333333333333';
+    const COVER_KEY = `gathering-photos/${UPLOADER_ID}/44444444-4444-4444-8444-444444444444.jpg`;
+
+    const buildReminderRow = (
+      id: string,
+      eventSlug: string,
+      type: NotificationType = NotificationType.EventReminder,
+    ) => ({
+      id,
+      userId: 'u1',
+      type,
+      payload: { source: 'event', eventSlug, eventTitle: 'Picnic' },
+      read: false,
+      createdAt: new Date('2026-12-01T00:00:00.000Z'),
+    });
+
+    beforeEach(() => {
+      setImageUrlBase('https://api.test');
+    });
+
+    afterEach(() => {
+      resetImageUrlBaseForTesting();
+    });
+
+    it('gives a reminder row its event cover, rendered by the event reference', async () => {
+      repo.find.mockResolvedValue([
+        buildReminderRow('n1', 'picnic'),
+        buildReminderRow('n2', 'picnic'),
+      ]);
+      eventRepo.find.mockResolvedValue([
+        { id: COVERED_EVENT_ID, slug: 'picnic', coverImageUrl: COVER_KEY },
+      ]);
+
+      const page = await service.list('u1');
+
+      const expectedUrl = toImageUrlByReference(
+        COVER_KEY,
+        eventCoverPhotoReference(COVERED_EVENT_ID),
+      );
+      expect(expectedUrl).toEqual(expect.any(String));
+      expect(page.items[0]!.payload.eventCoverUrl).toBe(expectedUrl);
+      expect(page.items[1]!.payload.eventCoverUrl).toBe(expectedUrl);
+      // SEC-04: the uploader's id inside the storage key never leaves.
+      expect(String(page.items[0]!.payload.eventCoverUrl)).not.toContain(
+        UPLOADER_ID,
+      );
+      expect(eventRepo.find).toHaveBeenCalledTimes(1);
+      const [findOptions] = eventRepo.find.mock.calls[0] as [
+        {
+          where: { slug: FindOperator<string[]> };
+          select: Record<string, boolean>;
+        },
+      ];
+      expect(findOptions.where.slug.value).toEqual(['picnic']);
+      expect(findOptions.select).toEqual({
+        id: true,
+        slug: true,
+        coverImageUrl: true,
+      });
+    });
+
+    it('passes an external https cover through unchanged', async () => {
+      repo.find.mockResolvedValue([buildReminderRow('n1', 'picnic')]);
+      eventRepo.find.mockResolvedValue([
+        {
+          id: COVERED_EVENT_ID,
+          slug: 'picnic',
+          coverImageUrl: 'https://images.example/picnic.jpg',
+        },
+      ]);
+
+      const page = await service.list('u1');
+
+      expect(page.items[0]!.payload.eventCoverUrl).toBe(
+        'https://images.example/picnic.jpg',
+      );
+    });
+
+    it('omits the key for an event with no cover and for a missing event', async () => {
+      repo.find.mockResolvedValue([
+        buildReminderRow('n1', 'no-cover'),
+        buildReminderRow('n2', 'gone'),
+      ]);
+      eventRepo.find.mockResolvedValue([
+        { id: UNCOVERED_EVENT_ID, slug: 'no-cover', coverImageUrl: null },
+      ]);
+
+      const page = await service.list('u1');
+
+      expect(eventRepo.find).toHaveBeenCalledTimes(1);
+      const [findOptions] = eventRepo.find.mock.calls[0] as [
+        { where: { slug: FindOperator<string[]> } },
+      ];
+      expect(findOptions.where.slug.value).toEqual(['no-cover', 'gone']);
+      expect(page.items[0]!.payload).not.toHaveProperty('eventCoverUrl');
+      expect(page.items[1]!.payload).not.toHaveProperty('eventCoverUrl');
+    });
+
+    it('gives a non-reminder row with an eventSlug no cover and makes no event query', async () => {
+      repo.find.mockResolvedValue([
+        buildReminderRow('n1', 'picnic', NotificationType.EventAnnouncement),
+      ]);
+
+      const page = await service.list('u1');
+
+      expect(eventRepo.find).not.toHaveBeenCalled();
+      expect(page.items[0]!.payload).not.toHaveProperty('eventCoverUrl');
+    });
+
+    it('never forwards an eventCoverUrl stored in the payload', async () => {
+      repo.find.mockResolvedValue([
+        {
+          ...buildReminderRow('n1', 'gone'),
+          payload: {
+            source: 'event',
+            eventSlug: 'gone',
+            eventTitle: 'Picnic',
+            eventCoverUrl: 'https://stored.example/cover.jpg',
+          },
+        },
+      ]);
+
+      const page = await service.list('u1');
+
+      expect(page.items[0]!.payload).not.toHaveProperty('eventCoverUrl');
+    });
+
+    it('makes no event query for a page with no reminder rows', async () => {
+      repo.find.mockResolvedValue([
+        {
+          id: 'n1',
+          userId: 'u1',
+          type: NotificationType.WaitlistPromoted,
+          payload: { eventId: 'e1' },
+          read: false,
+          createdAt: new Date('2026-07-20T00:00:00.000Z'),
+        },
+      ]);
+
+      const page = await service.list('u1');
+
+      expect(eventRepo.find).not.toHaveBeenCalled();
+      expect(page.items[0]!.payload).not.toHaveProperty('eventCoverUrl');
+    });
   });
 
   it('keeps pushed_at when a later event is absorbed into an unread bundle row', async () => {

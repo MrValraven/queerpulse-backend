@@ -61,6 +61,11 @@ export interface LoadedMentionSources {
    *  them; a gathering left out reads as gone. Absent, each batch reads its
    *  own through `loadLiveMentionEvents`. */
   events?: MentionEventRow[];
+  /** The parents of the spaces among `communities`, when the caller already
+   *  read them (the inbox, for its viewer gate); a parent left out reads as
+   *  gone. Absent, they are read here through `loadSpaceParents`. Extra rows
+   *  are harmless: only the ids the spaces point at are looked up. */
+  parentCommunities?: MentionParentCommunityRow[];
 }
 
 /**
@@ -252,8 +257,9 @@ async function loadMentionSources(
  * batch costing one query per source kind it contains, plus one for the
  * parents of its spaces when it names any. A caller that already read the
  * rows' threads and communities (the inbox, for its labels) passes them as
- * `loaded` and has their parents read once for the whole call; otherwise
- * each batch reads its own through `dataSource`.
+ * `loaded` and has their parents read once for the whole call, or none when
+ * it passes those too; otherwise each batch reads its own through
+ * `dataSource`.
  */
 export async function staleMentionExcerptIds(
   rows: Notification[],
@@ -275,7 +281,9 @@ export async function staleMentionExcerptIds(
     let context: MentionSourceContext;
     if (loaded) {
       if (!loadedContext) {
-        loadedContext = await batchContextOf(loaded, dataSource);
+        loadedContext = loaded.parentCommunities
+          ? mentionSourceContextOf(loaded, loaded.parentCommunities)
+          : await batchContextOf(loaded, dataSource);
       }
       context = loadedContext;
     } else {

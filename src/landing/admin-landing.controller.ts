@@ -127,6 +127,8 @@ export class AdminLandingController {
   @ApiOperation({
     summary:
       "Update a feature's copy and active flag, and a member slot's homepage photo and framing.",
+    description:
+      "On a member slot, `photo: null` makes the homepage photo a fresh copy of the member's own profile photo, replacing a staff upload. Activating a member slot with no homepage photo copies the profile photo too.",
   })
   @ApiOkResponse({ description: 'The updated feature.' })
   @ApiBadRequestResponse({

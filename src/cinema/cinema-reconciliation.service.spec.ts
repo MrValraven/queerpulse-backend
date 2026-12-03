@@ -221,6 +221,7 @@ describe('CinemaReconciliationService', () => {
       durationSeconds: null,
       aspectRatio: null,
       errorMessage: null,
+      hasVideoTrack: false,
     });
     await service.reconcile();
     expect(cinema.onUploadAssetCreated).toHaveBeenCalledWith('up-1', 'as-9');
@@ -247,12 +248,14 @@ describe('CinemaReconciliationService', () => {
       durationSeconds: 5400,
       aspectRatio: '16:9',
       errorMessage: null,
+      hasVideoTrack: true,
     });
     await service.reconcile();
     expect(cinema.onAssetReady).toHaveBeenCalledWith('as-1', {
       playbackId: 'pb-9',
       durationSeconds: 5400,
       aspectRatio: '16:9',
+      hasVideoTrack: true,
     });
   });
 
@@ -264,6 +267,7 @@ describe('CinemaReconciliationService', () => {
       durationSeconds: null,
       aspectRatio: null,
       errorMessage: 'bad codec',
+      hasVideoTrack: false,
     });
     await service.reconcile();
     expect(cinema.onAssetErrored).toHaveBeenCalledWith('as-1', 'bad codec');
@@ -284,12 +288,14 @@ describe('CinemaReconciliationService', () => {
       durationSeconds: 6000,
       aspectRatio: '4:3',
       errorMessage: null,
+      hasVideoTrack: true,
     });
     await service.reconcile();
     expect(cinema.onAssetReady).toHaveBeenCalledWith('as-2', {
       playbackId: 'pb-2',
       durationSeconds: 6000,
       aspectRatio: '4:3',
+      hasVideoTrack: true,
     });
   });
 
@@ -306,12 +312,14 @@ describe('CinemaReconciliationService', () => {
         durationSeconds: 100,
         aspectRatio: null,
         errorMessage: null,
+        hasVideoTrack: true,
       });
     await service.reconcile();
     expect(cinema.onAssetReady).toHaveBeenCalledWith('as-2', {
       playbackId: 'pb-2',
       durationSeconds: 100,
       aspectRatio: null,
+      hasVideoTrack: true,
     });
   });
 
@@ -566,12 +574,14 @@ describe('CinemaReconciliationService', () => {
         durationSeconds: 5400,
         aspectRatio: '16:9',
         errorMessage: null,
+        hasVideoTrack: true,
       });
       await expect(service.refreshTitle('title-1')).resolves.toBeUndefined();
       expect(cinema.onAssetReady).toHaveBeenCalledWith('as-1', {
         playbackId: 'pb-9',
         durationSeconds: 5400,
         aspectRatio: '16:9',
+        hasVideoTrack: true,
       });
       expect(titles.findOne).toHaveBeenCalledTimes(1);
     });

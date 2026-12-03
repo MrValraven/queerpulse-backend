@@ -1,7 +1,6 @@
 import { UserStatus } from '../users/entities/user.entity';
 import { ProfileVisibility } from '../users/entities/profile.entity';
 import {
-  SubprofileLinkVisibility,
   SubprofileStatus,
   SubprofileVisibility,
 } from '../subprofiles/entities/subprofile.entity';
@@ -20,9 +19,8 @@ import { ADULT_LISTING_CATEGORY_SLUG } from './listing-categories';
  *   takedown, open or network, and unblocked in both directions. A `network`
  *   persona or a linked persona waits for an active member.
  * - `PublicProfilesService` (`src/public-profiles/public-profiles.service.ts`):
- *   a member profile is visible when it is open, not self-hidden, not under a
- *   moderator takedown (`isTakenDown`), and, for an anonymous visitor, when
- *   the member turned `public_profile_enabled` on.
+ *   a member profile is visible when it is open, not self-hidden and not
+ *   under a moderator takedown (`isTakenDown`).
  * - `DirectoryService.loadLiveOr404` (`src/listings/directory.service.ts`): a
  *   listing is public when it is live, shown by its owner and not under a
  *   takedown keyed by its slug.
@@ -87,22 +85,6 @@ export function eligibleMemberSql(
 }
 
 /**
- * What an anonymous viewer may see of a member: an eligible one whose
- * `member_preferences.public_profile_enabled` is on. A member without a
- * preferences row has not opted in, so the EXISTS reads false for them.
- */
-export function anonymousVisibleMemberSql(
-  profileAlias: string,
-  userAlias: string,
-): string {
-  const preferencesAlias = `${profileAlias}_preferences`;
-  return [
-    eligibleMemberSql(profileAlias, userAlias),
-    `EXISTS (SELECT 1 FROM "member_preferences" "${preferencesAlias}" WHERE "${preferencesAlias}"."user_id" = "${profileAlias}"."user_id" AND "${preferencesAlias}"."public_profile_enabled" = true)`,
-  ].join(' AND ');
-}
-
-/**
  * True when the member did not hide their profile from the viewer
  * (`hidden_from_members.owner_id = member AND hidden_from_user_id = viewer`).
  * `viewerParameter` is a positional parameter such as `$2` and `memberColumn`
@@ -114,14 +96,6 @@ export function notHiddenFromViewerSql(
   memberColumn: string,
 ): string {
   return `NOT EXISTS (SELECT 1 FROM "hidden_from_members" "team_hidden" WHERE "team_hidden"."owner_id" = ${memberColumn} AND "team_hidden"."hidden_from_user_id" = ${viewerParameter})`;
-}
-
-/**
- * What an anonymous viewer may see of an eligible persona: open and unlinked
- * only, since linked and network personas wait for an active member.
- */
-export function anonymousVisiblePersonaSql(personaAlias: string): string {
-  return `"${personaAlias}"."visibility" = '${SubprofileVisibility.Open}' AND "${personaAlias}"."link_visibility" <> '${SubprofileLinkVisibility.Linked}'`;
 }
 
 /**

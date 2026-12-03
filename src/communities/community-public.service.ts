@@ -17,7 +17,9 @@ import {
   EventStatus,
   EventVisibility,
 } from '../events/entities/event.entity';
-import { toImageUrlByReference } from '../common/image-url';
+import { toImageUrl, toImageUrlByReference } from '../common/image-url';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import {
   communityAvatarPhotoReference,
   communityCoverPhotoReference,
@@ -104,6 +106,15 @@ const GATHERING_TIERS_VISIBLE_TO_NON_MEMBERS: readonly EventVisibility[] = [
 const COMMUNITY_SUBJECT_TYPE = 'community';
 const EVENT_SUBJECT_TYPE = 'event';
 
+/**
+ * The image URLs a community card emits. The anonymous teaser hands in public
+ * copies; the signed-in gate card hands in the opaque references.
+ */
+interface CommunityCardImages {
+  avatarImageUrl: string | null;
+  coverImageUrl: string | null;
+}
+
 /** One bounded page of `GET /communities/:slug/upcoming-gatherings`. */
 const UPCOMING_GATHERINGS_PAGE_SIZE = 10;
 
@@ -124,7 +135,10 @@ const UPCOMING_GATHERINGS_MAX_PAGE = 10;
  * non-listed community exists:
  *   1. `is_publicly_listed` is true (the owner turned it on),
  *   2. the access tier is `public` or `request`,
- *   3. the community is not archived.
+ *   3. the community is not archived,
+ *   4. no moderator takedown (hidden or removed) stands against it.
+ * Its cover and avatar are public copies (`public-copies/...`), served by
+ * `GET /files/*` only while all four still hold (`community.eligibility.ts`).
  *
  * What comes back is `PublicCommunityResponse` and nothing else. Read that
  * type's comment before adding a field: the roster, the owner's identity,
@@ -184,6 +198,10 @@ export class CommunityPublicService {
     // Exported by `VolunteeringModule`, which `CommunitiesModule` already
     // imports for the pulse lane, so this closes no cycle.
     private readonly volunteering: VolunteeringService,
+    // Members-only images: every `/files/*` object is served to signed-in
+    // active members only, so the anonymous teaser emits public copies of
+    // the cover and avatar, made only after its gates passed.
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   async getPublicTeaser(slug: string): Promise<PublicCommunityResponse> {
@@ -209,9 +227,62 @@ export class CommunityPublicService {
     if (!PUBLICLY_TEASABLE_TIERS.includes(community.accessTier)) {
       throw new NotFoundException('Community not found');
     }
+    // Moderator takedown gate, the one `CommunitiesService.getBySlug` and
+    // `assertCommunityVisible` apply. An anonymous caller is never community
+    // staff, so a hidden or removed community is a 404 here with no
+    // carve-out, the same answer as every other refusal so the teaser never
+    // confirms the community exists. Checked by slug OR id, as
+    // `community.eligibility.ts` reads it.
+    if (await this.isCommunityTakenDown(community)) {
+      throw new NotFoundException('Community not found');
+    }
 
-    const { memberCount, nextGathering } = await this.loadCardFacts(community);
-    return this.toPublicCard(community, memberCount, nextGathering);
+    const [{ memberCount, nextGathering }, images] = await Promise.all([
+      this.loadCardFacts(community),
+      this.publicCardImages(community),
+    ]);
+    return this.toPublicCard(community, memberCount, nextGathering, images);
+  }
+
+  /** Whether a moderator takedown stands against the community. */
+  private async isCommunityTakenDown(community: Community): Promise<boolean> {
+    const moderationStates = await this.contentModeration.statesFor(
+      COMMUNITY_SUBJECT_TYPE,
+      [community.slug, community.id],
+    );
+    return [...moderationStates.values()].some(
+      (state) => state.hidden || state.removed,
+    );
+  }
+
+  /**
+   * The teaser's cover and avatar as public copies. Only reached once every
+   * teaser gate passed. `publicValueFor` is best effort: a failed copy shows
+   * no image and never fails the teaser.
+   */
+  private async publicCardImages(
+    community: Community,
+  ): Promise<CommunityCardImages> {
+    const [avatarValue, coverValue] = await Promise.all([
+      this.publicCopies.publicValueFor(
+        {
+          surface: PublicCopySurface.CommunityAvatar,
+          communityId: community.id,
+        },
+        community.avatarImageUrl,
+      ),
+      this.publicCopies.publicValueFor(
+        {
+          surface: PublicCopySurface.CommunityCover,
+          communityId: community.id,
+        },
+        community.coverImageUrl,
+      ),
+    ]);
+    return {
+      avatarImageUrl: toImageUrl(avatarValue),
+      coverImageUrl: toImageUrl(coverValue),
+    };
   }
 
   /**
@@ -258,7 +329,18 @@ export class CommunityPublicService {
       }),
     ]);
     return {
-      ...this.toPublicCard(community, memberCount, nextGathering),
+      ...this.toPublicCard(community, memberCount, nextGathering, {
+        // A signed-in caller: the opaque references (`/files/media/...`),
+        // which the files route serves to active members.
+        avatarImageUrl: toImageUrlByReference(
+          community.avatarImageUrl,
+          communityAvatarPhotoReference(community.id),
+        ),
+        coverImageUrl: toImageUrlByReference(
+          community.coverImageUrl,
+          communityCoverPhotoReference(community.id),
+        ),
+      }),
       kind: community.kind,
       myJoinRequestStatus: latestRequest?.status ?? null,
     };
@@ -624,13 +706,16 @@ export class CommunityPublicService {
    * The ONE place a community becomes a `PublicCommunityResponse`. Both doors
    * that serve that type go through here (the anonymous teaser and the
    * signed-in gate card), so a field cannot reach one outsider without
-   * reaching the other, and the type's `DO NOT WIDEN` block governs a single
-   * mapper rather than two literals that drift.
+   * reaching the other, and the type's `DO NOT WIDEN` block governs this one
+   * mapper, so two copies of the shape can never drift. The image URLs differ by
+   * audience, so each door hands its own in: the teaser public copies, the
+   * gate card the opaque references.
    */
   private toPublicCard(
     community: Community,
     memberCount: number,
     nextGathering: Event | null,
+    images: CommunityCardImages,
   ): PublicCommunityResponse {
     return {
       slug: community.slug,
@@ -645,16 +730,11 @@ export class CommunityPublicService {
       isOnline: community.isOnline,
       languages: community.languages ?? [],
       memberCount,
-      // SEC-04: member uploads name their uploader, so this signed-out page
-      // renders the community's opaque references (`toImageUrlByReference`).
-      avatarImageUrl: toImageUrlByReference(
-        community.avatarImageUrl,
-        communityAvatarPhotoReference(community.id),
-      ),
-      coverImageUrl: toImageUrlByReference(
-        community.coverImageUrl,
-        communityCoverPhotoReference(community.id),
-      ),
+      // SEC-04: member uploads name their uploader, so neither door emits the
+      // stored key: the teaser emits public copies, the gate card opaque
+      // references.
+      avatarImageUrl: images.avatarImageUrl,
+      coverImageUrl: images.coverImageUrl,
       nextGathering: nextGathering
         ? {
             slug: nextGathering.slug,

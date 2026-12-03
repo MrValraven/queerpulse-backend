@@ -1,4 +1,9 @@
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
 import { MemberRef } from '../common/member-ref';
+import { ForumPostPhoto } from './entities/forum-post-photo.entity';
 import { ForumPost } from './entities/forum-post.entity';
 import { ForumThread } from './entities/forum-thread.entity';
 import { ForumThreadFunding } from './entities/forum-thread-funding.entity';
@@ -7,6 +12,7 @@ import {
   toAuthorSummary,
   toForumPostResponse,
   toForumThreadResponse,
+  toPostPhotoViews,
 } from './forum-response';
 import { isThreadPublished } from './forum-threads.service';
 
@@ -825,6 +831,85 @@ describe('toForumThreadResponse composer fields', () => {
     expect(awaitingReview.reviewState).toBe('pending');
   });
 
+  describe('a thread its community archive holds (ENG-770)', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const communityArchivedAt = new Date(Date.now() - 10 * DAY_MS);
+    const heldThread = (publishedAt: Date): ForumThread =>
+      makeThread({
+        communityId: 'community-1',
+        fannedOutAt: null,
+        publishedAt,
+      });
+    const respond = (thread: ForumThread, archivedAt: Date | null) =>
+      toForumThreadResponse(
+        thread,
+        null,
+        viewer,
+        null,
+        0,
+        false,
+        undefined,
+        null,
+        null,
+        [],
+        null,
+        null,
+        archivedAt,
+      );
+
+    it('is unpublished and flagged held once its time has passed', () => {
+      const dto = respond(
+        heldThread(new Date(Date.now() - 2 * DAY_MS)),
+        communityArchivedAt,
+      );
+      expect(dto.isPublished).toBe(false);
+      expect(dto.isHeldByArchive).toBe(true);
+    });
+
+    it('is unpublished and flagged held while its time is still ahead', () => {
+      const dto = respond(
+        heldThread(new Date(Date.now() + DAY_MS)),
+        communityArchivedAt,
+      );
+      expect(dto.isPublished).toBe(false);
+      expect(dto.isHeldByArchive).toBe(true);
+    });
+
+    it('goes live with no flag once the community is unarchived', () => {
+      const dto = respond(heldThread(new Date(Date.now() - 2 * DAY_MS)), null);
+      expect(dto.isPublished).toBe(true);
+      expect(dto.isHeldByArchive).toBe(false);
+    });
+
+    it('leaves a scheduled thread in a live community as it was', () => {
+      const dto = respond(heldThread(new Date(Date.now() + DAY_MS)), null);
+      expect(dto.isPublished).toBe(false);
+      expect(dto.isHeldByArchive).toBe(false);
+    });
+
+    it('leaves a thread that announced itself before the archive live', () => {
+      const dto = respond(
+        makeThread({
+          communityId: 'community-1',
+          publishedAt: new Date(Date.now() - 20 * DAY_MS),
+          fannedOutAt: new Date(Date.now() - 20 * DAY_MS),
+        }),
+        communityArchivedAt,
+      );
+      expect(dto.isPublished).toBe(true);
+      expect(dto.isHeldByArchive).toBe(false);
+    });
+
+    it('defaults to no hold when the caller passes no archive stamp', () => {
+      const dto = toForumThreadResponse(
+        heldThread(new Date(Date.now() - 2 * DAY_MS)),
+        null,
+        viewer,
+      );
+      expect(dto.isHeldByArchive).toBe(false);
+    });
+  });
+
   it('derives isClosed from closesAt', () => {
     const past = toForumThreadResponse(
       makeThread({ closesAt: new Date(Date.now() - 1000) }),
@@ -1170,5 +1255,70 @@ describe('toAuthorSummary for an inactive member', () => {
         avatarUrl: null,
       }),
     ).not.toHaveProperty('isInactiveMember');
+  });
+});
+
+describe('toPostPhotoViews avatar keys (SEC-170)', () => {
+  const API_BASE = 'https://api.queerpulse.app';
+  const POST_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const AUTHOR_ID = '11111111-1111-4111-8111-111111111111';
+  const MEMBER_AVATAR_KEY =
+    'member-avatars/dddddddd-dddd-4ddd-8ddd-dddddddddddd/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.png';
+  const LEGACY_AVATAR_KEY = `avatars/${AUTHOR_ID}/ffffffff-ffff-4fff-8fff-ffffffffffff.jpg`;
+  const post = { id: POST_ID, image: null, authorId: AUTHOR_ID };
+
+  function photoRow(storageKey: string, position: number): ForumPostPhoto {
+    return {
+      id: `row-${position}`,
+      postId: POST_ID,
+      storageKey,
+      alt: null,
+      position,
+    } as unknown as ForumPostPhoto;
+  }
+
+  beforeEach(() => {
+    resetImageUrlBaseForTesting();
+    setImageUrlBase(API_BASE);
+  });
+
+  afterEach(() => {
+    resetImageUrlBaseForTesting();
+  });
+
+  it('never hands a reader the raw avatar URL, for either key shape', () => {
+    const views = toPostPhotoViews(
+      post,
+      [photoRow(MEMBER_AVATAR_KEY, 0), photoRow(LEGACY_AVATAR_KEY, 1)],
+      { userId: 'reader-1', isModerator: false },
+    );
+    expect(views.map((view) => view.url)).toEqual([
+      expect.stringMatching(
+        new RegExp(`^${API_BASE}/files/forum-posts/${POST_ID}/photos/0\\?v=`),
+      ),
+      expect.stringMatching(
+        new RegExp(`^${API_BASE}/files/forum-posts/${POST_ID}/photos/1\\?v=`),
+      ),
+    ]);
+    expect(views.map((view) => view.url).join(' ')).not.toContain('avatars/');
+  });
+
+  it('renders the legacy image column the same way for a signed-out reader', () => {
+    const views = toPostPhotoViews({ ...post, image: MEMBER_AVATAR_KEY }, []);
+    expect(views[0]?.url).toMatch(
+      new RegExp(`^${API_BASE}/files/forum-posts/${POST_ID}/photos/0\\?v=`),
+    );
+  });
+
+  it('keeps the author and a moderator on the raw key URL', () => {
+    for (const viewer of [
+      { userId: AUTHOR_ID, isModerator: false },
+      { userId: 'moderator-1', isModerator: true },
+    ]) {
+      expect(
+        toPostPhotoViews(post, [photoRow(MEMBER_AVATAR_KEY, 0)], viewer)[0]
+          ?.url,
+      ).toBe(`${API_BASE}/files/${MEMBER_AVATAR_KEY}`);
+    }
   });
 });

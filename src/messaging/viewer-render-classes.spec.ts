@@ -113,9 +113,10 @@ const PRE_FLOOR = new Date('2026-09-10T11:00:00.000Z');
 const HISTORY_FLOOR = new Date('2026-09-10T12:00:00.000Z');
 const POST_FLOOR = new Date('2026-09-10T13:00:00.000Z');
 
-// A business attachment is served by its message reference, which needs a
-// uuid message id.
+// Every image and document is served by its message reference, which needs
+// a uuid message id (members-only images: the customer's own photo too).
 const BUSINESS_IMAGE_MESSAGE_ID = 'cccccccc-0000-4000-8000-000000000001';
+const CUSTOMER_PHOTO_MESSAGE_ID = 'cccccccc-0000-4000-8000-000000000002';
 
 const SENDER_PHOTO_KEY =
   'message-images/aaaaaaaa-0000-4000-8000-000000000009/bbbbbbbb-0000-4000-8000-000000000009.jpg';
@@ -369,7 +370,7 @@ function buildWorld({
   ];
 
   const customerPhotoParent = messageRow({
-    id: 'parent-customer-photo',
+    id: CUSTOMER_PHOTO_MESSAGE_ID,
     senderId: CUSTOMER_ID,
     senderIdentityId: CUSTOMER_IDENTITY_ID,
     kind: MessageKind.Image,
@@ -633,6 +634,9 @@ function buildWorld({
   const userRepository = repository(() => users);
 
   const identitiesService = {
+    // ENG-763: `canPin` asks whether the viewer's seat is a persona
+    // moderation removed. None is here.
+    isRemovedPersona: jest.fn().mockResolvedValue(false),
     getById: jest.fn((identityId: string) =>
       Promise.resolve(
         identities.find((identity) => identity.id === identityId) ?? null,
@@ -883,9 +887,11 @@ describe('Final review I2: rendering a live message once per viewer class', () =
     expect(rendered.get(CLEARING_CO_MANAGER_ID)?.replyTo).toMatchObject({
       deleted: false,
     });
+    // Members-only images: the quoted photo renders by its message
+    // reference, which names no uploader.
     expect(
       rendered.get(CLEARING_CO_MANAGER_ID)?.replyTo?.thumbnailUrl,
-    ).toContain('bbbbbbbb-0000-4000-8000-000000000001');
+    ).toContain(`/files/messages/${CUSTOMER_PHOTO_MESSAGE_ID}/0`);
   });
 
   it('never gives the customer a staff name when the roster changes mid-render', async () => {

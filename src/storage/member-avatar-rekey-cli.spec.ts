@@ -33,9 +33,10 @@ describe('member-avatar-rekey-cli', () => {
     );
   });
 
-  it('documents the production variants in the same order', () => {
+  it('documents the production variants in the same order, forum realign before the dry run (SEC-170)', () => {
     const stepMarkers = [
       'node dist/storage/persona-image-backfill-cli.js --apply',
+      'node dist/storage/slot-photo-realign-cli.js --apply --forum',
       'pnpm run storage:rekey-avatars:prod\n',
       'pnpm run storage:rekey-avatars:prod --apply',
       'pnpm run storage:rekey-avatars:prod --delete-old',
@@ -44,6 +45,15 @@ describe('member-avatar-rekey-cli', () => {
     expect(positions).not.toContain(-1);
     expect([...positions].sort((left, right) => left - right)).toEqual(
       positions,
+    );
+  });
+
+  it('wires both forum photo ports to the read-only forum statements (SEC-170)', () => {
+    expect(cliSource).toContain(
+      'buildForumPhotoAvatarCountStatement(plan.forumPhotoColumns)',
+    );
+    expect(cliSource).toContain(
+      'buildForumPhotoHeldKeysStatement(plan.forumPhotoColumns)',
     );
   });
 

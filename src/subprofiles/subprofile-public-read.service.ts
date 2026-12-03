@@ -35,6 +35,7 @@ import {
 } from '../search/search-text';
 import { BlockFilterService } from '../social/block-filter.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { Profile } from '../users/entities/profile.entity';
 import { UserRole, UserStatus } from '../users/entities/user.entity';
 import { ConnectionStatus } from '../connections/entities/connection.entity';
@@ -85,6 +86,10 @@ import { SubprofileEndorsementsService } from './subprofile-endorsements.service
 import { SubprofileFollowersService } from './subprofile-followers.service';
 import { kindsMatchingSearch } from './subprofile-kind-search';
 import { isSectionVisibleForKind } from './subprofile-kinds';
+import {
+  isPublicCopyAudience,
+  withPublicCopyImages,
+} from './persona-public-images';
 import { SubprofileMembershipService } from './subprofile-membership.service';
 import {
   PERSONA_CREATOR_ACTIVE_WHERE,
@@ -293,6 +298,9 @@ export class SubprofilePublicReadService {
     // Directory card credits: who each persona on the page has been credited
     // with. A leaf service that never depends back on this one.
     private readonly creditGraph: SubprofileCreditGraphService,
+    // Members-only images: the public copies a viewer who is not an active
+    // member sees on a persona page (`assemblePublicView`).
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   // A persona is reported (and taken down) under the `subprofile` subject code,
@@ -514,9 +522,14 @@ export class SubprofilePublicReadService {
     ] = await Promise.all([
       this.loadItemsFor(subprofileIds),
       this.loadSocialLinksFor(subprofileIds),
-      this.endorsementsService.loadEndorsementCountsFor(subprofileIds),
+      // SEC-162: both counts drop the members the lists they open drop for
+      // this viewer, so the two numbers always agree.
+      this.endorsementsService.loadEndorsementCountsFor(
+        subprofileIds,
+        viewerId,
+      ),
       this.endorsementsService.viewerEndorsedFor(viewerId, subprofileIds),
-      this.followersService.loadFollowerCountsFor(subprofileIds),
+      this.followersService.loadFollowerCountsFor(subprofileIds, viewerId),
       this.followersService.viewerFollowingFor(viewerId, subprofileIds),
       this.resolveAffiliationsFor(viewerId, subprofileIds),
       subprofileIds.length
@@ -1246,7 +1259,13 @@ export class SubprofilePublicReadService {
 
     await this.assertPublicViewVisible(sp, viewer, isOwner);
 
-    return this.assemblePublicView(sp, viewer, ownerRef, isOwner);
+    return this.assemblePublicView(
+      sp,
+      viewer,
+      ownerRef,
+      isOwner,
+      isPublicCopyAudience(viewer, isOwner),
+    );
   }
 
   /**
@@ -1262,7 +1281,8 @@ export class SubprofilePublicReadService {
    * `assertPublicViewVisible` on purpose: the members-only wall (staff are
    * signed-in active members), the block check (there is no viewer to have
    * blocked anyone) and the takedown check (a takedown is staff-visible
-   * already).
+   * already). Staff are signed-in active members, so the images stay the
+   * stored keys, with no public copy made for a draft.
    */
   async getDraftPreviewForStaff(
     subprofileId: string,
@@ -1280,6 +1300,7 @@ export class SubprofilePublicReadService {
       sp,
       undefined,
       await this.linkedOwnerRefFor(sp),
+      false,
       false,
     );
   }
@@ -1336,11 +1357,20 @@ export class SubprofilePublicReadService {
   // `assertPublicViewVisible`, `getDraftPreviewForStaff` through its in-scope
   // checks). A field added to the public view goes here, so every read that
   // assembles the view gains it at once.
+  //
+  // Members-only images: with `shouldServePublicCopies` (a viewer who is not
+  // an active member, `isPublicCopyAudience`) no stored persona or member key
+  // reaches the view. The avatar, cover and item images become public copies
+  // (`withPublicCopyImages`); a credited persona's avatar, an event
+  // affiliation's cover reference, a flash day's linked event cover and a
+  // listing's cover photo, which the files route serves to active members
+  // only, read as no image.
   private async assemblePublicView(
     sp: Subprofile,
     viewer: CurrentUserData | undefined,
     ownerRef: SubprofileOwnerRef | undefined,
     isOwner: boolean,
+    shouldServePublicCopies: boolean,
   ): Promise<SubprofilePublicView> {
     const viewerId = viewer?.userId ?? ANONYMOUS_VIEWER_ID;
     // These nine reads are mutually independent, so they fire together in
@@ -1361,9 +1391,10 @@ export class SubprofilePublicReadService {
         where: { subprofileId: sp.id },
         order: { position: 'ASC' },
       }),
-      this.endorsementsService.loadEndorsementCountsFor([sp.id]),
+      // SEC-162: viewer-gated like the endorser and follower lists.
+      this.endorsementsService.loadEndorsementCountsFor([sp.id], viewerId),
       this.endorsementsService.viewerEndorsedFor(viewerId, [sp.id]),
-      this.followersService.loadFollowerCountsFor([sp.id]),
+      this.followersService.loadFollowerCountsFor([sp.id], viewerId),
       this.followersService.viewerFollowingFor(viewerId, [sp.id]),
       this.resolveAffiliationsFor(viewerId, [sp.id]),
       // Every caller has made its visibility decision by now, so a withheld
@@ -1397,21 +1428,56 @@ export class SubprofilePublicReadService {
         [sp],
         items,
       );
-    return toPublicDTO(
+    if (!shouldServePublicCopies) {
+      return toPublicDTO(
+        sp,
+        items,
+        ownerRef,
+        socialLinkRows,
+        endorsementCount,
+        viewerEndorsed,
+        followerCount,
+        viewerFollowing,
+        affiliations,
+        collaboratorsByHandle,
+        isOwner,
+        crops,
+        worksAt,
+        linkedEventsByItemId,
+        foundingArtistIds.has(sp.id),
+      );
+    }
+    const publicImages = await withPublicCopyImages(
+      this.publicCopies,
       sp,
       items,
+      crops,
+    );
+    return toPublicDTO(
+      publicImages.persona,
+      publicImages.items,
       ownerRef,
       socialLinkRows,
       endorsementCount,
       viewerEndorsed,
       followerCount,
       viewerFollowing,
-      affiliations,
-      collaboratorsByHandle,
+      affiliations.map((affiliation) => ({ ...affiliation, imageUrl: null })),
+      new Map(
+        [...collaboratorsByHandle].map(([handle, collaborator]) => [
+          handle,
+          { ...collaborator, avatarUrl: null },
+        ]),
+      ),
       isOwner,
-      crops,
-      worksAt,
-      linkedEventsByItemId,
+      publicImages.crops,
+      worksAt.map((listing) => ({ ...listing, coverPhoto: null })),
+      new Map(
+        [...linkedEventsByItemId].map(([itemId, linkedEvent]) => [
+          itemId,
+          { ...linkedEvent, imageUrl: null },
+        ]),
+      ),
       foundingArtistIds.has(sp.id),
     );
   }
@@ -1537,7 +1603,8 @@ export class SubprofilePublicReadService {
     ] = await Promise.all([
       this.loadSocialCountsFor(rowIds),
       this.loadContentTagsFor(rows),
-      this.followersService.loadFollowerCountsFor(rowIds),
+      // SEC-162: viewer-gated like the followers list.
+      this.followersService.loadFollowerCountsFor(rowIds, viewerId),
       linkedUserIds.length > 0
         ? this.profiles.find({
             where: { userId: In(linkedUserIds) },

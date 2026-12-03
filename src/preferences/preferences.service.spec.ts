@@ -2,6 +2,9 @@ import { ForbiddenException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import {
   MemberPreferences,
   OutAtWork,
@@ -28,6 +31,10 @@ describe('PreferencesService', () => {
   // The server-side publication gate. Resolves (eligible) by default; the
   // ineligible cases make it throw, exactly as `assertMayGoPublic` does.
   let eligibility: { assertMayGoPublic: jest.Mock };
+  // Members-only images: turning the page off drops its public copies.
+  let publicCopies: { discard: jest.Mock };
+  // The registry read that lists the member's work copies. None by default.
+  let dataSource: { query: jest.Mock };
 
   const now = new Date('2026-07-18T12:00:00.000Z');
 
@@ -50,6 +57,8 @@ describe('PreferencesService', () => {
       save: jest.fn((v: MemberPreferences) => Promise.resolve(v)),
     };
     eligibility = { assertMayGoPublic: jest.fn().mockResolvedValue(undefined) };
+    publicCopies = { discard: jest.fn().mockResolvedValue(0) };
+    dataSource = { query: jest.fn().mockResolvedValue([]) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -57,6 +66,8 @@ describe('PreferencesService', () => {
         { provide: getRepositoryToken(MemberPreferences), useValue: repo },
         { provide: PublicEligibilityService, useValue: eligibility },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
+        { provide: PublicCopiesService, useValue: publicCopies },
+        { provide: DataSource, useValue: dataSource },
       ],
     }).compile();
 
@@ -287,6 +298,44 @@ describe('PreferencesService', () => {
       expect(repo.save).toHaveBeenCalledWith(
         expect.objectContaining({ publicProfileEnabled: false }),
       );
+      expect(result).toEqual({ enabled: false });
+    });
+
+    // Members-only images: the files route stops serving the page's public
+    // copies with the save; this frees the objects before the nightly prune.
+    it('drops the avatar and every work copy once the page turns off', async () => {
+      repo.findOne.mockResolvedValue(row({ publicProfileEnabled: true }));
+      dataSource.query.mockResolvedValue([{ target_ref: 'work-1' }]);
+
+      await service.updatePublicProfile(CALLER, { enabled: false });
+
+      expect(publicCopies.discard).toHaveBeenCalledWith({
+        surface: PublicCopySurface.ProfileAvatar,
+        userId: 'u1',
+      });
+      expect(publicCopies.discard).toHaveBeenCalledWith({
+        surface: PublicCopySurface.ProfileWork,
+        userId: 'u1',
+        targetRef: 'work-1',
+      });
+    });
+
+    it('drops no copy when the page turns on', async () => {
+      repo.findOne.mockResolvedValue(row({ publicProfileEnabled: false }));
+
+      await service.updatePublicProfile(CALLER, { enabled: true });
+
+      expect(publicCopies.discard).not.toHaveBeenCalled();
+    });
+
+    it('still answers the un-publish as saved when dropping a copy fails', async () => {
+      repo.findOne.mockResolvedValue(row({ publicProfileEnabled: true }));
+      publicCopies.discard.mockRejectedValue(new Error('storage down'));
+
+      const result = await service.updatePublicProfile(CALLER, {
+        enabled: false,
+      });
+
       expect(result).toEqual({ enabled: false });
     });
 

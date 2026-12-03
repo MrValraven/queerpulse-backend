@@ -8,6 +8,8 @@ import {
 } from '../common/image-url';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { SafeSpaceVisitsService } from '../safe-space-vouches/safe-space-visits.service';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { MessagingService } from '../messaging/messaging.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -358,6 +360,26 @@ describe('listing co-manager permission boundary', () => {
         {
           provide: SafeSpaceVisitsService,
           useValue: { countIndependentVisits: jest.fn() },
+        },
+        // SEC-160: copy on write hands every photo back as it is here.
+        {
+          provide: SlotPhotoKeysService,
+          useValue: {
+            adoptPhotoKeyForSlot: jest.fn((value: string) =>
+              Promise.resolve(value),
+            ),
+            // ENG-743: nothing else references a replaced photo here.
+            replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
+              Promise.resolve(values),
+            ),
+            discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
+          },
+        },
+        {
+          provide: ContentModerationService,
+          useValue: {
+            statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+          },
         },
       ],
     }).compile();

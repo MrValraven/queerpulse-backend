@@ -25,6 +25,7 @@ import type {
   FundingEligibility,
   FundingScope,
 } from './forum-funding';
+import { isThreadHeldByArchive } from './forum-community-closure';
 
 // ── Frontend-contract shapes ─────────────────────────────────────────────
 // Mirror `AuthorSummary`/`ForumThreadResponse`/`ForumPostResponse` from
@@ -212,6 +213,14 @@ export interface PhotoViewer {
  * `storage/public-media-reference.ts`), which `GET /files/*` resolves
  * server-side. An external URL or a key that names nobody passes through
  * `toImageUrl` unchanged, since it identifies no one.
+ *
+ * SEC-170: a member avatar key is rendered by reference too, the owner-free
+ * `member-avatars/` shape included. The author's profile shows that key as
+ * its raw `/files/<key>` URL, so a post photo stored with it (allowed before
+ * ENG-753) would carry the same URL and tie an anonymous post to the member.
+ * The reference route serves only public photo keys, so such a photo shows
+ * as missing to readers until `slot-photo-realign-cli.ts --forum` gives it a
+ * forum photo copy.
  */
 function toPhotoUrlForReader(
   postId: string,
@@ -221,6 +230,7 @@ function toPhotoUrlForReader(
   return toImageUrlByReference(
     storedValue,
     forumPostPhotoReference(postId, photoIndex),
+    { shouldRenderAvatarKeysByReference: true },
   );
 }
 
@@ -463,6 +473,8 @@ export interface ForumThreadResponse {
   //   scheduled         -> isPublished false, publishedAt in the future
   //   awaiting review   -> isPublished false, reviewState 'pending'
   //                        (and 'rejected' for a verdict that was no)
+  //   held by an archive -> isPublished false, isHeldByArchive true, whatever
+  //                        `publishedAt` says (ENG-770)
   //
   // Only an author or a moderator ever sees `false` here: every other viewer's
   // read paths filter an unpublished thread out of the result set entirely.
@@ -471,6 +483,13 @@ export interface ForumThreadResponse {
   // it, because that module imports this one and the reverse would be a cycle.
   // A spec pins the two together.
   isPublished: boolean;
+  // ENG-770 (decision 8, "Held"): the thread's community is archived and the
+  // archive holds this unannounced thread back (`isThreadHeldByArchive`). It
+  // stays unpublished, before and after its `publishedAt`, until the
+  // community is unarchived, and its author can still delete it meanwhile.
+  // Derived from the thread's own community archive stamp, which the caller
+  // passes in; false on every thread in a live community or in none.
+  isHeldByArchive: boolean;
   // A community thread its author also carried out to the town square.
   crossPosted: boolean;
   // The part of the city the thread is about, or null when it is about nowhere
@@ -709,8 +728,13 @@ export function toForumThreadResponse(
   // The thread's `forum_thread_funding` row, resolved by the same read paths
   // that resolve the poll. Defaults to null for the echoes that do not.
   fundingRow: ForumThreadFunding | null = null,
+  // ENG-770: the archive stamp of the thread's own community row, null when
+  // the community is live or the thread is in none. Read with `fannedOutAt`
+  // selected on `thread`; the hold reads an unselected one as unannounced.
+  communityArchivedAt: Date | null = null,
 ): ForumThreadResponse {
   const opTombstoned = opPost?.deletedAt != null;
+  const isHeldByArchive = isThreadHeldByArchive(thread, communityArchivedAt);
   const isThreadAuthor = thread.authorId === viewer.userId;
   const opIsAuthor = opPost != null && opPost.authorId === viewer.userId;
   const canModerateOp = opIsAuthor || viewer.isModerator;
@@ -769,10 +793,13 @@ export function toForumThreadResponse(
     reviewState: thread.reviewState,
     // The same two conditions `isThreadPublished` applies, in the same order:
     // the scheduled instant has arrived, and no review is outstanding (null
-    // means nobody ever asked for one, which is visible).
+    // means nobody ever asked for one, which is visible). A thread its
+    // community's archive holds is unpublished on top of both (ENG-770).
     isPublished:
+      !isHeldByArchive &&
       thread.publishedAt.getTime() <= Date.now() &&
       (thread.reviewState === null || thread.reviewState === 'approved'),
+    isHeldByArchive,
     crossPosted: thread.crossPosted,
     neighbourhood: thread.neighbourhood,
     closesAt: thread.closesAt ? thread.closesAt.toISOString() : null,

@@ -26,6 +26,7 @@ import { BlockFilterService } from '../social/block-filter.service';
 import { Profile } from '../users/entities/profile.entity';
 import { UserRole } from '../users/entities/user.entity';
 import { ForumPostPhotoDto } from './dto/forum-post-photo.dto';
+import { forumThreadCommunityOpenSql } from './forum-community-closure';
 import { ForumPostEdit } from './entities/forum-post-edit.entity';
 import { ForumPostPhoto } from './entities/forum-post-photo.entity';
 import { ForumPostVote } from './entities/forum-post-vote.entity';
@@ -43,7 +44,8 @@ import { ForumSubscriptionsService } from './forum-subscriptions.service';
 import { ForumFundingService } from './forum-funding.service';
 import {
   ForumThreadsService,
-  forumThreadVisibleSql,
+  assertThreadCommunityNotArchived,
+  forumThreadLiveSql,
 } from './forum-threads.service';
 import {
   POST_AUTHOR_FILTER_COLUMN_SQL,
@@ -364,8 +366,10 @@ export class ForumPostsService {
       // apply it). A thread's opening post is a `forum_post` row from the
       // moment the thread is created, so without this a scheduled,
       // pending-review or rejected thread's title and an excerpt of its body
-      // reached every member whose search matched a word in it.
-      .andWhere(forumThreadVisibleSql('"t"'));
+      // reached every member whose search matched a word in it. The live
+      // form also drops a scheduled thread its community's archive holds
+      // (ENG-765).
+      .andWhere(forumThreadLiveSql('"t"'));
 
     // Post author: blocked either way, or muted by the viewer. The hidden
     // author of an anonymous thread passes (`POST_AUTHOR_FILTER_COLUMN_SQL`).
@@ -435,6 +439,17 @@ export class ForumPostsService {
         OR ${parentStaffOfSpaceSql('"t"."community_id"', 'searchViewerId')}
       )`,
       { searchPublicTier: AccessTier.Public },
+    );
+    // SEC-166 / ENG-745: the community's own takedown, archive and parent
+    // closures, the second predicate `applyCommunityAccessFilter` carries
+    // too. Cross-posting opens the tier gate above and nothing else, and a
+    // reply whose thread's community row is gone stays out.
+    qb.andWhere(
+      `(
+        "t"."community_id" IS NULL
+        OR ${forumThreadCommunityOpenSql('"t"', 'searchViewerId')}
+      )`,
+      { searchViewerId: viewerId },
     );
 
     // Moderation takedowns, both kinds. `ContentModerationService.excludeHidden`
@@ -529,6 +544,10 @@ export class ForumPostsService {
       threadSlug,
       user.userId,
       {
+        // ENG-744: the same community bypass `ForumThreadsService.getBySlug`
+        // grants, so a platform moderator off a gated, archived or taken-down
+        // community's roster reads the replies of a thread they can open.
+        bypassCommunityAccess: isModeratorRole(user.role),
         // A withdrawn thread's posts 404 for members and stay readable for staff
         // (PRD-160), matching what `ForumThreadsService.getBySlug` admits — a
         // moderator who can open the thread detail has to be able to read the
@@ -1186,7 +1205,8 @@ export class ForumPostsService {
   }
 
   /**
-   * The three gates `POST /forum/posts/:id/vote` never had (ENG-133).
+   * The gates `POST /forum/posts/:id/vote` never had (ENG-133), plus the
+   * archive gate (ENG-751).
    *
    * 1. THE POST MUST BE VISIBLE TO THE VOTER. Delegated to
    *    `ForumThreadsService.loadByIdOr404`, which is the same helper every
@@ -1211,6 +1231,11 @@ export class ForumPostsService {
    *    your own post is the cheapest possible way to move the `top` sort, and
    *    it is the one vote that carries no information at all.
    *
+   * 4. NO VOTES IN AN ARCHIVED COMMUNITY (ENG-751). An archive freezes the
+   *    community's threads, scores included, so a vote or a cleared vote
+   *    there answers `FORUM_COMMUNITY_ARCHIVED_CODE`, as a reply does. It
+   *    runs right after the thread's visibility gate.
+   *
    * 404 rather than 403 wherever the post should not be reachable, so a member
    * probing post ids cannot tell an existing private post from a missing one.
    */
@@ -1222,6 +1247,10 @@ export class ForumPostsService {
     const thread = await this.threadsService.loadByIdOr404(
       post.threadId,
       userId,
+    );
+    await assertThreadCommunityNotArchived(
+      this.posts.manager,
+      thread.communityId,
     );
 
     if (post.authorId === userId) {
@@ -1265,17 +1294,21 @@ export class ForumPostsService {
       throw new ForbiddenException('Only the author can edit this post');
     }
     assertSinglePhotoSpelling(image, photos);
+    const thread = await this.posts.manager.findOne(ForumThread, {
+      where: { id: post.threadId },
+      select: ['id', 'kind', 'communityId'],
+    });
+    // A post in an archived community keeps the body it had at archive
+    // (ENG-751), the same frozen write side a reply meets.
+    await assertThreadCommunityNotArchived(
+      this.posts.manager,
+      thread?.communityId,
+    );
     // Funding & Grants: a reply edited under a fundraiser is held to the
     // payment-details rule `reply` applies, before anything is written. The
     // opening post goes through `applyOpBodyEditRules` below instead.
-    if (!post.isOp) {
-      const thread = await this.posts.manager.findOne(ForumThread, {
-        where: { id: post.threadId },
-        select: ['id', 'kind'],
-      });
-      if (thread?.kind === 'ask') {
-        this.funding.assertAskTextAllowed('ask', '', body);
-      }
+    if (!post.isOp && thread?.kind === 'ask') {
+      this.funding.assertAskTextAllowed('ask', '', body);
     }
     // A new photo the forum photo reference could not serve is refused
     // before anything is written. Whatever the post stores now (its rows and
@@ -1348,13 +1381,30 @@ export class ForumPostsService {
     return this.mapOne(post, user);
   }
 
-  // DELETE /forum/posts/:id — soft tombstone. Author or platform staff.
+  // DELETE /forum/posts/:id: soft tombstone. Author or platform staff, and
+  // refused for both in an archived community (ENG-761).
   async tombstonePost(
     postId: string,
     user: CurrentUserData,
   ): Promise<ForumPostResponse> {
     const post = await this.loadPostOr404(postId);
     this.assertCanModerate(post, user);
+    // An archive freezes deletes too (ENG-761): a removed reply changes what
+    // readers of the thread see, so an archived community refuses it with
+    // `FORUM_COMMUNITY_ARCHIVED_CODE`, as the community board refuses a post
+    // delete. Checked after the authorization gate, before anything is
+    // written, as `restorePost` does, and for authors and moderators alike.
+    // A platform takedown of harmful content goes through report actions
+    // (`ContentModerationService.applyAction`), which never reach this
+    // method, so the archive leaves that path open.
+    const thread = await this.posts.manager.findOne(ForumThread, {
+      where: { id: post.threadId },
+      select: ['id', 'communityId'],
+    });
+    await assertThreadCommunityNotArchived(
+      this.posts.manager,
+      thread?.communityId,
+    );
     if (!post.deletedAt) {
       post.deletedAt = new Date();
       // Stamped with the marker so `assertCanRestore` can tell an author's own
@@ -1390,6 +1440,19 @@ export class ForumPostsService {
     const post = await this.loadPostOr404(postId);
     this.assertCanModerate(post, user);
     this.assertCanRestore(post, user);
+    // A restored reply changes what readers of the thread see, so an archived
+    // community refuses it with `FORUM_COMMUNITY_ARCHIVED_CODE` (ENG-759), the
+    // same frozen write side a reply and a body edit meet. Checked after the
+    // authorization gates, before anything is written, as `updatePostBody`
+    // does, and for every caller, moderators included, as a reply is.
+    const thread = await this.posts.manager.findOne(ForumThread, {
+      where: { id: post.threadId },
+      select: ['id', 'communityId'],
+    });
+    await assertThreadCommunityNotArchived(
+      this.posts.manager,
+      thread?.communityId,
+    );
     if (post.deletedAt) {
       post.deletedAt = null;
       // Cleared with the marker so a later delete/restore pair is judged on

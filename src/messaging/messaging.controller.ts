@@ -1077,7 +1077,7 @@ export class ConversationsController {
   @ApiBadRequestResponse({ description: 'Invalid reaction key.' })
   @ApiForbiddenResponse({
     description:
-      'The caller is not a participant, or is under a moderation restriction (code ACCOUNT_RESTRICTED).',
+      'The caller is not a participant, was removed from the staff of this mailbox (code IDENTITY_NOT_STAFF), or is under a moderation restriction (code ACCOUNT_RESTRICTED).',
   })
   @ApiNotFoundResponse({
     description: 'The conversation or message was not found.',
@@ -1168,7 +1168,7 @@ export class ConversationsController {
   @ApiBadRequestResponse({ description: 'Invalid body.' })
   @ApiForbiddenResponse({
     description:
-      'The caller is not the author, the edit window has expired, or the caller is under a moderation restriction (code ACCOUNT_RESTRICTED).',
+      'The caller is not the author, the edit window has expired, the caller was removed from the staff of this mailbox (code IDENTITY_NOT_STAFF), or the caller is under a moderation restriction (code ACCOUNT_RESTRICTED).',
   })
   @ApiNotFoundResponse({
     description: 'The message was not found (or has been deleted).',

@@ -31,6 +31,10 @@ import { UsersModule } from '../users/users.module';
 // staff and nobody else, and asking the roster is what keeps that rule in step
 // with `/admin/staff` instead of a second copy of "tier OR badged grant" here.
 import { PlatformStaffModule } from '../platform-staff/platform-staff.module';
+// Members-only images: `GovernanceOverviewService.getOverview` shows each
+// council seat holder's face on the signed-out governance page as a public
+// copy (`PublicCopiesService.publicValueFor`).
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 
 @Module({
   imports: [
@@ -53,6 +57,7 @@ import { PlatformStaffModule } from '../platform-staff/platform-staff.module';
     UsersModule,
     NotificationsModule,
     PlatformStaffModule,
+    PublicCopiesModule,
   ],
   // `AdminGovernanceController` (`/admin/governance/*`) carries the staff
   // routes that used to live on `GovernanceController` under an `admin/*`

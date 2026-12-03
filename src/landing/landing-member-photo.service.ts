@@ -8,6 +8,10 @@ import {
 import { StorageService } from '../storage/storage.service';
 import { UPLOAD_KIND_SPECS } from '../storage/upload-kinds';
 import { landingError } from './landing-errors';
+import {
+  HomepageImageCopyResult,
+  homepageImageSourceOf,
+} from './landing-image-source';
 
 /**
  * The storage side of a member slot's homepage photo, modelled on the private
@@ -21,6 +25,11 @@ import { landingError } from './landing-errors';
  * write rolled back is never served and the orphan sweep reclaims it with
  * the original upload. A replaced or cleared copy goes after the write
  * commits, best effort, and the sweep reclaims it when that fails.
+ *
+ * The same copy is made of the featured member's own avatar when staff
+ * activate a slot with no staff photo (`copyAvatar`), and of a community,
+ * gathering or story cover when its slot is created (`copySlotImage`), so
+ * the public homepage never names a member's private storage key.
  */
 @Injectable()
 export class LandingMemberPhotoService {
@@ -65,6 +74,65 @@ export class LandingMemberPhotoService {
         throw landingError('landing_photo_not_yours');
       }
       throw error;
+    }
+  }
+
+  /** The featured member's stored avatar value becomes a fresh
+   *  homepage-landing copy. An external avatar (a Google photo) needs none:
+   *  the homepage emits that URL as it is. Best effort, see `copyImage`. */
+  copyAvatar(
+    storedAvatarValue: string | null | undefined,
+  ): Promise<HomepageImageCopyResult> {
+    return this.copyImage(storedAvatarValue, 'avatar');
+  }
+
+  /** A community, gathering or story cover becomes a fresh homepage-landing
+   *  copy. Best effort, see `copyImage`. */
+  copySlotImage(
+    storedValue: string | null | undefined,
+  ): Promise<HomepageImageCopyResult> {
+    return this.copyImage(storedValue, 'cover');
+  }
+
+  /**
+   * Copies a stored image value under the homepage-landing prefix. The value
+   * is read in any stored form (bare key, `/files/<key>`, absolute `/files/`
+   * URL). `no-copy` for a value with nothing to copy (none, external, no
+   * storage key), a missing object, or a key the bucket helper refuses (a
+   * session-gated kind, a scoped copy); `failed` for any other error, so the
+   * caller saves without a copy and the sync tries again. Never throws; the
+   * log line names the reason and no key.
+   */
+  private async copyImage(
+    storedValue: string | null | undefined,
+    imageRole: 'avatar' | 'cover',
+  ): Promise<HomepageImageCopyResult> {
+    const source = homepageImageSourceOf(storedValue);
+    if (source.kind !== 'storage-key') {
+      return { kind: 'no-copy' };
+    }
+    try {
+      const key = await this.storage.copyObjectToHomepageLandingScope(
+        source.key,
+      );
+      return { kind: 'copied', key };
+    } catch (error) {
+      if (StorageService.isMissingObjectError(error)) {
+        this.logger.warn(
+          `No homepage copy of a slot ${imageRole}: the source object is missing`,
+        );
+        return { kind: 'no-copy' };
+      }
+      if (error instanceof BadRequestException) {
+        this.logger.warn(
+          `No homepage copy of a slot ${imageRole}: its storage kind may not be copied to the homepage`,
+        );
+        return { kind: 'no-copy' };
+      }
+      this.logger.error(
+        `Could not copy a slot ${imageRole} to the homepage, the sync tries again: ${error instanceof Error ? error.name : 'unknown error'}`,
+      );
+      return { kind: 'failed' };
     }
   }
 

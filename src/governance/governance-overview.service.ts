@@ -4,9 +4,12 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, In, Repository } from 'typeorm';
+import { toImageUrl } from '../common/image-url';
 import { InactiveMemberHandling, MemberLookup } from '../common/member-ref';
 import { toStoredPlainText } from '../communities/community-plain-text';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { Profile } from '../users/entities/profile.entity';
 import { PlatformStaffService } from '../platform-staff/platform-staff.service';
 import { UsersService } from '../users/users.service';
@@ -165,6 +168,7 @@ export class GovernanceOverviewService {
     private readonly usersService: UsersService,
     private readonly platformStaff: PlatformStaffService,
     private readonly dataSource: DataSource,
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   // Replaces the `activeMembers` row's `n` with the live account-standing
@@ -208,7 +212,9 @@ export class GovernanceOverviewService {
     overview.health = isHealthEntered
       ? await this.withLiveActiveMemberCount(overview.health)
       : [];
-    const seats = await this.resolveCouncilSeats(overview.council, 'drop');
+    const seats = await this.withPublicSeatAvatars(
+      await this.resolveCouncilSeats(overview.council, 'drop'),
+    );
     return toGovernanceOverviewResponse(
       overview,
       seats
@@ -329,6 +335,49 @@ export class GovernanceOverviewService {
       ...(seat.role !== undefined ? { role: seat.role } : {}),
       tint: seat.tint,
     }));
+  }
+
+  /**
+   * Members-only images: the public page (the governance page and the Studio
+   * landing team, both signed out) shows each seat holder's face as a public
+   * copy. A seat whose ref already carries a face (`toMemberRef` passed the
+   * account and "Show your photo" gates) gets
+   * `toImageUrl(publicValueFor(...))` of the holder's stored `avatar_url`;
+   * every other seat keeps its null. The copy is keyed by the member alone,
+   * since one person holds at most one seat (`assertSeatsAreStaff`), and
+   * `PUBLIC_FACES_PUBLIC_COPY_SQL` serves it only while they still hold it.
+   * Best effort: a failed copy answers null and the seat shows its monogram.
+   */
+  private async withPublicSeatAvatars(
+    seats: AdminCouncilSeatDTO[],
+  ): Promise<AdminCouncilSeatDTO[]> {
+    const holderIdsWithFace = seats
+      .filter((seat) => seat.member?.avatarUrl)
+      .map((seat) => seat.memberId);
+    if (!holderIdsWithFace.length) return seats;
+    const storedAvatarRows = await this.profiles.find({
+      where: { userId: In(holderIdsWithFace) },
+      select: { userId: true, avatarUrl: true },
+    });
+    const storedAvatarByUserId = new Map(
+      storedAvatarRows.map((row) => [row.userId, row.avatarUrl]),
+    );
+    return Promise.all(
+      seats.map(async (seat) => {
+        if (!seat.member?.avatarUrl) return seat;
+        const publicAvatarValue = await this.publicCopies.publicValueFor(
+          {
+            surface: PublicCopySurface.CouncilSeatAvatar,
+            userId: seat.memberId,
+          },
+          storedAvatarByUserId.get(seat.memberId) ?? null,
+        );
+        return {
+          ...seat,
+          member: { ...seat.member, avatarUrl: toImageUrl(publicAvatarValue) },
+        };
+      }),
+    );
   }
 
   /**

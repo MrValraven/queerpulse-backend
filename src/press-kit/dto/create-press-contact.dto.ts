@@ -45,9 +45,10 @@ export class CreatePressContactDto {
    *
    * Because the column can now hold a key, `PressContact.avatarUrl` is a real
    * `MediaReferenceSource` (see `media-reference-sources.ts`) so the storage
-   * garbage collector counts a press-kit avatar as in use, and
-   * `toPressContactDTO` resolves it through `toImageUrl` so the browser gets a
-   * URL it can load rather than a bare key.
+   * garbage collector counts a press-kit avatar as in use. The read side turns
+   * it into a URL the browser can load: the public press kit emits the
+   * contact's public copy (`PressKitService.publicContactAvatarUrl`), and the
+   * admin rows emit `toImageUrl` of the stored value.
    */
   @IsOptional()
   @IsImageReference()

@@ -20,6 +20,19 @@ import { resolveInviteStatus, toPublicInviteView } from './invite-response';
 import { InvitesService } from './invites.service';
 import { RecognitionEntitlementsService } from '../recognition/recognition-entitlements.service';
 import { AmbassadorStatusService } from '../ambassadors/ambassador-status.service';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
+
+// `InvitesService` resolves the inviter photo on the public link through
+// `PublicCopiesService`; suites that never read that link get a stub that
+// answers no copy.
+function publicCopiesStub(): { publicValueFor: jest.Mock } {
+  return { publicValueFor: jest.fn().mockResolvedValue(null) };
+}
 
 // NOTE: the `InvitesService.acceptInvite` suite that used to sit here is gone
 // along with the method and the `POST /invites/:code/accept` route. The route
@@ -96,7 +109,14 @@ describe('toPublicInviteView', () => {
   } as unknown as User;
 
   it('builds the public payload with the configured validity window', () => {
-    const view = toPublicInviteView(invite, inviter, 247, now, false);
+    const view = toPublicInviteView(
+      invite,
+      inviter,
+      247,
+      now,
+      false,
+      'https://cdn/ines.jpg',
+    );
     expect(view).toEqual({
       code: 'QP-7F3K-2026',
       status: 'valid',
@@ -131,6 +151,25 @@ describe('toPublicInviteView', () => {
         'slug',
       ].sort(),
     );
+  });
+
+  it('never emits the stored avatar value: the card shows only the resolved URL it is handed', () => {
+    const view = toPublicInviteView(
+      invite,
+      {
+        ...inviter,
+        profile: {
+          ...inviter.profile,
+          avatarUrl:
+            'avatars/11111111-1111-4111-8111-111111111111/55555555-5555-4555-8555-555555555555.jpg',
+        },
+      },
+      247,
+      now,
+      false,
+    );
+    expect(view.inviter?.avatarUrl).toBeNull();
+    expect(JSON.stringify(view)).not.toContain('avatars/');
   });
 
   it('returns null note/vouch and a null avatar when the invite and profile carry none', () => {
@@ -302,6 +341,17 @@ describe('InvitesService.resolveInvite', () => {
     countActiveMembers: jest.Mock;
   };
   let ambassadorStatus: { isVisibleAmbassador: jest.Mock };
+  let publicCopies: { publicValueFor: jest.Mock };
+
+  const INVITE_ID = '66666666-6666-4666-8666-666666666666';
+  const INVITER_AVATAR_KEY =
+    'avatars/11111111-1111-4111-8111-111111111111/55555555-5555-4555-8555-555555555555.jpg';
+  const INVITER_PUBLIC_COPY_KEY =
+    'public-copies/33333333-3333-4333-8333-333333333333/44444444-4444-4444-8444-444444444444.jpg';
+
+  // The public copy resolves to a `/files/` URL.
+  beforeAll(() => setImageUrlBase('https://api.test'));
+  afterAll(() => resetImageUrlBaseForTesting());
 
   const buildInviterUser = () => ({
     id: 'inviter',
@@ -312,8 +362,20 @@ describe('InvitesService.resolveInvite', () => {
       slug: 'ines',
       firstName: 'Inês',
       lastName: 'Tavares',
-      avatarUrl: null,
+      avatarUrl: null as string | null,
+      photoVisible: true,
     },
+  });
+
+  const buildValidInvite = (overrides: Partial<Invite> = {}) => ({
+    id: INVITE_ID,
+    code: 'QP-7F3K-2026',
+    inviterId: 'inviter',
+    status: InviteStatus.Pending,
+    note: null,
+    createdAt: new Date('2026-06-23T10:42:00.000Z'),
+    expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    ...overrides,
   });
 
   beforeEach(async () => {
@@ -325,10 +387,14 @@ describe('InvitesService.resolveInvite', () => {
     ambassadorStatus = {
       isVisibleAmbassador: jest.fn().mockResolvedValue(false),
     };
+    publicCopies = {
+      publicValueFor: jest.fn().mockResolvedValue(INVITER_PUBLIC_COPY_KEY),
+    };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         InvitesService,
         { provide: getRepositoryToken(Invite), useValue: repo },
+        { provide: PublicCopiesService, useValue: publicCopies },
         { provide: UsersService, useValue: users },
         { provide: DataSource, useValue: {} },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
@@ -460,6 +526,88 @@ describe('InvitesService.resolveInvite', () => {
     expect(view.vouch).toBeNull();
     expect(JSON.stringify(view)).not.toContain('wrong person');
     expect(ambassadorStatus.isVisibleAmbassador).not.toHaveBeenCalled();
+    expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+  });
+
+  describe('the inviter photo', () => {
+    const inviterWithPhoto = (photoVisible = true) => {
+      const inviterUser = buildInviterUser();
+      return {
+        ...inviterUser,
+        profile: {
+          ...inviterUser.profile,
+          avatarUrl: INVITER_AVATAR_KEY,
+          photoVisible,
+        },
+      };
+    };
+
+    it('shows the inviter photo on a valid invite as its public copy, keyed by inviter and invite', async () => {
+      repo.findOne.mockResolvedValue(buildValidInvite());
+      users.findByIdWithProfile.mockResolvedValue(inviterWithPhoto());
+
+      const view = await service.resolveInvite('QP-7F3K-2026');
+
+      expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+        {
+          surface: PublicCopySurface.InviteInviterAvatar,
+          userId: 'inviter',
+          targetRef: INVITE_ID,
+        },
+        INVITER_AVATAR_KEY,
+      );
+      expect(view.inviter?.avatarUrl).toBe(
+        `https://api.test/files/${INVITER_PUBLIC_COPY_KEY}`,
+      );
+      expect(JSON.stringify(view)).not.toContain(INVITER_AVATAR_KEY);
+    });
+
+    it('makes no copy and shows no photo while the inviter hides their photo', async () => {
+      repo.findOne.mockResolvedValue(buildValidInvite());
+      users.findByIdWithProfile.mockResolvedValue(inviterWithPhoto(false));
+
+      const view = await service.resolveInvite('QP-7F3K-2026');
+
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+      expect(view.inviter?.avatarUrl).toBeNull();
+    });
+
+    it.each([
+      ['revoked', InviteStatus.Revoked],
+      ['used', InviteStatus.Accepted],
+      ['expired', InviteStatus.Expired],
+    ])('makes no copy for a %s invite', async (_label, status) => {
+      repo.findOne.mockResolvedValue(buildValidInvite({ status }));
+      users.findByIdWithProfile.mockResolvedValue(inviterWithPhoto());
+
+      const view = await service.resolveInvite('QP-7F3K-2026');
+
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+      expect(view.inviter).toBeNull();
+    });
+
+    it('makes no copy for a suspended inviter', async () => {
+      repo.findOne.mockResolvedValue(buildValidInvite());
+      users.findByIdWithProfile.mockResolvedValue({
+        ...inviterWithPhoto(),
+        status: UserStatus.Suspended,
+      });
+
+      const view = await service.resolveInvite('QP-7F3K-2026');
+
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+      expect(view.inviter).toBeNull();
+    });
+
+    it('shows initials when the public copy cannot be made', async () => {
+      repo.findOne.mockResolvedValue(buildValidInvite());
+      users.findByIdWithProfile.mockResolvedValue(inviterWithPhoto());
+      publicCopies.publicValueFor.mockResolvedValue(null);
+
+      const view = await service.resolveInvite('QP-7F3K-2026');
+
+      expect(view.inviter?.avatarUrl).toBeNull();
+    });
   });
 });
 
@@ -486,6 +634,7 @@ describe('InvitesService.getQuota', () => {
       providers: [
         InvitesService,
         { provide: getRepositoryToken(Invite), useValue: invitesRepo },
+        { provide: PublicCopiesService, useValue: publicCopiesStub() },
         { provide: UsersService, useValue: users },
         { provide: DataSource, useValue: {} },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
@@ -629,6 +778,7 @@ describe('InvitesService.createInvite', () => {
       providers: [
         InvitesService,
         { provide: getRepositoryToken(Invite), useValue: invitesRepo },
+        { provide: PublicCopiesService, useValue: publicCopiesStub() },
         { provide: UsersService, useValue: { findById: jest.fn() } },
         { provide: DataSource, useValue: dataSource },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
@@ -1000,6 +1150,7 @@ describe('InvitesService.listMyInvites', () => {
       providers: [
         InvitesService,
         { provide: getRepositoryToken(Invite), useValue: repo },
+        { provide: PublicCopiesService, useValue: publicCopiesStub() },
         { provide: UsersService, useValue: users },
         { provide: DataSource, useValue: {} },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
@@ -1226,6 +1377,7 @@ describe('InvitesService.resendInvite', () => {
       providers: [
         InvitesService,
         { provide: getRepositoryToken(Invite), useValue: repo },
+        { provide: PublicCopiesService, useValue: publicCopiesStub() },
         { provide: UsersService, useValue: users },
         { provide: DataSource, useValue: {} },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
@@ -1315,6 +1467,7 @@ describe('InvitesService.updatePrivateNote', () => {
       providers: [
         InvitesService,
         { provide: getRepositoryToken(Invite), useValue: repo },
+        { provide: PublicCopiesService, useValue: publicCopiesStub() },
         { provide: UsersService, useValue: users },
         { provide: DataSource, useValue: {} },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
@@ -1475,6 +1628,7 @@ describe('InvitesService.validateInviteForSignup + claimInvite', () => {
       providers: [
         InvitesService,
         { provide: getRepositoryToken(Invite), useValue: {} },
+        { provide: PublicCopiesService, useValue: publicCopiesStub() },
         { provide: UsersService, useValue: usersService },
         { provide: DataSource, useValue: {} },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },

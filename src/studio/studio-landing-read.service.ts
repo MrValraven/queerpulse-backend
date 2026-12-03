@@ -1,6 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { PRIVATE_PARAMETERS_COMMENT } from '../database/private-parameters-logger';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import {
+  PublicCopiesService,
+  type PublicCopyTarget,
+} from '../public-copies/public-copies.service';
 import {
   isStudioAudioKey,
   studioAudioContentTypeForKey,
@@ -31,6 +36,7 @@ import {
 } from './studio-landing-response';
 import {
   STUDIO_LANDING_EVENT_TIME_ZONE,
+  isLandingImageShown,
   landingArtistPersonaSql,
   landingLiveArtistSql,
   landingPreviewEligibleSql,
@@ -175,6 +181,65 @@ type LandingPreviewStreamRow = {
   duration_seconds: number | null;
 };
 
+/** A landing row that names a persona and its avatar. */
+interface LandingArtistAvatarRow {
+  artist_id: string;
+  artist_avatar_url: string | null;
+  artist_link_visibility: string;
+}
+
+/**
+ * The images of one landing payload, gathered so their public copies are
+ * read in one batch (`PublicCopiesService.publicValuesFor`). Each `...SlotOf`
+ * answers the slot an image's value comes back at, or null for an image
+ * `isLandingImageShown` keeps off the page. A persona shown in several places
+ * of the payload takes one slot, so two cards never race to copy the same
+ * avatar.
+ */
+class LandingImageBatch {
+  readonly targets: PublicCopyTarget[] = [];
+  readonly sourceValues: (string | null)[] = [];
+  private readonly avatarSlotByPersonaId = new Map<string, number>();
+
+  artistAvatarSlotOf(row: LandingArtistAvatarRow): number | null {
+    if (
+      !isLandingImageShown(row.artist_avatar_url, row.artist_link_visibility)
+    ) {
+      return null;
+    }
+    const existingSlot = this.avatarSlotByPersonaId.get(row.artist_id);
+    if (existingSlot !== undefined) {
+      return existingSlot;
+    }
+    const slot = this.add(
+      { surface: PublicCopySurface.PersonaAvatar, subprofileId: row.artist_id },
+      row.artist_avatar_url,
+    );
+    this.avatarSlotByPersonaId.set(row.artist_id, slot);
+    return slot;
+  }
+
+  previewCoverSlotOf(row: LandingPreviewRow): number | null {
+    if (!isLandingImageShown(row.cover_key, row.artist_link_visibility)) {
+      return null;
+    }
+    return this.add(
+      {
+        surface: PublicCopySurface.StudioPreviewCover,
+        subprofileId: row.artist_id,
+        targetRef: row.id,
+      },
+      row.cover_key,
+    );
+  }
+
+  private add(target: PublicCopyTarget, sourceValue: string | null): number {
+    this.targets.push(target);
+    this.sourceValues.push(sourceValue);
+    return this.targets.length - 1;
+  }
+}
+
 interface LandingMemo {
   payload: StudioLandingResponse;
   storedAtMilliseconds: number;
@@ -197,6 +262,16 @@ const UUID_PATTERN =
  * creator's account, claims) apply on every rebuild, so a track that gains a
  * content warning or a claim drops out at the next rebuild with no write.
  *
+ * Members-only images: every persona avatar and preview cover of the payload
+ * is a public copy (`PublicCopiesService.publicValuesFor`), made on the
+ * rebuild that first shows it: the avatar under `persona-avatar` keyed by
+ * the persona id (the copy the persona's public page shares), the cover
+ * under `studio-preview-cover` keyed by the preview id. An image
+ * `isLandingImageShown` keeps off the page gets no copy and reads null. The
+ * files route serves a copy only while `PERSONA_PUBLIC_COPY_SQL` still finds
+ * it on the landing, so the payload never carries a stored persona or member
+ * key.
+ *
  * `getPreviewStream` records nothing and logs nothing: no play row, no
  * listen row, no milestone, no log line naming the preview or the track.
  * This class holds no logger on purpose.
@@ -208,6 +283,7 @@ export class StudioLandingReadService {
   constructor(
     private readonly dataSource: DataSource,
     private readonly storage: StorageService,
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   async getPublicLanding(): Promise<StudioLandingResponse> {
@@ -306,11 +382,49 @@ export class StudioLandingReadService {
       const photoRow = photoRows.find((candidate) => candidate.slot === slot);
       return photoRow ? toStudioLandingPhoto(photoRow) : null;
     };
+    const imageBatch = new LandingImageBatch();
+    const nextEventAvatarSlot = nextEventRow
+      ? imageBatch.artistAvatarSlotOf(nextEventRow)
+      : null;
+    const previewImageSlots = previewRows.map((row) => ({
+      coverSlot: imageBatch.previewCoverSlotOf(row),
+      artistAvatarSlot: imageBatch.artistAvatarSlotOf(row),
+    }));
+    const cardAvatarSlots = cardRows.map((row) =>
+      imageBatch.artistAvatarSlotOf(row),
+    );
+    const publicValues =
+      imageBatch.targets.length > 0
+        ? await this.publicCopies.publicValuesFor(
+            imageBatch.targets,
+            imageBatch.sourceValues,
+          )
+        : [];
+    const valueAt = (slot: number | null): string | null =>
+      slot === null ? null : (publicValues[slot] ?? null);
+    const nextEventAvatarValue = valueAt(nextEventAvatarSlot);
+    const previewImageValues = previewImageSlots.map((slots) => ({
+      coverValue: valueAt(slots.coverSlot),
+      artistAvatarValue: valueAt(slots.artistAvatarSlot),
+    }));
+    const cardAvatarValues = cardAvatarSlots.map(valueAt);
     return {
       counts: toStudioLandingCounts(countRow),
-      nextEvent: nextEventRow ? toStudioLandingNextEvent(nextEventRow) : null,
-      previews: previewRows.map((row) => toStudioLandingPreviewCard(row)),
-      artists: cardRows.map((row) => toStudioLandingArtistCard(row)),
+      nextEvent: nextEventRow
+        ? toStudioLandingNextEvent(nextEventRow, nextEventAvatarValue)
+        : null,
+      previews: previewRows.map((row, index) =>
+        toStudioLandingPreviewCard(
+          row,
+          previewImageValues[index] ?? {
+            coverValue: null,
+            artistAvatarValue: null,
+          },
+        ),
+      ),
+      artists: cardRows.map((row, index) =>
+        toStudioLandingArtistCard(row, cardAvatarValues[index] ?? null),
+      ),
       photos: { hero: photoOf('hero'), manifesto: photoOf('manifesto') },
     };
   }

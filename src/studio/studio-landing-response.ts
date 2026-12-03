@@ -4,7 +4,6 @@ import {
   artistRefFromColumns,
   personaColumnsFromRow,
 } from './studio-discovery-sql';
-import { landingImageUrl } from './studio-landing-sql';
 import {
   STUDIO_FALLBACK_ARTIST_PERSONA_KIND,
   STUDIO_STATS_THRESHOLD,
@@ -18,7 +17,14 @@ import { StudioArtistRef } from './studio-response';
 // section 2 (the public read), section 3 (the preview stream), section 10 (the
 // owner approvals), section 11.1 (founding artists) and section 12 (access
 // requests). The public persona carries no id: every id a row selects for a
-// join or a render key stays inside the mapper.
+// join, a public copy lookup or a render key stays inside the mapper.
+//
+// Members-only images: every image of the public payload is a public copy
+// (`public-copies/<uuid>/<uuid><ext>`, a key that names nobody). The read
+// service resolves each one with `PublicCopiesService.publicValueFor` (the
+// persona avatar under `persona-avatar`, a preview cover under
+// `studio-preview-cover`) and hands the value to the mapper, which wraps it
+// with `toImageUrl`. No stored persona or member key reaches the payload.
 
 /** Contract 2: the public Studio page. */
 export interface StudioLandingResponse {
@@ -158,6 +164,7 @@ export type LandingNextEventRow = {
   timezone: string;
   neighbourhood: string | null;
   is_online: boolean;
+  artist_id: string;
   artist_handle: string | null;
   artist_display_name: string;
   artist_kind: string;
@@ -170,6 +177,7 @@ export type LandingPreviewRow = {
   track_title: string;
   duration_seconds: number;
   cover_key: string | null;
+  artist_id: string;
   artist_handle: string | null;
   artist_display_name: string;
   artist_kind: string;
@@ -181,6 +189,7 @@ export type LandingArtistCardRow = {
   id: string;
   quote: string | null;
   is_founding_artist: boolean;
+  artist_id: string;
   artist_handle: string | null;
   artist_display_name: string;
   artist_kind: string;
@@ -224,16 +233,18 @@ export type AccessRequestRow = {
 };
 
 /**
- * The persona columns a public landing read selects: handle, display name,
- * kind, avatar and link visibility under `<columnPrefix>_...`. The persona id
- * is left out, so no public row can carry it.
+ * The persona columns a public landing read selects: id, handle, display
+ * name, kind, avatar and link visibility under `<columnPrefix>_...`. The id
+ * keys the persona avatar's public copy and stays inside the read service
+ * and the mappers: `StudioLandingPersona` has no id field.
  */
 export function landingPersonaColumnsSql(
   personaAlias: string,
   columnPrefix: string,
 ): string {
   const persona = `"${personaAlias}"`;
-  return `${persona}."handle" AS "${columnPrefix}_handle",
+  return `${persona}."id" AS "${columnPrefix}_id",
+          ${persona}."handle" AS "${columnPrefix}_handle",
           ${persona}."display_name" AS "${columnPrefix}_display_name",
           ${persona}."kind" AS "${columnPrefix}_kind",
           ${persona}."avatar_url" AS "${columnPrefix}_avatar_url",
@@ -244,24 +255,24 @@ function textOrNull(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
 }
 
-/** Contract 2 persona. A missing link visibility reads as unlinked, the strictest image rule. */
+/**
+ * Contract 2 persona. `avatarValue` is the avatar's public copy value
+ * (`publicValueFor` under `persona-avatar`); the stored column is read only
+ * to make that copy. Null reads as the frontend's tinted placeholder.
+ */
 export function toStudioLandingPersona(
   row: Readonly<Record<string, unknown>>,
   columnPrefix: string,
+  avatarValue: string | null,
 ): StudioLandingPersona {
   const storedKind = textOrNull(row[`${columnPrefix}_kind`]) ?? '';
-  const linkVisibility =
-    textOrNull(row[`${columnPrefix}_link_visibility`]) ?? 'unlinked';
   return {
     name: textOrNull(row[`${columnPrefix}_display_name`]) ?? '',
     handle: textOrNull(row[`${columnPrefix}_handle`]) ?? '',
     kind: isStudioArtistPersonaKind(storedKind)
       ? storedKind
       : STUDIO_FALLBACK_ARTIST_PERSONA_KIND,
-    avatarUrl: landingImageUrl(
-      textOrNull(row[`${columnPrefix}_avatar_url`]),
-      linkVisibility,
-    ),
+    avatarUrl: toImageUrl(avatarValue),
   };
 }
 
@@ -285,8 +296,10 @@ export function toStudioLandingCounts(row: {
   };
 }
 
+/** `artistAvatarValue`: the artist avatar's public copy value. */
 export function toStudioLandingNextEvent(
   row: LandingNextEventRow,
+  artistAvatarValue: string | null,
 ): StudioLandingNextEvent {
   return {
     slug: row.slug,
@@ -295,29 +308,44 @@ export function toStudioLandingNextEvent(
     timezone: row.timezone,
     area: row.neighbourhood,
     isOnline: row.is_online,
-    artist: toStudioLandingPersona(row, 'artist'),
+    artist: toStudioLandingPersona(row, 'artist', artistAvatarValue),
   };
 }
 
-/** Contract 2 preview card: the cover follows the release persona's link visibility. */
+/** The public copy values of one preview card's images. */
+export interface LandingPreviewImageValues {
+  /** The release cover under `studio-preview-cover`, keyed by the preview id. */
+  coverValue: string | null;
+  /** The release persona's avatar under `persona-avatar`. */
+  artistAvatarValue: string | null;
+}
+
+/** Contract 2 preview card. Both images are public copy values. */
 export function toStudioLandingPreviewCard(
   row: LandingPreviewRow,
+  imageValues: LandingPreviewImageValues,
 ): StudioLandingPreviewCard {
   return {
     id: row.id,
     trackTitle: row.track_title,
     durationSeconds: row.duration_seconds,
-    coverUrl: landingImageUrl(row.cover_key, row.artist_link_visibility),
-    artist: toStudioLandingPersona(row, 'artist'),
+    coverUrl: toImageUrl(imageValues.coverValue),
+    artist: toStudioLandingPersona(
+      row,
+      'artist',
+      imageValues.artistAvatarValue,
+    ),
   };
 }
 
+/** `artistAvatarValue`: the artist avatar's public copy value. */
 export function toStudioLandingArtistCard(
   row: LandingArtistCardRow,
+  artistAvatarValue: string | null,
 ): StudioLandingArtistCard {
   return {
     id: row.id,
-    artist: toStudioLandingPersona(row, 'artist'),
+    artist: toStudioLandingPersona(row, 'artist', artistAvatarValue),
     quote: row.quote,
     isFoundingArtist: row.is_founding_artist,
   };

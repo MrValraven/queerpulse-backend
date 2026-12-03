@@ -1184,4 +1184,14 @@ export const RULED_OUT_IMAGE_FIELDS: string[] = [
   // through its own `landing_feature` lookup, so the resolver carries no
   // source for it.
   'LandingFeature.copy.photoKey',
+  // A public copy (`public-copies/...`, minted by
+  // `StorageService.copyObjectToPublicCopyScope`) is the server-made copy a
+  // signed-out visitor sees of an image a public surface shows, recorded in
+  // `public_copies`. `StorageMaintenanceService` keeps a live copy through its
+  // own `public_copies` lookup, so `publicKey` has no source. `sourceKey` is
+  // the column value the copy was made from: that column's own source keeps
+  // the original alive, and a copy row must never keep a replaced original
+  // from being reclaimed, so it is never a reference either.
+  'PublicCopy.publicKey',
+  'PublicCopy.sourceKey',
 ];

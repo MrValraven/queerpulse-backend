@@ -54,7 +54,7 @@ import { parseMessageAttachmentReference } from '../storage/message-attachment-r
 import {
   messageAttachmentRouteStorageKey,
   findViewableMessageAttachment,
-  isMatchedChatUploaderWithheld,
+  isMessageAttachmentUploaderWithheld,
   viewableMessageAttachmentQuery,
   withMessageAttachmentRoute,
 } from '../storage/message-attachment-route';
@@ -78,6 +78,7 @@ import {
 import {
   businessSeatUserIdsForViewer,
   collapseBusinessReactions,
+  departedStaffSeatPredicate,
   describeDirectThreadSeats,
   DirectThreadSeats,
   mailboxStaffHistoryFloorCoversPredicate,
@@ -122,6 +123,7 @@ import {
 } from './unread-conversations-query';
 import {
   EDIT_WINDOW_MS,
+  GROUP_MEMBERSHIP_ENDED_CODE,
   MAX_ATTACHMENT_CAPTION_LENGTH,
   UNEDITABLE_MESSAGE_KINDS,
 } from './messaging.constants';
@@ -371,10 +373,17 @@ export class MessagingCoreService {
     // `staffSeatExcludedFromMailboxPredicate`. Every read and write in the
     // messaging services passes through here, so this one check covers
     // history, media, pins, reactions, read receipts, sends and claims alike.
-    // The refusal is the plain "not a participant" one, so it says nothing
-    // about the block, the departure or the person behind either. Task 14:
-    // a customer who blocked the business is refused here the same way, as
+    // Task 14: a customer who blocked the business is refused here too, as
     // is every staff member of it (`seatExcludedFromMailboxPredicate`).
+    //
+    // ENG-768: a departed staff seat is answered with the coded
+    // `IDENTITY_NOT_STAFF` refusal (`refuseDepartedStaffSeat`). The departure
+    // is the member's own fact, and it decides the answer before any block
+    // arm does, so a departed seat reads the same coded answer whether or
+    // not a block also stands, and the answer reveals nothing about a block.
+    // Every block arm keeps the plain "not a participant" refusal, word for
+    // word the answer an unknown caller gets, so it says nothing about the
+    // block or the person behind it.
     const isExcludedFromMailbox = await this.participants
       .createQueryBuilder('seat')
       .where('seat.id = :seatId', { seatId: part.id })
@@ -386,9 +395,48 @@ export class MessagingCoreService {
       )
       .getExists();
     if (isExcludedFromMailbox) {
+      // Only a stamped seat can be a departed one, so a seat without
+      // `leftAt` (the blocked staff member, the blocking customer) costs no
+      // second query, and neither does any seat that passes the check above.
+      if (part.leftAt && (await this.isDepartedMailboxStaffSeat(part.id))) {
+        this.refuseDepartedStaffSeat();
+      }
       throw new ForbiddenException('You are not a participant');
     }
     return part;
+  }
+
+  /**
+   * ENG-768: whether the seat `seatId` is a mailbox staff seat whose holder
+   * has left the business, through `departedStaffSeatPredicate`, the one SQL
+   * definition of that rule. Asked only for a stamped seat that
+   * `requireParticipant` already found out of the thread, to tell the
+   * departure apart from the block arms.
+   */
+  private async isDepartedMailboxStaffSeat(seatId: string): Promise<boolean> {
+    return this.participants
+      .createQueryBuilder('seat')
+      .where('seat.id = :seatId', { seatId })
+      .andWhere(
+        departedStaffSeatPredicate('seat.conversation_id', 'seat.user_id'),
+      )
+      .getExists();
+  }
+
+  /**
+   * ENG-768: the refusal for a departed mailbox staff seat. It carries
+   * `IDENTITY_NOT_STAFF`, the code `IdentitiesService.assertMayActAs` sends
+   * to a caller who does not staff an identity, so a removed staff member
+   * reads that they no longer staff this mailbox. Rehiring clears `leftAt`
+   * on the same seat, which lifts it.
+   */
+  private refuseDepartedStaffSeat(): never {
+    throw new ForbiddenException({
+      statusCode: 403,
+      error: 'Forbidden',
+      message: 'You are no longer staff of this mailbox',
+      code: 'IDENTITY_NOT_STAFF',
+    });
   }
 
   /**
@@ -474,7 +522,8 @@ export class MessagingCoreService {
    * `requireParticipant` deliberately returns a row regardless of `leftAt`,
    * because reads still serve a former member their ceilinged history (Task
    * 14a: a departed STAFF seat of a mailbox thread is the one exception, and
-   * `requireParticipant` refuses it outright). Every
+   * `requireParticipant` refuses it outright, with `IDENTITY_NOT_STAFF` since
+   * ENG-768). Every
    * WRITE, though, was gating on that same lenient check, so a member removed
    * from a group could keep reacting to and pinning/unpinning messages — each
    * one broadcasting a live `reaction` / `message:pinned` frame the remaining
@@ -485,7 +534,16 @@ export class MessagingCoreService {
    *
    * Two rules on top of participation:
    *  - **`leftAt`**: a member who left (or was removed from) a group may no
-   *    longer write to it.
+   *    longer write to it. ENG-762: in a group the refusal carries
+   *    `GROUP_MEMBERSHIP_ENDED`, the code the send gate already sends, so a
+   *    refused reaction, star, pin, unpin, edit or read receipt names the
+   *    departure. ENG-768: outside a group only a mailbox staff seat is ever
+   *    stamped (`IdentityMailboxSyncService` writes it), and
+   *    `requireParticipant` has already answered that seat with
+   *    `IDENTITY_NOT_STAFF`. A stamped seat of any other thread would be a
+   *    personal seat nothing stamps today; it stays refused, fail closed,
+   *    with the plain answer `requireParticipant` gives a seat out of its
+   *    thread.
    *  - **blocks**: in a DIRECT, non-official thread, a block in EITHER
    *    direction severs writing. Groups are exempt for the same reason
    *    `sendMessage` exempts them (a block between two members does not
@@ -501,7 +559,18 @@ export class MessagingCoreService {
   ): Promise<ConversationParticipant> {
     const participant = await this.requireParticipant(conversationId, userId);
     if (participant.leftAt) {
-      throw new ForbiddenException('You have left this conversation');
+      const isGroupSeat = await this.conversations.exist({
+        where: { id: conversationId, kind: ConversationKind.Group },
+      });
+      if (isGroupSeat) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          message: 'You have left this group',
+          code: GROUP_MEMBERSHIP_ENDED_CODE,
+        });
+      }
+      throw new ForbiddenException('You are not a participant');
     }
     const blockedCounterpart = await this.participants
       .createQueryBuilder('other')
@@ -695,10 +764,10 @@ export class MessagingCoreService {
    * Final fix F1 (C1): it also gives each message row that carries its
    * `id`, `kind` and `attachment` the attachment every read renders
    * (`withMessageAttachmentRoute`), IN PLACE, so the callers' own
-   * `resolveAttachment` of those rows (search hits, starred items) serves an
-   * image or document sent as a business by its message reference, which
-   * names no staff member. The rows are read-only results those callers
-   * render and discard.
+   * `resolveAttachment` of those rows (search hits, starred items) serves
+   * every image or document by its message reference, which names no
+   * uploader. The rows are read-only results those callers render and
+   * discard.
    */
   async loadMessageListContext(
     conversations: ReadonlyArray<
@@ -766,9 +835,8 @@ export class MessagingCoreService {
       profiles.map((profile) => [profile.userId, profile]),
     );
     // PRD-423: a hit from a matched Go together chat names its sender by
-    // first name and per-chat key, renders its image or document by
-    // reference, and spells its `@<member key>` mentions by first name, as
-    // the thread itself does.
+    // first name and per-chat key, and spells its `@<member key>` mentions
+    // by first name, as the thread itself does.
     const matchedGroupConversationIds = new Set(
       conversations
         .filter(
@@ -782,20 +850,11 @@ export class MessagingCoreService {
         message.kind !== undefined &&
         message.attachment !== undefined
       ) {
-        message.attachment = withMessageAttachmentRoute(
-          {
-            id: message.id,
-            kind: message.kind,
-            senderIdentityId: message.senderIdentityId,
-            attachment: message.attachment,
-          },
-          senderIdentityContext.identityKindById,
-          {
-            isMatchedChat:
-              message.conversationId !== undefined &&
-              matchedGroupConversationIds.has(message.conversationId),
-          },
-        ).attachment;
+        message.attachment = withMessageAttachmentRoute({
+          id: message.id,
+          kind: message.kind,
+          attachment: message.attachment,
+        }).attachment;
       }
     }
     const renderMatchedChatText = matchedChatMentionRendererFrom(
@@ -1504,20 +1563,10 @@ export class MessagingCoreService {
     nameOptions: MemberNameOptions = FULL_MEMBER_NAMES,
   ): ViewerMessageResponse {
     const isSystem = message.kind === MessageKind.System;
-    // Final fix F1 (C1): an image or document sent as a business previews by
-    // its message reference, exactly as the thread renders it. A group
-    // caller passes no identity context, and every group sender speaks as
-    // their own profile.
-    // PRD-423: a matched chat previews every image and document by
-    // reference, as its thread renders them.
-    const previewAttachment =
-      senderIdentityContext || nameOptions.isMatchedGroup
-        ? withMessageAttachmentRoute(
-            message,
-            senderIdentityContext?.identityKindById ?? new Map(),
-            { isMatchedChat: nameOptions.isMatchedGroup },
-          ).attachment
-        : message.attachment;
+    // Members-only images (2026-12-02): every image and document previews by
+    // its message reference, exactly as the thread renders it, whichever
+    // context the caller passes (a group or invite caller passes none).
+    const previewAttachment = withMessageAttachmentRoute(message).attachment;
     return {
       id: message.id,
       conversationId,
@@ -1996,6 +2045,17 @@ export class MessagingCoreService {
     // the endpoint 403 the action the overlay just promised. Conversation-
     // level, not per-message, so it is computed once for the whole page.
     const isViewerActiveParticipant = !hasViewerLeftConversation;
+    // ENG-763: `pinMessage`/`unpinMessage` also run `assertMaySendAs` on the
+    // viewer's seat, which refuses a persona moderation removed
+    // (`IDENTITY_REMOVED`). Mirrored here so that read-only mailbox offers
+    // no Pin. Asked only when Pin is otherwise on offer, once per page.
+    const isViewerSeatRemovedPersona =
+      isViewerActiveParticipant && viewerCanManageGroupPins
+        ? await this.isSeatRemovedPersona(
+            viewerParticipant,
+            senderIdentityContext.identityKindById,
+          )
+        : false;
     // subjectId -> its takedown row, so each message can resolve the tombstone
     // timestamp its `deletedAt` will carry.
     const moderationByMessage = new Map(
@@ -2073,19 +2133,14 @@ export class MessagingCoreService {
             ).map((row) => row.parentId),
           )
         : new Set<string>();
-    // Final fix F1 (C1): a quoted parent sent as a business carries its
-    // message reference, so the quote's thumbnail names no staff member.
+    // Final fix F1 (C1): a quoted image or document parent carries its
+    // message reference, so the quote's thumbnail names no uploader.
     const quotableParentById = new Map(
       [...parentById]
         .filter(([parentId]) => !flooredParentIds.has(parentId))
         .map(([parentId, parent]): [string, Message] => [
           parentId,
-          withMessageAttachmentRoute(
-            parent,
-            senderIdentityContext.identityKindById,
-            // PRD-423: a matched chat quotes every image by reference.
-            { isMatchedChat: nameOptions.isMatchedGroup },
-          ),
+          withMessageAttachmentRoute(parent),
         ]),
     );
     const pinnedAtByMessage = new Map(
@@ -2270,7 +2325,10 @@ export class MessagingCoreService {
         // `viewerCanManageGroupPins` additionally withholds it from a GROUP
         // viewer who is not owner/admin.
         canPin:
-          !isDeleted && isViewerActiveParticipant && viewerCanManageGroupPins,
+          !isDeleted &&
+          isViewerActiveParticipant &&
+          viewerCanManageGroupPins &&
+          !isViewerSeatRemovedPersona,
         // Mirrors `MessagesService.editMessage`/`deleteMessage`'s own guards
         // exactly (active participant + author + window; author-or-staff, no
         // active-participant requirement, `deleteMessage` keeps the lenient
@@ -2308,22 +2366,14 @@ export class MessagingCoreService {
         // client renders bilingual templates ("You created the group", "Ana
         // added Bea") without ever seeing a user id.
         kind: messageKindToResponseKind(m.kind),
-        // Final fix F1 (C1): an image or document sent as a business,
-        // persona or company is rendered by its message reference
+        // Final fix F1 (C1), widened by members-only images (2026-12-02):
+        // every image and document is rendered by its message reference
         // (`withMessageAttachmentRoute`), the same URL for every viewer, so
-        // the storage key naming the staff member who uploaded it never
-        // reaches the thread, the gallery, the pins or a live frame.
+        // the storage key naming its uploader never reaches the thread, the
+        // gallery, the pins or a live frame.
         attachment: isDeleted
           ? null
-          : resolveAttachment(
-              withMessageAttachmentRoute(
-                m,
-                senderIdentityContext.identityKindById,
-                // PRD-423: a matched chat renders every image and document
-                // by reference, so no storage key names the uploader.
-                { isMatchedChat: nameOptions.isMatchedGroup },
-              ).attachment,
-            ),
+          : resolveAttachment(withMessageAttachmentRoute(m).attachment),
         systemEvent:
           m.kind === MessageKind.System
             ? buildSystemEvent(
@@ -2366,6 +2416,27 @@ export class MessagingCoreService {
     return responses.map((response, index) =>
       toViewerMessageResponse(response, rows[index]!, viewerMessageContext),
     );
+  }
+
+  /**
+   * ENG-763: whether `seat` speaks for a persona moderation removed, the
+   * check `IdentitiesService.assertMayActAs` refuses every write on. A seat
+   * whose identity the page already resolved to another kind (a member's own
+   * profile seat that sent on this page, say) costs no query.
+   */
+  private async isSeatRemovedPersona(
+    seat: ConversationParticipant | null,
+    knownIdentityKinds: ReadonlyMap<string, IdentityKind>,
+  ): Promise<boolean> {
+    if (!seat?.identityId) {
+      return false;
+    }
+    const knownKind = knownIdentityKinds.get(seat.identityId);
+    if (knownKind !== undefined && knownKind !== IdentityKind.Subprofile) {
+      return false;
+    }
+    const identity = await this.identities.getById(seat.identityId);
+    return identity ? this.identities.isRemovedPersona(identity) : false;
   }
 
   /**
@@ -2887,8 +2958,10 @@ export class MessagingCoreService {
 
   /**
    * Final fix F1 (C1): the storage key a forwarded attachment reference
-   * stands for, or `null` when `value` is no reference (a fresh upload or a
-   * forward of a personal message, both of which keep their key path).
+   * stands for, or `null` when `value` is no reference (a fresh upload, or a
+   * legacy forward of a key URL, both of which keep their key path).
+   * Members-only images (2026-12-02): every image and document now renders
+   * by reference, so a forward from any conversation type arrives here.
    *
    * The sender must be able to see the referenced message by the same rules
    * its download applies (`viewableMessageAttachmentQuery`), and it must be of
@@ -2932,14 +3005,16 @@ export class MessagingCoreService {
           : 'You may only attach a document you uploaded',
       );
     }
-    // PRD-423: a source in a matched Go together chat is a member's own
-    // photo or document, which the reference route withholds while its
-    // uploader is suspended or banned (`isMatchedChatUploaderWithheld`), so
-    // its forward is refused exactly as its download is.
+    // PRD-423, widened by members-only images: a member's own photo or
+    // document (any message sent as the member, and every message of a
+    // matched Go together chat) is withheld by the reference route while
+    // its uploader is suspended or banned
+    // (`isMessageAttachmentUploaderWithheld`), so its forward is refused
+    // exactly as its download is.
     if (
       found &&
-      (await isMatchedChatUploaderWithheld(this.messages.manager, {
-        isInMatchedChat: found.isInMatchedChat,
+      (await isMessageAttachmentUploaderWithheld(this.messages.manager, {
+        isUploaderSuspensionApplied: found.isUploaderSuspensionApplied,
         storageKey: sourceKey,
         viewerId: senderId,
         isStaffViewer: false,
@@ -2958,12 +3033,11 @@ export class MessagingCoreService {
     // persona or company the uploader's account status is not read here: the
     // reference route serves those bytes to this same member whatever the
     // uploader's status, so refusing the copy would protect nothing and would
-    // tell the member that some staff member is suspended. A matched chat
-    // source had its uploader checked just above, as its route checks it. Any
-    // other personal source never reaches this line: the query refuses it,
-    // and a key-based forward of it keeps the uploader's key, which the key
-    // route goes on withholding. A suspended forwarder is refused by the send
-    // path before this runs.
+    // tell the member that some staff member is suspended. Every other
+    // source (a personal, group or matched chat message) had its uploader
+    // checked just above, as its route checks it, and is copied under the
+    // forwarder's own key so the new message names nobody else. A suspended
+    // forwarder is refused by the send path before this runs.
     if (!this.storage) {
       throw new InternalServerErrorException('Service temporarily unavailable');
     }

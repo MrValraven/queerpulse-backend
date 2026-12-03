@@ -50,7 +50,7 @@ import { ListingTeamService } from './listing-team.service';
  *
  * NOTHING HERE IS PUBLIC. Every route sits behind `ActiveMemberGuard` and then
  * behind the owner-or-co-manager check inside `ListingTeamService`. These
- * routes publish nothing about members; the public team list is a field of the
+ * routes publish nothing about members; the team list is a field of the
  * directory detail response and follows its own eligibility rule.
  *
  * ROUTE ORDERING, which is load-bearing. `ListingsController` declares

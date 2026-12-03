@@ -2325,6 +2325,13 @@ export class PushNotificationListener {
    * Opens the gathering's own page via `gatheringPath`, the shared route
    * contract with the frontend (`event-paths.ts`), falling back to the
    * gatherings board when the payload carries no slug.
+   *
+   * ENG-750: a dormant invite the reconcile sweep woke later carries
+   * `isWokenInvite: true` and `invitedAt` (`sendPairInviteNoticeOnce`). Its
+   * push says the friend was asked earlier ("Ana asked you to go to an event
+   * together") and is stamped with `invitedAt`, so the notification shows
+   * when the invite was sent. A missing or unreadable `invitedAt` keeps the
+   * row's own time.
    */
   private async pushGoTogetherPairInvite(
     userIds: string[],
@@ -2339,20 +2346,32 @@ export class PushNotificationListener {
     const name = this.displayName(actor);
     const eventSlug = this.payloadString(notification, 'eventSlug');
     const url = eventSlug ? gatheringPath(eventSlug) : GATHERINGS_BOARD_PATH;
+    const isWokenInvite = notification.payload?.isWokenInvite === true;
+    const invitedAtTime = Date.parse(
+      this.payloadString(notification, 'invitedAt') ?? '',
+    );
+    const sentAtTime =
+      isWokenInvite && Number.isFinite(invitedAtTime)
+        ? invitedAtTime
+        : notification.createdAt.getTime();
     await this.previewPrivacy.sendSplitByPreviewPreference(
       recipientUserIds,
       {
         title: 'Go together',
-        body: `${name} wants to go to an event together`,
+        body: isWokenInvite
+          ? `${name} asked you to go to an event together`
+          : `${name} wants to go to an event together`,
         tag: `notification:${notification.id}`,
         data: { url },
         ...this.iconOf(actor),
         l10n: {
           titleKey: 'push:goTogether.pairInvite.title',
-          bodyKey: 'push:goTogether.pairInvite.body',
+          bodyKey: isWokenInvite
+            ? 'push:goTogether.pairInvite.bodyEarlier'
+            : 'push:goTogether.pairInvite.body',
           params: { name },
         },
-        timestamp: notification.createdAt.getTime(),
+        timestamp: sentAtTime,
       },
       GENERIC_PUSH_COPY.notification,
     );

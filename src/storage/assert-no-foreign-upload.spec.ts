@@ -14,6 +14,7 @@ const OWN_LEGACY_KEY = `avatars/${OWN_USER_ID}/${FILE_SEGMENT}.jpg`;
 const OTHER_LEGACY_KEY = `avatars/${OTHER_USER_ID}/${FILE_SEGMENT}.jpg`;
 const PERSONA_KEY = `persona/${FILE_SEGMENT}/${SECOND_SEGMENT}.jpg`;
 const MEMBER_AVATAR_KEY = `member-avatars/${FILE_SEGMENT}/${SECOND_SEGMENT}.jpg`;
+const PUBLIC_COPY_KEY = `public-copies/${FILE_SEGMENT}/${SECOND_SEGMENT}.jpg`;
 
 function refusalOf(action: () => void): ForbiddenException | undefined {
   try {
@@ -126,6 +127,17 @@ describe('assertNoForeignUploadIntroduced', () => {
       expect(() =>
         assertNoForeignUploadIntroduced(OWN_USER_ID, PERSONA_KEY, []),
       ).toThrow(ForbiddenException);
+    });
+
+    it('accepts a public copy key only when already stored, since only the server mints one', () => {
+      expect(() =>
+        assertNoForeignUploadIntroduced(OWN_USER_ID, PUBLIC_COPY_KEY, [
+          PUBLIC_COPY_KEY,
+        ]),
+      ).not.toThrow();
+      expect(() =>
+        assertNoForeignUploadIntroduced(OWN_USER_ID, PUBLIC_COPY_KEY, []),
+      ).toThrow('Referenced upload does not belong to you');
     });
 
     it('passes an external URL untouched', () => {

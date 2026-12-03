@@ -10,6 +10,7 @@ import { ForumModule } from '../forum/forum.module';
 import { MediaCropsModule } from '../media-crops/media-crops.module';
 import { MentionsModule } from '../mentions/mentions.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { Report } from '../reports/entities/report.entity';
 import { SocialModule } from '../social/social.module';
 import { StorageModule } from '../storage/storage.module';
@@ -197,6 +198,11 @@ import { SubcommunitiesService } from './subcommunities.service';
     // `StorageService` — delete a post's previous image object when an author
     // replaces or clears it on edit, so the superseded upload stops orphaning.
     StorageModule,
+    // `PublicCopiesService`: the signed-out teaser (`CommunityPublicService`)
+    // emits public copies of the cover and avatar, and `CommunitiesService`
+    // drops them when they go out of date. Imports only `StorageModule`, so
+    // this closes no cycle.
+    PublicCopiesModule,
     // Batched crop lookup (`MediaCropService.getMany`) for `coverImageUrl`'s
     // sibling `coverCrop`.
     MediaCropsModule,

@@ -1,10 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import { isPlatformStaffTier } from '../auth/platform-staff-tier';
 import { Community } from '../communities/entities/community.entity';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { toVisibleAvatarUrl } from '../common/member-ref';
 import { Profile } from '../users/entities/profile.entity';
+import { UserStatus } from '../users/entities/user.entity';
 import { CardScanLogService } from './card-scan-log.service';
 import { effectiveCardStatus } from './card-status';
 import { CardTokenService } from './card-token.service';
@@ -28,9 +31,29 @@ import { MembershipCardsService } from './membership-cards.service';
  * table carries no display name, only auth/status columns. This
  * reads `Profile` (primary key `user_id`) and joins its `user` for the one
  * auth column the door needs, the holder's account status.
+ *
+ * Members-only images: the holder's face is a member-only `/files/*` object,
+ * so it goes out only to a caller who may load it, a signed-in active member
+ * or platform staff (`mayViewerSeeHolderPhoto`). A signed-out scanner gets
+ * the name, the status and `hasPhoto`, which tells the door to compare the
+ * person against the face printed on the card itself.
  */
 @Injectable()
 export class CardVerificationService {
+  /**
+   * Whether the caller may receive the holder's photo URL: a signed-in
+   * member whose account is `active`, or platform staff (moderator or admin
+   * tier) in any account state. Anyone else would only get a URL the files
+   * route refuses them.
+   */
+  static mayViewerSeeHolderPhoto(viewer: CurrentUserData | null): boolean {
+    if (!viewer) return false;
+    return (
+      (viewer.status as UserStatus) === UserStatus.Active ||
+      isPlatformStaffTier(viewer.role)
+    );
+  }
+
   constructor(
     private readonly tokens: CardTokenService,
     private readonly cards: MembershipCardsService,
@@ -45,7 +68,16 @@ export class CardVerificationService {
     private readonly profiles: Repository<Profile>,
   ) {}
 
-  async verify(token: string): Promise<CardVerificationDTO | null> {
+  /**
+   * `viewer` is the signed-in caller, or null for a signed-out scanner; it
+   * decides only whether `holderPhotoUrl` is sent (see
+   * `mayViewerSeeHolderPhoto`). The name, the status and `hasPhoto` are the
+   * same for everyone.
+   */
+  async verify(
+    token: string,
+    viewer: CurrentUserData | null = null,
+  ): Promise<CardVerificationDTO | null> {
     const payload = this.tokens.verify(token);
     if (!payload) return null;
 
@@ -132,10 +164,13 @@ export class CardVerificationService {
         program.allowsPronouns && !card.isPronounsHidden
           ? holder?.pronouns?.trim() || null
           : null,
-      // Already resolved and `photoVisible`-gated; `toCardVerification`
-      // applies the card's photo gate and the status gate on top, so there is
-      // exactly one place a face can leave through.
-      holderAvatarUrl: visibleAvatarUrl,
+      // Already resolved and `photoVisible`-gated, and sent only to a caller
+      // who may load a member-only image; `toCardVerification` applies the
+      // card's photo gate and the status gate on top, so there is exactly one
+      // place a face can leave through.
+      holderAvatarUrl: CardVerificationService.mayViewerSeeHolderPhoto(viewer)
+        ? visibleAvatarUrl
+        : null,
       photoStyle: program.photoStyle,
     });
   }

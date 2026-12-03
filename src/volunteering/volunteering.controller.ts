@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -16,10 +17,8 @@ import {
   CurrentUser,
   CurrentUserData,
 } from '../auth/decorators/current-user.decorator';
-import { Public } from '../auth/decorators/public.decorator';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
-import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { Feature } from '../common/feature.decorator';
 import { CreateOpportunityDto } from './dto/create-opportunity.dto';
 import { CompleteSignupDto } from './dto/complete-signup.dto';
@@ -42,29 +41,25 @@ import {
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 
-// The class guard is `ActiveMemberGuard`, so everything here is member-only
-// unless a handler says otherwise with `@Public()`. TWO reads do: the
-// opportunity LIST and the opportunity DETAIL.
+/**
+ * Both cache headers of the opportunity list and detail: nothing stores a
+ * member response. `private` bars a shared cache and `no-store` bars holding
+ * it anywhere, so no CDN can hand one member's answer (the detail carries
+ * `isPoster` and `mySignup`) to the next caller.
+ */
+const MEMBER_ONLY_READ_CACHE = 'private, no-store';
+
+// The class guard is `ActiveMemberGuard` and no handler carries `@Public()`,
+// so every route here is for active members only. The opportunity list and
+// detail (`/about/volunteer` and each opportunity's page) closed on
+// 2026-12-02: a signed-out caller gets the global `JwtAuthGuard`'s 401 and a
+// signed-in account that is not active gets the coded 403
+// `ACTIVE_MEMBERSHIP_REQUIRED`. The frontend gates both pages to match.
 //
-// `/about/volunteer` and each opportunity's detail page are deliberately
-// public in the frontend's `authGate.ts` — anyone can see what the platform
-// needs help with, and that is the whole acquisition argument for the page.
-// The data behind them therefore has to answer an anonymous caller too:
-// `ActiveMemberGuard` rejected before the handler ran, so every logged-out
-// visitor got a "could not load, retry" panel that retrying never fixed.
-//
-// `@Public()` is enough on its own: `ActiveMemberGuard` reads the same
-// `IS_PUBLIC_KEY` the global `JwtAuthGuard` does (see its constructor comment)
-// and steps aside per handler, so a class-level binding does NOT have to be
-// unpicked. The detail read additionally carries `OptionalJwtAuthGuard`
-// because it is the one read here that is caller-specific: `isPoster` and
-// `mySignup` need `req.user` populated when there IS a session, and left
-// undefined when there is not.
-//
-// Everything that WRITES — posting, editing, closing, signing up, withdrawing,
-// deciding on an applicant, confirming a session — and every read of a
-// caller's own data (`mine`, `me/contribution`, `:slug/signups`) stays behind
-// the class guard.
+// Everything that WRITES (posting, editing, closing, signing up, withdrawing,
+// deciding on an applicant, confirming a session) and every read of a
+// caller's own data (`mine`, `me/contribution`, `:slug/signups`) sits behind
+// the same class guard.
 @Feature('volunteering')
 @ApiTags('Volunteering')
 @ApiCookieAuth()
@@ -73,10 +68,14 @@ import {
 export class VolunteeringController {
   constructor(private readonly volunteeringService: VolunteeringService) {}
 
-  @Public()
   @Get()
+  @Header('Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @Header('CDN-Cache-Control', MEMBER_ONLY_READ_CACHE)
   @ApiOperation({
-    summary: 'List volunteering opportunities (unauthenticated)',
+    summary: 'List volunteering opportunities (members only)',
+  })
+  @ApiUnauthorizedResponse({
+    description: 'Not an authenticated active member.',
   })
   @ApiOkResponse({
     description:
@@ -89,8 +88,7 @@ export class VolunteeringController {
       'counts once under each of its causes, so `facets.allCauses` carries ' +
       'the "Any cause" count: every opportunity under the commit filter with ' +
       'the cause filter lifted, each counted once. `OpportunityCardDTO` and the ' +
-      'counts carry no caller-specific field, so the anonymous and member ' +
-      'responses are identical.',
+      'counts carry no caller-specific field.',
   })
   list(@Query() query: ListOpportunitiesQuery) {
     return this.volunteeringService.list(query);
@@ -143,35 +141,25 @@ export class VolunteeringController {
     return this.volunteeringService.listMyTeamInvites(user.userId);
   }
 
-  // Public, with best-effort auth. The two caller-specific flags on the
-  // detail (`isPoster`, `mySignup`) come back false for an anonymous reader
-  // rather than crashing or, worse, being computed against an undefined id —
-  // see `VolunteeringService.buildDetail`, which skips the signup lookup
-  // entirely when there is no viewer.
-  @Public()
-  @UseGuards(OptionalJwtAuthGuard)
+  // The detail carries two caller-specific flags (`isPoster`, `mySignup`),
+  // computed against the signed-in member the class guard admitted.
   @Get(':slug')
+  @Header('Cache-Control', MEMBER_ONLY_READ_CACHE)
+  @Header('CDN-Cache-Control', MEMBER_ONLY_READ_CACHE)
   @ApiOperation({
-    summary: 'Get one volunteering opportunity by slug (unauthenticated)',
+    summary: 'Get one volunteering opportunity by slug (members only)',
   })
   @ApiOkResponse({
     description:
-      'The opportunity detail. `isPoster` and `mySignup` are both false for ' +
-      'an anonymous caller, who also gets an empty `team` and a null ' +
-      '`poster`; `hasTeam` still says whether a team exists. A signed-in ' +
-      'caller is named only active members in no block with them.',
+      'The opportunity detail, with `isPoster` and `mySignup` for the caller. ' +
+      'The `team` names only active members in no block with the caller.',
   })
   @ApiNotFoundResponse({ description: 'No opportunity with that slug.' })
-  get(
-    // Populated best-effort by `OptionalJwtAuthGuard`; undefined when anonymous.
-    @CurrentUser() user: CurrentUserData | undefined,
-    @Param('slug') slug: string,
-  ) {
-    return this.volunteeringService.getBySlug(
-      slug,
-      user?.userId ?? null,
-      user?.role,
-    );
+  @ApiUnauthorizedResponse({
+    description: 'Not an authenticated active member.',
+  })
+  get(@CurrentUser() user: CurrentUserData, @Param('slug') slug: string) {
+    return this.volunteeringService.getBySlug(slug, user.userId, user.role);
   }
 
   @Post()

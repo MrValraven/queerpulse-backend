@@ -9,6 +9,12 @@ import {
 import { Event } from '../events/entities/event.entity';
 import { MagazineIssue } from '../magazine/entities/magazine-issue.entity';
 import { SafeSpaceNomination } from '../safe-space-nominations/entities/safe-space-nomination.entity';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { UsersService } from '../users/users.service';
 import { PressContact } from './entities/press-contact.entity';
 import { PressCoverage } from './entities/press-coverage.entity';
@@ -87,8 +93,22 @@ describe('PressKitService', () => {
     save: jest.Mock<Promise<unknown>, [unknown]>;
   };
   let dataSource: { transaction: jest.Mock };
+  let publicCopies: { publicValueFor: jest.Mock };
+  const CONTACT_PUBLIC_COPY_KEY =
+    'public-copies/33333333-3333-4333-8333-333333333333/44444444-4444-4444-8444-444444444444.jpg';
+  const CONTACT_AVATAR_KEY =
+    'avatars/11111111-1111-4111-8111-111111111111/55555555-5555-4555-8555-555555555555.jpg';
+
+  // The public copy and the stored key both resolve to `/files/` URLs.
+  beforeAll(() => setImageUrlBase('https://api.test'));
+  afterAll(() => resetImageUrlBaseForTesting());
 
   beforeEach(async () => {
+    publicCopies = {
+      publicValueFor: jest.fn((_target: unknown, sourceValue: string | null) =>
+        Promise.resolve(sourceValue === null ? null : CONTACT_PUBLIC_COPY_KEY),
+      ),
+    };
     pressCoverage = {
       find: jest.fn().mockResolvedValue([]),
       findOne: jest.fn().mockResolvedValue(null),
@@ -135,6 +155,7 @@ describe('PressKitService', () => {
         { provide: getRepositoryToken(Community), useValue: communities },
         { provide: UsersService, useValue: usersService },
         { provide: DataSource, useValue: dataSource },
+        { provide: PublicCopiesService, useValue: publicCopies },
       ],
     }).compile();
     service = module.get(PressKitService);
@@ -280,6 +301,48 @@ describe('PressKitService', () => {
           avatarUrl: null,
         },
       ]);
+    });
+
+    it('shows a contact photo as its public copy, keyed by the contact', async () => {
+      pressContacts.find.mockResolvedValue([
+        makeContact({ id: 'p-1', avatarUrl: CONTACT_AVATAR_KEY }),
+      ]);
+
+      const result = await service.getPressKit();
+
+      expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+        { surface: PublicCopySurface.PressContactAvatar, targetRef: 'p-1' },
+        CONTACT_AVATAR_KEY,
+      );
+      expect(result.contacts[0]!.avatarUrl).toBe(
+        `https://api.test/files/${CONTACT_PUBLIC_COPY_KEY}`,
+      );
+    });
+
+    it('shows no photo when the public copy cannot be made', async () => {
+      pressContacts.find.mockResolvedValue([
+        makeContact({ id: 'p-1', avatarUrl: CONTACT_AVATAR_KEY }),
+      ]);
+      publicCopies.publicValueFor.mockResolvedValue(null);
+
+      const result = await service.getPressKit();
+
+      expect(result.contacts[0]!.avatarUrl).toBeNull();
+    });
+  });
+
+  describe('listAdminContacts', () => {
+    it('keeps the stored photo URL on the admin rows', async () => {
+      pressContacts.find.mockResolvedValue([
+        makeContact({ id: 'p-1', avatarUrl: CONTACT_AVATAR_KEY }),
+      ]);
+
+      const rows = await service.listAdminContacts();
+
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+      expect(rows[0]!.avatarUrl).toBe(
+        `https://api.test/files/${CONTACT_AVATAR_KEY}`,
+      );
     });
   });
 

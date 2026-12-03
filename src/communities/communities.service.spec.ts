@@ -1,4 +1,6 @@
 import { mediaReferenceVersion } from '../storage/media-reference-version';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import {
   BadRequestException,
   ConflictException,
@@ -313,6 +315,9 @@ describe('CommunitiesService', () => {
   let blockFilter: { excludeBlocked: jest.Mock; isBlockedEitherWay: jest.Mock };
   // Flair and the recent-gift mark for roster rows. Default: no marks.
   let nameMarks: { marksFor: jest.Mock; marksForPost: jest.Mock };
+  // Members-only images: `update` drops the teaser's outdated public copies
+  // after commit. Default: nothing to drop.
+  let publicCopies: { discard: jest.Mock; discardStale: jest.Mock };
   // Effective roles. The stand-in resolves through `members.findOne` (own
   // row, then the parent row for a space) and `members.find` for the batched
   // form, so every pre-existing test that stages roster rows on those two
@@ -473,6 +478,10 @@ describe('CommunitiesService', () => {
       marksFor: jest.fn().mockResolvedValue(new Map()),
       marksForPost: jest.fn().mockResolvedValue(new Map()),
     };
+    publicCopies = {
+      discard: jest.fn().mockResolvedValue(0),
+      discardStale: jest.fn().mockResolvedValue(0),
+    };
     adminQueueNotifications = {
       announce: jest.fn().mockResolvedValue(undefined),
     };
@@ -628,6 +637,7 @@ describe('CommunitiesService', () => {
         },
         { provide: BlockFilterService, useValue: blockFilter },
         { provide: CommunityNameMarksService, useValue: nameMarks },
+        { provide: PublicCopiesService, useValue: publicCopies },
       ],
     }).compile();
     service = module.get(CommunitiesService);
@@ -2119,6 +2129,113 @@ describe('CommunitiesService', () => {
       expect(communities.save).toHaveBeenCalledWith(
         expect.objectContaining({ name: 'New name' }),
       );
+    });
+
+    // Members-only images: the signed-out teaser emits public copies of the
+    // cover and avatar. The files route stops serving an outdated copy on its
+    // own; these hooks free the objects before the nightly prune.
+    describe('teaser public copy hygiene', () => {
+      const STORED_COVER = 'https://images.unsplash.com/photo-stored-cover.jpg';
+      const STORED_AVATAR =
+        'https://images.unsplash.com/photo-stored-avatar.jpg';
+      const listedCommunity = (overrides: Record<string, unknown> = {}) => ({
+        id: 'c1',
+        slug: 'x',
+        ownerId: 'u1',
+        name: 'Old',
+        purpose: 'p',
+        type: CommunityType.Social,
+        whoFor: 'w',
+        tagline: 't',
+        accessTier: AccessTier.Public,
+        rosterVisible: true,
+        isPubliclyListed: true,
+        coverImageUrl: STORED_COVER,
+        avatarImageUrl: STORED_AVATAR,
+        features: [],
+        rules: [],
+        ref: 'QP-C-0001',
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        ...overrides,
+      });
+      const coverTarget = {
+        surface: PublicCopySurface.CommunityCover,
+        communityId: 'c1',
+      };
+      const avatarTarget = {
+        surface: PublicCopySurface.CommunityAvatar,
+        communityId: 'c1',
+      };
+
+      it('drops the outdated cover copy when the cover is replaced', async () => {
+        const nextCover = 'https://images.unsplash.com/photo-next-cover.jpg';
+        communities.findOne.mockResolvedValue(listedCommunity());
+        members.findOne.mockResolvedValue({ role: RosterRole.Owner });
+
+        await service.update('x', 'u1', { coverImageUrl: nextCover });
+
+        expect(publicCopies.discardStale).toHaveBeenCalledTimes(1);
+        expect(publicCopies.discardStale).toHaveBeenCalledWith(
+          coverTarget,
+          nextCover,
+        );
+        expect(publicCopies.discard).not.toHaveBeenCalled();
+      });
+
+      it('drops the avatar copy when the avatar is cleared', async () => {
+        communities.findOne.mockResolvedValue(listedCommunity());
+        members.findOne.mockResolvedValue({ role: RosterRole.Owner });
+
+        await service.update('x', 'u1', { avatarImageUrl: '' });
+
+        expect(publicCopies.discardStale).toHaveBeenCalledWith(
+          avatarTarget,
+          null,
+        );
+      });
+
+      it('drops both copies when the owner unlists the community', async () => {
+        communities.findOne.mockResolvedValue(listedCommunity());
+        members.findOne.mockResolvedValue({ role: RosterRole.Owner });
+
+        await service.update('x', 'u1', { isPubliclyListed: false });
+
+        expect(publicCopies.discard).toHaveBeenCalledWith(coverTarget);
+        expect(publicCopies.discard).toHaveBeenCalledWith(avatarTarget);
+      });
+
+      it('drops both copies when a tier change forces the unlisting', async () => {
+        communities.findOne.mockResolvedValue(listedCommunity());
+        members.findOne.mockResolvedValue({ role: RosterRole.Owner });
+
+        await service.update('x', 'u1', { accessTier: AccessTier.Private });
+
+        expect(publicCopies.discard).toHaveBeenCalledWith(coverTarget);
+        expect(publicCopies.discard).toHaveBeenCalledWith(avatarTarget);
+      });
+
+      it('touches no copy for an edit that leaves the images and listing alone', async () => {
+        communities.findOne.mockResolvedValue(listedCommunity());
+        members.findOne.mockResolvedValue({ role: RosterRole.Owner });
+
+        await service.update('x', 'u1', { name: 'New name' });
+
+        expect(publicCopies.discard).not.toHaveBeenCalled();
+        expect(publicCopies.discardStale).not.toHaveBeenCalled();
+      });
+
+      it('still answers the saved edit when dropping a copy fails', async () => {
+        communities.findOne.mockResolvedValue(listedCommunity());
+        members.findOne.mockResolvedValue({ role: RosterRole.Owner });
+        publicCopies.discard.mockRejectedValue(new Error('storage down'));
+
+        const result = await service.update('x', 'u1', {
+          isPubliclyListed: false,
+        });
+
+        expect(result).toBeDefined();
+        expect(communities.save).toHaveBeenCalled();
+      });
     });
 
     describe('nowReading by kind', () => {

@@ -347,6 +347,7 @@ export class CinemaReconciliationService {
           playbackId: asset.playbackId,
           durationSeconds: asset.durationSeconds,
           aspectRatio: asset.aspectRatio,
+          hasVideoTrack: asset.hasVideoTrack,
         });
       } else if (asset.status === 'errored') {
         await this.cinema.onAssetErrored(
@@ -380,6 +381,7 @@ export class CinemaReconciliationService {
           playbackId: asset.playbackId,
           durationSeconds: asset.durationSeconds,
           aspectRatio: asset.aspectRatio,
+          hasVideoTrack: asset.hasVideoTrack,
         });
       } else if (asset.status === 'errored') {
         await this.cinema.onAssetErrored(

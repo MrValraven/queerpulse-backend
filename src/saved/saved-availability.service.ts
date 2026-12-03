@@ -4,11 +4,16 @@ import { ObjectLiteral, Repository, SelectQueryBuilder } from 'typeorm';
 import { titleVisibleThroughBlocksSql } from '../cinema/cinema-block-sql';
 import { visibleCinemaTitleSql } from '../cinema/cinema-visibility';
 import { CinemaTitle } from '../cinema/entities/cinema-title.entity';
+import { GATED_ACCESS_TIERS } from '../communities/community-gate';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import {
   AccessTier,
   Community,
 } from '../communities/entities/community.entity';
+import {
+  ownRosterRowCountsSql,
+  parentStaffOfSpaceSql,
+} from '../communities/subcommunity-rules';
 import {
   Event,
   EventStatus,
@@ -17,7 +22,8 @@ import {
 import { FlatmateProfile } from '../flatmate-profiles/entities/flatmate-profile.entity';
 import { UserStatus } from '../users/entities/user.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
-import { forumThreadVisibleSql } from '../forum/forum-threads.service';
+import { forumThreadCommunityOpenSql } from '../forum/forum-community-closure';
+import { forumThreadLiveSql } from '../forum/forum-threads.service';
 import {
   HousingListing,
   HousingListingStatus,
@@ -99,19 +105,6 @@ const FEATURE_BY_KIND: Record<SavedKind, FeatureKey> = {
   [SavedKind.StudioTrack]: 'studio',
   [SavedKind.StudioPlaylist]: 'studio',
 };
-
-/**
- * The kinds whose own detail route is reachable WITHOUT an account. Only the
- * business directory is (`DirectoryController` is `@Public()` route by route);
- * every other subject module puts `@UseGuards(ActiveMemberGuard)` on its
- * controller class, so an anonymous share-link recipient tapping that card
- * lands on a sign-in wall rather than the thing. That is precisely the
- * "unavailable" this resolver exists to report, so the anonymous viewer is
- * held to the narrower set rather than told everything is fine.
- */
-const ANONYMOUS_READABLE_KINDS: ReadonlySet<SavedKind> = new Set([
-  SavedKind.Listing,
-]);
 
 /**
  * Resolves, for a page of saved items, which ones still have something on the
@@ -244,10 +237,14 @@ export class SavedAvailabilityService {
     viewerId: SavedViewerId,
   ): Promise<string[]> {
     // Two cheap refusals before any SQL: a kind whose whole surface is not
-    // launched has no page to navigate to, and an anonymous recipient cannot
-    // read anything but the directory whatever the row says.
+    // launched has no page to navigate to, and a signed-out viewer can read
+    // none of these kinds whatever the row says. Every subject module puts
+    // `ActiveMemberGuard` on its controller class, the business directory
+    // included since 2026-12-02, so such a card would land on a sign-in wall.
+    // This is the only signed-out check: every resolver below takes a
+    // signed-in member's id as a plain string.
     if (!isFeatureLaunched(FEATURE_BY_KIND[kind])) return [];
-    if (viewerId === null && !ANONYMOUS_READABLE_KINDS.has(kind)) return [];
+    if (viewerId === null) return [];
 
     switch (kind) {
       case SavedKind.Article:
@@ -306,9 +303,8 @@ export class SavedAvailabilityService {
    */
   private async resolveFilms(
     subjectIds: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
-    if (viewerId === null) return [];
     const ids = subjectIds.filter((subjectId) => UUID_PATTERN.test(subjectId));
     if (!ids.length) return [];
     const queryBuilder = this.queryBuilderFor(CinemaTitle, 'title')
@@ -372,7 +368,7 @@ export class SavedAvailabilityService {
    */
   private async resolveJobs(
     slugs: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
     const queryBuilder = this.queryBuilderFor(Job, 'job').where(
       'job.slug IN (:...slugs)',
@@ -382,8 +378,7 @@ export class SavedAvailabilityService {
       // `savedViewerId` is the bound name `excludeModerated` supplies; the
       // exemption predicate must spell it the same or Postgres refuses the
       // statement outright for an undefined parameter.
-      exemptWhen:
-        viewerId === null ? null : '"job"."poster_id" = :savedViewerId',
+      exemptWhen: '"job"."poster_id" = :savedViewerId',
       viewerId,
     });
     return this.subjectKeys(queryBuilder, 'job.slug');
@@ -391,9 +386,13 @@ export class SavedAvailabilityService {
 
   /**
    * `ForumThreadsService.loadOr404`, predicate for predicate: the thread
-   * exists, its author is not blocked in either direction, and a thread scoped
-   * to a PRIVATE community is invisible to a non-member unless it is
-   * cross-posted to the forum (PRD-407).
+   * exists, its author is not blocked in either direction, and the community
+   * gate `isCommunityThreadHiddenFrom` draws holds for the viewer (SEC-168):
+   * every gated tier (`request`, `invite`, `private`) hides a thread from a
+   * viewer with no effective role unless it is cross-posted to the forum
+   * (PRD-407), and the community's takedown, archive and parent closures
+   * (`forumThreadCommunityOpenSql`) hide it from everyone they close it to,
+   * cross-posted or not. A thread whose community row is gone fails closed.
    *
    * Blocks only, no mute. `loadOr404` checks the same way and says why: a mute
    * is a soft silence that keeps content out of feeds and lists, and opening
@@ -411,9 +410,12 @@ export class SavedAvailabilityService {
    * landed, so a bookmarked thread that was scheduled for next week or still
    * waiting on a moderator kept rendering its title on a saved list — the one
    * disclosure this whole resolver exists to prevent, arriving through the one
-   * kind it re-implements by hand. `forumThreadVisibleSql` is the forum's own
+   * kind it re-implements by hand. `forumThreadLiveSql` is the forum's own
    * frozen predicate with this query's alias in it, so there is no third
    * spelling left to fall behind: a change to the gate reaches here by import.
+   * It carries the archive hold too (ENG-765): a thread scheduled for after
+   * its community's archive stays unavailable while the archive lasts, as a
+   * scheduled thread does, with the same author arm.
    *
    * The AUTHOR's own rows pass it, as an OR arm, which `loadOr404` grants too
    * (`assertVisibleOr404` lets a member past the gate on their own thread). The
@@ -425,9 +427,8 @@ export class SavedAvailabilityService {
    */
   private async resolveThreads(
     slugs: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
-    if (viewerId === null) return [];
     const queryBuilder = this.queryBuilderFor(ForumThread, 'thread').where(
       'thread.slug IN (:...slugs)',
       { slugs },
@@ -441,8 +442,14 @@ export class SavedAvailabilityService {
       viewerId,
       `CASE WHEN "thread"."is_anonymous" AND NOT "thread"."is_official" THEN NULL ELSE "thread"."author_id" END`,
     );
-    // A cross-posted thread passes the community gate outright (PRD-407), as
-    // it does in `loadOr404`: its author chose to show it to the whole forum.
+    // The tier half of `isCommunityThreadHiddenFrom`. A cross-posted thread
+    // skips it (PRD-407), as it does in `loadOr404`: its author chose to show
+    // it to the whole forum. Otherwise the thread is hidden when its community
+    // sits on a gated tier AND the viewer holds no effective role there: no
+    // own roster row that counts (a space row counts only while the parent
+    // row is held, `ownRosterRowCountsSql`) and no staff standing in a
+    // space's parent (`parentStaffOfSpaceSql`). The gated tiers come from the
+    // shared `GATED_ACCESS_TIERS`, so a tier added later is gated here too.
     queryBuilder.andWhere(
       `(
         "thread"."community_id" IS NULL
@@ -450,21 +457,34 @@ export class SavedAvailabilityService {
         OR NOT EXISTS (
           SELECT 1 FROM "communities" "saved_com"
           WHERE "saved_com"."id" = "thread"."community_id"
-            AND "saved_com"."access_tier" = :savedPrivateTier
+            AND "saved_com"."access_tier" IN (:...savedGatedTiers)
             AND NOT EXISTS (
               SELECT 1 FROM "community_members" "saved_mem"
               WHERE "saved_mem"."community_id" = "saved_com"."id"
                 AND "saved_mem"."user_id" = :savedViewerId
+                AND ${ownRosterRowCountsSql('"saved_com"."id"', 'savedViewerId')}
             )
+            AND NOT ${parentStaffOfSpaceSql('"saved_com"."id"', 'savedViewerId')}
         )
       )`,
-      { savedPrivateTier: AccessTier.Private, savedViewerId: viewerId },
+      { savedGatedTiers: [...GATED_ACCESS_TIERS], savedViewerId: viewerId },
+    );
+    // The closure half (SEC-168): the community's takedown, archive and
+    // parent closures, applied to a cross-posted thread too, and failing
+    // closed on a missing community row. The same predicate the forum's
+    // browse list ANDs on (`applyCommunityAccessFilter`).
+    queryBuilder.andWhere(
+      `(
+        "thread"."community_id" IS NULL
+        OR ${forumThreadCommunityOpenSql('"thread"', 'savedViewerId')}
+      )`,
+      { savedViewerId: viewerId },
     );
     if (this.hasColumn(ForumThread, 'deletedAt')) {
       queryBuilder.andWhere('"thread"."deleted_at" IS NULL');
     }
     queryBuilder.andWhere(
-      `(${forumThreadVisibleSql('"thread"')} OR "thread"."author_id" = :savedViewerId)`,
+      `(${forumThreadLiveSql('"thread"')} OR "thread"."author_id" = :savedViewerId)`,
       { savedViewerId: viewerId },
     );
     return this.subjectKeys(queryBuilder, 'thread.slug');
@@ -491,9 +511,8 @@ export class SavedAvailabilityService {
    */
   private async resolveEvents(
     slugs: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
-    if (viewerId === null) return [];
     const queryBuilder = this.queryBuilderFor(Event, 'event')
       .where('event.slug IN (:...slugs)', { slugs })
       .andWhere('event.status != :draftStatus', {
@@ -531,9 +550,8 @@ export class SavedAvailabilityService {
    */
   private async resolveCommunities(
     slugs: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
-    if (viewerId === null) return [];
     const isStaffOfCommunity = `EXISTS (
       SELECT 1 FROM "community_members" "saved_mem"
       WHERE "saved_mem"."community_id" = "community"."id"
@@ -578,9 +596,8 @@ export class SavedAvailabilityService {
    */
   private async resolveHousingListings(
     slugs: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
-    if (viewerId === null) return [];
     const queryBuilder = this.queryBuilderFor(HousingListing, 'housing')
       .where('housing.slug IN (:...slugs)', { slugs })
       .andWhere('housing.status = :liveStatus', {
@@ -630,9 +647,8 @@ export class SavedAvailabilityService {
    */
   private async resolveFlatmateProfiles(
     slugs: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
-    if (viewerId === null) return [];
     const queryBuilder = this.queryBuilderFor(FlatmateProfile, 'flatmate')
       .where('flatmate.slug IN (:...slugs)', { slugs })
       // SEC-34: the detail route 404s a profile whose owner is not active.
@@ -680,8 +696,8 @@ export class SavedAvailabilityService {
    * link, bookmark and review ever pointed at it still resolves, and the page
    * renders the closure notice rather than erasing the record.
    *
-   * The one kind a signed-out viewer could still open, which is also the
-   * kind a shared list is mostly made of.
+   * The kind a shared list is mostly made of. Members only like every other
+   * kind: `resolveKind` answers a signed-out viewer before this runs.
    */
   private async resolveListings(slugs: string[]): Promise<string[]> {
     const queryBuilder = this.queryBuilderFor(Listing, 'listing')
@@ -709,9 +725,8 @@ export class SavedAvailabilityService {
    */
   private async resolveStudioReleases(
     subjectIds: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
-    if (viewerId === null) return [];
     const ids = subjectIds.filter((subjectId) => UUID_PATTERN.test(subjectId));
     if (!ids.length) return [];
     const queryBuilder = this.queryBuilderFor(StudioRelease, 'release')
@@ -724,9 +739,8 @@ export class SavedAvailabilityService {
   /** A track is available exactly when its release is, and (Studio artist kinds) an episode once it is published. */
   private async resolveStudioTracks(
     subjectIds: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
-    if (viewerId === null) return [];
     const ids = subjectIds.filter((subjectId) => UUID_PATTERN.test(subjectId));
     if (!ids.length) return [];
     const queryBuilder = this.queryBuilderFor(StudioTrack, 'track')
@@ -754,9 +768,8 @@ export class SavedAvailabilityService {
    */
   private async resolveStudioPlaylists(
     subjectIds: string[],
-    viewerId: SavedViewerId,
+    viewerId: string,
   ): Promise<string[]> {
-    if (viewerId === null) return [];
     const ids = subjectIds.filter((subjectId) => UUID_PATTERN.test(subjectId));
     if (!ids.length) return [];
     const queryBuilder = this.queryBuilderFor(StudioPlaylist, 'playlist')
@@ -867,7 +880,7 @@ export class SavedAvailabilityService {
    * A query builder over another module's entity through the saved repository's
    * shared entity manager, so `SavedModule` needs no `forFeature` registration
    * for ten tables it only ever reads (the same move
-   * `ForumThreadsService.isCommunityHiddenFrom` makes for `Community`).
+   * `ForumThreadsService.isCommunityThreadHiddenFrom` makes for `Community`).
    */
   private queryBuilderFor<Subject extends ObjectLiteral>(
     entity: { new (): Subject },

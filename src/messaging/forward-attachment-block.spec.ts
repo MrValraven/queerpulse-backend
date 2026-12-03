@@ -47,6 +47,12 @@ import { MessagingCoreService } from './messaging-core.service';
  * clause carries both the block rule and the departed-staff rule, so the
  * forward holds no copy of either. Task 14: it carries the identity block
  * too, which these fixtures leave empty.
+ *
+ * Members-only images (2026-12-02): every read now renders an image or
+ * document by its message reference, so a fresh forward arrives as one and
+ * is checked by `viewableMessageAttachmentQuery`, which composes the same
+ * exclusion clause (`message-attachment-route.postgres.spec.ts`). These
+ * fixtures cover the key URL a client cached before that change still sends.
  */
 
 const CUSTOMER = '11111111-1111-1111-1111-111111111111';

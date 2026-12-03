@@ -29,6 +29,9 @@ import {
 } from '../search/search-text';
 import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
 import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
+import { reportBackgroundError } from '../common/report-background-error';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { seedCommunityBadgeStarters } from '../community-badges/community-badge-starters';
 import { CommunityNameMarksService } from '../community-badges/community-name-marks.service';
 import { nameMarksFor } from '../community-badges/community-badge-response';
@@ -488,6 +491,11 @@ export class CommunitiesService {
     // Flair and the recent-gift mark for roster rows, read in one query per
     // page.
     private readonly nameMarks: CommunityNameMarksService,
+    // Members-only images: the signed-out teaser emits public copies of the
+    // cover and avatar. `update` drops a copy once its source is replaced or
+    // the community stops being publicly listed, so it goes before the
+    // nightly prune. Hygiene only: the files route already stops serving it.
+    private readonly publicCopies: PublicCopiesService,
   ) {}
 
   private readonly logger = new Logger(CommunitiesService.name);
@@ -1659,7 +1667,59 @@ export class CommunitiesService {
     if (shouldDismissSetupChecklist) {
       saved.setupChecklistDismissedAt = new Date();
     }
+    await this.discardOutdatedTeaserCopies(community, changes);
     return this.buildDetail(saved, userId, actorRole);
+  }
+
+  /**
+   * Post-commit hygiene for the signed-out teaser's public copies: both go
+   * when the community stops being publicly listed (an explicit toggle or the
+   * forced unlisting a tier change causes), and a replaced or cleared cover
+   * or avatar drops its outdated copy. `GET /files/*` already stops serving
+   * either the moment the row changed (`community.eligibility.ts`), so this
+   * only frees the objects early. Best effort: a failure is reported and
+   * never fails the saved edit; the nightly prune catches what is left.
+   */
+  private async discardOutdatedTeaserCopies(
+    community: Community,
+    changes: Record<string, { from: unknown; to: unknown }>,
+  ): Promise<void> {
+    const coverTarget = {
+      surface: PublicCopySurface.CommunityCover,
+      communityId: community.id,
+    };
+    const avatarTarget = {
+      surface: PublicCopySurface.CommunityAvatar,
+      communityId: community.id,
+    };
+    try {
+      if (changes.isPubliclyListed && !community.isPubliclyListed) {
+        await this.publicCopies.discard(coverTarget);
+        await this.publicCopies.discard(avatarTarget);
+        return;
+      }
+      if (changes.coverImageUrl) {
+        await this.publicCopies.discardStale(
+          coverTarget,
+          community.coverImageUrl,
+        );
+      }
+      if (changes.avatarImageUrl) {
+        await this.publicCopies.discardStale(
+          avatarTarget,
+          community.avatarImageUrl,
+        );
+      }
+    } catch (error) {
+      reportBackgroundError(
+        this.logger,
+        'community-public-copy-discard',
+        error,
+        {
+          logErrorClassOnly: true,
+        },
+      );
+    }
   }
 
   /**
@@ -3635,8 +3695,9 @@ export class CommunitiesService {
    * query per metric across the id set, never one per row.
    *
    *  - account age comes from `users.created_at`;
-   *  - shared connections reuse `ConnectionsService.mutualCountsByUserIds`,
-   *    which already answers exactly this question in batch;
+   *  - shared connections reuse `ConnectionsService.visibleMutualCountsByUserIds`,
+   *    which answers this question in batch and leaves out the mutuals the
+   *    reviewer may not see (SEC-164);
    *  - shared communities is one grouped query, counting the OTHER
    *    communities an applicant is in that somebody on this community's
    *    roster is also in. This community itself is excluded (the applicant is
@@ -3658,7 +3719,10 @@ export class CommunitiesService {
           where: { id: In(applicantIds) },
           select: { id: true, createdAt: true },
         }),
-        this.connectionsService.mutualCountsByUserIds(reviewerId, applicantIds),
+        this.connectionsService.visibleMutualCountsByUserIds(
+          reviewerId,
+          applicantIds,
+        ),
         // Alias kept lowercase on purpose: TypeORM quotes the alias it
         // generates, and an unquoted camelCase reference inside the raw
         // `EXISTS` below would fold to lowercase in Postgres and fail to

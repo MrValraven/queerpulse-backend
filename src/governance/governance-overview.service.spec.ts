@@ -12,6 +12,12 @@ import { PlatformStaffService } from '../platform-staff/platform-staff.service';
 import { UsersService } from '../users/users.service';
 import { DataSource } from 'typeorm';
 import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
+import {
   GovernanceOverviewChange,
   OverviewSection,
 } from './entities/governance-overview-change.entity';
@@ -64,6 +70,9 @@ describe('GovernanceOverviewService', () => {
   let profilesRepo: { find: jest.Mock };
   let platformStaff: { listStaffUserIds: jest.Mock };
   let dataSource: { transaction: jest.Mock };
+  let publicCopies: { publicValueFor: jest.Mock };
+  const CHAIR_PUBLIC_COPY_KEY =
+    'public-copies/33333333-3333-4333-8333-333333333333/44444444-4444-4444-8444-444444444444.jpg';
 
   beforeEach(async () => {
     usersService = {
@@ -91,6 +100,9 @@ describe('GovernanceOverviewService', () => {
     // Every `updateOverview` test below asserts on what the service does
     // BEFORE the transaction opens, so the transaction body is never run.
     dataSource = { transaction: jest.fn().mockResolvedValue(undefined) };
+    publicCopies = {
+      publicValueFor: jest.fn().mockResolvedValue(CHAIR_PUBLIC_COPY_KEY),
+    };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         GovernanceOverviewService,
@@ -103,6 +115,7 @@ describe('GovernanceOverviewService', () => {
         { provide: UsersService, useValue: usersService },
         { provide: PlatformStaffService, useValue: platformStaff },
         { provide: DataSource, useValue: dataSource },
+        { provide: PublicCopiesService, useValue: publicCopies },
       ],
     }).compile();
     service = module.get(GovernanceOverviewService);
@@ -304,12 +317,19 @@ describe('GovernanceOverviewService', () => {
       tint: 'jade' as const,
     });
 
+    const CHAIR_AVATAR_KEY =
+      'avatars/11111111-1111-4111-8111-111111111111/55555555-5555-4555-8555-555555555555.jpg';
+
+    // The public copy and the stored key both resolve to `/files/` URLs.
+    beforeAll(() => setImageUrlBase('https://api.test'));
+    afterAll(() => resetImageUrlBaseForTesting());
+
     const chairProfile = {
       userId: CHAIR_ID,
       firstName: 'Mariana',
       lastName: 'Loução',
       slug: 'mariana',
-      avatarUrl: 'avatars/mariana.jpg',
+      avatarUrl: CHAIR_AVATAR_KEY,
       photoVisible: true,
       pronouns: 'ela/dela',
     };
@@ -343,6 +363,52 @@ describe('GovernanceOverviewService', () => {
       // A seat-holder who has hidden their face keeps it hidden here; the
       // frontend falls back to the tinted monogram.
       expect(result.council[0]!.member.avatarUrl).toBeNull();
+      // And no public copy is made of a face the member hid.
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+    });
+
+    it('shows a seat holder face as its public copy on the public read', async () => {
+      repo.findOne.mockResolvedValue(
+        makeOverview({ council: [seat(CHAIR_ID)] }),
+      );
+      profilesRepo.find.mockResolvedValue([chairProfile]);
+
+      const result = await service.getOverview();
+
+      expect(publicCopies.publicValueFor).toHaveBeenCalledWith(
+        { surface: PublicCopySurface.CouncilSeatAvatar, userId: CHAIR_ID },
+        CHAIR_AVATAR_KEY,
+      );
+      expect(result.council[0]!.member.avatarUrl).toBe(
+        `https://api.test/files/${CHAIR_PUBLIC_COPY_KEY}`,
+      );
+    });
+
+    it('shows the monogram when the public copy cannot be made', async () => {
+      repo.findOne.mockResolvedValue(
+        makeOverview({ council: [seat(CHAIR_ID)] }),
+      );
+      profilesRepo.find.mockResolvedValue([chairProfile]);
+      publicCopies.publicValueFor.mockResolvedValue(null);
+
+      const result = await service.getOverview();
+
+      expect(result.council[0]!.member.avatarUrl).toBeNull();
+    });
+
+    it('keeps the stored avatar URL on the admin read', async () => {
+      repo.findOne.mockResolvedValue(
+        makeOverview({ council: [seat(CHAIR_ID)] }),
+      );
+      latestChangesQb.getMany.mockResolvedValue([]);
+      profilesRepo.find.mockResolvedValue([chairProfile]);
+
+      const result = await service.getAdminOverview();
+
+      expect(publicCopies.publicValueFor).not.toHaveBeenCalled();
+      expect(result.council[0]!.member?.avatarUrl).toBe(
+        `https://api.test/files/${CHAIR_AVATAR_KEY}`,
+      );
     });
 
     it('drops a seat whose member no longer resolves from the public read', async () => {

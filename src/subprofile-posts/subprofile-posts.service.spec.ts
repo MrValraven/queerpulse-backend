@@ -4,11 +4,15 @@ import {
   resetImageUrlBaseForTesting,
   setImageUrlBase,
 } from '../common/image-url';
+import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
 import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { storageKeyOwnerId } from '../storage/storage-key';
 import { SubprofilePublicReadService } from '../subprofiles/subprofile-public-read.service';
 import { Subprofile } from '../subprofiles/entities/subprofile.entity';
+import { UserStatus } from '../users/entities/user.entity';
 import { SubprofilePostQuotaEntry } from './entities/subprofile-post-quota-entry.entity';
 import { SubprofilePost } from './entities/subprofile-post.entity';
 import { PersonaPostAlertsService } from './persona-post-alerts.service';
@@ -29,6 +33,8 @@ const OWN_PERSONA_IMAGE = `persona/${PERSONA_ID}/de000000-0000-4000-8000-0000000
 const OTHER_PERSONA_IMAGE =
   'persona/de000000-0000-4000-8000-0000000000aa/de000000-0000-4000-8000-000000000007.jpg';
 const FRESH_IMAGE = `persona/${PERSONA_ID}/de000000-0000-4000-8000-000000000008.jpg`;
+const PUBLIC_COPY_KEY =
+  'public-copies/de000000-0000-4000-8000-000000000010/de000000-0000-4000-8000-000000000011.jpg';
 // SEC-136: owner-free member avatar keys, whose owner only the registry knows.
 const OWN_MEMBER_AVATAR =
   'member-avatars/de000000-0000-4000-8000-0000000000b1/de000000-0000-4000-8000-0000000000b2.jpg';
@@ -97,6 +103,7 @@ describe('SubprofilePostsService', () => {
   };
   let alerts: { alertFollowers: jest.Mock };
   let memberStorageKeys: { resolveOwnerId: jest.Mock };
+  let publicCopies: { publicValuesFor: jest.Mock };
   let dataSourceQuery: jest.Mock;
   let service: SubprofilePostsService;
 
@@ -162,6 +169,16 @@ describe('SubprofilePostsService', () => {
         ),
       ),
     };
+    publicCopies = {
+      publicValuesFor: jest.fn(
+        (_targets: unknown[], sourceValues: (string | null)[]) =>
+          Promise.resolve(
+            sourceValues.map((sourceValue) =>
+              sourceValue ? PUBLIC_COPY_KEY : null,
+            ),
+          ),
+      ),
+    };
     dataSourceQuery = jest.fn().mockResolvedValue([]);
     const dataSource = {
       transaction: jest.fn((work: (inner: EntityManager) => unknown) =>
@@ -176,6 +193,7 @@ describe('SubprofilePostsService', () => {
       personaImageKeys as unknown as PersonaImageKeysService,
       alerts as unknown as PersonaPostAlertsService,
       memberStorageKeys as unknown as MemberStorageKeysService,
+      publicCopies as unknown as PublicCopiesService,
     );
   });
 
@@ -240,6 +258,94 @@ describe('SubprofilePostsService', () => {
         pageInfo: { nextCursor: null, hasMore: false },
       });
       expect(posts.createQueryBuilder).not.toHaveBeenCalled();
+    });
+
+    describe('members-only images', () => {
+      const activeMember: CurrentUserData = {
+        userId: OTHER_USER_ID,
+        email: 'member@example.com',
+        status: UserStatus.Active,
+        role: 'member',
+      };
+      const suspendedMember: CurrentUserData = {
+        ...activeMember,
+        status: UserStatus.Suspended,
+      };
+      const imagePost = postRow(1, { imageKey: OWN_PERSONA_IMAGE });
+
+      beforeEach(() => {
+        posts.createQueryBuilder.mockReturnValue(
+          pageQueryBuilder([imagePost, postRow(2)]),
+        );
+      });
+
+      it('gives a signed-out reader the public copy of each post photo', async () => {
+        const page = await service.listPosts(undefined, PERSONA_ID);
+
+        expect(page.items[0]?.imageUrl).toBe(
+          `https://api.test/files/${PUBLIC_COPY_KEY}`,
+        );
+        expect(page.items[1]?.imageUrl).toBeNull();
+        expect(publicCopies.publicValuesFor).toHaveBeenCalledTimes(1);
+        expect(publicCopies.publicValuesFor).toHaveBeenCalledWith(
+          [
+            {
+              surface: PublicCopySurface.PersonaPost,
+              subprofileId: PERSONA_ID,
+              targetRef: imagePost.id,
+            },
+            {
+              surface: PublicCopySurface.PersonaPost,
+              subprofileId: PERSONA_ID,
+              targetRef: postRow(2).id,
+            },
+          ],
+          [OWN_PERSONA_IMAGE, null],
+        );
+        expect(JSON.stringify(page)).not.toContain(OWN_PERSONA_IMAGE);
+      });
+
+      it('gives a signed-in reader who is not active the public copy too', async () => {
+        const page = await service.listPosts(suspendedMember, PERSONA_ID);
+
+        expect(page.items[0]?.imageUrl).toBe(
+          `https://api.test/files/${PUBLIC_COPY_KEY}`,
+        );
+      });
+
+      it('keeps the stored key for an active member and makes no copy', async () => {
+        const page = await service.listPosts(activeMember, PERSONA_ID);
+
+        expect(page.items[0]?.imageUrl).toBe(
+          `https://api.test/files/${OWN_PERSONA_IMAGE}`,
+        );
+        expect(publicCopies.publicValuesFor).not.toHaveBeenCalled();
+      });
+
+      it('keeps the stored key for an owner whose account is not active', async () => {
+        publicRead.resolveReadablePersona.mockResolvedValue({
+          persona,
+          isOwner: true,
+        });
+
+        const page = await service.listPosts(suspendedMember, PERSONA_ID);
+
+        expect(page.items[0]?.imageUrl).toBe(
+          `https://api.test/files/${OWN_PERSONA_IMAGE}`,
+        );
+        expect(publicCopies.publicValuesFor).not.toHaveBeenCalled();
+      });
+
+      it('makes no copy when the persona page refuses the reader', async () => {
+        publicRead.resolveReadablePersona.mockRejectedValue(
+          new NotFoundException('Persona not found'),
+        );
+
+        await expect(
+          service.listPosts(undefined, PERSONA_ID),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(publicCopies.publicValuesFor).not.toHaveBeenCalled();
+      });
     });
 
     it('lets the persona page refusal through as a 404', async () => {

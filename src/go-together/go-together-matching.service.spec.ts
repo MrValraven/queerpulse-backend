@@ -226,6 +226,7 @@ function entry(
     userId,
     pairPartnerId: null,
     pairStatus: 'none',
+    pairInviteNotifiedAt: null,
     hostAnswers: {},
     lens: 'queerPoc',
     lensConsentedAt: hoursFromNow(-100),
@@ -448,6 +449,9 @@ function build(scenario: Scenario = {}) {
   const notifications = {
     createForRecipients: jest.fn().mockResolvedValue([]),
   };
+  const pairInviteNotice = {
+    wakeDormant: jest.fn().mockResolvedValue(0),
+  };
 
   const service = new GoTogetherMatchingService(
     dataSource as never,
@@ -462,6 +466,7 @@ function build(scenario: Scenario = {}) {
     eligibility as never,
     formation as never,
     notifications as never,
+    pairInviteNotice as never,
   );
   const logger = (
     service as unknown as {

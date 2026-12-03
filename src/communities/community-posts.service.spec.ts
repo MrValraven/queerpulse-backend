@@ -1,7 +1,15 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import {
+  resetImageUrlBaseForTesting,
+  setImageUrlBase,
+} from '../common/image-url';
 import { MentionNotificationService } from '../mentions/mention-notification.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -9,6 +17,7 @@ import { BlockFilterService } from '../social/block-filter.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Event } from '../events/entities/event.entity';
 import { EventPhoto } from '../events/entities/event-photo.entity';
+import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { StorageService } from '../storage/storage.service';
 import { Profile } from '../users/entities/profile.entity';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
@@ -276,6 +285,16 @@ describe('CommunityPostsService', () => {
     stateFor: jest.Mock;
   };
   let storage: { deleteObjectByReference: jest.Mock };
+  // SEC-160: the copy-on-write slot helper. Returns the value unchanged by
+  // default, so every test that does not seed it stores what it sent.
+  // ENG-743: `replacedPhotosSafeToDelete` passes every value through by
+  // default (nothing else references it); ENG-747: `discardSlotPhotoCopies`
+  // records the copies a failed write leaves.
+  let slotPhotoKeys: {
+    adoptPhotoKeyForSlot: jest.Mock;
+    replacedPhotosSafeToDelete: jest.Mock;
+    discardSlotPhotoCopies: jest.Mock;
+  };
   // `listCommunityReports`'s open-report query (`createQueryBuilder`, default
   // empty) — the `posts`/`replies` repos it also reads from are the same
   // mocks every other test in this file already sets up.
@@ -398,6 +417,16 @@ describe('CommunityPostsService', () => {
     storage = {
       deleteObjectByReference: jest.fn().mockResolvedValue(undefined),
     };
+    slotPhotoKeys = {
+      adoptPhotoKeyForSlot: jest.fn((value: string | null | undefined) =>
+        Promise.resolve(value),
+      ),
+      replacedPhotosSafeToDelete: jest.fn(
+        (values: readonly (string | null | undefined)[]) =>
+          Promise.resolve(values.filter(Boolean)),
+      ),
+      discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
+    };
     notifications = {
       createForRecipients: jest.fn().mockResolvedValue(undefined),
       // `recordTakedown`'s single-recipient write (PRD-147).
@@ -458,9 +487,17 @@ describe('CommunityPostsService', () => {
           useValue: communityMembership,
         },
         { provide: CommunityNameMarksService, useValue: nameMarks },
+        { provide: SlotPhotoKeysService, useValue: slotPhotoKeys },
       ],
     }).compile();
     service = module.get(CommunityPostsService);
+    // toCommunityPost resolves a stored photo key to a URL, which needs the
+    // base that bootstrap wires in production.
+    setImageUrlBase('https://api.test');
+  });
+
+  afterEach(() => {
+    resetImageUrlBaseForTesting();
   });
 
   // Spec gate matrix: parent staff hold full mod powers in every space with
@@ -932,6 +969,271 @@ describe('CommunityPostsService', () => {
         }),
       ).rejects.toBeInstanceOf(ForbiddenException);
       expect(posts.save).not.toHaveBeenCalled();
+    });
+  });
+
+  // SEC-160: copy on write. A post photo chosen from the member's library as
+  // another kind is stored as the `work-image` copy the slot helper returns.
+  describe('post photo copy on write (SEC-160)', () => {
+    const AUTHOR_ID = '11111111-1111-4111-8111-111111111111';
+    const OTHER_MEMBER_ID = '22222222-2222-4222-8222-222222222222';
+    const LIBRARY_STORY_COVER = `story-covers/${AUTHOR_ID}/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jpg`;
+    const ADOPTED_COPY = `work/${AUTHOR_ID}/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.jpg`;
+    const STORED_POST_PHOTO = `work/${AUTHOR_ID}/cccccccc-cccc-4ccc-8ccc-cccccccccccc.jpg`;
+    const FOREIGN_STORY_COVER = `story-covers/${OTHER_MEMBER_ID}/dddddddd-dddd-4ddd-8ddd-dddddddddddd.jpg`;
+
+    beforeEach(() => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+    });
+
+    it('stores the work-image copy of a library photo on create', async () => {
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      await service.createPost('queer-devs', AUTHOR_ID, {
+        body: 'hi',
+        image: LIBRARY_STORY_COVER,
+      });
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
+        LIBRARY_STORY_COVER,
+        'work-image',
+        AUTHOR_ID,
+      );
+      expect(posts.save).toHaveBeenCalledWith(
+        expect.objectContaining({ image: ADOPTED_COPY }),
+      );
+    });
+
+    it('refuses another member photo on create before any copy is made', async () => {
+      await expect(
+        service.createPost('queer-devs', AUTHOR_ID, {
+          body: 'hi',
+          image: FOREIGN_STORY_COVER,
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).not.toHaveBeenCalled();
+      expect(posts.save).not.toHaveBeenCalled();
+    });
+
+    it('stores the copy on an edit and deletes the post photo it replaced', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: STORED_POST_PHOTO,
+      });
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      await service.updatePost('queer-devs', 'p1', AUTHOR_ID, {
+        image: LIBRARY_STORY_COVER,
+      });
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
+        LIBRARY_STORY_COVER,
+        'work-image',
+        AUTHOR_ID,
+        [STORED_POST_PHOTO],
+      );
+      expect(posts.save).toHaveBeenCalledWith(
+        expect.objectContaining({ image: ADOPTED_COPY }),
+      );
+      expect(storage.deleteObjectByReference).toHaveBeenCalledWith(
+        STORED_POST_PHOTO,
+      );
+      expect(storage.deleteObjectByReference).not.toHaveBeenCalledWith(
+        LIBRARY_STORY_COVER,
+      );
+    });
+
+    it('leaves a stored library photo of another kind in place when it is replaced', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: LIBRARY_STORY_COVER,
+      });
+      await service.updatePost('queer-devs', 'p1', AUTHOR_ID, { image: null });
+      expect(posts.save).toHaveBeenCalledWith(
+        expect.objectContaining({ image: null }),
+      );
+      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+    });
+
+    it('never copies again when an edit resends the stored photo', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: STORED_POST_PHOTO,
+      });
+      await service.updatePost('queer-devs', 'p1', AUTHOR_ID, {
+        image: STORED_POST_PHOTO,
+      });
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).not.toHaveBeenCalled();
+      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+    });
+
+    it('stores the copy on the flat edit route too', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: null,
+      });
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      await service.updateFlatPost('p1', AUTHOR_ID, {
+        image: LIBRARY_STORY_COVER,
+      });
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
+        LIBRARY_STORY_COVER,
+        'work-image',
+        AUTHOR_ID,
+        [null],
+      );
+      expect(posts.save).toHaveBeenCalledWith(
+        expect.objectContaining({ image: ADOPTED_COPY }),
+      );
+    });
+
+    it('refuses another member photo on an edit before any copy is made', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: null,
+      });
+      await expect(
+        service.updatePost('queer-devs', 'p1', AUTHOR_ID, {
+          image: FOREIGN_STORY_COVER,
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).not.toHaveBeenCalled();
+      expect(posts.save).not.toHaveBeenCalled();
+    });
+
+    // ENG-743: a replaced photo of the post's own kind may be a library
+    // photo shown on another post or a forum post too.
+    it('keeps a replaced post photo the reference check finds elsewhere', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: STORED_POST_PHOTO,
+      });
+      slotPhotoKeys.replacedPhotosSafeToDelete.mockResolvedValue([]);
+      await service.updatePost('queer-devs', 'p1', AUTHOR_ID, { image: null });
+      expect(slotPhotoKeys.replacedPhotosSafeToDelete).toHaveBeenCalledWith([
+        STORED_POST_PHOTO,
+      ]);
+      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+    });
+
+    it('keeps the edit when the reference check fails', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: STORED_POST_PHOTO,
+      });
+      slotPhotoKeys.replacedPhotosSafeToDelete.mockRejectedValue(
+        new Error('connection terminated'),
+      );
+      await expect(
+        service.updatePost('queer-devs', 'p1', AUTHOR_ID, { image: null }),
+      ).resolves.toBeDefined();
+      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+    });
+
+    // ENG-747: a copy made for a write that then fails is removed, and the
+    // write's own error still reaches the caller.
+    it('discards the copy when the create save fails', async () => {
+      const saveFailure = new Error('connection terminated');
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      posts.save.mockRejectedValueOnce(saveFailure);
+      await expect(
+        service.createPost('queer-devs', AUTHOR_ID, {
+          body: 'hi',
+          image: LIBRARY_STORY_COVER,
+        }),
+      ).rejects.toBe(saveFailure);
+      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
+        ADOPTED_COPY,
+      ]);
+    });
+
+    it('discards nothing when a failed create stored no copy', async () => {
+      const saveFailure = new Error('connection terminated');
+      posts.save.mockRejectedValueOnce(saveFailure);
+      await expect(
+        service.createPost('queer-devs', AUTHOR_ID, {
+          body: 'hi',
+          image: STORED_POST_PHOTO,
+        }),
+      ).rejects.toBe(saveFailure);
+      expect(slotPhotoKeys.discardSlotPhotoCopies).not.toHaveBeenCalled();
+    });
+
+    it('discards the copy and deletes nothing when the edit rolls back', async () => {
+      const rollback = new Error('could not serialize access');
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: STORED_POST_PHOTO,
+      });
+      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      posts.manager.transaction.mockRejectedValueOnce(rollback);
+      await expect(
+        service.updatePost('queer-devs', 'p1', AUTHOR_ID, {
+          image: LIBRARY_STORY_COVER,
+        }),
+      ).rejects.toBe(rollback);
+      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
+        ADOPTED_COPY,
+      ]);
+      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+    });
+  });
+
+  // ENG-746: a community post refuses a key no public photo route serves,
+  // with the reason code every other photo slot sends.
+  describe('post photo public key rule (ENG-746)', () => {
+    const AUTHOR_ID = '11111111-1111-4111-8111-111111111111';
+    const CHAT_PHOTO = `message-images/${AUTHOR_ID}/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee.jpg`;
+
+    beforeEach(() => {
+      members.findOne.mockResolvedValue({ role: RosterRole.Member });
+    });
+
+    it('refuses a chat photo on create with UPLOAD_NOT_PUBLIC_PHOTO', async () => {
+      const refusal = service.createPost('queer-devs', AUTHOR_ID, {
+        body: 'hi',
+        image: CHAT_PHOTO,
+      });
+      await expect(refusal).rejects.toBeInstanceOf(BadRequestException);
+      await expect(refusal).rejects.toMatchObject({
+        response: { code: 'UPLOAD_NOT_PUBLIC_PHOTO' },
+      });
+      expect(slotPhotoKeys.adoptPhotoKeyForSlot).not.toHaveBeenCalled();
+      expect(posts.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses a chat photo on an edit with UPLOAD_NOT_PUBLIC_PHOTO', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: null,
+      });
+      const refusal = service.updatePost('queer-devs', 'p1', AUTHOR_ID, {
+        image: CHAT_PHOTO,
+      });
+      await expect(refusal).rejects.toBeInstanceOf(BadRequestException);
+      await expect(refusal).rejects.toMatchObject({
+        response: { code: 'UPLOAD_NOT_PUBLIC_PHOTO' },
+      });
+      expect(posts.save).not.toHaveBeenCalled();
+    });
+
+    it('still saves an edit that resends a stored photo of that kind', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        authorId: AUTHOR_ID,
+        image: CHAT_PHOTO,
+      });
+      await expect(
+        service.updatePost('queer-devs', 'p1', AUTHOR_ID, {
+          body: 'edited',
+          image: CHAT_PHOTO,
+        }),
+      ).resolves.toBeDefined();
     });
   });
 

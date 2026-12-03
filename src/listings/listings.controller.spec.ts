@@ -38,6 +38,7 @@ describe('ListingsController', () => {
     getListingHistory: jest.Mock;
     getOwnerListingHistory: jest.Mock;
     answerQuestion: jest.Mock;
+    listMovedToCandidates: jest.Mock;
   };
   let ownerPendingService: { getPendingForOwner: jest.Mock };
   let mySuggestedListingsService: { listMine: jest.Mock };
@@ -65,6 +66,7 @@ describe('ListingsController', () => {
       getListingHistory: jest.fn(),
       getOwnerListingHistory: jest.fn(),
       answerQuestion: jest.fn(),
+      listMovedToCandidates: jest.fn(),
     };
     ownerPendingService = { getPendingForOwner: jest.fn() };
     mySuggestedListingsService = { listMine: jest.fn() };
@@ -192,6 +194,29 @@ describe('ListingsController', () => {
       'owner-1',
     );
     expect(result).toBe(pending);
+  });
+
+  it('GET :ref/moved-to-candidates forwards the ref and the caller (ENG-742)', async () => {
+    const candidates = [
+      {
+        id: 'listing-2',
+        slug: 'new-home',
+        name: 'New Home',
+        address: 'Rua Nova 1',
+      },
+    ];
+    service.listMovedToCandidates.mockResolvedValue(candidates);
+
+    const result = await controller.listMovedToCandidates(
+      user,
+      'QPL-2026-0001',
+    );
+
+    expect(service.listMovedToCandidates).toHaveBeenCalledWith(
+      'QPL-2026-0001',
+      'owner-1',
+    );
+    expect(result).toBe(candidates);
   });
 
   it('POST / creates a listing owned by the caller', async () => {

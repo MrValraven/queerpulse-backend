@@ -29,6 +29,7 @@ import {
 } from './go-together-formation.service';
 import { FEEDBACK_WINDOW_MS } from './go-together-group.service';
 import { isGoTogetherLaunched } from './go-together-launch.guard';
+import { GoTogetherPairInviteNoticeService } from './go-together-pair-invite-notice.service';
 
 /**
  * Postgres advisory-lock keys for the two Go together sweeps. Advisory locks
@@ -204,6 +205,7 @@ export class GoTogetherMatchingService {
     private readonly eligibility: GoTogetherEligibilityService,
     private readonly formation: GoTogetherFormationService,
     private readonly notifications: NotificationsService,
+    private readonly pairInviteNotice: GoTogetherPairInviteNoticeService,
   ) {}
 
   @Cron(CronExpression.EVERY_5_MINUTES)
@@ -348,6 +350,17 @@ export class GoTogetherMatchingService {
           entry.status === 'grouped' && !removedUserIds.has(entry.userId),
       ),
     );
+    // ENG-739: a dormant pair invite whose friend can now answer it sends its
+    // one notification. Held while Go together is dark, like every pass that
+    // reaches members.
+    if (isGoTogetherLaunched()) {
+      await this.pairInviteNotice.wakeDormant(
+        event,
+        liveEntries,
+        removedUserIds,
+        now,
+      );
+    }
   }
 
   /**

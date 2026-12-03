@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import type { Response } from 'express';
 import {
+  clearAccessCookie,
   EMAIL_CODE_REQUESTER_COOKIE,
   EMAIL_CODE_REQUESTER_MAX_AGE_MS,
   sessionCookieOptsFromConfig,
@@ -25,6 +26,24 @@ describe('auth-cookies', () => {
       domain: '.queerpulse.com',
       maxAge: 2_592_000_000,
     });
+  });
+
+  it('clearAccessCookie clears only the access cookie, keeping the refresh cookie (ENG-741)', () => {
+    const clearCookie = jest.fn();
+    const res = { clearCookie } as unknown as Response;
+    clearAccessCookie(res, { secure: true, domain: '.queerpulse.com' });
+    expect(clearCookie).toHaveBeenCalledTimes(1);
+    expect(clearCookie).toHaveBeenCalledWith('access_token', {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'lax',
+      path: '/',
+      domain: '.queerpulse.com',
+    });
+    expect(clearCookie).not.toHaveBeenCalledWith(
+      'refresh_token',
+      expect.anything(),
+    );
   });
 
   it('sessionCookieOptsFromConfig reads secure, domain and both TTLs', () => {

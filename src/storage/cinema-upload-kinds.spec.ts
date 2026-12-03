@@ -15,11 +15,13 @@ describe('Cinema upload kinds', () => {
       prefix: 'cinema-posters',
       maxBytes: 10485760,
       requiresSession: false,
+      signedOutReadable: false,
     });
     expect(UPLOAD_KIND_SPECS['cinema-captions']).toEqual({
       prefix: 'cinema-captions',
       maxBytes: 2097152,
       requiresSession: true,
+      signedOutReadable: false,
     });
   });
 

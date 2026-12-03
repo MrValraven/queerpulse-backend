@@ -1,6 +1,7 @@
 import {
   Controller,
   Get,
+  Logger,
   NotFoundException,
   Param,
   ParseUUIDPipe,
@@ -11,6 +12,8 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Response } from 'express';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import {
   ApiCookieAuth,
   ApiForbiddenResponse,
@@ -34,6 +37,10 @@ import { StorageService } from '../storage/storage.service';
 import { Report, ReportSubjectType } from './entities/report.entity';
 import { photoSnapshotFrom } from './report-evidence';
 import { reportAboutActorRefusal } from '../moderation/report-about-actor';
+import {
+  assertReportedFileBytesServable,
+  reportedImageHeaders,
+} from './report-message-attachment.controller';
 
 /**
  * The bytes of ONE reported gathering photo, for the moderator reviewing that
@@ -58,12 +65,17 @@ import { reportAboutActorRefusal } from '../moderation/report-about-actor';
  *
  * ## Shape
  *
- * A 302 to a short-lived presigned GET, exactly like `FilesController`: the
- * bytes come straight from the bucket and never pass through this service. It
- * works as a plain `<img src>` because the session is an httpOnly cookie, which
- * browsers attach to image requests. `VERSION_NEUTRAL` for the same reason that
- * route is: an `<img src>` is built by hand from the API origin and never passes
- * through the `/v1`-injecting API client.
+ * Members-only images (2026-12-02): the bytes are streamed through this
+ * service under `reportedImageHeaders`, the headers the reported message
+ * image route sends: the content type forced from the key's extension, the
+ * file named `photo.<ext>`, `private, no-store` and `nosniff`. A 302 to a
+ * presigned GET put the bucket key, uploader id included, in the redirect's
+ * `Location`, and that bucket URL opened for anyone it was pasted to. HEAD
+ * is answered from `HeadObject` without opening the body. It works as a
+ * plain `<img src>` because the session is an httpOnly cookie, which
+ * browsers attach to image requests. `VERSION_NEUTRAL` for the same reason
+ * `FilesController` is: an `<img src>` is built by hand from the API origin
+ * and never passes through the `/v1`-injecting API client.
  *
  * Deliberately NOT `@LockdownExempt()`. `PlatformLockdownGuard` already lets an
  * admin through unconditionally and a moderator through when
@@ -82,14 +94,16 @@ export class ReportPhotoEvidenceController {
     private readonly storage: StorageService,
   ) {}
 
+  private readonly logger = new Logger(ReportPhotoEvidenceController.name);
+
   @Get(':reportId')
   @ApiOperation({
     summary:
-      "Resolve one event_photo report's snapshotted photo to a short-lived presigned download (302)",
+      "Stream one event_photo report's snapshotted photo to the reviewing moderator",
   })
   @ApiResponse({
-    status: 302,
-    description: 'Redirect to a short-lived presigned GET URL for the photo.',
+    status: 200,
+    description: 'The photo bytes, inline, named `photo.<ext>`.',
   })
   @ApiUnauthorizedResponse({ description: 'Authentication is required.' })
   @ApiForbiddenResponse({
@@ -98,7 +112,7 @@ export class ReportPhotoEvidenceController {
   })
   @ApiNotFoundResponse({
     description:
-      'No such report, not a gathering-photo report, no snapshot on it, or the photo has since been deleted.',
+      'No such report, not a gathering-photo report, no snapshot on it, or the photo has since been deleted. `code: "REPORT_EVIDENCE_BYTES_REFUSED"` when the bytes fail the magic-byte check.',
   })
   async serve(
     @Param('reportId', new ParseUUIDPipe()) reportId: string,
@@ -145,24 +159,64 @@ export class ReportPhotoEvidenceController {
 
     // Is the object still there? The uploader can remove the photo, and
     // `EventPhotosService.remove` deletes the stored object along with the row,
-    // so a report can outlive its image. Asked BEFORE minting a redirect,
-    // because a presigned URL to a deleted key is a broken image in the drawer
-    // and a moderator cannot tell that apart from an outage. One `HeadObject`,
-    // on a route a human hits once per report.
+    // so a report can outlive its image. Asked BEFORE any header is set,
+    // because a stream of a deleted key is a broken image in the drawer and a
+    // moderator cannot tell that apart from an outage. One `HeadObject`, on a
+    // route a human hits once per report.
+    let contentLength: number | null;
     try {
-      await this.storage.headObject(snapshot.storageKey);
+      ({ contentLength } = await this.storage.headObject(snapshot.storageKey));
     } catch {
       throw new NotFoundException();
     }
 
-    const downloadUrl = await this.storage.createPresignedDownload(
-      snapshot.storageKey,
-    );
-    // `no-store`, matching how `FilesController` treats every session-gated
-    // kind: this response is specific to who is asking, and Railway's edge
-    // cache once served authenticated responses to the wrong users.
-    response.setHeader('Cache-Control', 'private, no-store');
-    response.setHeader('X-Content-Type-Options', 'nosniff');
-    response.redirect(302, downloadUrl);
+    // The same magic-byte check the upload path and `/files` run: a file
+    // whose bytes do not match its image type, or a JPEG still carrying a
+    // GPS block, gets the coded 404 the moderator is told about.
+    await assertReportedFileBytesServable(this.storage, snapshot.storageKey);
+
+    // `private, no-store`: this response is specific to who is asking, and
+    // Railway's edge cache once served authenticated responses to the wrong
+    // users.
+    const headers = reportedImageHeaders(snapshot.storageKey);
+
+    if (response.req.method === 'HEAD') {
+      this.setHeaders(response, headers);
+      if (contentLength !== null) {
+        response.setHeader('Content-Length', String(contentLength));
+      }
+      response.status(200).end();
+      return;
+    }
+
+    let body: Readable;
+    try {
+      body = await this.storage.openObjectStream(snapshot.storageKey);
+    } catch {
+      throw new NotFoundException();
+    }
+    this.setHeaders(response, headers);
+    response.status(200);
+    try {
+      await pipeline(body, response);
+    } catch (error) {
+      const isClientAbort =
+        (error as { code?: unknown } | null)?.code ===
+        'ERR_STREAM_PREMATURE_CLOSE';
+      if (!isClientAbort) {
+        this.logger.warn(
+          `Reported photo stream failed for report ${report.id}: ${String(error)}`,
+        );
+      }
+    }
+  }
+
+  private setHeaders(
+    response: Response,
+    headers: Readonly<Record<string, string>>,
+  ): void {
+    for (const [headerName, headerValue] of Object.entries(headers)) {
+      response.setHeader(headerName, headerValue);
+    }
   }
 }

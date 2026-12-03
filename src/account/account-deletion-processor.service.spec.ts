@@ -18,7 +18,8 @@ import {
 } from './entities/deletion-request.entity';
 import { CommunityOwnerOrphanService } from '../communities/community-owner-orphan.service';
 import { EventPhoto } from '../events/entities/event-photo.entity';
-import { forumThreadVisibleSql } from '../forum/forum-threads.service';
+import { forumThreadNotHeldByArchiveSql } from '../forum/forum-community-closure';
+import { forumThreadLiveSql } from '../forum/forum-threads.service';
 import { MediaReferenceResolver } from '../media-references/media-reference.resolver';
 import { NotificationsService } from '../notifications/notifications.service';
 import { StorageService } from '../storage/storage.service';
@@ -35,6 +36,7 @@ import { Handle, HandleOwnerKind } from '../handles/entities/handle.entity';
 import { releaseHandleWithin } from '../handles/handles.service';
 import { Subprofile } from '../subprofiles/entities/subprofile.entity';
 import { PersonaStorageKey } from '../storage/entities/persona-storage-key.entity';
+import { PublicCopiesService } from '../public-copies/public-copies.service';
 import {
   hashSuppressedEmail,
   hmacSuppressedEmail,
@@ -115,6 +117,9 @@ describe('AccountDeletionProcessorService storage erasure', () => {
     listKeysOf: jest.Mock;
     forgetDeletedKeys: jest.Mock;
   };
+  /** Members-only images: the public copies of the member's own images. No
+   *  keys by default. */
+  let publicCopies: { keysOfUser: jest.Mock };
   let muxService: {
     deleteAsset: jest.Mock;
     cancelDirectUpload: jest.Mock;
@@ -270,6 +275,7 @@ describe('AccountDeletionProcessorService storage erasure', () => {
       listKeysOf: jest.fn().mockResolvedValue([]),
       forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
     };
+    publicCopies = { keysOfUser: jest.fn().mockResolvedValue([]) };
     muxService = {
       deleteAsset: jest.fn().mockResolvedValue(undefined),
       cancelDirectUpload: jest.fn().mockResolvedValue(undefined),
@@ -292,6 +298,7 @@ describe('AccountDeletionProcessorService storage erasure', () => {
       config as unknown as ConfigService,
       muxService as unknown as MuxService,
       memberStorageKeys as unknown as MemberStorageKeysService,
+      publicCopies as unknown as PublicCopiesService,
     );
     // No real waiting between Mux release attempts in specs.
     service.muxReleaseBackoffMs = [0, 0];
@@ -1167,6 +1174,82 @@ describe('AccountDeletionProcessorService storage erasure', () => {
     });
   });
 
+  // Members-only images: the public copies of the member's own images name
+  // nobody, so step 4's per-prefix listing cannot find them, and their
+  // registry rows cascade with the user row.
+  describe('public copies of the member images', () => {
+    const PROFILE_AVATAR_COPY_KEY =
+      'public-copies/1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d/2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e.webp';
+    const WORK_COPY_KEY =
+      'public-copies/3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f/4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a.jpg';
+
+    beforeEach(() => {
+      publicCopies.keysOfUser.mockResolvedValue([
+        PROFILE_AVATAR_COPY_KEY,
+        WORK_COPY_KEY,
+      ]);
+    });
+
+    it('reads their keys before the transaction, while the rows still name the member', async () => {
+      await service.processDueDeletions();
+
+      expect(publicCopies.keysOfUser).toHaveBeenCalledWith(USER_ID);
+      expect(firstCallOrder(publicCopies.keysOfUser)).toBeLessThan(
+        firstCallOrder(dataSource.transaction),
+      );
+    });
+
+    it('deletes every copy object after commit', async () => {
+      const commit = jest.fn();
+      dataSource.transaction.mockImplementation(
+        async (run: (entityManager: unknown) => Promise<unknown>) => {
+          const result = await run(manager);
+          commit();
+          return result;
+        },
+      );
+
+      await service.processDueDeletions();
+
+      for (const copyKey of [PROFILE_AVATAR_COPY_KEY, WORK_COPY_KEY]) {
+        const deleteIndex = deletedKeys().indexOf(copyKey);
+        expect(deleteIndex).toBeGreaterThanOrEqual(0);
+        expect(firstCallOrder(commit)).toBeLessThan(
+          storage.deleteObjectByKey.mock.invocationCallOrder[deleteIndex]!,
+        );
+      }
+    });
+
+    it('keeps the erasure committed when a copy fails to delete, and still deletes the next one', async () => {
+      storage.deleteObjectByKey.mockImplementation((key: string) =>
+        key === PROFILE_AVATAR_COPY_KEY
+          ? Promise.reject(new Error('bucket unavailable'))
+          : Promise.resolve(undefined),
+      );
+
+      await service.processDueDeletions();
+
+      expect(deletedKeys()).toContain(WORK_COPY_KEY);
+      expect(deletionRequests.update).toHaveBeenCalledWith(
+        { id: REQUEST_ID },
+        expect.objectContaining({ status: DeletionRequestStatus.Erased }),
+      );
+    });
+
+    it('deletes nothing when the key read fails, and the request stays parked', async () => {
+      publicCopies.keysOfUser.mockRejectedValue(new Error('db down'));
+
+      await service.processDueDeletions();
+
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(storage.deleteObjectByKey).not.toHaveBeenCalled();
+      expect(deletionRequests.update).not.toHaveBeenCalledWith(
+        { id: REQUEST_ID },
+        expect.objectContaining({ status: DeletionRequestStatus.Erased }),
+      );
+    });
+  });
+
   describe('sweep failures reach Sentry (ENG-729)', () => {
     let errorSpy: jest.SpyInstance;
 
@@ -1496,11 +1579,24 @@ describe('AccountDeletionProcessorService storage erasure', () => {
         manager.query.mock.invocationCallOrder[sweepIndex]!,
       );
       expect(sweepSql).toContain('"t"."author_id" IS NULL');
-      expect(sweepSql).toContain(`NOT (${forumThreadVisibleSql('"t"')})`);
+      expect(sweepSql).toContain(`NOT (${forumThreadLiveSql('"t"')})`);
       expect(sweepSql).toMatch(
         /"t"\."deleted_at" IS NOT NULL\s*AND "t"\."id" = ANY\(\$1::uuid\[\]\)/,
       );
       expect(sweepParams).toEqual([[WITHDRAWN_THREAD_ID]]);
+    });
+
+    it('sweeps an authorless thread its community archive holds (ENG-765)', async () => {
+      await service.processDueDeletions();
+
+      const sweep = (
+        manager.query.mock.calls as Array<[string, unknown[]]>
+      ).find(([sql]) => sql.includes('DELETE FROM "forum_thread"'));
+      if (!sweep) throw new Error('expected the forum thread sweep');
+      // The hold sits inside the negated gate, so a held thread counts as
+      // not yet visible and is deleted with the scheduled ones.
+      expect(sweep[0]).toContain(`NOT (${forumThreadLiveSql('"t"')})`);
+      expect(sweep[0]).toContain(forumThreadNotHeldByArchiveSql('"t"'));
     });
 
     // Funding & Grants: step 0b's removal of a surviving fundraiser's donate

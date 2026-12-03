@@ -10,8 +10,11 @@ import {
 } from '../subprofiles/entities/subprofile-item.entity';
 import { SubprofileLinkVisibility } from '../subprofiles/entities/subprofile.entity';
 import { listItemImageRefs } from '../subprofiles/subprofile-item-images';
-import { toBareKey } from './bare-key';
+import { AVATAR_KEY_TAIL_SQL_PATTERN } from './avatar-storage-key';
+import { FILES_PREFIX, toBareKey } from './bare-key';
 import {
+  buildForumPhotoAvatarCountStatement,
+  buildForumPhotoHeldKeysStatement,
   countReferenceRows,
   describeRekeyError,
   findUncoveredReferenceFields,
@@ -41,6 +44,11 @@ import { UPLOAD_KIND_SPECS } from './upload-kinds';
  * USAGE (from queerpulse-backend/, in this order)
  *   0. Re-home unlinked personas first; --apply refuses until this is done:
  *        npx ts-node -r tsconfig-paths/register src/storage/persona-image-backfill-cli.ts --apply
+ *   0b. Give forum photos that hold an avatar key their own forum photo key
+ *      (SEC-170). The re-key never rewrites a forum photo, and --delete-old
+ *      keeps every old avatar a forum photo still holds, so this step can
+ *      also run later; until it runs those photos share the avatar's object:
+ *        npx ts-node -r tsconfig-paths/register src/storage/slot-photo-realign-cli.ts --apply --forum
  *   1. Dry run (writes nothing):
  *        pnpm run storage:rekey-avatars
  *   2. Copy, register and swap every reference:
@@ -51,6 +59,7 @@ import { UPLOAD_KIND_SPECS } from './upload-kinds';
  *        pnpm run storage:rekey-avatars --delete-old
  *   Production (compiled dist/), same order:
  *        node dist/storage/persona-image-backfill-cli.js --apply
+ *        node dist/storage/slot-photo-realign-cli.js --apply --forum
  *        pnpm run storage:rekey-avatars:prod
  *        pnpm run storage:rekey-avatars:prod --apply
  *        (wait 24 to 48 hours)
@@ -64,11 +73,15 @@ import { UPLOAD_KIND_SPECS } from './upload-kinds';
  *     the registry row (N, owner or null once erased, 'avatar', K); then, per
  *     batch of about 100 keys in ONE transaction, replace K with N in every
  *     reference column (`REKEY_SWAP_COLUMNS`), move K's crop to N and raise
- *     `edit_version` on each changed persona. Direct SQL only.
- *   - --delete-old: deletes K only when the orphan sweep's own reference
- *     check (`StorageMaintenanceService.areUnreferenced`) finds nothing
- *     pointing at it, then clears `legacy_key`. A degraded check deletes
- *     nothing and exits non-zero; a still-referenced K is kept and reported.
+ *     `edit_version` on each changed persona. Direct SQL only. Forum post
+ *     photos are never rewritten (SEC-170, `REKEY_FORUM_PHOTO_COLUMNS`): the
+ *     dry run and --apply count the ones still holding an avatar key and
+ *     name the forum realign.
+ *   - --delete-old: deletes K only when no forum photo holds it and the
+ *     orphan sweep's own reference check
+ *     (`StorageMaintenanceService.areUnreferenced`) finds nothing pointing
+ *     at it, then clears `legacy_key`. A degraded check deletes nothing and
+ *     exits non-zero; a still-referenced K is kept and reported.
  *   --apply and --delete-old are refused together.
  *
  * RESUMING. Every step converges on a re-run, whatever point a crash hit:
@@ -254,6 +267,23 @@ function createPorts(
     countReferenceRows: (legacyKeys) =>
       countReferenceRows(dataSource, plan, legacyKeys),
     areUnreferenced: (storageKeys) => maintenance.areUnreferenced(storageKeys),
+    async countForumPhotoAvatarReferences() {
+      const rows: { row_count: number }[] = await dataSource.query(
+        buildForumPhotoAvatarCountStatement(plan.forumPhotoColumns),
+        [AVATAR_KEY_TAIL_SQL_PATTERN],
+      );
+      return Number(rows[0]?.row_count ?? 0);
+    },
+    async findForumPhotoHeldKeys(legacyKeys) {
+      if (legacyKeys.length === 0) {
+        return new Set<string>();
+      }
+      const rows: { storage_key: string }[] = await dataSource.query(
+        buildForumPhotoHeldKeysStatement(plan.forumPhotoColumns),
+        [[...legacyKeys], FILES_PREFIX],
+      );
+      return new Set(rows.map((row) => row.storage_key));
+    },
     deleteObject: (storageKey) => storage.deleteObjectByKey(storageKey),
     async clearLegacyKey(legacyKey) {
       await dataSource.transaction(async (manager) => {

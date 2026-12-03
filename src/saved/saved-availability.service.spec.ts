@@ -1,7 +1,15 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { visibleCinemaTitleSql } from '../cinema/cinema-visibility';
-import { forumThreadVisibleSql } from '../forum/forum-threads.service';
+import { AccessTier } from '../communities/entities/community.entity';
+import {
+  forumThreadCommunityOpenSql,
+  forumThreadNotHeldByArchiveSql,
+} from '../forum/forum-community-closure';
+import {
+  forumThreadLiveSql,
+  forumThreadVisibleSql,
+} from '../forum/forum-threads.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import {
   creditPersonaCreatorIdSql,
@@ -173,6 +181,22 @@ describe('SavedAvailabilityService', () => {
       ).toBe(true);
     });
 
+    it('keeps a thread its community archive holds unavailable, author arm kept (ENG-765)', async () => {
+      await build({ thread: ['a-thread'] });
+
+      await service.availableRefs(
+        [ref(SavedKind.Post, 'a-thread')],
+        'viewer-1',
+      );
+
+      const gate = foldedPredicates().find((sql) =>
+        sql.includes(forumThreadNotHeldByArchiveSql('"thread"')),
+      );
+      expect(gate).toBe(
+        `(${forumThreadLiveSql('"thread"')} OR "thread"."author_id" = :savedViewerId)`,
+      );
+    });
+
     it("does not filter on an anonymous thread's hidden author", async () => {
       // Coordinator ruling (the SEC-02 class): a saved anonymous thread
       // turning unavailable for a viewer who blocked its hidden author would
@@ -236,6 +260,116 @@ describe('SavedAvailabilityService', () => {
       );
       expect(communityGate).toMatch(
         /"thread"\."community_id" IS NULL\s*OR "thread"\."cross_posted" = true\s*OR NOT EXISTS/,
+      );
+    });
+
+    // SEC-168: the tier half used to bind only `private`, so a `request` or
+    // `invite` tier thread read as available to a non-member the thread page
+    // answers 404.
+    const tierGateCall = async (): Promise<{
+      predicate: string;
+      parameters: Record<string, unknown>;
+    }> => {
+      await build({ thread: ['a-thread'] });
+      await service.availableRefs(
+        [ref(SavedKind.Post, 'a-thread')],
+        'viewer-1',
+      );
+      const call = foldedCalls().find((folded) =>
+        folded.predicate.includes('"saved_com"'),
+      );
+      expect(call).toBeDefined();
+      return {
+        predicate: call?.predicate ?? '',
+        parameters: (call?.parameters ?? {}) as Record<string, unknown>,
+      };
+    };
+
+    it.each([AccessTier.Request, AccessTier.Invite, AccessTier.Private])(
+      'hides a %s-tier community thread from a viewer with no role in it',
+      async (accessTier) => {
+        const { predicate, parameters } = await tierGateCall();
+
+        expect(predicate).toContain(
+          '"saved_com"."access_tier" IN (:...savedGatedTiers)',
+        );
+        expect(parameters.savedGatedTiers).toContain(accessTier);
+      },
+    );
+
+    it('leaves a public-tier community thread available', async () => {
+      const { parameters } = await tierGateCall();
+
+      expect(parameters.savedGatedTiers).not.toContain(AccessTier.Public);
+    });
+
+    it('counts the effective role: a space seat under a parent seat, or parent staff', async () => {
+      const { predicate, parameters } = await tierGateCall();
+
+      expect(predicate).toMatch(
+        /"saved_mem"\."user_id" = :savedViewerId\s*AND EXISTS \(\s*SELECT 1 FROM "communities" "own_c"/,
+      );
+      expect(predicate).toMatch(
+        /AND NOT EXISTS \(\s*SELECT 1 FROM "communities" "staff_sc"/,
+      );
+      expect(parameters.savedViewerId).toBe('viewer-1');
+    });
+
+    // SEC-168: the community's own closures, applied to every community
+    // thread, cross-posted ones included.
+    const closureCall = async (): Promise<{
+      predicate: string;
+      parameters: unknown;
+    }> => {
+      await build({ thread: ['a-thread'] });
+      await service.availableRefs(
+        [ref(SavedKind.Post, 'a-thread')],
+        'viewer-1',
+      );
+      const call = foldedCalls().find((folded) =>
+        folded.predicate.includes('"closure_c"'),
+      );
+      expect(call).toBeDefined();
+      return {
+        predicate: call?.predicate ?? '',
+        parameters: call?.parameters,
+      };
+    };
+
+    it("carries the forum's shared community closure, verbatim", async () => {
+      const { predicate, parameters } = await closureCall();
+
+      expect(predicate).toContain(
+        forumThreadCommunityOpenSql('"thread"', 'savedViewerId'),
+      );
+      expect(predicate).not.toContain('cross_posted');
+      expect(parameters).toEqual({ savedViewerId: 'viewer-1' });
+    });
+
+    it('hides a thread of an archived community from a viewer with no role in it', async () => {
+      const { predicate } = await closureCall();
+
+      expect(predicate).toMatch(
+        /"closure_c"\."archived_at" IS NULL\s*OR \(\s*EXISTS \(\s*SELECT 1 FROM "community_members" "closure_mem"/,
+      );
+    });
+
+    it('hides a thread of a taken-down community from everyone but its staff', async () => {
+      const { predicate } = await closureCall();
+
+      expect(predicate).toMatch(
+        /NOT EXISTS \(\s*SELECT 1 FROM "content_moderation" "closure_cm"/,
+      );
+      expect(predicate).toMatch(
+        /"closure_staff_mem"\."role" IN \('owner', 'co_owner', 'mod'\)/,
+      );
+    });
+
+    it('hides a thread whose community row is gone', async () => {
+      const { predicate } = await closureCall();
+
+      expect(predicate).toMatch(
+        /"thread"\."community_id" IS NULL\s*OR EXISTS \(\s*SELECT 1 FROM "communities" "closure_c"\s*WHERE "closure_c"\."id" = "thread"\."community_id"/,
       );
     });
   });
@@ -315,7 +449,7 @@ describe('SavedAvailabilityService', () => {
   });
 
   describe('an anonymous share-link recipient', () => {
-    it('can still open the business directory', async () => {
+    it('gets no listing back, since the business directory is members only', async () => {
       await build({ listing: ['drama-bar'] });
 
       const available = await service.availableRefs(
@@ -323,7 +457,10 @@ describe('SavedAvailabilityService', () => {
         null,
       );
 
-      expect(available).toEqual(new Set(['listing:drama-bar']));
+      // `DirectoryController` carries a class-level `ActiveMemberGuard` since
+      // 2026-12-02, so the card would land the recipient on a sign-in wall.
+      expect(available.size).toBe(0);
+      expect(manager.createQueryBuilder).not.toHaveBeenCalled();
     });
 
     it('gets "unavailable" for every member-only kind, without querying', async () => {

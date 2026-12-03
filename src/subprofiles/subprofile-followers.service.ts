@@ -6,7 +6,13 @@ import {
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, Repository } from 'typeorm';
+import {
+  In,
+  IsNull,
+  ObjectLiteral,
+  Repository,
+  SelectQueryBuilder,
+} from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { isUniqueViolation } from '../common/db-errors';
 import { toVisibleAvatarUrl } from '../common/member-ref';
@@ -154,7 +160,10 @@ export class SubprofileFollowersService {
       // Already following — idempotent success.
     }
 
-    const followerCount = (await this.loadFollowerCountsFor([id])).get(id) ?? 0;
+    // The count the follower reads back is the one the persona page prints
+    // for them, so it carries the same viewer gates.
+    const followerCount =
+      (await this.loadFollowerCountsFor([id], followerId)).get(id) ?? 0;
 
     if (justFollowed) {
       this.eventEmitter.emit(SUBPROFILE_FOLLOWED, {
@@ -175,7 +184,8 @@ export class SubprofileFollowersService {
     // `withdrawEndorsement`: the follow control is a toggle, so unfollowing a
     // persona the viewer never followed just settles into "not following".
     await this.followers.delete({ subprofileId: id, followerId });
-    const followerCount = (await this.loadFollowerCountsFor([id])).get(id) ?? 0;
+    const followerCount =
+      (await this.loadFollowerCountsFor([id], followerId)).get(id) ?? 0;
     return { followerCount, viewerFollowing: false };
   }
 
@@ -210,26 +220,14 @@ export class SubprofileFollowersService {
     );
     const safePage = Math.max(page ?? 1, 1);
 
-    // SEC-21: a follower whose account is paused, suspended or pending
-    // erasure, or who chose "Hide me for 24 hours", leaves this list as they
-    // leave every other people list (`memberShownOnPeopleListSql`, shared
-    // with the endorsers list). Both halves are `EXISTS` predicates so no
-    // join reaches `skip`/`take`, and `count` drops them too.
+    // The gates live in `applyShownFollowerGates`, shared with the public
+    // count `loadFollowerCountsFor` prints. Every one is an `EXISTS`
+    // predicate, so no join reaches `skip`/`take`, and `count` drops the same
+    // followers the page does.
     const qb = this.followers
       .createQueryBuilder('sf')
-      .where('sf.subprofileId = :id', { id })
-      .andWhere(memberShownOnPeopleListSql('"sf"."follower_id"'))
-      // SEC-139: so does a follower who hid their profile from this viewer
-      // or is under a member takedown, as on their profile read.
-      .andWhere(
-        memberNotHiddenFromViewerSql(
-          '"sf"."follower_id"',
-          ':followersListViewerId',
-        ),
-        { followersListViewerId: viewerId },
-      )
-      .andWhere(memberNotTakenDownSql('"sf"."follower_id"'));
-    this.blockFilter.excludeBlocked(qb, viewerId, '"sf"."follower_id"');
+      .where('sf.subprofileId = :id', { id });
+    this.applyShownFollowerGates(qb, viewerId, '"sf"."follower_id"');
     qb.orderBy('sf.createdAt', 'DESC');
 
     const count = await qb.getCount();
@@ -417,21 +415,72 @@ export class SubprofileFollowersService {
   // Batches the follower COUNT for many personas into ONE query (mirrors
   // `loadEndorsementCountsFor`) — there is no `withdrawnAt`: every row in
   // `subprofile_followers` is active, so this counts rows directly.
-  async loadFollowerCountsFor(ids: string[]): Promise<Map<string, number>> {
+  //
+  // SEC-162: pass `shownToViewerId` for every count a member reads. The count
+  // then drops the followers `listFollowers` drops for that viewer (paused,
+  // suspended, pending erasure, hidden for 24 hours, hidden from the viewer,
+  // taken down, blocked either way), through the same
+  // `applyShownFollowerGates`, so the owner's follower count always equals
+  // their followers list and a gap between them names nobody. The anonymous
+  // viewer id matches no hide or block row, so a signed-out read keeps the
+  // viewer-free gates alone. Left out, the count is the raw tally.
+  async loadFollowerCountsFor(
+    ids: string[],
+    shownToViewerId?: string,
+  ): Promise<Map<string, number>> {
     const counts = new Map<string, number>();
     if (!ids.length) return counts;
     // Grouped SQL COUNT — one row per persona out of Postgres, rather than
     // pulling every follower row into the app to tally. There is no
-    // `withdrawnAt`: every `subprofile_followers` row is active.
-    const rows = await this.followers
+    // `withdrawnAt`: every `subprofile_followers` row is active. The viewer
+    // gates are `EXISTS` predicates on the same query, so the batch stays ONE
+    // query however many personas it covers.
+    const qb = this.followers
       .createQueryBuilder('follower')
       .select('follower.subprofileId', 'subprofileId')
       .addSelect('COUNT(*)', 'count')
-      .where('follower.subprofileId IN (:...ids)', { ids })
+      .where('follower.subprofileId IN (:...ids)', { ids });
+    if (shownToViewerId !== undefined) {
+      this.applyShownFollowerGates(
+        qb,
+        shownToViewerId,
+        '"follower"."follower_id"',
+      );
+    }
+    const rows = await qb
       .groupBy('follower.subprofileId')
       .getRawMany<{ subprofileId: string; count: string }>();
     for (const row of rows) counts.set(row.subprofileId, Number(row.count));
     return counts;
+  }
+
+  /**
+   * The people-list gates a follower passes to be shown to `viewerId`, on the
+   * follower column `followerIdColumn` (pre-quoted, spliced into raw SQL).
+   * SEC-21: a follower whose account is paused, suspended or pending
+   * erasure, or who chose "Hide me for 24 hours", leaves the list as they
+   * leave every other people list (`memberShownOnPeopleListSql`, shared with
+   * the endorsers list). SEC-139: so does a follower who hid their profile
+   * from this viewer or is under a member takedown, and a block either way
+   * drops them too. Shared by `listFollowers` and `loadFollowerCountsFor`.
+   * Binds `followersListViewerId` and the block filter's own parameter: call
+   * it at most once per query.
+   */
+  private applyShownFollowerGates<Entity extends ObjectLiteral>(
+    qb: SelectQueryBuilder<Entity>,
+    viewerId: string,
+    followerIdColumn: string,
+  ): void {
+    qb.andWhere(memberShownOnPeopleListSql(followerIdColumn))
+      .andWhere(
+        memberNotHiddenFromViewerSql(
+          followerIdColumn,
+          ':followersListViewerId',
+        ),
+        { followersListViewerId: viewerId },
+      )
+      .andWhere(memberNotTakenDownSql(followerIdColumn));
+    this.blockFilter.excludeBlocked(qb, viewerId, followerIdColumn);
   }
 
   // Batches "is this viewer following this persona" for many personas into

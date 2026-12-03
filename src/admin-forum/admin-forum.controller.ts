@@ -106,6 +106,10 @@ export class AdminForumController {
   @ApiConflictResponse({
     description: 'This thread is not waiting on a review.',
   })
+  @ApiForbiddenResponse({
+    description:
+      'Approving a thread whose community is archived (code FORUM_COMMUNITY_ARCHIVED). Rejecting it stays open.',
+  })
   @Post('threads/:slug/review')
   reviewThread(
     @CurrentUser() user: CurrentUserData,
@@ -121,7 +125,10 @@ export class AdminForumController {
   })
   @ApiOkResponse({ description: 'The updated thread.' })
   @ApiNotFoundResponse({ description: 'Thread not found.' })
-  @ApiForbiddenResponse({ description: 'Requires the admin role.' })
+  @ApiForbiddenResponse({
+    description:
+      'Requires the admin role, or the thread is in an archived community (code FORUM_COMMUNITY_ARCHIVED).',
+  })
   // Narrowed back to admins inside a moderator-tier class. Speaking as the
   // platform is not moderation: `ForumThread.isOfficial` says QueerPulse itself
   // posted a thread, and the composer only offers the checkbox to admins. The

@@ -7,7 +7,7 @@ import { foldedHaystack, foldedSearchTerm } from '../search/search-text';
 import { AccessTier } from '../communities/entities/community.entity';
 import { ownRosterRowCountsSql } from '../communities/subcommunity-rules';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
-import { forumThreadVisibleSql } from '../forum/forum-threads.service';
+import { forumThreadLiveSql } from '../forum/forum-threads.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { TopicPost } from './entities/topic-post.entity';
 import { Topic } from './entities/topic.entity';
@@ -67,7 +67,7 @@ function linkedThreadReadableSql(viewerParam: string): string {
       SELECT 1 FROM "forum_thread" "t"
       WHERE "t"."id" = "tp"."forum_thread_id"
         AND "t"."deleted_at" IS NULL
-        AND ${forumThreadVisibleSql('t')}
+        AND ${forumThreadLiveSql('t')}
         AND NOT EXISTS (
           SELECT 1 FROM "forum_post" "topic_deleted_op"
           WHERE "topic_deleted_op"."thread_id" = "t"."id"
@@ -182,7 +182,8 @@ export class TopicsService {
   //    the single-query path and the keyset ORDER BY.
   // 3. A row linked to a forum thread shows only while that thread is one the
   //    viewer could open from the forum itself: not deleted, published and
-  //    through review (`forumThreadVisibleSql`), and either forum-wide or in
+  //    through review and clear of its community archive's hold
+  //    (`forumThreadLiveSql`, ENG-765), and either forum-wide or in
   //    a community whose roster counts the viewer (`linkedThreadReadableSql`).
   //    Its opening post must also still stand: not tombstoned, and not hidden
   //    or removed by a moderator, since the row's body is a copy of it.

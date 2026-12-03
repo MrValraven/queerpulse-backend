@@ -17,7 +17,9 @@ import {
  *
  * `member.avatarUrl` is already gated by `toMemberRef` on the member's own
  * "show your photo" toggle, so a seat-holder who hides their face falls back to
- * the `tint` monogram here exactly as they do everywhere else.
+ * the `tint` monogram here exactly as they do everywhere else. When it is set,
+ * it names the holder's public copy (`council-seat-avatar`), the one image a
+ * signed-out visitor can load.
  *
  * A seat whose member no longer resolves (deleted account, no profile row)
  * never reaches this shape: `GovernanceOverviewService` drops it from the

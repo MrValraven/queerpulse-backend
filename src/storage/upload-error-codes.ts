@@ -26,6 +26,11 @@ export const UPLOAD_ERROR_CODE = {
   // own uploads of a kind or type the public photo route refuses to serve
   // (see `isPublicPhotoKey`), so it would never show.
   UPLOAD_NOT_PUBLIC_PHOTO: 'UPLOAD_NOT_PUBLIC_PHOTO',
+  // SEC-160: a photo slot was saved with one of the member's own photos of
+  // another kind, and the copy that gives the slot a key of its own kind
+  // could not be made (a bucket or network error); trying again is the
+  // answer. A source that is gone answers `UPLOAD_NOT_FOUND`.
+  UPLOAD_COPY_FAILED: 'UPLOAD_COPY_FAILED',
 } as const;
 
 /** SEC-44: the 429 a presign answers once the daily allowance is spent. */

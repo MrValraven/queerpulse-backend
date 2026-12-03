@@ -81,8 +81,8 @@ const REMOVED_IMAGE_ID = '50000000-0000-4000-8000-000000000005';
 const HIDDEN_IMAGE_ID = '50000000-0000-4000-8000-000000000006';
 const PERSONAL_IMAGE_ID = '50000000-0000-4000-8000-000000000007';
 // PRD-400: group photos on either side of the late joiner's join floor, two
-// sent as the persona (the reference route) and one sent as the owner
-// themself (the key route).
+// sent as the persona and one sent as the owner themself. Since members-only
+// images every one of them renders by reference.
 const PRE_JOIN_GROUP_IMAGE_ID = '50000000-0000-4000-8000-000000000008';
 const POST_JOIN_GROUP_IMAGE_ID = '50000000-0000-4000-8000-000000000009';
 const PRE_JOIN_PERSONAL_GROUP_IMAGE_ID = '50000000-0000-4000-8000-000000000010';
@@ -349,6 +349,10 @@ describeWithDatabase(
         {
           ...storage,
           validateImageMagicBytes: jest.fn().mockResolvedValue('valid'),
+          // SEC-128: the route reads the verdict with the object's metadata.
+          validateImageMagicBytesWithMetadata: jest
+            .fn()
+            .mockResolvedValue({ verdict: 'valid', lastModified: null }),
         } as unknown as StorageService,
         dataSource.getRepository(User),
         dataSource.getRepository(Message),
@@ -367,11 +371,16 @@ describeWithDatabase(
       );
     });
 
+    // Members-only images: every caller is a signed-in active member.
     async function fetchAs(userId: string, messageId: string) {
       const { response, body } = streamingResponse();
       await controller.serve(
         ['messages', messageId, '0'],
-        { userId, email: `${userId}@example.test` } as never,
+        {
+          userId,
+          email: `${userId}@example.test`,
+          status: UserStatus.Active,
+        } as never,
         response as unknown as Response,
       );
       return body();
@@ -443,25 +452,29 @@ describeWithDatabase(
       );
     });
 
-    it('applies the group join floor on the key route too', async () => {
+    it('applies the group join floor on the key route too, which streams the photo', async () => {
       const storageKey = ownerKey('message-images', 10, '.jpg');
-      async function redirectAs(userId: string) {
-        const { response } = streamingResponse();
+      async function fetchKeyAs(userId: string) {
+        const { response, body } = streamingResponse();
         await controller.serve(
           storageKey.split('/'),
-          { userId, email: `${userId}@example.test` } as never,
+          {
+            userId,
+            email: `${userId}@example.test`,
+            status: UserStatus.Active,
+          } as never,
           response as unknown as Response,
         );
-        return response.redirect;
+        return { redirect: response.redirect, body: body() };
       }
 
-      await expect(redirectAs(LATE_JOINER)).rejects.toThrow(NotFoundException);
+      await expect(fetchKeyAs(LATE_JOINER)).rejects.toThrow(NotFoundException);
+      expect(storage.openObjectStream).not.toHaveBeenCalled();
+      const customerFetch = await fetchKeyAs(CUSTOMER);
+      expect(customerFetch.body).toBe(`bytes of ${storageKey}`);
+      // Members-only images: no 302 to a bucket URL anyone could open.
+      expect(customerFetch.redirect).not.toHaveBeenCalled();
       expect(storage.createPresignedDownload).not.toHaveBeenCalled();
-      const customerRedirect = await redirectAs(CUSTOMER);
-      expect(customerRedirect).toHaveBeenCalledWith(
-        302,
-        `presigned ${storageKey}`,
-      );
     });
 
     it.each([
@@ -478,13 +491,26 @@ describeWithDatabase(
       },
     );
 
-    it('refuses a personal message id, which keeps the key route, to both participants', async () => {
-      await expect(fetchAs(OWNER, PERSONAL_IMAGE_ID)).rejects.toThrow(
+    it('members-only images: serves a personal message by reference to both participants, and refuses a stranger', async () => {
+      const personalKey = `message-images/${CUSTOMER}/60000000-0000-4000-8000-000000000007.jpg`;
+      await expect(fetchAs(OWNER, PERSONAL_IMAGE_ID)).resolves.toBe(
+        `bytes of ${personalKey}`,
+      );
+      await expect(fetchAs(CUSTOMER, PERSONAL_IMAGE_ID)).resolves.toBe(
+        `bytes of ${personalKey}`,
+      );
+      await expect(fetchAs(STRANGER, PERSONAL_IMAGE_ID)).rejects.toThrow(
         NotFoundException,
       );
-      await expect(fetchAs(CUSTOMER, PERSONAL_IMAGE_ID)).rejects.toThrow(
-        NotFoundException,
-      );
+    });
+
+    it('members-only images: applies the group join floor to a photo a member sent as themself', async () => {
+      await expect(
+        fetchAs(LATE_JOINER, PRE_JOIN_PERSONAL_GROUP_IMAGE_ID),
+      ).rejects.toThrow(NotFoundException);
+      await expect(
+        fetchAs(CUSTOMER, PRE_JOIN_PERSONAL_GROUP_IMAGE_ID),
+      ).resolves.toBe(`bytes of ${ownerKey('message-images', 10, '.jpg')}`);
     });
 
     it('refuses a deleted message to everyone', async () => {
@@ -559,11 +585,24 @@ describeWithDatabase(
           REMOVED_IMAGE_ID,
           MessageKind.Image,
         ],
-        ['a personal photo', OWNER, PERSONAL_IMAGE_ID, MessageKind.Image],
       ] as const)('refuses %s', async (_label, userId, messageId, kind) => {
         await expect(resolveForwardAs(userId, messageId, kind)).rejects.toThrow(
           'You may only attach',
         );
+      });
+
+      it('members-only images: copies a personal photo the forwarder may see under the forwarder', async () => {
+        await expect(
+          resolveForwardAs(OWNER, PERSONAL_IMAGE_ID, MessageKind.Image),
+        ).resolves.toBe(
+          `copy of message-images/${CUSTOMER}/60000000-0000-4000-8000-000000000007.jpg for ${OWNER}`,
+        );
+      });
+
+      it('members-only images: refuses a personal photo to a forwarder with no seat', async () => {
+        await expect(
+          resolveForwardAs(STRANGER, PERSONAL_IMAGE_ID, MessageKind.Image),
+        ).rejects.toThrow('You may only attach');
       });
     });
 

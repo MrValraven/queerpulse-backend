@@ -18,7 +18,7 @@ import {
 import { hasEnded } from '../events/event-timing';
 import { seatHostAsGoing } from '../events/host-seat';
 import { clearUnmanagedFutureRunByLinks } from '../events/run-by-listing-links';
-import { forumThreadVisibleSql } from '../forum/forum-threads.service';
+import { forumThreadLiveSql } from '../forum/forum-threads.service';
 import { HousingListing } from '../housing-listings/entities/housing-listing.entity';
 import { Job, JobStatus } from '../jobs/entities/job.entity';
 import { NotificationType } from '../notifications/entities/notification.entity';
@@ -601,11 +601,11 @@ export class ContentOwnerErasureService {
    * co-author, whose shared work it also is; everything else would outlive
    * its author as an empty shell or, worse, go public later:
    *
-   *  - scheduled (`published_at` still ahead) or held for review (pending or
-   *    rejected): the negation of `forumThreadVisibleSql`. Left standing, the
-   *    first read after the date, or a moderator's approval, would publish a
-   *    title, tags and poll the member never made public, after they asked to
-   *    be erased;
+   *  - scheduled (`published_at` still ahead), held for review (pending or
+   *    rejected), or held by its community's archive (ENG-765): the negation
+   *    of `forumThreadLiveSql`. Left standing, the first read after the date,
+   *    a moderator's approval, or an unarchive would publish a title, tags
+   *    and poll the member never made public, after they asked to be erased;
    *  - withdrawn (`deleted_at` stamped): kept only for staff, and staff have
    *    nothing to act on once the author is gone;
    *  - no live reply from another member and no co-author: the opening post
@@ -634,7 +634,7 @@ export class ContentOwnerErasureService {
       `DELETE FROM "forum_thread" AS "t"
         WHERE "t"."author_id" = $1
           AND (
-            NOT (${forumThreadVisibleSql('"t"')})
+            NOT (${forumThreadLiveSql('"t"')})
             OR "t"."deleted_at" IS NOT NULL
             OR (
               "t"."co_author_id" IS NULL
