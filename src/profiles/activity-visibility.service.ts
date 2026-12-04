@@ -23,12 +23,17 @@ import {
   RsvpStatus,
 } from '../events/entities/event-rsvp.entity';
 import {
+  effectiveRoleSpaceSql,
+  outsideEverySpaceSql,
+} from '../events/event-read-surfaces';
+import {
   Subprofile,
   SubprofileLinkVisibility,
   SubprofileStatus,
   SubprofileVisibility,
 } from '../subprofiles/entities/subprofile.entity';
-import { SUBPROFILE_MODERATION_SUBJECT_TYPE } from '../subprofiles/subprofile-takedown';
+import { PERSONA_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
+import { UserStatus } from '../users/entities/user.entity';
 import {
   Activity,
   ActivityKind,
@@ -139,7 +144,7 @@ export class ActivityVisibilityService {
       return rows;
     }
     const [
-      publicEventSlugs,
+      publicEvents,
       publicCommunities,
       publicPersonaIds,
       publicForumThreadSlugs,
@@ -158,7 +163,7 @@ export class ActivityVisibilityService {
       ]),
     ]);
     const stillPublicByKind: Record<ActivitySubjectKind, Set<string>> = {
-      [ActivitySubjectKind.Event]: publicEventSlugs,
+      [ActivitySubjectKind.Event]: publicEvents.slugs,
       [ActivitySubjectKind.Community]: publicCommunities.slugs,
       [ActivitySubjectKind.Persona]: publicPersonaIds,
       [ActivitySubjectKind.ForumThread]: publicForumThreadSlugs,
@@ -179,13 +184,88 @@ export class ActivityVisibilityService {
     if (staleRowIds.length) {
       void this.purge(staleRowIds);
     }
+    const insideViewerSpaces = await this.filterBySpaceRule(
+      visible,
+      publicEvents.communityHostedSlugs,
+      viewerId,
+    );
     return this.filterByRsvpVisibility(
       this.filterByRosterVisibility(
-        visible,
+        insideViewerSpaces,
         publicCommunities.rosterHiddenSlugs,
         viewerId,
       ),
       viewerId,
+    );
+  }
+
+  /**
+   * `rows` without the Event rows whose gathering a space hosts (a community
+   * with a `parent_id`) when the viewer holds no effective role in that
+   * space (F45, the space rule by effective role): the profile's "Going to"
+   * rows match what the event page would let this viewer open. The event's
+   * host and co-hosts pass, as on the detail page. A signed-out viewer
+   * (`null`) sees no space's event at all (`outsideEverySpaceSql`). The
+   * row's owner always keeps their own row. Order preserved.
+   *
+   * One query, run only when a row the viewer does not own names an event
+   * hosted by a community (`communityHostedSlugs`); the space test runs in
+   * SQL first, so the role subqueries only run for a space's events. A row
+   * hidden here depends on who is reading, so it stays in the table and off
+   * the purge queue.
+   */
+  private async filterBySpaceRule(
+    rows: Activity[],
+    communityHostedSlugs: Set<string>,
+    viewerId: string | null,
+  ): Promise<Activity[]> {
+    if (!communityHostedSlugs.size) {
+      return rows;
+    }
+    const slugsToCheck = [
+      ...new Set(
+        rows
+          .filter(
+            (row) =>
+              row.subjectKind === ActivitySubjectKind.Event &&
+              row.subjectId !== null &&
+              row.userId !== viewerId &&
+              communityHostedSlugs.has(row.subjectId),
+          )
+          .map((row) => row.subjectId as string),
+      ),
+    ];
+    if (!slugsToCheck.length) {
+      return rows;
+    }
+    const spaceRuleQuery = this.events
+      .createQueryBuilder('activity_event')
+      .select('activity_event.slug', 'slug')
+      .where('activity_event.slug IN (:...spaceRuleSlugs)', {
+        spaceRuleSlugs: slugsToCheck,
+      });
+    if (viewerId) {
+      spaceRuleQuery.andWhere(
+        effectiveRoleSpaceSql(
+          'activity_event',
+          'activitySpaceViewerId',
+          'hostOrCohost',
+        ),
+        { activitySpaceViewerId: viewerId },
+      );
+    } else {
+      spaceRuleQuery.andWhere(outsideEverySpaceSql('activity_event'));
+    }
+    const admittedRows = await spaceRuleQuery.getRawMany<{ slug: string }>();
+    const admittedSlugs = new Set(admittedRows.map((row) => row.slug));
+    const checkedSlugs = new Set(slugsToCheck);
+    return rows.filter(
+      (row) =>
+        row.subjectKind !== ActivitySubjectKind.Event ||
+        row.subjectId === null ||
+        !checkedSlugs.has(row.subjectId) ||
+        row.userId === viewerId ||
+        admittedSlugs.has(row.subjectId),
     );
   }
 
@@ -216,11 +296,15 @@ export class ActivityVisibilityService {
    * Of `slugs`, the events that are still public: published (a draft or a
    * cancelled gathering is not a public fact either) and `public`-visibility.
    * A slug that has vanished entirely is simply absent, so a deleted event's
-   * row is dropped for free.
+   * row is dropped for free. `communityHostedSlugs` names the public ones a
+   * community hosts, the only ones the space rule (`filterBySpaceRule`) has
+   * to check.
    */
-  private async publicEventSlugs(slugs: string[]): Promise<Set<string>> {
+  private async publicEventSlugs(
+    slugs: string[],
+  ): Promise<{ slugs: Set<string>; communityHostedSlugs: Set<string> }> {
     if (!slugs.length) {
-      return new Set();
+      return { slugs: new Set(), communityHostedSlugs: new Set() };
     }
     const rows = await this.events.find({
       where: {
@@ -228,9 +312,18 @@ export class ActivityVisibilityService {
         status: EventStatus.Published,
         visibility: EventVisibility.Public,
       },
-      select: { slug: true },
+      select: { slug: true, communityId: true },
     });
-    return new Set(rows.map((row) => row.slug));
+    return {
+      slugs: new Set(rows.map((row) => row.slug)),
+      communityHostedSlugs: new Set(
+        rows
+          .filter(
+            (row) => row.communityId !== null && row.communityId !== undefined,
+          )
+          .map((row) => row.slug),
+      ),
+    };
   }
 
   /**
@@ -423,33 +516,53 @@ export class ActivityVisibilityService {
    * an Unlinked persona is deliberately unattributed, so a persona switched to
    * Unlinked (and republished at its handle, possibly by a successor after a
    * creator handoff) must not stay tied to the member who wrote the row.
+   * Its creator's account must also be active (F34): after a creator handoff
+   * the activity row stays on the former creator's profile while the
+   * persona's `user_id` moves to a successor, who may be inactive.
    */
   private async publicPersonaIds(ids: string[]): Promise<Set<string>> {
     if (!ids.length) {
       return new Set();
     }
+    // The `linkedActivity` variant of `PERSONA_PUBLIC_VISIBILITY`, written as
+    // find options. The takedown arm is the persona subject over an
+    // expression row, which renders the id as `CAST(... AS text)`: TypeORM
+    // quotes the `Subprofile.id` path it hands in only when a space, `=`, `)`
+    // or `,` follows it, and the bare mixed-case alias fails in Postgres. The
+    // bound subject type does not depend on the row.
+    const takedownOptions = {
+      innerAlias: 'cm',
+      parameterName: 'subprofileTakedownSubjectType',
+    };
     const rows = await this.subprofiles.find({
       where: {
-        // `CAST(... AS text)` over `::text`: TypeORM quotes the `Subprofile.id`
-        // path it hands in only when a space, `=`, `)` or `,` follows it, and
-        // the bare mixed-case alias fails in Postgres.
         id: Raw(
           (idColumn) =>
-            `${idColumn} IN (:...personaIds) AND NOT EXISTS (
-              SELECT 1 FROM "content_moderation" "cm"
-              WHERE "cm"."subject_type" = :subprofileTakedownSubjectType
-                AND "cm"."subject_id" = CAST(${idColumn} AS text)
-                AND ("cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL)
-            )`,
+            `${idColumn} IN (:...personaIds) AND ${
+              PERSONA_MODERATION_SUBJECT.whereNotTakenDown(
+                () => idColumn,
+                takedownOptions,
+              ).sql
+            }`,
           {
             personaIds: ids,
-            subprofileTakedownSubjectType: SUBPROFILE_MODERATION_SUBJECT_TYPE,
+            ...PERSONA_MODERATION_SUBJECT.whereNotTakenDown(
+              'sp',
+              takedownOptions,
+            ).parameters,
           },
         ),
         status: SubprofileStatus.Published,
         visibility: SubprofileVisibility.Open,
         linkVisibility: SubprofileLinkVisibility.Linked,
         removedAt: IsNull(),
+        // The `creatorActive` clause, rendered to the same EXISTS the
+        // parity spec pins for `linkedActivity`.
+        userId: Raw(
+          (userIdColumn) =>
+            `EXISTS (SELECT 1 FROM "users" "persona_creator" WHERE "persona_creator"."id" = ${userIdColumn} AND "persona_creator"."status" = :activeCreatorStatus)`,
+          { activeCreatorStatus: UserStatus.Active },
+        ),
       },
       select: { id: true },
     });

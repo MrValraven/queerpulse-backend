@@ -213,6 +213,17 @@ describe('VouchService', () => {
       );
     });
 
+    it('carries the VOUCH_MEMBER_NOT_FOUND code on the unknown member 404', async () => {
+      profiles.findOne.mockResolvedValue(null);
+      await expect(service.createVouch('u1', 'ghost')).rejects.toMatchObject({
+        status: 404,
+        response: {
+          message: 'Member not found',
+          code: 'VOUCH_MEMBER_NOT_FOUND',
+        },
+      });
+    });
+
     it('rejects self-vouch', async () => {
       profiles.findOne.mockResolvedValue({ userId: 'u1', slug: 'me' });
       await expect(service.createVouch('u1', 'me')).rejects.toBeInstanceOf(
@@ -225,7 +236,10 @@ describe('VouchService', () => {
       blockFilter.isBlockedEitherWay.mockResolvedValue(true);
       await expect(service.createVouch('u1', 'them')).rejects.toMatchObject({
         status: 404,
-        response: { message: 'Member not found' },
+        response: {
+          message: 'Member not found',
+          code: 'VOUCH_MEMBER_NOT_FOUND',
+        },
       });
       expect(blockFilter.isBlockedEitherWay).toHaveBeenCalledWith('u1', 'u2');
       // Refused before any write, so no row, no counter bump, no notification.
@@ -478,11 +492,15 @@ describe('VouchService', () => {
   });
 
   describe('withdrawVouch', () => {
-    it('404s an unknown member', async () => {
+    it('404s an unknown member with the VOUCH_MEMBER_NOT_FOUND code', async () => {
       profiles.findOne.mockResolvedValue(null);
-      await expect(service.withdrawVouch('u1', 'ghost')).rejects.toBeInstanceOf(
-        NotFoundException,
-      );
+      await expect(service.withdrawVouch('u1', 'ghost')).rejects.toMatchObject({
+        status: 404,
+        response: {
+          message: 'Member not found',
+          code: 'VOUCH_MEMBER_NOT_FOUND',
+        },
+      });
     });
   });
 
@@ -522,9 +540,12 @@ describe('VouchService', () => {
     it('404s when there is no active vouch to withdraw', async () => {
       profiles.findOne.mockResolvedValue({ userId: 'u2', slug: 'target' });
       vouches.findOne.mockResolvedValue(null);
-      await expect(
-        service.withdrawVouch('u1', 'target'),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(service.withdrawVouch('u1', 'target')).rejects.toMatchObject(
+        {
+          status: 404,
+          response: { code: 'VOUCH_NOT_FOUND' },
+        },
+      );
     });
   });
 

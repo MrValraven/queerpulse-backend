@@ -21,6 +21,7 @@ import { SavedItem, SavedKind } from './entities/saved-item.entity';
 import { episodeReleasedSql } from '../studio/studio-episode-rule';
 import { withdrawnReleaseSql } from '../studio/studio-visibility';
 import { SavedAvailabilityService } from './saved-availability.service';
+import { effectiveRoleSpaceSql } from '../events/event-read-surfaces';
 import { unlinkedPersonaByIdSql } from '../subprofiles/persona-creator-gates';
 import { unlinkedPersonaCreditStandsSql } from '../studio/studio-discovery-sql';
 
@@ -371,6 +372,28 @@ describe('SavedAvailabilityService', () => {
       expect(predicate).toMatch(
         /"thread"\."community_id" IS NULL\s*OR EXISTS \(\s*SELECT 1 FROM "communities" "closure_c"\s*WHERE "closure_c"\."id" = "thread"\."community_id"/,
       );
+    });
+  });
+
+  describe('a saved event', () => {
+    // F5: an event a space hosts reaches only viewers with an effective role
+    // in that space, plus its host and co-hosts, as its page answers.
+    it('carries the space rule by effective role, host and co-hosts kept', async () => {
+      await build({ event: ['space-picnic'] });
+      await service.availableRefs(
+        [ref(SavedKind.Event, 'space-picnic')],
+        'viewer-1',
+      );
+      const spaceCall = foldedCalls().find(
+        (folded) =>
+          folded.predicate ===
+          effectiveRoleSpaceSql('event', 'savedViewerId', 'hostOrCohost'),
+      );
+
+      expect(spaceCall).toBeDefined();
+      expect(spaceCall?.parameters).toEqual({ savedViewerId: 'viewer-1' });
+      expect(spaceCall?.predicate).toContain('"event_space_member"');
+      expect(spaceCall?.predicate).toContain('"event_space_cohost"');
     });
   });
 

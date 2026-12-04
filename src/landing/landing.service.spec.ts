@@ -1031,6 +1031,48 @@ describe('LandingService', () => {
       expect(contentModeration.find).toHaveBeenCalledTimes(1);
     });
 
+    // F47: the homepage is read signed out, so a space's public event never
+    // shows; an event a top-level community leads still does.
+    it("drops a space's public gathering and keeps a top-level community's", async () => {
+      landingFeatures.find.mockImplementation(
+        ({ where }: { where: { section: LandingSection } }) => {
+          if (where.section !== LandingSection.Gathering) return [];
+          return ['e-space', 'e-top-level'].map((targetId, position) =>
+            makeFeature({
+              id: `f-${targetId}`,
+              section: LandingSection.Gathering,
+              targetId,
+              position,
+              copy: {},
+            }),
+          );
+        },
+      );
+      events.find.mockResolvedValue([
+        makeEvent({
+          id: 'e-space',
+          slug: 'space-gathering',
+          communityId: 'space-1',
+        }),
+        makeEvent({
+          id: 'e-top-level',
+          slug: 'top-level-gathering',
+          communityId: 'parent-1',
+        }),
+      ]);
+      communities.find.mockResolvedValue([
+        { id: 'space-1', parentId: 'parent-1' },
+      ]);
+
+      const result = await service.getPublicFeatures();
+
+      expect(result.gatherings.map((gathering) => gathering.slug)).toEqual([
+        'top-level-gathering',
+      ]);
+      // One community read for the whole section.
+      expect(communities.find).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps a gathering that has started and is still running', async () => {
       landingFeatures.find.mockImplementation(
         ({ where }: { where: { section: LandingSection } }) => {
@@ -1505,6 +1547,30 @@ describe('LandingService', () => {
       });
     });
 
+    // F47: the admin hears the space is the cause.
+    it("rejects a space's public gathering with the space_event reason", async () => {
+      events.findOne.mockResolvedValue(
+        makeEvent({ id: 'e-1', communityId: 'space-1' }),
+      );
+      communities.find.mockResolvedValue([
+        { id: 'space-1', parentId: 'parent-1' },
+      ]);
+
+      const refusal = await refusalOf(
+        service.createFeature('admin-1', {
+          section: LandingSection.Gathering,
+          targetId: 'e-1',
+          copy: {},
+        }),
+        BadRequestException,
+      );
+      expect(refusal).toMatchObject({
+        code: 'landing_target_ineligible',
+        hiddenReason: 'space_event',
+      });
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
     it('creates a feature for a public upcoming gathering', async () => {
       events.findOne.mockResolvedValue(
         makeEvent({ id: 'e-1', slug: 'supper-club' }),
@@ -1731,6 +1797,29 @@ describe('LandingService', () => {
       expect(rows.map((row) => [row.eligible, row.hiddenReason])).toEqual([
         [false, 'cancelled'],
         [false, 'ended'],
+      ]);
+    });
+
+    it('labels a featured gathering whose lead is a space with space_event (F47)', async () => {
+      landingFeatures.find.mockResolvedValue([
+        makeFeature({
+          id: 'f-space',
+          section: LandingSection.Gathering,
+          targetId: 'e-space',
+          copy: {},
+        }),
+      ]);
+      events.find.mockResolvedValue([
+        makeEvent({ id: 'e-space', communityId: 'space-1' }),
+      ]);
+      communities.find.mockResolvedValue([
+        { id: 'space-1', parentId: 'parent-1' },
+      ]);
+
+      const rows = await service.listAdminFeatures(LandingSection.Gathering);
+
+      expect(rows.map((row) => [row.eligible, row.hiddenReason])).toEqual([
+        [false, 'space_event'],
       ]);
     });
   });

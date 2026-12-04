@@ -14,6 +14,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { randomBytes } from 'crypto';
 import { In, IsNull, MoreThanOrEqual, Repository } from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
+import { CINEMA_ACCESS } from '../cinema/cinema-access.feature';
 import { cinemaError } from '../cinema/cinema.constants';
 import { visibleCinemaTitleSql } from '../cinema/cinema-visibility';
 import { ContentModeration } from '../content-moderation/entities/content-moderation.entity';
@@ -325,9 +326,7 @@ export const CINEMA_REPORTABLE_TITLE_SQL = `SELECT "title"."id"::text AS "id"
   FROM "cinema_titles" "title"
  WHERE "title"."id" = $1
    AND ${visibleCinemaTitleSql('title')}
-   AND EXISTS (
-     SELECT 1 FROM "cinema_access_grants" "grant" WHERE "grant"."user_id" = $2
-   )
+   AND ${CINEMA_ACCESS.holdsGrantSql('grant', '$2')}
  LIMIT 1`;
 
 /**

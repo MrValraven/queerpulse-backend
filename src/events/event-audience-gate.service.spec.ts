@@ -33,7 +33,12 @@ function build() {
   };
   // Read by `audienceAmong` alone (the `community` tier for a candidate set).
   const communityMembers = { find: jest.fn().mockResolvedValue([]) };
-  const communities = { findOne: jest.fn().mockResolvedValue(null) };
+  // The space rule (F5) reads a lead community's parent link: `findOne` for
+  // one event, `find` for a page. No row by default, so no lead is a space.
+  const communities = {
+    findOne: jest.fn().mockResolvedValue(null),
+    find: jest.fn().mockResolvedValue([]),
+  };
   // Accepted guest communities widen the `community` tier. None by default.
   const eventCommunities = { find: jest.fn().mockResolvedValue([]) };
   const service = new EventAudienceGateService(
@@ -104,7 +109,8 @@ function matchesWhere(
 /**
  * The gate over a REAL `CommunityMembershipService` reading the viewer's
  * seeded roster in a parent and its space, so `assertViewable` and the batch
- * paths are held to one effective-role rule.
+ * paths are held to one effective-role rule. The gate's own community and
+ * roster reads (the space rule, `audienceAmong`) see the same seeded rows.
  */
 function buildWithRoster(
   rosterRows: Array<{ communityId: string; role: RosterRole }>,
@@ -144,11 +150,11 @@ function buildWithRoster(
     built.cohosts as never,
     built.connectionsService as never,
     membership,
-    built.communityMembers as never,
-    built.communities as never,
+    memberRepository as never,
+    communityRepository as never,
     built.eventCommunities as never,
   );
-  return { service };
+  return { service, memberRepository, cohosts: built.cohosts };
 }
 
 describe('EventAudienceGateService', () => {
@@ -308,7 +314,7 @@ describe('EventAudienceGateService', () => {
       expect(membership.effectiveCommunityIdsForUser).not.toHaveBeenCalled();
     });
 
-    // The five cases fix round 2's `scopedVisibilityWhere`-based filter
+    // The five cases fix round 2's browse-predicate-based filter
     // wrongly dropped from a viewer's saved list — each must now appear.
     it("case 1: an invited (non-organizer) member's bookmarked invite_only event appears", async () => {
       const { service, invites } = build();
@@ -490,31 +496,6 @@ describe('EventAudienceGateService', () => {
     });
   });
 
-  describe('scopedVisibilityWhere', () => {
-    it('keeps every space gathering out of browse for a viewer outside the space', async () => {
-      const { service } = build();
-
-      const { clause, params } = await service.scopedVisibilityWhere(VIEWER_ID);
-
-      expect(clause).toContain('"evc"."parent_id" IS NOT NULL');
-      expect(clause).toContain('e.community_id IS NULL');
-      expect(clause).not.toContain(':...viewerCommunityIds');
-      expect(params.viewerCommunityIds).toBeUndefined();
-    });
-
-    it('admits space gatherings through the viewer community set', async () => {
-      const { service, membership } = build();
-      membership.effectiveCommunityIdsForUser.mockResolvedValue(['space-1']);
-
-      const { clause, params } = await service.scopedVisibilityWhere(VIEWER_ID);
-
-      expect(clause).toMatch(
-        /"evc"\."parent_id" IS NOT NULL\s*\)\s*OR e\.community_id IN \(:\.\.\.viewerCommunityIds\)/,
-      );
-      expect(params.viewerCommunityIds).toEqual(['space-1']);
-    });
-  });
-
   describe('audienceAmong', () => {
     const CANDIDATES = [HOST_ID, 'cohost-1', 'member-a', 'member-b'];
 
@@ -596,7 +577,9 @@ describe('EventAudienceGateService', () => {
 
     it('admits the effective roster of a community gathering from one roster read', async () => {
       const { service, communities, communityMembers } = build();
-      communities.findOne.mockResolvedValueOnce({
+      // Read twice now: once by the space rule (F5), which reads no roster
+      // for a top-level lead, and once by the community tier.
+      communities.findOne.mockResolvedValue({
         id: 'community-1',
         parentId: null,
       });
@@ -625,7 +608,7 @@ describe('EventAudienceGateService', () => {
     });
 
     it.each([RosterRole.Owner, RosterRole.CoOwner, RosterRole.Mod])(
-      'admits a parent %s with no space row on the detail page, filterViewable and scopedVisibilityWhere',
+      'admits a parent %s with no space row on the detail page and filterViewable',
       async (parentRole) => {
         const { service } = buildWithRoster([
           { communityId: PARENT_COMMUNITY_ID, role: parentRole },
@@ -637,11 +620,6 @@ describe('EventAudienceGateService', () => {
         await expect(
           service.filterViewable([spaceEvent], VIEWER_ID),
         ).resolves.toEqual([spaceEvent]);
-        const { params } = await service.scopedVisibilityWhere(VIEWER_ID);
-        expect(params.communityVisibility).toBe(EventVisibility.Community);
-        expect(params.viewerCommunityIds).toEqual(
-          expect.arrayContaining([SPACE_COMMUNITY_ID]),
-        );
       },
     );
 
@@ -656,8 +634,6 @@ describe('EventAudienceGateService', () => {
       await expect(
         service.filterViewable([spaceEvent], VIEWER_ID),
       ).resolves.toEqual([]);
-      const { params } = await service.scopedVisibilityWhere(VIEWER_ID);
-      expect(params.viewerCommunityIds).toEqual([PARENT_COMMUNITY_ID]);
     });
 
     it('refuses a space row whose parent row is gone, on every path', async () => {
@@ -671,8 +647,6 @@ describe('EventAudienceGateService', () => {
       await expect(
         service.filterViewable([spaceEvent], VIEWER_ID),
       ).resolves.toEqual([]);
-      const { params } = await service.scopedVisibilityWhere(VIEWER_ID);
-      expect(params.viewerCommunityIds).toBeUndefined();
     });
 
     it('still rejects a stranger on every path', async () => {
@@ -684,9 +658,144 @@ describe('EventAudienceGateService', () => {
       await expect(
         service.filterViewable([spaceEvent], VIEWER_ID),
       ).resolves.toEqual([]);
-      const { clause, params } = await service.scopedVisibilityWhere(VIEWER_ID);
-      expect(clause).not.toContain(':communityVisibility');
-      expect(params.viewerCommunityIds).toBeUndefined();
+    });
+  });
+
+  // F5 (user decision 2026-12-03, "effective role everywhere"): a gathering a
+  // space leads reaches only viewers holding an effective role in that space,
+  // whatever its tier, on the detail page, a filtered page and the mention
+  // candidates alike. Organizers pass. Browse already worked this way.
+  describe('space rule on every tier (F5)', () => {
+    const publicSpaceEvent = baseEvent({
+      id: 'public-space-event',
+      visibility: EventVisibility.Public,
+      communityId: SPACE_COMMUNITY_ID,
+    });
+
+    it('refuses a public space gathering to a stranger with the same 404, on every path', async () => {
+      const { service } = buildWithRoster([]);
+
+      await expect(
+        service.assertViewable(publicSpaceEvent, VIEWER_ID, false),
+      ).rejects.toThrow(new NotFoundException('Event not found'));
+      await expect(
+        service.filterViewable([publicSpaceEvent], VIEWER_ID),
+      ).resolves.toEqual([]);
+      const audience = await service.audienceAmong(publicSpaceEvent, [
+        VIEWER_ID,
+      ]);
+      expect([...audience.viewerUserIds]).toEqual([]);
+    });
+
+    it('refuses a public space gathering to a plain parent member who has not joined the space', async () => {
+      const { service } = buildWithRoster([
+        { communityId: PARENT_COMMUNITY_ID, role: RosterRole.Member },
+      ]);
+
+      await expect(
+        service.assertViewable(publicSpaceEvent, VIEWER_ID, false),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(
+        service.filterViewable([publicSpaceEvent], VIEWER_ID),
+      ).resolves.toEqual([]);
+    });
+
+    it.each([RosterRole.Owner, RosterRole.CoOwner, RosterRole.Mod])(
+      'admits a public space gathering to a parent %s with no space row, on every path',
+      async (parentRole) => {
+        const { service } = buildWithRoster([
+          { communityId: PARENT_COMMUNITY_ID, role: parentRole },
+        ]);
+
+        await expect(
+          service.assertViewable(publicSpaceEvent, VIEWER_ID, false),
+        ).resolves.toBeUndefined();
+        await expect(
+          service.filterViewable([publicSpaceEvent], VIEWER_ID),
+        ).resolves.toEqual([publicSpaceEvent]);
+        const audience = await service.audienceAmong(publicSpaceEvent, [
+          VIEWER_ID,
+        ]);
+        expect([...audience.viewerUserIds]).toEqual([VIEWER_ID]);
+      },
+    );
+
+    it('admits a public space gathering to a space member who holds the parent row', async () => {
+      const { service } = buildWithRoster([
+        { communityId: PARENT_COMMUNITY_ID, role: RosterRole.Member },
+        { communityId: SPACE_COMMUNITY_ID, role: RosterRole.Member },
+      ]);
+
+      await expect(
+        service.assertViewable(publicSpaceEvent, VIEWER_ID, false),
+      ).resolves.toBeUndefined();
+      await expect(
+        service.filterViewable([publicSpaceEvent], VIEWER_ID),
+      ).resolves.toEqual([publicSpaceEvent]);
+    });
+
+    it('lets the organizer of a space gathering through without the space test', async () => {
+      const { service, memberRepository } = buildWithRoster([]);
+      const ownSpaceEvent = baseEvent({
+        id: 'own-space-event',
+        hostId: VIEWER_ID,
+        visibility: EventVisibility.Public,
+        communityId: SPACE_COMMUNITY_ID,
+      });
+
+      await expect(
+        service.assertViewable(ownSpaceEvent, VIEWER_ID, true),
+      ).resolves.toBeUndefined();
+      await expect(
+        service.filterViewable([ownSpaceEvent], VIEWER_ID),
+      ).resolves.toEqual([ownSpaceEvent]);
+      expect(memberRepository.find).not.toHaveBeenCalled();
+    });
+
+    it('reads no roster for a gathering a top-level community leads', async () => {
+      const { service, memberRepository } = buildWithRoster([]);
+      const parentEvent = baseEvent({
+        id: 'parent-event',
+        visibility: EventVisibility.Public,
+        communityId: PARENT_COMMUNITY_ID,
+      });
+
+      await expect(
+        service.assertViewable(parentEvent, VIEWER_ID, false),
+      ).resolves.toBeUndefined();
+      await expect(
+        service.filterViewable([parentEvent], VIEWER_ID),
+      ).resolves.toEqual([parentEvent]);
+      expect(memberRepository.find).not.toHaveBeenCalled();
+    });
+
+    it('reads no community at all for a page with no community-led gathering', async () => {
+      const { service, communities, membership } = build();
+
+      await service.filterViewable([baseEvent()], VIEWER_ID);
+      await service.assertViewable(baseEvent(), VIEWER_ID, false);
+
+      expect(communities.find).not.toHaveBeenCalled();
+      expect(communities.findOne).not.toHaveBeenCalled();
+      expect(membership.effectiveCommunityIdsForUser).not.toHaveBeenCalled();
+    });
+
+    it('keeps a space gathering from members of its accepted guest outside the space', async () => {
+      const { service, communities, eventCommunities, membership } = build();
+      communities.find.mockResolvedValue([
+        { id: SPACE_COMMUNITY_ID, parentId: PARENT_COMMUNITY_ID },
+      ]);
+      eventCommunities.find.mockResolvedValue([{ eventId: 'space-guest' }]);
+      membership.effectiveCommunityIdsForUser.mockResolvedValue(['guest-1']);
+      const guestedSpaceEvent = baseEvent({
+        id: 'space-guest',
+        visibility: EventVisibility.Community,
+        communityId: SPACE_COMMUNITY_ID,
+      });
+
+      await expect(
+        service.filterViewable([guestedSpaceEvent], VIEWER_ID),
+      ).resolves.toEqual([]);
     });
   });
 
@@ -849,21 +958,120 @@ describe('EventAudienceGateService', () => {
         ['guest-member', 'lead-member'].sort(),
       );
     });
+  });
+});
 
-    it('admits accepted guests through the viewer community set in browse', async () => {
-      const { service, membership } = build();
-      membership.effectiveCommunityIdsForUser.mockResolvedValue([GUEST_ID]);
+// F46: the reminder fan-out applies the space rule per recipient, batched.
+describe('EventAudienceGateService.candidatesInsideHostingSpaces', () => {
+  const spaceEvent = {
+    id: 'space-event',
+    hostId: HOST_ID,
+    communityId: SPACE_COMMUNITY_ID,
+  };
+  const topLevelEvent = {
+    id: 'top-level-event',
+    hostId: HOST_ID,
+    communityId: PARENT_COMMUNITY_ID,
+  };
+  const noCommunityEvent = {
+    id: 'no-community-event',
+    hostId: HOST_ID,
+    communityId: null,
+  };
 
-      const { clause, params } = await service.scopedVisibilityWhere(VIEWER_ID);
+  it('reads nothing when no event names a lead community', async () => {
+    const { service, communities, communityMembers, cohosts } = build();
 
-      expect(clause).toContain('e.community_id IN (:...viewerCommunityIds)');
-      expect(clause).toContain(`"scope_guest"."status" = 'accepted'`);
-      expect(clause).toContain('"scope_guest"."event_id" = "e"."id"');
-      expect(clause).toContain(
-        '"scope_guest"."community_id" IN (:...viewerCommunityIds)',
-      );
-      expect(clause).not.toMatch(/\.communityId|"communityId"/);
-      expect(params.viewerCommunityIds).toEqual([GUEST_ID]);
-    });
+    const admitted = await service.candidatesInsideHostingSpaces(
+      [noCommunityEvent],
+      new Map([['no-community-event', ['member-a', 'member-b']]]),
+    );
+
+    expect([...(admitted.get('no-community-event') ?? [])]).toEqual([
+      'member-a',
+      'member-b',
+    ]);
+    expect(communities.find).not.toHaveBeenCalled();
+    expect(communityMembers.find).not.toHaveBeenCalled();
+    expect(cohosts.find).not.toHaveBeenCalled();
+  });
+
+  it('keeps every candidate of an event a top-level community leads, with one community read', async () => {
+    const { service, communities, communityMembers } = build();
+    communities.find.mockResolvedValueOnce([
+      { id: PARENT_COMMUNITY_ID, parentId: null },
+    ]);
+
+    const admitted = await service.candidatesInsideHostingSpaces(
+      [topLevelEvent],
+      new Map([['top-level-event', ['member-a']]]),
+    );
+
+    expect([...(admitted.get('top-level-event') ?? [])]).toEqual(['member-a']);
+    expect(communities.find).toHaveBeenCalledTimes(1);
+    expect(communityMembers.find).not.toHaveBeenCalled();
+  });
+
+  it('keeps space members, parent staff, the host and co-hosts, and drops a member who left, in three reads', async () => {
+    const { service, communities, communityMembers, cohosts } = build();
+    communities.find.mockResolvedValueOnce([
+      { id: SPACE_COMMUNITY_ID, parentId: PARENT_COMMUNITY_ID },
+    ]);
+    communityMembers.find.mockResolvedValueOnce([
+      // Still in the space and its parent.
+      {
+        userId: 'space-member',
+        communityId: SPACE_COMMUNITY_ID,
+        role: RosterRole.Member,
+      },
+      {
+        userId: 'space-member',
+        communityId: PARENT_COMMUNITY_ID,
+        role: RosterRole.Member,
+      },
+      // Parent staff reach every space.
+      {
+        userId: 'parent-mod',
+        communityId: PARENT_COMMUNITY_ID,
+        role: RosterRole.Mod,
+      },
+      // Left the parent: a leftover space row grants nothing.
+      {
+        userId: 'left-parent',
+        communityId: SPACE_COMMUNITY_ID,
+        role: RosterRole.Member,
+      },
+    ]);
+    cohosts.find.mockResolvedValueOnce([
+      { eventId: 'space-event', userId: 'the-cohost' },
+    ] as never);
+
+    const admitted = await service.candidatesInsideHostingSpaces(
+      [spaceEvent, noCommunityEvent],
+      new Map([
+        [
+          'space-event',
+          [
+            'space-member',
+            'parent-mod',
+            'left-parent',
+            'left-space',
+            HOST_ID,
+            'the-cohost',
+          ],
+        ],
+        ['no-community-event', ['left-space']],
+      ]),
+    );
+
+    expect([...(admitted.get('space-event') ?? [])].sort()).toEqual(
+      ['space-member', 'parent-mod', HOST_ID, 'the-cohost'].sort(),
+    );
+    expect([...(admitted.get('no-community-event') ?? [])]).toEqual([
+      'left-space',
+    ]);
+    expect(communities.find).toHaveBeenCalledTimes(1);
+    expect(communityMembers.find).toHaveBeenCalledTimes(1);
+    expect(cohosts.find).toHaveBeenCalledTimes(1);
   });
 });

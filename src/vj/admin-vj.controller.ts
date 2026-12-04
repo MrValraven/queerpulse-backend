@@ -57,6 +57,7 @@ import { VjEventLinkService } from './vj-event-link.service';
 import { VjLibraryService } from './vj-library.service';
 import { VjSceneService } from './vj-scene.service';
 import { VjSetlistService } from './vj-setlist.service';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * The routes of the VJ library: ordered packs of clips, the clips themselves
@@ -413,6 +414,7 @@ export class AdminVjController {
     return this.library.getClipsMedia(query);
   }
 
+  @AcceptsStorageKeys('vj')
   @Post('clips')
   @ApiOperation({
     summary: 'Create a VJ clip from two finished uploads',
@@ -441,6 +443,7 @@ export class AdminVjController {
     return this.library.createClip(user, body);
   }
 
+  @AcceptsStorageKeys('vj')
   @Put('clips/:id/preview')
   @ApiOperation({
     summary: 'Store the animated preview of a VJ clip',

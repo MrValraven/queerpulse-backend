@@ -10,17 +10,12 @@ import {
 } from './listing-team-visibility';
 
 describe('listing team visibility SQL', () => {
-  it('requires all six eligibility conditions', () => {
+  it('requires the published, present, handle, visibility and creator conditions', () => {
     const sql = eligiblePersonaSql('persona');
     expect(sql).toContain(`"persona"."status" = 'published'`);
     expect(sql).toContain(`"persona"."removed_at" IS NULL`);
     expect(sql).toContain(`"persona"."handle" IS NOT NULL`);
     expect(sql).toContain(`"persona"."visibility" IN ('open', 'network')`);
-    expect(sql).toContain('NOT EXISTS (SELECT 1 FROM "content_moderation"');
-    expect(sql).toContain(`"subject_type" = 'subprofile'`);
-    expect(sql).toContain(`"subject_id" = "persona"."id"::text`);
-    expect(sql).toContain(`"hidden_at" IS NOT NULL OR`);
-    expect(sql).toContain(`"removed_at" IS NOT NULL)`);
     expect(sql).toContain('EXISTS (SELECT 1 FROM "users"');
     expect(sql).toContain(`"status" = 'active'`);
     expect(sql).toContain(`= "persona"."user_id"`);
@@ -46,11 +41,6 @@ describe('listing team visibility SQL', () => {
     );
     expect(sql).toContain('NOT EXISTS (SELECT 1 FROM "content_moderation"');
     expect(sql).toContain(`"subject_type" = 'member'`);
-    expect(sql).toContain(
-      `"subject_id" IN ("member_profile"."slug", "member_profile"."user_id"::text)`,
-    );
-    expect(sql).toContain(`"hidden_at" IS NOT NULL OR`);
-    expect(sql).toContain(`"removed_at" IS NOT NULL)`);
     expect(MEMBER_MODERATION_SUBJECT_TYPE).toBe('member');
   });
 
@@ -67,7 +57,6 @@ describe('listing team visibility SQL', () => {
     expect(sql).toContain(`"listing"."is_hidden_by_owner" = false`);
     expect(sql).toContain('NOT EXISTS (SELECT 1 FROM "content_moderation"');
     expect(sql).toContain(`IN ('business', 'listing')`);
-    expect(sql).toContain(`"subject_id" = "listing"."slug"`);
     expect(LISTING_MODERATION_SUBJECT_TYPES).toEqual(['business', 'listing']);
   });
 

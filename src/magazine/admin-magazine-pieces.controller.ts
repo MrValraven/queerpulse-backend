@@ -55,6 +55,7 @@ import { UpdatePaymentDto } from './dto/update-payment.dto';
 import { UpdatePieceDto } from './dto/update-piece.dto';
 import { MagazinePieceService } from './magazine-piece.service';
 import { MagazineValidationCodeInterceptor } from './magazine-validation-code.interceptor';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 // ActiveMemberGuard runs first (a suspended moderator is locked out), then
 // StaffRolesGuard requires the `magazine_editor` staff role (admins are a
@@ -301,6 +302,7 @@ export class AdminMagazinePiecesController {
     return this.magazinePieces.getArticleDraft(id);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch('pieces/:id/article')
   @ApiOperation({ summary: 'Update the article draft for a magazine piece.' })
   @ApiOkResponse({ description: 'The updated article draft.' })

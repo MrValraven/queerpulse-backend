@@ -164,7 +164,7 @@ describe('PublicEligibilityService', () => {
         },
         {
           provide: ContentModerationService,
-          useValue: { statesForAnyType: async () => new Map() },
+          useValue: { statesFor: async () => new Map() },
         },
         {
           // The INBOUND vouch total now comes from here, block-severed, and
@@ -231,11 +231,13 @@ describe('PublicEligibilityService', () => {
   });
 
   it('standingOk is false when a member-level moderation takedown exists', async () => {
-    // Fixture `profile.slug` is 'ada' (see `build()` above) — the service
-    // queries moderation state keyed by [profile.slug, userId], so a hidden
-    // state under the slug is what a real takedown on this member looks like.
+    // Fixture `profile.slug` is 'ada' (see `build()` above). The service
+    // queries moderation state keyed by [profile.slug, userId] through
+    // `MEMBER_MODERATION_SUBJECT`, which reads one subject type with
+    // `statesFor`, so a hidden state under the slug is what a real takedown
+    // on this member looks like.
     const blockingContentModeration = {
-      statesForAnyType: async () =>
+      statesFor: async () =>
         new Map([['ada', { hidden: true, removed: false }]]),
     };
     const service = await build([
@@ -246,6 +248,21 @@ describe('PublicEligibilityService', () => {
     ]);
     const dto = await service.getSignals(user);
     expect(dto.standingOk).toBe(false);
+  });
+
+  it('standingOk is false when a removal is filed under the user id', async () => {
+    const statesFor = jest.fn(() =>
+      Promise.resolve(new Map([['u1', { hidden: true, removed: true }]])),
+    );
+    const service = await build([
+      {
+        provide: ContentModerationService,
+        useValue: { statesFor },
+      },
+    ]);
+    const dto = await service.getSignals(user);
+    expect(dto.standingOk).toBe(false);
+    expect(statesFor).toHaveBeenCalledWith('member', ['ada', 'u1']);
   });
 
   it('standingOk is false when the account is not Active', async () => {
@@ -402,7 +419,7 @@ describe('PublicEligibilityService', () => {
         {
           provide: ContentModerationService,
           useValue: {
-            statesForAnyType: async () =>
+            statesFor: async () =>
               new Map([['ada', { hidden: true, removed: false }]]),
           },
         },

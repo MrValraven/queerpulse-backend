@@ -601,6 +601,17 @@ describe('GoTogetherGroupService', () => {
       await expectRejection(
         service.blockMember('group-1', 'user-1', 'entry-5'),
         NotFoundException,
+        { code: 'GO_TOGETHER_MEMBER_NOT_IN_GROUP' },
+      );
+      expect(social.blockMember).not.toHaveBeenCalled();
+    });
+
+    it('returns 404 GO_TOGETHER_MEMBER_ACCOUNT_GONE when the seated member has no profile', async () => {
+      profiles.findOne.mockResolvedValueOnce(null);
+      await expectRejection(
+        service.blockMember('group-1', 'user-1', 'entry-3'),
+        NotFoundException,
+        { code: 'GO_TOGETHER_MEMBER_ACCOUNT_GONE' },
       );
       expect(social.blockMember).not.toHaveBeenCalled();
     });
@@ -642,6 +653,7 @@ describe('GoTogetherGroupService', () => {
           reasonCode: 'harassment',
         }),
         NotFoundException,
+        { code: 'GO_TOGETHER_MEMBER_NOT_IN_GROUP' },
       );
       expect(reports.create).not.toHaveBeenCalled();
     });

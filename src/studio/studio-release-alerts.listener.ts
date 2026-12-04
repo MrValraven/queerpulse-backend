@@ -16,6 +16,7 @@ import {
   listenablePersonaStateSql,
 } from './studio-visibility';
 import { STUDIO_LIMITS } from './studio.constants';
+import { STUDIO_ACCESS } from './studio-access.feature';
 import { SubprofileLinkVisibility } from '../subprofiles/entities/subprofile.entity';
 import {
   personaCreatorActiveSql,
@@ -122,10 +123,7 @@ function eligibleRecipientSql(
         WHERE "persona_member"."subprofile_id" = ${personaIdSql}
           AND "persona_member"."user_id" = ${userIdColumn}
      )
-     AND EXISTS (
-       SELECT 1 FROM "studio_access_grants" "recipient_grant"
-        WHERE "recipient_grant"."user_id" = ${userIdColumn}
-     )`;
+     AND ${STUDIO_ACCESS.holdsGrantSql('recipient_grant', userIdColumn)}`;
 }
 
 /** Studio v3: a reminder holder blocked either way with the creator

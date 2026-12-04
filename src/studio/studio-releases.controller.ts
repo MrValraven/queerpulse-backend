@@ -39,6 +39,7 @@ import { StudioDisputesService } from './studio-disputes.service';
 import { StudioReleasesService } from './studio-releases.service';
 import { StudioSource } from './entities/studio-track.entity';
 import { StudioReleaseResponse } from './studio-response';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 @Feature('studio')
 @ApiTags('Studio')
@@ -86,6 +87,7 @@ export class StudioReleasesController {
   // Named `update` on purpose: `PERSONA_SCOPED_KEY_HANDLERS` lists
   // `StudioReleasesController.update`, so a persona-scoped cover key may ride
   // in this body.
+  @AcceptsStorageKeys('persona')
   @Patch(':id')
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({ summary: 'Edit a draft or published release.' })

@@ -4,6 +4,7 @@ import { DataSource } from 'typeorm';
 import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { STUDIO_ACCESS } from './studio-access.feature';
 import { CREDIT_PERSONAS_RELEASE_FROM_SQL } from './studio-credits-inbox.service';
 import {
   STUDIO_CREDIT_ACCEPTED,
@@ -53,10 +54,7 @@ export const CREDIT_ALERT_RECIPIENTS_SQL = `SELECT "member"."user_id" AS "user_i
   FROM "subprofile_members" "member"
  WHERE "member"."subprofile_id" = $1
    AND "member"."user_id" <> $2
-   AND EXISTS (
-     SELECT 1 FROM "studio_access_grants" "member_grant"
-      WHERE "member_grant"."user_id" = "member"."user_id"
-   )
+   AND ${STUDIO_ACCESS.holdsGrantSql('member_grant', '"member"."user_id"')}
  ORDER BY "member"."user_id" ASC`;
 
 interface CreditAlertRow {

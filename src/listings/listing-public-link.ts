@@ -1,4 +1,5 @@
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   Listing,
   ListingOperatingState,
@@ -16,11 +17,10 @@ import { isAdultListing } from './listing-categories';
  * accepted successors the banner then silently dropped.
  */
 
-/** The content-moderation subject types a listing takedown is filed under. */
-export const LISTING_MODERATION_SUBJECT_TYPES: readonly string[] = [
-  'business',
-  'listing',
-];
+/** The content-moderation subject types a listing takedown is filed under,
+ *  the ones `LISTING_MODERATION_SUBJECT` reads. */
+export const LISTING_MODERATION_SUBJECT_TYPES: readonly string[] =
+  LISTING_MODERATION_SUBJECT.subjectTypes;
 
 /** The columns the rule reads; every caller's select must include them. */
 export type PublicLinkFields = Pick<
@@ -45,17 +45,11 @@ export async function takenDownListingSlugs(
   contentModeration: ContentModerationService,
   slugs: readonly string[],
 ): Promise<Set<string>> {
-  if (!slugs.length) return new Set();
-  const states = await contentModeration.statesForAnyType(
-    LISTING_MODERATION_SUBJECT_TYPES,
-    slugs,
+  const takenDownRows = await LISTING_MODERATION_SUBJECT.takenDownAmong(
+    contentModeration,
+    slugs.map((slug) => ({ slug })),
   );
-  return new Set(
-    slugs.filter((slug) => {
-      const state = states.get(slug);
-      return state !== undefined && (state.hidden || state.removed);
-    }),
-  );
+  return new Set([...takenDownRows].map((row) => row.slug));
 }
 
 /**

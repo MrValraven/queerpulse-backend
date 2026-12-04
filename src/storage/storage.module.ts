@@ -15,6 +15,8 @@ import { MemberStorageKeysService } from './member-storage-keys.service';
 import { PersonaImageKeysService } from './persona-image-keys.service';
 import { PresignByteQuotaService } from './presign-byte-quota.service';
 import { SlotPhotoKeysService } from './slot-photo-keys.service';
+import { IMAGE_SLOT_PROVIDERS } from './image-slot/image-slot.providers';
+import { ImageSlots } from './image-slot/image-slots.service';
 import { StorageService } from './storage.service';
 import { StudioAudioUploadsService } from './studio-audio-uploads.service';
 import { UploadsController } from './uploads.controller';
@@ -67,6 +69,9 @@ import { UserPresignThrottlerGuard } from './user-presign-throttler.guard';
     PresignByteQuotaService,
     // SEC-160: copy on write for photo slots (community posts, listings).
     SlotPhotoKeysService,
+    // The image slot module: ownership, public photo rule, copy into the
+    // slot kind, discard on a failed save and retire on commit.
+    ...IMAGE_SLOT_PROVIDERS,
   ],
   exports: [
     StorageService,
@@ -74,6 +79,7 @@ import { UserPresignThrottlerGuard } from './user-presign-throttler.guard';
     StudioAudioUploadsService,
     MemberStorageKeysService,
     SlotPhotoKeysService,
+    ImageSlots,
   ],
 })
 export class StorageModule {}

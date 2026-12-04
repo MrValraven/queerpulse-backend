@@ -36,6 +36,7 @@ import { UpdateRunOrderDto } from './dto/update-run-order.dto';
 import { UpdateSubmissionDeadlineDto } from './dto/update-submission-deadline.dto';
 import { MagazineIssueCostsService } from './magazine-issue-costs.service';
 import { MagazinePieceService } from './magazine-piece.service';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 // ActiveMemberGuard runs first (a suspended moderator is locked out), then
 // StaffRolesGuard requires the `magazine_editor` staff role (admins are a
@@ -230,6 +231,7 @@ export class AdminMagazineIssuesController {
     return this.magazinePieces.updateDigest(number, dto);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':number/cover')
   @ApiOperation({ summary: "Update the issue's cover art and coverlines." })
   @ApiOkResponse({ description: 'The updated issue production record.' })

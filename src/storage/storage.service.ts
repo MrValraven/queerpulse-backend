@@ -32,24 +32,20 @@ import {
 } from './upload-content-types';
 import { UPLOAD_KIND_SPECS, UploadKind } from './upload-kinds';
 import {
-  HOMEPAGE_LANDING_SCOPED_PREFIX,
-  MEMBER_AVATAR_PREFIX,
-  PERSONA_SCOPED_PREFIX,
-  PUBLIC_COPY_PREFIX,
-  STUDIO_LANDING_SCOPED_PREFIX,
-  STUDIO_SCENE_SCOPED_PREFIX,
+  CopySourceFacts,
+  KEY_SCOPES,
+  KeyScope,
+  ScopeCopyOptions,
+  keyScopeOf,
+  mintScopedKey,
+} from './key-scopes';
+import {
   isPersonaScopedExtension,
-  isPersonaScopedKey,
-  isHomepageLandingScopedKey,
-  isMemberAvatarKey,
   isMemberScopedKey,
-  isPublicCopyKey,
   isStorageKey,
   STUDIO_KEPT_AUDIO_PREFIX,
   isStudioAudioKey,
   isStudioDownloadableAudioKey,
-  isStudioLandingScopedKey,
-  isStudioSceneScopedKey,
   isVjClipKey,
   parseStorageKey,
   storageKeyOwnerId,
@@ -392,7 +388,7 @@ export class StorageService {
         `File too large for avatar: max ${kindSpec.maxBytes} bytes`,
       );
     }
-    const key = `${MEMBER_AVATAR_PREFIX}/${randomUUID()}/${randomUUID()}${typeSpec.extension}`;
+    const key = mintScopedKey('member-avatars', typeSpec.extension);
     return this.createPresignedUpload(key, params.contentType, params.byteSize);
   }
 
@@ -652,6 +648,7 @@ export class StorageService {
     ownerUserId: string,
   ): Promise<string> {
     const kindSpec = parseStorageKey(sourceKey);
+    const sourceScope = keyScopeOf(sourceKey);
     // A persona-scoped key names no owner, and minting `persona/<userId>/…`
     // from it would put a member's id under the one prefix that must never
     // carry one.
@@ -659,15 +656,13 @@ export class StorageService {
     // landing-scoped key (Studio page photos), nor a homepage-landing-scoped
     // key (homepage images), nor a public copy key (members-only images),
     // nor (SEC-136) an owner-free member avatar key, whose copy would land
-    // under `member-avatars/<userId>/…`.
+    // under `member-avatars/<userId>/…`, nor a VJ key (admin platform
+    // artwork), whose copy would mint a fresh VJ key outside the VJ upload
+    // flow. Every scope sets `isRefusedAsOwnerCopySource` in `key-scopes.ts`.
     if (
       !kindSpec ||
-      isPersonaScopedKey(sourceKey) ||
-      isMemberAvatarKey(sourceKey) ||
-      isStudioSceneScopedKey(sourceKey) ||
-      isStudioLandingScopedKey(sourceKey) ||
-      isHomepageLandingScopedKey(sourceKey) ||
-      isPublicCopyKey(sourceKey)
+      (sourceScope !== null &&
+        KEY_SCOPES[sourceScope].isRefusedAsOwnerCopySource)
     ) {
       throw new BadRequestException('Invalid storage key');
     }
@@ -744,6 +739,49 @@ export class StorageService {
   }
 
   /**
+   * Copies one stored object to a fresh key of `scope`
+   * (`<prefix>/<uuid>/<uuid><ext>`, both segments random) inside the bucket
+   * and returns the new key. The scope's `copyTarget` in `key-scopes.ts`
+   * decides which sources it accepts; a scope with no copy target, or a
+   * source its rule does not accept, is refused with `Invalid storage key`.
+   * The extension is kept, and the source object is left in place. Throws
+   * when the source object is missing (`NoSuchKey`), which
+   * `isMissingObjectError` recognises.
+   */
+  async copyObjectToScope(
+    scope: KeyScope,
+    sourceKey: string,
+    options: ScopeCopyOptions = {},
+  ): Promise<string> {
+    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
+    const sourceFacts: CopySourceFacts = {
+      sourceScope: keyScopeOf(sourceKey),
+      parsedKindSpec: parseStorageKey(sourceKey),
+      legacyOwnerUserId: storageKeyOwnerId(sourceKey),
+      isImageExtension: isPersonaScopedExtension(extension),
+    };
+    const copyTarget = KEY_SCOPES[scope].copyTarget;
+    if (
+      copyTarget === null ||
+      !copyTarget.isAcceptedSource(sourceFacts, options)
+    ) {
+      throw new BadRequestException('Invalid storage key');
+    }
+    const key = mintScopedKey(scope, extension);
+    const bucket = this.requireConfig('storage.bucket');
+    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
+    // `CopySource` needs no URL encoding.
+    await this.storageClient().send(
+      new CopyObjectCommand({
+        Bucket: bucket,
+        CopySource: `${bucket}/${sourceKey}`,
+        Key: key,
+      }),
+    );
+    return key;
+  }
+
+  /**
    * T17: copies a member's own upload to a fresh PERSONA-SCOPED key
    * (`persona/<uuid>/<uuid><ext>`, see `PERSONA_SCOPED_PREFIX`) inside the
    * bucket and returns the new key. An unlinked persona's images live under
@@ -759,33 +797,17 @@ export class StorageService {
    * copied from another persona never shares a key with it. Everywhere else
    * a persona-scoped key is already where it belongs. A public copy key is
    * refused: it is a server-made copy for a signed-out surface, owned by the
-   * `public_copies` registry, and never a persona's source image.
+   * `public_copies` registry, and never a persona's source image. A
+   * session-gated source (a DM image, an event photo) and a VJ key are
+   * refused too: every signed-in active member reads a persona-scoped key.
    */
   async copyObjectToPersonaScope(
     sourceKey: string,
     options: { allowsPersonaScopedSource?: boolean } = {},
   ): Promise<string> {
-    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
-    if (
-      !parseStorageKey(sourceKey) ||
-      isPublicCopyKey(sourceKey) ||
-      (isPersonaScopedKey(sourceKey) && !options.allowsPersonaScopedSource) ||
-      !isPersonaScopedExtension(extension)
-    ) {
-      throw new BadRequestException('Invalid storage key');
-    }
-    const key = StorageService.mintPersonaScopedKey(extension);
-    const bucket = this.requireConfig('storage.bucket');
-    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
-    // `CopySource` needs no URL encoding.
-    await this.storageClient().send(
-      new CopyObjectCommand({
-        Bucket: bucket,
-        CopySource: `${bucket}/${sourceKey}`,
-        Key: key,
-      }),
-    );
-    return key;
+    return this.copyObjectToScope('persona', sourceKey, {
+      allowsSameScopeSource: options.allowsPersonaScopedSource === true,
+    });
   }
 
   /**
@@ -797,25 +819,11 @@ export class StorageService {
    * place for the orphan sweep. Throws when the source object is missing
    * (`NoSuchKey`), which `isMissingObjectError` recognises. SEC-136: an
    * owner-free member avatar key is a member's upload as well, so it is
-   * accepted too (`isMemberScopedKey`).
+   * accepted too (`isMemberScopedKey`). A session-gated source (a DM image,
+   * an event photo) is refused.
    */
   async copyObjectToStudioSceneScope(sourceKey: string): Promise<string> {
-    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
-    if (!isMemberScopedKey(sourceKey) || !isPersonaScopedExtension(extension)) {
-      throw new BadRequestException('Invalid storage key');
-    }
-    const key = `${STUDIO_SCENE_SCOPED_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
-    const bucket = this.requireConfig('storage.bucket');
-    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
-    // `CopySource` needs no URL encoding.
-    await this.storageClient().send(
-      new CopyObjectCommand({
-        Bucket: bucket,
-        CopySource: `${bucket}/${sourceKey}`,
-        Key: key,
-      }),
-    );
-    return key;
+    return this.copyObjectToScope('studio-scene', sourceKey);
   }
 
   /**
@@ -825,28 +833,11 @@ export class StorageService {
    * inside the bucket and returns the new key, so the public Studio page
    * never publishes the uploader's user id. The source object is left in
    * place for the orphan sweep. Throws when the source object is missing
-   * (`NoSuchKey`), which `isMissingObjectError` recognises.
+   * (`NoSuchKey`), which `isMissingObjectError` recognises. A session-gated
+   * source (a DM image, an event photo) is refused.
    */
   async copyObjectToStudioLandingScope(sourceKey: string): Promise<string> {
-    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
-    if (
-      storageKeyOwnerId(sourceKey) === null ||
-      !isPersonaScopedExtension(extension)
-    ) {
-      throw new BadRequestException('Invalid storage key');
-    }
-    const key = `${STUDIO_LANDING_SCOPED_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
-    const bucket = this.requireConfig('storage.bucket');
-    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
-    // `CopySource` needs no URL encoding.
-    await this.storageClient().send(
-      new CopyObjectCommand({
-        Bucket: bucket,
-        CopySource: `${bucket}/${sourceKey}`,
-        Key: key,
-      }),
-    );
-    return key;
+    return this.copyObjectToScope('studio-landing', sourceKey);
   }
 
   /**
@@ -868,31 +859,7 @@ export class StorageService {
    * any other key (scene, VJ, Studio audio).
    */
   async copyObjectToHomepageLandingScope(sourceKey: string): Promise<string> {
-    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
-    const isAllowedSourceShape =
-      storageKeyOwnerId(sourceKey) !== null ||
-      isMemberAvatarKey(sourceKey) ||
-      isPersonaScopedKey(sourceKey);
-    if (
-      !isAllowedSourceShape ||
-      StorageService.isScopedCopyKey(sourceKey) ||
-      parseStorageKey(sourceKey)?.requiresSession !== false ||
-      !isPersonaScopedExtension(extension)
-    ) {
-      throw new BadRequestException('Invalid storage key');
-    }
-    const key = `${HOMEPAGE_LANDING_SCOPED_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
-    const bucket = this.requireConfig('storage.bucket');
-    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
-    // `CopySource` needs no URL encoding.
-    await this.storageClient().send(
-      new CopyObjectCommand({
-        Bucket: bucket,
-        CopySource: `${bucket}/${sourceKey}`,
-        Key: key,
-      }),
-    );
-    return key;
+    return this.copyObjectToScope('homepage-landing', sourceKey);
   }
 
   /**
@@ -914,37 +881,7 @@ export class StorageService {
    * already names nobody, and a non-image extension (a listing menu PDF).
    */
   async copyObjectToPublicCopyScope(sourceKey: string): Promise<string> {
-    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
-    if (
-      parseStorageKey(sourceKey)?.requiresSession !== false ||
-      StorageService.isScopedCopyKey(sourceKey) ||
-      !isPersonaScopedExtension(extension)
-    ) {
-      throw new BadRequestException('Invalid storage key');
-    }
-    const key = `${PUBLIC_COPY_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
-    const bucket = this.requireConfig('storage.bucket');
-    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
-    // `CopySource` needs no URL encoding.
-    await this.storageClient().send(
-      new CopyObjectCommand({
-        Bucket: bucket,
-        CopySource: `${bucket}/${sourceKey}`,
-        Key: key,
-      }),
-    );
-    return key;
-  }
-
-  /** Whether a key is a server-made copy for a signed-out surface
-   *  (`homepage-landing`, `studio-landing`, `public-copies`). A copy names
-   *  nobody already, so the copy helpers never take one as a source. */
-  private static isScopedCopyKey(key: string): boolean {
-    return (
-      isHomepageLandingScopedKey(key) ||
-      isStudioLandingScopedKey(key) ||
-      isPublicCopyKey(key)
-    );
+    return this.copyObjectToScope('public-copies', sourceKey);
   }
 
   /**
@@ -960,26 +897,7 @@ export class StorageService {
    * `isMissingObjectError` recognises.
    */
   async copyObjectToMemberAvatarScope(sourceKey: string): Promise<string> {
-    const extension = sourceKey.slice(sourceKey.lastIndexOf('.'));
-    if (
-      parseStorageKey(sourceKey) !== UPLOAD_KIND_SPECS.avatar ||
-      storageKeyOwnerId(sourceKey) === null ||
-      !isPersonaScopedExtension(extension)
-    ) {
-      throw new BadRequestException('Invalid storage key');
-    }
-    const key = `${MEMBER_AVATAR_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
-    const bucket = this.requireConfig('storage.bucket');
-    // A parsed key holds only lowercase prefixes, hex, dashes and a dot, so
-    // `CopySource` needs no URL encoding.
-    await this.storageClient().send(
-      new CopyObjectCommand({
-        Bucket: bucket,
-        CopySource: `${bucket}/${sourceKey}`,
-        Key: key,
-      }),
-    );
-    return key;
+    return this.copyObjectToScope('member-avatars', sourceKey);
   }
 
   /**
@@ -1048,7 +966,7 @@ export class StorageService {
   // Both segments random: the key says nothing about who uploaded the bytes
   // or which persona holds them.
   private static mintPersonaScopedKey(extension: string): string {
-    return `${PERSONA_SCOPED_PREFIX}/${randomUUID()}/${randomUUID()}${extension}`;
+    return mintScopedKey('persona', extension);
   }
 
   /**

@@ -7,6 +7,7 @@ import {
   ContentModerationService,
   type ContentModerationState,
 } from '../content-moderation/content-moderation.service';
+import { isTakenDownState } from '../content-moderation/moderation-subject';
 import { Handle, HandleOwnerKind } from '../handles/entities/handle.entity';
 import { BlockFilterService } from '../social/block-filter.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -247,9 +248,7 @@ export class SubprofileCreditGraphService {
         linkVisibility: persona.linkVisibility,
         removedAt: persona.removedAt,
         userId: persona.userId,
-        isUnderTakedown: Boolean(
-          moderationState?.hidden || moderationState?.removed,
-        ),
+        isUnderTakedown: isTakenDownState(moderationState),
         isOwnerBlocked:
           isCreatorBlockConsulted(persona) &&
           blockedUserIds.has(persona.userId),

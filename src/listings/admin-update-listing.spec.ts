@@ -24,8 +24,9 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { ReportsService } from '../reports/reports.service';
 import { SafeSpaceVisitsService } from '../safe-space-vouches/safe-space-visits.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
-import { allowsSharedUploads } from '../storage/shared-upload-handlers';
 import { StorageService } from '../storage/storage.service';
 import { ReviewReplyNotifier } from '../submissions/review-reply-notifier.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -299,19 +300,21 @@ describe('ListingsService.adminUpdate', () => {
           provide: SafeSpaceVisitsService,
           useValue: { countIndependentVisits: jest.fn() },
         },
-        // SEC-160: copy on write hands every photo back as it is here.
+        // ENG-743: nothing else references a replaced photo here.
         {
           provide: SlotPhotoKeysService,
           useValue: {
-            adoptPhotoKeyForSlot: jest.fn((value: string) =>
-              Promise.resolve(value),
-            ),
-            // ENG-743: nothing else references a replaced photo here.
             replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
               Promise.resolve(values),
             ),
-            discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
           },
+        },
+        // SEC-160: the listing photo slots run through the real
+        // `ImageSlots`; listing-kind photos pass as they are, and the
+        // pooled ownership pass refuses a foreign upload.
+        {
+          provide: ImageSlots,
+          useValue: new ImageSlots(new InMemoryImageSlotStore()),
         },
         {
           provide: ContentModerationService,
@@ -834,13 +837,6 @@ describe('AdminListingsController staff editing routes', () => {
       expect(reflector.get<string[]>(STAFF_ROLES_KEY, handler)).toEqual([]);
     },
   );
-
-  it('lets the edit re-send photos another account uploaded', () => {
-    // The global interceptor would refuse the suggester's photos on every
-    // staff save otherwise. `adminUpdate` pairs the exemption with the
-    // service-side unchanged-value check the cases above pin.
-    expect(allowsSharedUploads('AdminListingsController', 'update')).toBe(true);
-  });
 
   it('declares the bare PATCH :ref after the bulk-status PATCH it could swallow', () => {
     // Nest matches handlers in declaration order, and property order on the

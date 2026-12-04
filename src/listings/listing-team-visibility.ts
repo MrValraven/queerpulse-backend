@@ -1,10 +1,12 @@
 import { UserStatus } from '../users/entities/user.entity';
 import { ProfileVisibility } from '../users/entities/profile.entity';
 import {
-  SubprofileStatus,
-  SubprofileVisibility,
-} from '../subprofiles/entities/subprofile.entity';
-import { SUBPROFILE_MODERATION_SUBJECT_TYPE } from '../subprofiles/subprofile-takedown';
+  LISTING_MODERATION_SUBJECT,
+  LISTING_MODERATION_SUBJECT_TYPES as LISTING_SUBJECT_TYPES,
+  MEMBER_MODERATION_SUBJECT,
+  MEMBER_MODERATION_SUBJECT_TYPE as MEMBER_SUBJECT_TYPE,
+} from '../content-moderation/moderation-subject';
+import { personaPublicVisibilitySql } from '../subprofiles/persona-public-visibility';
 import { ListingStatus } from './entities/listing.entity';
 import { ADULT_LISTING_CATEGORY_SLUG } from './listing-categories';
 
@@ -35,34 +37,28 @@ import { ADULT_LISTING_CATEGORY_SLUG } from './listing-categories';
  */
 
 /**
- * The moderation subject types a listing takedown can be filed under.
- * Mirrors the private `DirectoryService.SUBJECT_TYPES`.
+ * The moderation subject types a listing takedown can be filed under, the
+ * ones `LISTING_MODERATION_SUBJECT` reads. Mirrors the private
+ * `DirectoryService.SUBJECT_TYPES`.
  */
-export const LISTING_MODERATION_SUBJECT_TYPES = [
-  'business',
-  'listing',
-] as const;
+export const LISTING_MODERATION_SUBJECT_TYPES = LISTING_SUBJECT_TYPES;
 
 /**
  * A persona that may appear on a team at all: published, kept, with a
- * handle, open or network visibility, no takedown, and an active owner.
+ * handle, open or network visibility, no takedown, and an active owner. The
+ * `teamEligible` variant of `PERSONA_PUBLIC_VISIBILITY`, with alias-scoped
+ * inner names.
  */
 export function eligiblePersonaSql(personaAlias: string): string {
-  const moderationAlias = `${personaAlias}_moderation`;
-  const ownerAlias = `${personaAlias}_owner`;
-  return [
-    `"${personaAlias}"."status" = '${SubprofileStatus.Published}'`,
-    `"${personaAlias}"."removed_at" IS NULL`,
-    `"${personaAlias}"."handle" IS NOT NULL`,
-    `"${personaAlias}"."visibility" IN ('${SubprofileVisibility.Open}', '${SubprofileVisibility.Network}')`,
-    `NOT EXISTS (SELECT 1 FROM "content_moderation" "${moderationAlias}" WHERE "${moderationAlias}"."subject_type" = '${SUBPROFILE_MODERATION_SUBJECT_TYPE}' AND "${moderationAlias}"."subject_id" = "${personaAlias}"."id"::text AND ("${moderationAlias}"."hidden_at" IS NOT NULL OR "${moderationAlias}"."removed_at" IS NOT NULL))`,
-    `EXISTS (SELECT 1 FROM "users" "${ownerAlias}" WHERE "${ownerAlias}"."id" = "${personaAlias}"."user_id" AND "${ownerAlias}"."status" = '${UserStatus.Active}')`,
-  ].join(' AND ');
+  return personaPublicVisibilitySql('teamEligible', personaAlias, {
+    moderationAlias: `${personaAlias}_moderation`,
+    creatorAlias: `${personaAlias}_owner`,
+  });
 }
 
 /** The `content_moderation.subject_type` a member takedown is filed under.
  *  Mirrors the private `PublicProfilesService.MEMBER_SUBJECT_TYPE`. */
-export const MEMBER_MODERATION_SUBJECT_TYPE = 'member';
+export const MEMBER_MODERATION_SUBJECT_TYPE = MEMBER_SUBJECT_TYPE;
 
 /**
  * A member that may appear on a team at all: an active account, an open
@@ -75,12 +71,11 @@ export function eligibleMemberSql(
   profileAlias: string,
   userAlias: string,
 ): string {
-  const moderationAlias = `${profileAlias}_moderation`;
   return [
     `"${userAlias}"."status" = '${UserStatus.Active}'`,
     `"${profileAlias}"."visibility" = '${ProfileVisibility.Open}'`,
     `("${profileAlias}"."hidden_until" IS NULL OR "${profileAlias}"."hidden_until" <= now())`,
-    `NOT EXISTS (SELECT 1 FROM "content_moderation" "${moderationAlias}" WHERE "${moderationAlias}"."subject_type" = '${MEMBER_MODERATION_SUBJECT_TYPE}' AND "${moderationAlias}"."subject_id" IN ("${profileAlias}"."slug", "${profileAlias}"."user_id"::text) AND ("${moderationAlias}"."hidden_at" IS NOT NULL OR "${moderationAlias}"."removed_at" IS NOT NULL))`,
+    MEMBER_MODERATION_SUBJECT.notTakenDownSql(profileAlias),
   ].join(' AND ');
 }
 
@@ -112,14 +107,10 @@ export function notBlockedEitherWaySql(
 
 /** A live listing its owner shows and no moderator has taken down. */
 export function publiclyVisibleListingSql(listingAlias: string): string {
-  const moderationAlias = `${listingAlias}_moderation`;
-  const subjectTypes = LISTING_MODERATION_SUBJECT_TYPES.map(
-    (subjectType) => `'${subjectType}'`,
-  ).join(', ');
   return [
     `"${listingAlias}"."status" = '${ListingStatus.Live}'`,
     `"${listingAlias}"."is_hidden_by_owner" = false`,
-    `NOT EXISTS (SELECT 1 FROM "content_moderation" "${moderationAlias}" WHERE "${moderationAlias}"."subject_type" IN (${subjectTypes}) AND "${moderationAlias}"."subject_id" = "${listingAlias}"."slug" AND ("${moderationAlias}"."hidden_at" IS NOT NULL OR "${moderationAlias}"."removed_at" IS NOT NULL))`,
+    LISTING_MODERATION_SUBJECT.notTakenDownSql(listingAlias),
   ].join(' AND ');
 }
 

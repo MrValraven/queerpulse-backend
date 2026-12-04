@@ -2,10 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { EventRsvp, RsvpStatus } from '../events/entities/event-rsvp.entity';
-import { Event, EventStatus } from '../events/entities/event.entity';
+import { Event } from '../events/entities/event.entity';
 import { gatheringPath } from '../events/event-paths';
+import { EventReadScopeService } from '../events/event-read-scope.service';
 
 /** RFC 5545 text escaping: backslash, semicolon, comma, then newlines;
  *  mirrors the FE's own `escapeText` (`myEvents.ics.ts`) so both ICS
@@ -81,12 +81,6 @@ function toICSDateUTC(date: Date): string {
 // matches how long a typical unbounded gathering actually runs.
 const DEFAULT_DURATION_MS = 2 * 60 * 60 * 1000;
 
-// The taxonomy code a moderator takedown is recorded under for a gathering,
-// the same value `EventsService.SUBJECT_TYPE` uses for the public
-// browse/search/detail gate. Kept as its own constant here because that one
-// is private to `EventsService`.
-const EVENT_MODERATION_SUBJECT_TYPE = 'event';
-
 // ENG-705: the token-addressed feed is refetched on every calendar poll, so it
 // carries a bounded window. Every upcoming or still-running event stays, plus
 // this much recent past, which is what a subscriber scrolls back to.
@@ -101,10 +95,10 @@ export class CalendarFeedService {
   constructor(
     @InjectRepository(Event) private readonly events: Repository<Event>,
     private readonly configService: ConfigService,
-    // ENG-482: a taken-down gathering must drop out of this feed the same way
-    // it drops out of the public browse/search surfaces
-    // (`EventsService.excludeModeratedEvents`).
-    private readonly contentModeration: ContentModerationService,
+    // ENG-482: a taken-down gathering drops out of this feed. The rule is the
+    // `calendarFeed` row in `EVENT_READ_SURFACES`
+    // (`src/events/event-read-surfaces.ts`).
+    private readonly readScope: EventReadScopeService,
   ) {}
 
   /** Builds the member's feed as an RFC 5545 `VCALENDAR` string: the
@@ -115,20 +109,23 @@ export class CalendarFeedService {
    *  start (and end) columns, so older RSVPs are never loaded.
    *
    *  ENG-482: a gathering a moderator has hidden or removed is dropped before
-   *  the feed is built, UNLESS the member subscribing is that gathering's own
-   *  host (`event.hostId === userId`, checked in the visibility filter below),
-   *  since the host still manages the event through its hosting context.
-   *  `EventsService.assertCanView` extends that same detail-page carve-out to
-   *  a co-host too; this feed checks only `hostId`, so a co-host's own
-   *  subscription still drops the event. `hostId` is nullable on the entity,
-   *  so a gathering with no host simply never qualifies for the carve-out
-   *  either way. */
+   *  the feed is built, UNLESS the member subscribing organizes it (host or
+   *  co-host, the `calendarFeed` row's takedown pass), the same carve-out
+   *  `EventsService.assertCanView` gives the detail page, since organizers
+   *  still manage the event. A gathering with no host passes only a co-host.
+   *
+   *  A space's gathering stays only while the member holds an effective role
+   *  in that space, or organizes it (the row's space rule, in SQL). */
   async buildFeed(userId: string): Promise<string> {
     const now = new Date();
     const recentPastStart = new Date(now.getTime() - FEED_RECENT_PAST_MS);
+    // The `calendarFeed` row: published and the space rule in SQL, takedown
+    // on the loaded rows (host and co-hosts pass). The LIMIT runs before the
+    // takedown filter.
+    const scope = await this.readScope.open('calendarFeed', userId);
     // `UQ_event_rsvps` holds one RSVP per member per event, so the inner join
     // never multiplies rows and a plain LIMIT is exact.
-    const events = await this.events
+    const feedQuery = this.events
       .createQueryBuilder('event')
       .innerJoin(
         EventRsvp,
@@ -136,31 +133,22 @@ export class CalendarFeedService {
         'rsvp.eventId = event.id AND rsvp.userId = :userId AND rsvp.status IN (:...rsvpStatuses)',
         { userId, rsvpStatuses: [RsvpStatus.Going, RsvpStatus.Maybe] },
       )
-      .where('event.status = :publishedStatus', {
-        publishedStatus: EventStatus.Published,
-      })
       // Upcoming and recent past by start, plus anything still running by
       // its end (an event with no end that started over the window ago has
       // long finished under the default duration).
-      .andWhere('(event.startAt >= :recentPastStart OR event.endAt >= :now)', {
+      .where('(event.startAt >= :recentPastStart OR event.endAt >= :now)', {
         recentPastStart,
         now,
-      })
+      });
+    const events = await scope
+      .applyTo(feedQuery, 'event')
       .orderBy('event.startAt', 'ASC')
       .limit(FEED_MAX_EVENTS)
       .getMany();
     if (events.length === 0) {
       return this.wrap([]);
     }
-    const moderationStates = await this.contentModeration.statesFor(
-      EVENT_MODERATION_SUBJECT_TYPE,
-      events.map((event) => event.id),
-    );
-    const visibleEvents = events.filter((event) => {
-      if (event.hostId === userId) return true;
-      const moderation = moderationStates.get(event.id);
-      return !moderation?.hidden && !moderation?.removed;
-    });
+    const visibleEvents = (await scope.keep(events)).events;
     return this.wrap(visibleEvents);
   }
 

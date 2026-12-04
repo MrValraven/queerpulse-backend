@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { EventBookmarksService } from './event-bookmarks.service';
+import { EventReadScopeService } from './event-read-scope.service';
 
 // Chainable insert-builder stub (bookmark uses `.insert().into().values().orIgnore().execute()`).
 function insertQbStub() {
@@ -11,9 +12,13 @@ function insertQbStub() {
   return qb;
 }
 
-// Chainable select-builder stub for `listSaved`.
-function selectQbStub(rows: unknown[]) {
-  const qb: Record<string, jest.Mock> = {};
+// Chainable select-builder stub for `listSaved`. `setParameter` and
+// `getParameters` serve the read scope's once-per-builder marker. The type
+// names `andWhere` so specs read its calls without an undefined check.
+type SelectQbStub = Record<string, jest.Mock> & { andWhere: jest.Mock };
+
+function selectQbStub(rows: unknown[]): SelectQbStub {
+  const qb = { andWhere: jest.fn() } as SelectQbStub;
   for (const method of [
     'innerJoin',
     'where',
@@ -21,9 +26,11 @@ function selectQbStub(rows: unknown[]) {
     'orderBy',
     'offset',
     'limit',
+    'setParameter',
   ]) {
     qb[method] = jest.fn().mockReturnValue(qb);
   }
+  qb.getParameters = jest.fn().mockReturnValue({});
   qb.getMany = jest.fn().mockResolvedValue(rows);
   return qb;
 }
@@ -40,8 +47,11 @@ function build() {
     createQueryBuilder: jest.fn(),
     findOne: jest.fn(),
   };
+  // `exists` backs the bookmark write's organizer check; `find` the saved
+  // list's draft fact (F3), which lets host and co-hosts keep their drafts.
   const cohosts = {
     exists: jest.fn().mockResolvedValue(false),
+    find: jest.fn().mockResolvedValue([]),
   };
   // Defaults to "always admit" (`assertViewable`) / "pass every fetched
   // event through unfiltered" (`filterViewable`) — individual tests override
@@ -54,12 +64,25 @@ function build() {
   const blockFilter = {
     excludeBlocked: jest.fn((queryBuilder: unknown) => queryBuilder),
   };
+  // A real read scope over the stubs above, so the cases below still read
+  // the block filter and the audience gate it drives for `savedList`. The
+  // `savedList` row reads no connections, communities or moderation state:
+  // its takedown is SQL (F3) and its space rule sits inside the gate (F5).
+  const readScope = new EventReadScopeService(
+    events as never,
+    cohosts as never,
+    {} as never,
+    {} as never,
+    blockFilter as never,
+    {} as never,
+    audienceGate as never,
+  );
   const service = new EventBookmarksService(
     bookmarks as never,
     events as never,
     cohosts as never,
     audienceGate as never,
-    blockFilter as never,
+    readScope,
   );
   return {
     service,
@@ -240,7 +263,50 @@ describe('EventBookmarksService', () => {
 
       await service.listSaved('me', 0, 20);
 
-      expect(qb.andWhere).not.toHaveBeenCalled();
+      // The one `andWhere` is the takedown (F3); the audience stays on the
+      // fetched rows.
+      expect(qb.andWhere).toHaveBeenCalledTimes(1);
+      const [clause] = qb.andWhere.mock.calls[0] as [string];
+      expect(clause).not.toContain('visibility');
+    });
+
+    // F3: a saved event a moderator hid or removed leaves the saved list, in
+    // the query, so the page comes back full.
+    it('drops a taken down saved event in the query', async () => {
+      const { service, events } = build();
+      const qb = selectQbStub([]);
+      events.createQueryBuilder.mockReturnValue(qb);
+
+      await service.listSaved('me', 0, 20);
+
+      const [clause] = qb.andWhere.mock.calls[0] as [string];
+      expect(clause).toContain(
+        `NOT EXISTS (SELECT 1 FROM "content_moderation" "e_moderation" WHERE "e_moderation"."subject_type" = 'event'`,
+      );
+    });
+
+    // F3: a draft reads as missing on the detail page to everyone but its
+    // organizers, so the saved list drops it the same way.
+    it('drops a saved draft for a viewer who does not organize it and keeps it for its host', async () => {
+      const { service, events } = build();
+      const someoneElsesDraft = {
+        id: 'draft-elsewhere',
+        hostId: 'host',
+        status: 'draft',
+      };
+      const ownDraft = { id: 'draft-own', hostId: 'me', status: 'draft' };
+      const published = {
+        id: 'published-1',
+        hostId: 'host',
+        status: 'published',
+      };
+      events.createQueryBuilder.mockReturnValue(
+        selectQbStub([someoneElsesDraft, ownDraft, published]),
+      );
+
+      const result = await service.listSaved('me', 0, 20);
+
+      expect(result).toEqual([ownDraft, published]);
     });
   });
 

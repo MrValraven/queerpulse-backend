@@ -605,6 +605,7 @@ export type StudioErrorCode =
   | 'studio_access_request_exists'
   | 'studio_access_already_granted'
   | 'studio_access_request_not_found'
+  | 'studio_member_not_found'
   // Studio purchases (QUEERPULSE-STUDIO-PURCHASES-CONTRACT-2026-10-28.md section 7).
   | 'studio_persona_not_found'
   | 'studio_release_type_not_for_sale'
@@ -1083,6 +1084,11 @@ const STUDIO_ERRORS: Readonly<
     status: HttpStatus.NOT_FOUND,
     message: 'This request is no longer waiting.',
   },
+  studio_member_not_found: {
+    status: HttpStatus.NOT_FOUND,
+    message:
+      'There is no member with this id: the account was deleted or never existed.',
+  },
   // Studio purchases (QUEERPULSE-STUDIO-PURCHASES-CONTRACT-2026-10-28.md section 7).
   studio_persona_not_found: {
     status: HttpStatus.NOT_FOUND,
@@ -1270,6 +1276,7 @@ export function studioErrorWithDetails(
 export const STUDIO_AUDIT_ACTIONS = {
   accessGranted: 'studio_access_granted',
   accessRevoked: 'studio_access_revoked',
+  accessRequestDismissed: 'studio_access_request_dismissed',
   releaseTakenDown: 'studio_release_taken_down',
   releaseRestored: 'studio_release_restored',
   disputeUpheld: 'studio_release_dispute_upheld',

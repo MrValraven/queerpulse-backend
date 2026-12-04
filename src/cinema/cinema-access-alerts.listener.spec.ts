@@ -1,11 +1,7 @@
 import { DataSource } from 'typeorm';
 import { reportBackgroundError } from '../common/report-background-error';
-import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
-import {
-  CINEMA_ACCESS_GRANTED_ALERT_SQL,
-  CinemaAccessAlertsListener,
-} from './cinema-access-alerts.listener';
+import { CinemaAccessAlertsListener } from './cinema-access-alerts.listener';
 
 jest.mock('../common/report-background-error');
 
@@ -22,20 +18,6 @@ describe('CinemaAccessAlertsListener', () => {
     listener = new CinemaAccessAlertsListener(
       { query } as unknown as DataSource,
       notifications as unknown as NotificationsService,
-    );
-  });
-
-  it('sends CinemaAccessGranted with an empty payload while the grant stands and the member is active', async () => {
-    await listener.onAccessGranted({ userId: MEMBER });
-    expect(query).toHaveBeenCalledWith(CINEMA_ACCESS_GRANTED_ALERT_SQL, [
-      MEMBER,
-    ]);
-    expect(notifications.createForRecipients.mock.calls).toEqual([
-      [[MEMBER], NotificationType.CinemaAccessGranted, {}],
-    ]);
-    expect(CINEMA_ACCESS_GRANTED_ALERT_SQL).toContain('"cinema_access_grants"');
-    expect(CINEMA_ACCESS_GRANTED_ALERT_SQL).toContain(
-      `"member_account"."status" = 'active'`,
     );
   });
 

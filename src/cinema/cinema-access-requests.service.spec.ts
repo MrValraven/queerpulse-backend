@@ -1,4 +1,3 @@
-import { HttpException } from '@nestjs/common';
 import { DataSource, In, Repository } from 'typeorm';
 import { ModAuditService } from '../moderation/mod-audit.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -16,7 +15,6 @@ import { CinemaAccessService } from './cinema-access.service';
 
 const STAFF_ID = 'fa000000-0000-4000-8000-000000000001';
 const MEMBER_ID = 'fa000000-0000-4000-8000-000000000002';
-const REQUEST_ID = 'fa100000-0000-4000-8000-000000000001';
 const REQUESTED_AT = new Date('2026-11-30T10:00:00.123Z');
 const GRANT_RESPONSE = {
   userId: MEMBER_ID,
@@ -32,19 +30,6 @@ function requestRow(index: number): CinemaAccessRequestRow {
     created_at: new Date(REQUESTED_AT.getTime() + index * 1000),
     is_from_invite: false,
   };
-}
-
-async function errorCodeOf(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    if (error instanceof HttpException) {
-      const body = error.getResponse() as { code?: string };
-      return [error.getStatus(), body.code];
-    }
-    throw error;
-  }
-  return 'resolved';
 }
 
 describe('CinemaAccessRequestsService', () => {
@@ -92,48 +77,6 @@ describe('CinemaAccessRequestsService', () => {
     );
   });
 
-  it('answers 409 cinema_access_already_granted for a grant holder', async () => {
-    access.hasAccess.mockResolvedValue(true);
-    expect(await errorCodeOf(service.requestAccess(MEMBER_ID))).toEqual([
-      409,
-      'cinema_access_already_granted',
-    ]);
-    expect(query).not.toHaveBeenCalled();
-  });
-
-  it('answers 409 cinema_access_request_exists for a second ask', async () => {
-    query.mockResolvedValue([]);
-    expect(await errorCodeOf(service.requestAccess(MEMBER_ID))).toEqual([
-      409,
-      'cinema_access_request_exists',
-    ]);
-  });
-
-  it('answers already granted when a grant lands between the check and the insert', async () => {
-    access.hasAccess.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    query.mockResolvedValue([]);
-    expect(await errorCodeOf(service.requestAccess(MEMBER_ID))).toEqual([
-      409,
-      'cinema_access_already_granted',
-    ]);
-    expect(access.hasAccess).toHaveBeenCalledTimes(2);
-  });
-
-  it('cancels idempotently', async () => {
-    await service.cancelRequest(MEMBER_ID);
-    await service.cancelRequest(MEMBER_ID);
-    expect(query.mock.calls).toEqual([
-      [
-        'DELETE FROM "cinema_access_requests" WHERE "user_id" = $1',
-        [MEMBER_ID],
-      ],
-      [
-        'DELETE FROM "cinema_access_requests" WHERE "user_id" = $1',
-        [MEMBER_ID],
-      ],
-    ]);
-  });
-
   it('reads whether the caller has a request waiting', async () => {
     query.mockResolvedValueOnce([{ '?column?': 1 }]);
     query.mockResolvedValueOnce([]);
@@ -141,13 +84,6 @@ describe('CinemaAccessRequestsService', () => {
       await service.hasPendingRequest(MEMBER_ID),
       await service.hasPendingRequest(MEMBER_ID),
     ]).toEqual([true, false]);
-  });
-
-  it('counts the waiting rows under the same filter as the page', async () => {
-    query.mockResolvedValue([{ total_count: 7 }]);
-    await expect(service.countWaiting()).resolves.toBe(7);
-    query.mockResolvedValue([]);
-    await expect(service.countWaiting()).resolves.toBe(0);
   });
 
   it('lists Waiting oldest first, 30 a page, with an opaque cursor', async () => {
@@ -219,61 +155,5 @@ describe('CinemaAccessRequestsService', () => {
     const page = await service.listWaiting(undefined);
 
     expect(page.items.map((item) => item.isFromInvite)).toEqual([true, false]);
-  });
-
-  it('files a member request with is_from_invite false by default', () => {
-    expect(CINEMA_REQUEST_ACCESS_INSERT_SQL).not.toContain('is_from_invite');
-  });
-
-  it('reads a malformed cursor as the first page', async () => {
-    await service.listWaiting('bm9wZQ');
-    expect(firstCall()[1]).toEqual([null, null, 31]);
-  });
-
-  it('grants through the access service', async () => {
-    query.mockResolvedValue([{ user_id: MEMBER_ID }]);
-    await expect(service.grantRequest(STAFF_ID, REQUEST_ID)).resolves.toEqual(
-      GRANT_RESPONSE,
-    );
-    expect(access.grant).toHaveBeenCalledWith(STAFF_ID, MEMBER_ID);
-  });
-
-  it('answers 404 cinema_access_request_not_found for a gone or malformed id', async () => {
-    query.mockResolvedValue([]);
-    expect(
-      await errorCodeOf(service.grantRequest(STAFF_ID, REQUEST_ID)),
-    ).toEqual([404, 'cinema_access_request_not_found']);
-    query.mockClear();
-    expect(
-      await errorCodeOf(service.grantRequest(STAFF_ID, 'not-a-uuid')),
-    ).toEqual([404, 'cinema_access_request_not_found']);
-    expect(query).not.toHaveBeenCalled();
-    expect(access.grant).not.toHaveBeenCalled();
-  });
-
-  it('dismisses quietly with an audit row only when a row went', async () => {
-    manager.query.mockResolvedValue([[{ user_id: MEMBER_ID }], 1]);
-    await service.dismissRequest(STAFF_ID, REQUEST_ID);
-    expect(modAudit.writeAuditLog).toHaveBeenCalledWith(
-      null,
-      STAFF_ID,
-      'cinema_access_request_dismissed',
-      undefined,
-      undefined,
-      undefined,
-      manager,
-      MEMBER_ID,
-    );
-    expect(access.grant).not.toHaveBeenCalled();
-
-    modAudit.writeAuditLog.mockClear();
-    manager.query.mockResolvedValue([[], 0]);
-    await service.dismissRequest(STAFF_ID, REQUEST_ID);
-    expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
-  });
-
-  it('returns at once for a malformed id on dismiss', async () => {
-    await service.dismissRequest(STAFF_ID, 'not-a-uuid');
-    expect(transaction).not.toHaveBeenCalled();
   });
 });

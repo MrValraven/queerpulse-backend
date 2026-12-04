@@ -63,6 +63,7 @@ import {
   PUBLIC_READ_CACHE,
   PUBLIC_READ_CDN_CACHE,
 } from '../common/public-read-cache';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 // M3 (fix round 2): `SubprofileVisibility`'s three levels, widest first.
 // Backs `SubprofilesController.isNarrowingVisibilityOnly`'s current-versus-
@@ -418,6 +419,7 @@ export class SubprofilesController {
     return this.subprofilesService.getOwnedDTO(user.userId, id);
   }
 
+  @AcceptsStorageKeys('shared-upload', 'persona')
   @Patch(':id')
   @ApiOperation({ summary: 'Update a subprofile’s core fields' })
   @ApiOkResponse({ description: 'The updated subprofile (owner-facing view).' })
@@ -527,6 +529,7 @@ export class SubprofilesController {
     return this.subprofilesService.changeKind(user.userId, id, dto.kind);
   }
 
+  @AcceptsStorageKeys('shared-upload', 'persona')
   @Put(':id/sections/:section')
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({ summary: 'Replace all items in one section of a subprofile' })

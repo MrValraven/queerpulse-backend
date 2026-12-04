@@ -4,6 +4,7 @@ import { DataSource, Repository } from 'typeorm';
 import { MemberLookup } from '../common/member-ref';
 import { unlinkedPersonaByIdSql } from '../subprofiles/persona-creator-gates';
 import { Profile } from '../users/entities/profile.entity';
+import { STUDIO_ACCESS } from './studio-access.feature';
 import { notBlockedEitherWaySql } from './studio-discovery-sql';
 import { keysetCursorParameters, toKeysetPage } from './studio-keyset-page';
 import { toStudioPlaylistPerson } from './studio-playlist-response';
@@ -47,7 +48,7 @@ export const RELEASE_WALL_SQL = `WITH "eligible" AS (
        "purchase"."release_id" = $1::uuid
        OR "purchase"."track_id" IN (SELECT "wall_track"."id" FROM "studio_tracks" "wall_track" WHERE "wall_track"."release_id" = $1::uuid)
      )
-     AND EXISTS (SELECT 1 FROM "studio_access_grants" "wall_grant" WHERE "wall_grant"."user_id" = "purchase"."buyer_user_id")
+     AND ${STUDIO_ACCESS.holdsGrantSql('wall_grant', '"purchase"."buyer_user_id"')}
      AND (
        (
          "purchase"."is_shown_as_persona"

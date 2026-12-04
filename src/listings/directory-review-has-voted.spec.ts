@@ -8,8 +8,8 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { SafeSpaceBadgeService } from '../safe-space-nominations/safe-space-badge.service';
 import { SafeSpaceMemberVouch } from '../safe-space-vouches/entities/safe-space-vouch.entity';
 import { SavedItem } from '../saved/entities/saved-item.entity';
-import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
-import { StorageService } from '../storage/storage.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { Profile } from '../users/entities/profile.entity';
 import { DirectoryService } from './directory.service';
 import { ListingReviewHelpfulVote } from './entities/listing-review-helpful-vote.entity';
@@ -206,16 +206,8 @@ describe('DirectoryService review reads hasVoted', () => {
           useValue: { find: jest.fn().mockResolvedValue([]) },
         },
         {
-          provide: SlotPhotoKeysService,
-          useValue: {
-            adoptPhotoKeyForSlot: jest.fn((value: string) =>
-              Promise.resolve(value),
-            ),
-            replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
-              Promise.resolve(values),
-            ),
-            discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
-          },
+          provide: ImageSlots,
+          useValue: new ImageSlots(new InMemoryImageSlotStore()),
         },
         {
           provide: ContentModerationService,
@@ -229,7 +221,6 @@ describe('DirectoryService review reads hasVoted', () => {
           provide: MediaCropService,
           useValue: { getMany: jest.fn().mockResolvedValue(new Map()) },
         },
-        { provide: StorageService, useValue: {} },
         {
           provide: DataSource,
           useValue: {

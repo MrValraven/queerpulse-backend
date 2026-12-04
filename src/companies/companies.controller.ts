@@ -35,6 +35,7 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 @Feature('companies')
 @ApiTags('Companies')
@@ -71,6 +72,7 @@ export class CompaniesController {
     return this.companiesService.create(user.userId, dto);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':slug')
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({ summary: 'Update a company you own.' })

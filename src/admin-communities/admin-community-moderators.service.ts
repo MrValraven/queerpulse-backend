@@ -10,6 +10,7 @@ import { In, Repository } from 'typeorm';
 import { escapeLikeTerm } from '../common/like-escape';
 import { MemberLookup } from '../common/member-ref';
 import { CommunityGovernanceLogService } from '../communities/community-governance-log.service';
+import { communityMemberNotOnRosterError } from '../communities/community-roster-errors';
 import { GovernanceLogAction } from '../communities/entities/community-governance-log.entity';
 import {
   CommunityMember,
@@ -329,7 +330,7 @@ export class AdminCommunityModeratorsService {
       where: { communityId, userId },
     });
     if (!membership) {
-      throw new NotFoundException('Member not found on this community roster');
+      throw communityMemberNotOnRosterError();
     }
     return membership;
   }

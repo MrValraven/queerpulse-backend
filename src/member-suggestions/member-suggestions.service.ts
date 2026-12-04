@@ -9,6 +9,7 @@ import {
 } from '../connections/entities/connection.entity';
 import { ConnectionsService } from '../connections/connections.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { MEMBER_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -49,12 +50,6 @@ const MAX_ROSTER_ROWS_SCANNED = 600;
 const MAX_FRIEND_OF_FRIEND_EDGES = 600;
 const MAX_INTEREST_MATCHES = 200;
 const MAX_CANDIDATES = 300;
-
-/** The moderation subject type members are reported under. Mirrors
- *  `ProfilesService.MEMBER_SUBJECT_TYPE`, which is private to that service; a
- *  report can key a member by either their slug or their user id, so both are
- *  checked. */
-const MEMBER_SUBJECT_TYPE = 'member';
 
 /** A candidate that survived every exclusion, with its facts resolved. */
 interface ScoredCandidate {
@@ -544,31 +539,14 @@ export class MemberSuggestionsService {
    * Post-query rather than in-query, and that is fine here: this endpoint
    * fetches a bounded pool and then takes its top few, so there is no `LIMIT`
    * to under-fill. A member can be reported under either their slug or their
-   * user id, so both keys are checked, matching `ProfilesService`.
+   * user id; `MEMBER_MODERATION_SUBJECT` checks both keys in one lookup, the
+   * same rule `ProfilesService` applies.
    */
   private async dropTakenDown(candidates: Profile[]): Promise<Profile[]> {
-    if (!candidates.length) {
-      return candidates;
-    }
-    const subjectIds = candidates.flatMap((profile) => [
-      profile.slug,
-      profile.userId,
-    ]);
-    const states = await this.contentModeration.statesForAnyType(
-      [MEMBER_SUBJECT_TYPE],
-      subjectIds,
+    return MEMBER_MODERATION_SUBJECT.dropTakenDown(
+      this.contentModeration,
+      candidates,
     );
-    if (!states.size) {
-      return candidates;
-    }
-    return candidates.filter((profile) => {
-      const bySlug = states.get(profile.slug);
-      const byUserId = states.get(profile.userId);
-      const isTakenDown = [bySlug, byUserId].some(
-        (state) => !!state && (state.hidden || state.removed),
-      );
-      return !isTakenDown;
-    });
   }
 }
 

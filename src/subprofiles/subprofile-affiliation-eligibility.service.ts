@@ -16,6 +16,12 @@ import {
 } from '../events/entities/event-lineup-entry.entity';
 import { EventRsvp, RsvpStatus } from '../events/entities/event-rsvp.entity';
 import {
+  EVENT_MODERATION_SUBJECT_TYPE,
+  outsideEverySpaceSql,
+} from '../events/event-read-surfaces';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { isTakenDownState } from '../content-moderation/moderation-subject';
+import {
   Event,
   EventStatus,
   EventVisibility,
@@ -32,7 +38,9 @@ import {
 import { SubprofileMember } from './entities/subprofile-member.entity';
 import {
   FlashDayEventRef,
+  flashDayEventIdOutsideEverySpace,
   flashDayEventSlugOf,
+  flashDayOutsideEverySpaceSql,
   isLinkableFlashDayEvent,
   toFlashDayEventRef,
 } from './flash-day-event-links';
@@ -86,6 +94,19 @@ export function hasQualifyingOwner(
   );
 }
 
+// F62: the in-query form of `takenDownEventIds` for the two pickers, over
+// the events row aliased `event`. An event a moderator hid or removed under
+// `EVENT_MODERATION_SUBJECT_TYPE` stays out, inside the query, so the cap
+// counts only options the owner can save. Binds
+// `:eventTakedownSubjectType`.
+export const PICKER_EVENT_NOT_TAKEN_DOWN_SQL = `NOT EXISTS (
+    SELECT 1 FROM "content_moderation" "event_takedown"
+    WHERE "event_takedown"."subject_type" = :eventTakedownSubjectType
+      AND "event_takedown"."subject_id" = "event"."id"::text
+      AND ("event_takedown"."hidden_at" IS NOT NULL
+        OR "event_takedown"."removed_at" IS NOT NULL)
+  )`;
+
 // The distinct hosts of `eventRows`, for one batched block lookup. A hostless
 // event has nobody to block, so it adds nothing.
 function hostIdsOf(eventRows: Pick<Event, 'hostId'>[]): string[] {
@@ -131,7 +152,25 @@ export class SubprofileAffiliationEligibilityService {
     @InjectRepository(Community)
     private readonly communities: Repository<Community>,
     private readonly blockFilter: BlockFilterService,
+    // F62: event takedown states for the flash day reads and the "Part of"
+    // save (`takenDownEventIds`).
+    private readonly contentModeration: ContentModerationService,
   ) {}
+
+  // F62: the ids among `eventIds` a moderator took down, hidden or removed
+  // under `EVENT_MODERATION_SUBJECT_TYPE`, the rule the persona page applies
+  // to its event chips. One read for the batch, none for an empty list.
+  async takenDownEventIds(eventIds: readonly string[]): Promise<Set<string>> {
+    const moderationStates = await this.contentModeration.statesFor(
+      EVENT_MODERATION_SUBJECT_TYPE,
+      eventIds,
+    );
+    return new Set(
+      eventIds.filter((eventId) =>
+        isTakenDownState(moderationStates.get(eventId)),
+      ),
+    );
+  }
 
   // subprofileId -> every owner of that persona. The owner/co-owner gate
   // (`SubprofileMembershipService.isMember`) reads `subprofile_members`, and
@@ -262,8 +301,9 @@ export class SubprofileAffiliationEligibilityService {
   // `replaceAffiliations`' save rules, for the "Part of" picker. Only the
   // requester's own memberships and RSVPs are read: a co-owner's private
   // memberships stay theirs, and the any-owner rule at save and read keeps a
-  // co-owner's existing links alive anyway. Events must be published and not
-  // invite-only; communities must not be private or archived; and the host
+  // co-owner's existing links alive anyway. Events must be published, not
+  // invite-only and clear of a moderator takedown (F62); communities must
+  // not be private or archived; and the host
   // or owner must not be blocked either way with `personaUserId` (the
   // persona's `userId`, the same party the save-time block check uses) or
   // with `requesterId`. A hostless event or ownerless community passes the
@@ -362,9 +402,11 @@ export class SubprofileAffiliationEligibilityService {
 
   // The save-time check for `flash_days` event links: which of `eventSlugs`
   // this persona may link. A slug passes when its event exists, is published
-  // and `public`, its host is clear of a block either way with the persona's
+  // and `public`, sits outside every space, carries no moderator takedown
+  // (F62), its host is clear of a block either way with the persona's
   // `userId`, and at least one persona owner hosts, co-hosts or plays it as
-  // an accepted lineup act. One events query, one block lookup, then the
+  // an accepted lineup act. One events query, one block lookup beside one
+  // takedown read, then the
   // owner and eligibility lookups, however many slugs are asked about.
   // Linked status is the caller's check.
   async eligibleFlashDayEventSlugs(
@@ -382,8 +424,12 @@ export class SubprofileAffiliationEligibilityService {
     if (!distinctSlugs.length) {
       return eligibleSlugs;
     }
+    // F49: an event a space hosts is never linkable from a persona page.
     const eventRows = await this.events.find({
-      where: { slug: In(distinctSlugs) },
+      where: {
+        slug: In(distinctSlugs),
+        id: flashDayEventIdOutsideEverySpace(),
+      },
       select: {
         id: true,
         slug: true,
@@ -399,12 +445,14 @@ export class SubprofileAffiliationEligibilityService {
       return eligibleSlugs;
     }
 
-    const blockedHostIds = await this.blockFilter.blockedUserIds(
-      persona.userId,
-      hostIdsOf(linkableRows),
-    );
+    const [blockedHostIds, takenDownIds] = await Promise.all([
+      this.blockFilter.blockedUserIds(persona.userId, hostIdsOf(linkableRows)),
+      this.takenDownEventIds(linkableRows.map((event) => event.id)),
+    ]);
     const unblockedRows = linkableRows.filter(
-      (event) => event.hostId === null || !blockedHostIds.has(event.hostId),
+      (event) =>
+        !takenDownIds.has(event.id) &&
+        (event.hostId === null || !blockedHostIds.has(event.hostId)),
     );
     if (!unblockedRows.length) {
       return eligibleSlugs;
@@ -428,14 +476,16 @@ export class SubprofileAffiliationEligibilityService {
 
   // The read-time resolution of `flash_days` event links, owner and public
   // views alike: item id -> the linked event's public fields. The save rules
-  // apply again (a linked persona, a published `public` event, a host clear
-  // of a block with the persona's `userId`, a qualifying owner) plus a block
-  // check between the host and the viewer. An item whose link fails any rule
+  // apply again (a linked persona, a published `public` event with no
+  // moderator takedown, a host clear of a block with the persona's `userId`,
+  // a qualifying owner) plus a block check between the host and the viewer.
+  // A taken-down event drops for every viewer, the owner included (F62).
+  // An item whose link fails any rule
   // has no entry, so the caller can drop its slug from the DTO.
   //
   // Batched over every persona and item: one events query, one viewer block
-  // lookup, one block lookup per distinct persona creator, one owner lookup
-  // and one eligibility lookup.
+  // lookup, one block lookup per distinct persona creator, one owner lookup,
+  // one takedown read and one eligibility lookup.
   async resolveFlashDayEvents(
     viewerId: string,
     personas: Pick<Subprofile, 'id' | 'userId' | 'linkVisibility'>[],
@@ -473,9 +523,11 @@ export class SubprofileAffiliationEligibilityService {
       return linkedEventByItemId;
     }
 
+    // F49: a link to an event a space hosts drops from every view.
     const eventRows = await this.events.find({
       where: {
         slug: In([...new Set(candidateLinks.map((link) => link.eventSlug))]),
+        id: flashDayEventIdOutsideEverySpace(),
       },
       select: {
         id: true,
@@ -513,6 +565,7 @@ export class SubprofileAffiliationEligibilityService {
       viewerBlockedHostIds,
       creatorBlockedHostIdSets,
       ownerIdsBySubprofileId,
+      takenDownIds,
     ] = await Promise.all([
       this.blockFilter.blockedUserIds(viewerId, hostIds),
       Promise.all(
@@ -521,6 +574,7 @@ export class SubprofileAffiliationEligibilityService {
         ),
       ),
       this.ownerIdsFor(subprofileIds),
+      this.takenDownEventIds(linkableRows.map((event) => event.id)),
     ]);
     const blockedHostIdsByCreatorId = new Map(
       creatorIds.map((creatorId, creatorIndex) => [
@@ -537,7 +591,7 @@ export class SubprofileAffiliationEligibilityService {
 
     for (const link of candidateLinks) {
       const event = linkableEventBySlug.get(link.eventSlug);
-      if (!event) {
+      if (!event || takenDownIds.has(event.id)) {
         continue;
       }
       const isHostBlocked =
@@ -627,11 +681,21 @@ export class SubprofileAffiliationEligibilityService {
       eventQuery.andWhere('event.visibility = :public', {
         public: EventVisibility.Public,
       });
+      // F49: the flash day picker offers no event a space hosts.
+      eventQuery.andWhere(flashDayOutsideEverySpaceSql('event'));
     } else {
       eventQuery.andWhere('event.visibility != :inviteOnly', {
         inviteOnly: EventVisibility.InviteOnly,
       });
+      // F49n: a "Part of" link shows on the persona page, which anyone can
+      // read, so this picker offers no event a space hosts either. Same
+      // space fact as the flash day picker.
+      eventQuery.andWhere(outsideEverySpaceSql('event'));
     }
+    // F62: both pickers leave out an event a moderator took down.
+    eventQuery.andWhere(PICKER_EVENT_NOT_TAKEN_DOWN_SQL, {
+      eventTakedownSubjectType: EVENT_MODERATION_SUBJECT_TYPE,
+    });
     this.blockFilter.excludeBlocked(
       eventQuery,
       personaUserId,

@@ -438,8 +438,9 @@ export class CommunityMembershipService {
    * today), called here per community so the two can never disagree.
    *
    * Backs the `community` tier of the batch gathering paths
-   * (`EventAudienceGateService.filterViewable` and `scopedVisibilityWhere`),
-   * so a tag, a saved list, the pulse, browse and search admit exactly the
+   * (`EventAudienceGateService.filterViewable` and the `discoverable` audience
+   * in `src/events/event-read-surfaces.ts`), so a tag, a saved list, the
+   * pulse, browse and search admit exactly the
    * community-tier gatherings the detail page opens.
    *
    * Two queries, whatever the roster size: the user's roster rows with their

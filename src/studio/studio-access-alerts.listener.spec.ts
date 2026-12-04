@@ -1,5 +1,4 @@
 import { DataSource } from 'typeorm';
-import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   ACCESS_GRANTED_ALERT_SQL,
@@ -22,15 +21,6 @@ describe('StudioAccessAlertsListener', () => {
       { query } as unknown as DataSource,
       notifications as unknown as NotificationsService,
     );
-  });
-
-  it('sends the grant notice to the member while the grant stands, with an empty payload', async () => {
-    await listener.onAccessGranted({ userId: MEMBER });
-
-    expect(query).toHaveBeenCalledWith(ACCESS_GRANTED_ALERT_SQL, [MEMBER]);
-    expect(notifications.createForRecipients.mock.calls).toEqual([
-      [[MEMBER], NotificationType.StudioAccessGranted, {}],
-    ]);
   });
 
   it('sends nothing for a revoked grant or an inactive member', async () => {

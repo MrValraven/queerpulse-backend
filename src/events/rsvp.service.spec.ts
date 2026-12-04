@@ -24,7 +24,7 @@ import {
   RSVP_GUEST_CAP_MESSAGE,
   RSVPS_CLOSED_MESSAGE,
 } from './gathering-extras';
-import { RsvpService } from './rsvp.service';
+import { RsvpService, WAITLIST_MEMBER_OUTSIDE_SPACE } from './rsvp.service';
 
 describe('RsvpService', () => {
   let service: RsvpService;
@@ -34,7 +34,12 @@ describe('RsvpService', () => {
   // the shared gate (see `EventAudienceGateService`) — defaults to "allow"
   // (matches every non-invite_only fixture below, none of which set
   // `visibility`); the two invite-only tests override this per-case.
-  let audienceGate: { assertViewable: jest.Mock };
+  // F61: `candidatesInsideHostingSpaces` is the space rule the waitlist
+  // promotions apply when a community leads the event. Defaults to admitting
+  // every candidate.
+  let audienceGate: { assertViewable: jest.Mock } & jest.Mocked<
+    Pick<EventAudienceGateService, 'candidatesInsideHostingSpaces'>
+  >;
   // LOC-08: `assertMayRsvp` refuses a member who has blocked, or been blocked
   // by, the host. Defaults to "no block" so the capacity/waitlist cases below
   // exercise their own rule; the block rule itself is covered where it is
@@ -147,6 +152,19 @@ describe('RsvpService', () => {
     eventRepo = { findOne: jest.fn().mockResolvedValue(null) };
     audienceGate = {
       assertViewable: jest.fn().mockResolvedValue(undefined),
+      candidatesInsideHostingSpaces: jest.fn<
+        ReturnType<EventAudienceGateService['candidatesInsideHostingSpaces']>,
+        Parameters<EventAudienceGateService['candidatesInsideHostingSpaces']>
+      >((events, candidateUserIdsByEventId) =>
+        Promise.resolve(
+          new Map(
+            events.map((event) => [
+              event.id,
+              new Set(candidateUserIdsByEventId.get(event.id) ?? []),
+            ]),
+          ),
+        ),
+      ),
     };
     blockFilter = {
       isBlockedEitherWay: jest.fn().mockResolvedValue(false),
@@ -847,6 +865,221 @@ describe('RsvpService', () => {
       'event.waitlist_promoted',
       expect.objectContaining({ userId: 'h3' }),
     );
+  });
+
+  // F61: waitlist promotion follows the space rule by effective role. The
+  // rule itself (members with a role and parent staff pass, the host and
+  // co-hosts pass, a member who left is refused) is the gate's own spec,
+  // `EventAudienceGateService.candidatesInsideHostingSpaces`; these cases pin
+  // what this service does with its answer.
+  describe('waitlist promotion and the space rule (F61)', () => {
+    const spaceEvent = {
+      id: 'e1',
+      slug: 'e',
+      status: EventStatus.Published,
+      hostId: 'host',
+      communityId: 'space-1',
+      capacity: 1,
+    };
+    const leftWaiter = {
+      id: 'w-left',
+      eventId: 'e1',
+      userId: 'u-left',
+      status: RsvpStatus.Waitlisted,
+      waitlistPosition: 1,
+      guestCount: 0,
+    };
+    const stayedWaiter = {
+      id: 'w-stayed',
+      eventId: 'e1',
+      userId: 'u-stayed',
+      status: RsvpStatus.Waitlisted,
+      waitlistPosition: 2,
+      guestCount: 0,
+    };
+
+    it('skips a waiter who left the space and seats the next admitted one', async () => {
+      managerFindOne.mockResolvedValue(spaceEvent);
+      goingSeats = 0;
+      rsvpRepo.find.mockResolvedValue([leftWaiter, stayedWaiter]);
+      audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+        new Map([['e1', new Set(['u-stayed'])]]),
+      );
+
+      await service.reconcileWaitlist('e');
+
+      expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledWith(
+        [spaceEvent],
+        new Map([['e1', ['u-left', 'u-stayed']]]),
+      );
+      expect(rsvpQueryBuilder.where).toHaveBeenCalledWith(
+        'id IN (:...waitlistHeadIds)',
+        { waitlistHeadIds: ['w-stayed'] },
+      );
+      expect(emitter.emit).toHaveBeenCalledTimes(1);
+      expect(emitter.emit).toHaveBeenCalledWith(
+        'event.waitlist_promoted',
+        expect.objectContaining({ eventId: 'e1', userId: 'u-stayed' }),
+      );
+    });
+
+    it('leaves a refused waiter on the waitlist with their place', async () => {
+      managerFindOne.mockResolvedValue(spaceEvent);
+      goingSeats = 0;
+      rsvpRepo.find.mockResolvedValue([leftWaiter]);
+      audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+        new Map([['e1', new Set<string>()]]),
+      );
+
+      await service.reconcileWaitlist('e');
+
+      // No status change, no delete and no renumbering: nothing is written,
+      // so a rejoin can still promote them from the same place.
+      expect(rsvpQueryBuilder.update).not.toHaveBeenCalled();
+      expect(rsvpRepo.save).not.toHaveBeenCalled();
+      expect(rsvpRepo.update).not.toHaveBeenCalled();
+      expect(leftWaiter.status).toBe(RsvpStatus.Waitlisted);
+      expect(leftWaiter.waitlistPosition).toBe(1);
+      expect(emitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('promotes only admitted waiters by id on an unlimited event', async () => {
+      managerFindOne.mockResolvedValue({ ...spaceEvent, capacity: null });
+      rsvpRepo.find.mockResolvedValue([leftWaiter, stayedWaiter]);
+      audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+        new Map([['e1', new Set(['u-stayed'])]]),
+      );
+      (rsvpQueryBuilder.execute as jest.Mock).mockResolvedValue({
+        raw: [{ user_id: 'u-stayed' }],
+      });
+
+      await service.reconcileWaitlist('e');
+
+      expect(rsvpQueryBuilder.where).toHaveBeenCalledWith(
+        'id IN (:...admittedWaiterIds)',
+        { admittedWaiterIds: ['w-stayed'] },
+      );
+      expect(rsvpQueryBuilder.where).not.toHaveBeenCalledWith(
+        'event_id = :eventId',
+        { eventId: 'e1' },
+      );
+      expect(emitter.emit).toHaveBeenCalledTimes(1);
+      expect(emitter.emit).toHaveBeenCalledWith(
+        'event.waitlist_promoted',
+        expect.objectContaining({ eventId: 'e1', userId: 'u-stayed' }),
+      );
+    });
+
+    it('promotes nobody on an unlimited event when every waiter left', async () => {
+      managerFindOne.mockResolvedValue({ ...spaceEvent, capacity: null });
+      rsvpRepo.find.mockResolvedValue([leftWaiter]);
+      audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+        new Map([['e1', new Set<string>()]]),
+      );
+
+      await service.reconcileWaitlist('e');
+
+      expect(rsvpQueryBuilder.update).not.toHaveBeenCalled();
+      expect(emitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('refuses a manual promote of a member who left the space, with the reason code', async () => {
+      profileRepo.findOne.mockResolvedValue({ userId: 'u-left' });
+      managerFindOne.mockResolvedValue(spaceEvent);
+      rsvpRepo.findOne.mockResolvedValue({ ...leftWaiter });
+      audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+        new Map([['e1', new Set<string>()]]),
+      );
+
+      const outcome = service.promoteAttendee('e', 'host', 'left-member');
+
+      await expect(outcome).rejects.toBeInstanceOf(ConflictException);
+      await expect(outcome).rejects.toMatchObject({
+        response: { statusCode: 409, code: WAITLIST_MEMBER_OUTSIDE_SPACE },
+      });
+      expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledWith(
+        [spaceEvent],
+        new Map([['e1', ['u-left']]]),
+      );
+      expect(rsvpRepo.save).not.toHaveBeenCalled();
+      expect(emitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('promotes a waitlisted co-host the space rule passes', async () => {
+      profileRepo.findOne.mockResolvedValue({ userId: 'cohost' });
+      managerFindOne.mockResolvedValue(spaceEvent);
+      goingSeats = 0;
+      rsvpRepo.findOne.mockResolvedValue({
+        ...leftWaiter,
+        id: 'w-cohost',
+        userId: 'cohost',
+      });
+      // The gate passes the host and co-hosts of a space event whatever their
+      // roster rows say; the event it is handed carries the host id.
+      audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+        new Map([['e1', new Set(['cohost'])]]),
+      );
+
+      await service.promoteAttendee('e', 'host', 'cohost-member');
+
+      expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledWith(
+        [expect.objectContaining({ id: 'e1', hostId: 'host' })],
+        new Map([['e1', ['cohost']]]),
+      );
+      expect(rsvpRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'cohost',
+          status: RsvpStatus.Going,
+          waitlistPosition: null,
+        }),
+      );
+      expect(emitter.emit).toHaveBeenCalledWith(
+        'event.waitlist_promoted',
+        expect.objectContaining({ eventId: 'e1', userId: 'cohost' }),
+      );
+    });
+
+    it('reads no space role when no community leads the event', async () => {
+      managerFindOne.mockResolvedValue({ ...spaceEvent, communityId: null });
+      goingSeats = 0;
+      rsvpRepo.find.mockResolvedValue([leftWaiter, stayedWaiter]);
+
+      await service.reconcileWaitlist('e');
+
+      profileRepo.findOne.mockResolvedValue({ userId: 'u-left' });
+      rsvpRepo.findOne.mockResolvedValue({ ...leftWaiter });
+      goingSeats = 0;
+      await service.promoteAttendee('e', 'host', 'left-member');
+
+      expect(audienceGate.candidatesInsideHostingSpaces).not.toHaveBeenCalled();
+      expect(emitter.emit).toHaveBeenCalledWith(
+        'event.waitlist_promoted',
+        expect.objectContaining({ eventId: 'e1', userId: 'u-left' }),
+      );
+    });
+
+    it('reads no space role on an unlimited event no community leads', async () => {
+      managerFindOne.mockResolvedValue({
+        ...spaceEvent,
+        communityId: null,
+        capacity: null,
+      });
+      (rsvpQueryBuilder.execute as jest.Mock).mockResolvedValue({
+        raw: [{ user_id: 'u-left' }],
+      });
+
+      await service.reconcileWaitlist('e');
+
+      expect(audienceGate.candidatesInsideHostingSpaces).not.toHaveBeenCalled();
+      expect(rsvpRepo.find).not.toHaveBeenCalled();
+      expect(rsvpQueryBuilder.where).toHaveBeenCalledWith(
+        'event_id = :eventId',
+        { eventId: 'e1' },
+      );
+    });
   });
 
   // Both tests below cover `RsvpService`'s OWN responsibility post-fix-round-1:

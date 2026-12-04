@@ -119,6 +119,7 @@ describeWithDatabase('Studio access requests on real Postgres', () => {
       dataSource,
       dataSource.getRepository(Profile),
       accessService,
+      modAudit,
     );
   }, 120000);
 

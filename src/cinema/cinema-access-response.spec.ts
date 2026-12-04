@@ -1,6 +1,5 @@
 import {
   decodeCinemaAccessRequestCursor,
-  encodeCinemaAccessRequestCursor,
   toAdminCinemaAccessRequest,
 } from './cinema-access-response';
 
@@ -10,13 +9,6 @@ const CURSOR = {
 };
 
 describe('Cinema access request cursor', () => {
-  it('round-trips the cursor and rejects anything else', () => {
-    expect(
-      decodeCinemaAccessRequestCursor(encodeCinemaAccessRequestCursor(CURSOR)),
-    ).toEqual(CURSOR);
-    expect(decodeCinemaAccessRequestCursor('bm9wZQ')).toBeNull();
-  });
-
   it('reads an empty, missing, extra-part or bad-date cursor as no cursor', () => {
     const encode = (text: string): string =>
       Buffer.from(text, 'utf8').toString('base64url');

@@ -13,7 +13,6 @@ import { OptionalJwtAuthGuard } from '../auth/guards/optional-jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { FEATURE_KEY } from '../common/feature.decorator';
 import { PublicCopiesModule } from '../public-copies/public-copies.module';
-import { PERSONA_SCOPED_KEY_HANDLERS } from '../storage/shared-upload-handlers';
 import { UserRole } from '../users/entities/user.entity';
 import { AdminPersonaPostsController } from './admin-persona-posts.controller';
 import { PersonaPostEditsController } from './persona-post-edits.controller';
@@ -175,14 +174,5 @@ describe('Persona post controllers', () => {
       'Spam',
       undefined,
     );
-  });
-
-  it('lets the two post writes carry a persona-scoped photo key', () => {
-    expect(
-      PERSONA_SCOPED_KEY_HANDLERS.has('PersonaPostsController.create'),
-    ).toBe(true);
-    expect(
-      PERSONA_SCOPED_KEY_HANDLERS.has('PersonaPostEditsController.update'),
-    ).toBe(true);
   });
 });

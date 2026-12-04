@@ -27,6 +27,7 @@ import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
 import { UpdatePersonaPostDto } from './dto/update-persona-post.dto';
 import { PersonaPost } from './persona-post-response';
 import { SubprofilePostsService } from './subprofile-posts.service';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 // Studio v3: edit or delete one persona post. A post the caller cannot edit
 // answers the same 404 as a missing one.
@@ -40,6 +41,7 @@ export class PersonaPostEditsController {
   // Named `update` on purpose: `PERSONA_SCOPED_KEY_HANDLERS` lists
   // `PersonaPostEditsController.update`, so the stored photo key may ride
   // back in the body.
+  @AcceptsStorageKeys('persona')
   @Patch(':postId')
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({ summary: 'Edit an update. Edits never alert.' })

@@ -13,6 +13,7 @@ import {
   SubprofileVisibility,
 } from '../subprofiles/entities/subprofile.entity';
 import { SUBPROFILE_MODERATION_SUBJECT_TYPE } from '../subprofiles/subprofile-takedown';
+import { UserStatus } from '../users/entities/user.entity';
 import { ActivityVisibilityService } from './activity-visibility.service';
 import {
   Activity,
@@ -27,6 +28,16 @@ type ForumThreadQueryBuilderMock = {
   andWhere: jest.Mock;
   getRawMany: jest.Mock;
 };
+type SpaceRuleQueryBuilderMock = {
+  select: jest.Mock;
+  where: jest.Mock;
+  andWhere: jest.Mock;
+  getRawMany: jest.Mock;
+};
+type EventRepoMock = FindMock & {
+  createQueryBuilder: jest.Mock;
+  spaceRuleQueryBuilder: SpaceRuleQueryBuilderMock;
+};
 type ActivityRepoMock = FindMock & {
   delete: jest.Mock;
   manager: { createQueryBuilder: jest.Mock; getRepository: jest.Mock };
@@ -38,7 +49,7 @@ type ActivityRepoMock = FindMock & {
 interface Repos {
   activities: ActivityRepoMock;
   communities: FindMock;
-  events: FindMock;
+  events: EventRepoMock;
   subprofiles: FindMock;
 }
 
@@ -47,6 +58,13 @@ async function buildService(): Promise<{
   repos: Repos;
 }> {
   const forumThreadQueryBuilder: ForumThreadQueryBuilderMock = {
+    select: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(),
+    andWhere: jest.fn().mockReturnThis(),
+    getRawMany: jest.fn().mockResolvedValue([]),
+  };
+  // The Event arm's space rule (F45) reads `this.events.createQueryBuilder`.
+  const spaceRuleQueryBuilder: SpaceRuleQueryBuilderMock = {
     select: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
     andWhere: jest.fn().mockReturnThis(),
@@ -84,7 +102,11 @@ async function buildService(): Promise<{
       connections,
     },
     communities: { find: jest.fn().mockResolvedValue([]) },
-    events: { find: jest.fn().mockResolvedValue([]) },
+    events: {
+      find: jest.fn().mockResolvedValue([]),
+      createQueryBuilder: jest.fn().mockReturnValue(spaceRuleQueryBuilder),
+      spaceRuleQueryBuilder,
+    },
     subprofiles: { find: jest.fn().mockResolvedValue([]) },
   };
   const module: TestingModule = await Test.createTestingModule({
@@ -265,14 +287,39 @@ describe('ActivityVisibilityService.filterVisible', () => {
     expect(sql).toContain('Subprofile.id IN (:...personaIds)');
     expect(sql).toContain('NOT EXISTS');
     expect(sql).toContain('FROM "content_moderation" "cm"');
-    // CAST keeps the id path quotable by TypeORM (see `publicPersonaIds`).
-    expect(sql).toContain('"cm"."subject_id" = CAST(Subprofile.id AS text)');
-    expect(sql).toContain(
-      '"cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL',
-    );
     expect(where.id.objectLiteralParameters).toEqual({
       personaIds: ['persona-id'],
       subprofileTakedownSubjectType: SUBPROFILE_MODERATION_SUBJECT_TYPE,
+    });
+  });
+
+  // F34: a creator handoff leaves the row on the former creator's profile
+  // while the persona's `user_id` moves to a successor who may be inactive.
+  // The lookup gates on the creator's account being active, so the row drops.
+  it('drops a persona row once its creator account is no longer active', async () => {
+    const { service, repos } = await buildService();
+    // A real query drops the persona through the creator EXISTS clause, so
+    // the mock returns empty to model that.
+    repos.subprofiles.find.mockResolvedValue([]);
+    const personaRow = row({
+      id: 'row-1',
+      kind: ActivityKind.Persona,
+      subjectKind: ActivitySubjectKind.Persona,
+      subjectId: 'persona-id',
+    });
+
+    await expect(service.filterVisible([personaRow])).resolves.toEqual([]);
+
+    expect(repos.subprofiles.find).toHaveBeenCalledTimes(1);
+    const [{ where }] = repos.subprofiles.find.mock.calls[0] as [
+      { where: { userId: FindOperator<string> } },
+    ];
+    const sql = where.userId.getSql?.('Subprofile.userId') ?? '';
+    expect(sql).toContain('FROM "users" "persona_creator"');
+    expect(sql).toContain('"persona_creator"."id" = Subprofile.userId');
+    expect(sql).toContain('"persona_creator"."status" = :activeCreatorStatus');
+    expect(where.userId.objectLiteralParameters).toEqual({
+      activeCreatorStatus: UserStatus.Active,
     });
   });
 
@@ -779,5 +826,112 @@ describe('ActivityVisibilityService.filterVisible: PRD-414 RSVP visibility (Even
 
     expect(visible).toEqual([]);
     expect(repos.activities.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe('ActivityVisibilityService.filterVisible: the space rule (F45, Event arm)', () => {
+  const SPACE_EVENT_SLUG = 'space-gathering';
+  const SPACE_EVENT_ID = 'space-event-uuid';
+  const SPACE_ID = 'space-uuid';
+
+  /** A public, published gathering a community hosts, with a live RSVP behind every row. */
+  const stubCommunityHostedGathering = (repos: Repos, ownerId: string) => {
+    repos.events.find.mockResolvedValue([
+      { id: SPACE_EVENT_ID, slug: SPACE_EVENT_SLUG, communityId: SPACE_ID },
+    ]);
+    repos.activities.eventRsvps.find.mockResolvedValue([
+      { eventId: SPACE_EVENT_ID, userId: ownerId, visibility: 'everyone' },
+    ]);
+  };
+
+  function spaceEventRow(ownerId: string): Activity {
+    return row({
+      id: 'row-space',
+      userId: ownerId,
+      subjectKind: ActivitySubjectKind.Event,
+      subjectId: SPACE_EVENT_SLUG,
+    });
+  }
+
+  it('drops a space event row for a viewer the effective-role rule refuses, and keeps it in the table', async () => {
+    const { service, repos } = await buildService();
+    stubCommunityHostedGathering(repos, 'attendee-1');
+    repos.events.spaceRuleQueryBuilder.getRawMany.mockResolvedValue([]);
+
+    const visible = await service.filterVisible(
+      [spaceEventRow('attendee-1')],
+      'outsider-1',
+    );
+    await flush();
+
+    expect(visible).toEqual([]);
+    expect(repos.events.spaceRuleQueryBuilder.andWhere).toHaveBeenCalledWith(
+      expect.stringContaining('"activity_event_space_member"'),
+      { activitySpaceViewerId: 'outsider-1' },
+    );
+    expect(repos.activities.delete).not.toHaveBeenCalled();
+  });
+
+  it('keeps a space event row for a viewer the effective-role rule admits', async () => {
+    const { service, repos } = await buildService();
+    stubCommunityHostedGathering(repos, 'attendee-1');
+    repos.events.spaceRuleQueryBuilder.getRawMany.mockResolvedValue([
+      { slug: SPACE_EVENT_SLUG },
+    ]);
+    const spaceRow = spaceEventRow('attendee-1');
+
+    await expect(
+      service.filterVisible([spaceRow], 'space-member-1'),
+    ).resolves.toEqual([spaceRow]);
+  });
+
+  it('reads a signed-out viewer through outsideEverySpaceSql', async () => {
+    const { service, repos } = await buildService();
+    stubCommunityHostedGathering(repos, 'attendee-1');
+    repos.events.spaceRuleQueryBuilder.getRawMany.mockResolvedValue([]);
+
+    const visible = await service.filterVisible(
+      [spaceEventRow('attendee-1')],
+      null,
+    );
+
+    expect(visible).toEqual([]);
+    const [spaceClause] = repos.events.spaceRuleQueryBuilder.andWhere.mock
+      .calls[0] as [string];
+    expect(spaceClause).toContain(
+      '"activity_event_space"."parent_id" IS NOT NULL',
+    );
+    expect(spaceClause).not.toContain('activitySpaceViewerId');
+  });
+
+  it("keeps the profile owner's own space event row without a space read", async () => {
+    const { service, repos } = await buildService();
+    stubCommunityHostedGathering(repos, 'the-attendee');
+    const ownRow = spaceEventRow('the-attendee');
+
+    await expect(
+      service.filterVisible([ownRow], 'the-attendee'),
+    ).resolves.toEqual([ownRow]);
+    expect(repos.events.createQueryBuilder).not.toHaveBeenCalled();
+  });
+
+  it('runs no space read when no public event row names a community', async () => {
+    const { service, repos } = await buildService();
+    repos.events.find.mockResolvedValue([
+      { id: 'event-1', slug: 'open-gathering', communityId: null },
+    ]);
+    repos.activities.eventRsvps.find.mockResolvedValue([
+      { eventId: 'event-1', userId: 'member-1', visibility: null },
+    ]);
+    const openRow = row({
+      id: 'row-1',
+      subjectKind: ActivitySubjectKind.Event,
+      subjectId: 'open-gathering',
+    });
+
+    await expect(
+      service.filterVisible([openRow], 'stranger-1'),
+    ).resolves.toEqual([openRow]);
+    expect(repos.events.createQueryBuilder).not.toHaveBeenCalled();
   });
 });

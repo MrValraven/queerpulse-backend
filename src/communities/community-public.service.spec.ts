@@ -11,6 +11,10 @@ import { PublicCopySurface } from '../public-copies/entities/public-copy.entity'
 import { PublicCopiesService } from '../public-copies/public-copies.service';
 import { EventCohost } from '../events/entities/event-cohost.entity';
 import { Event } from '../events/entities/event.entity';
+import {
+  effectiveRoleSpaceSql,
+  eventReadSql,
+} from '../events/event-read-surfaces';
 import { VolunteeringService } from '../volunteering/volunteering.service';
 import { CommunityPublicService } from './community-public.service';
 import { hasLivePendingInvite } from './community-invite-liveness';
@@ -44,11 +48,12 @@ interface RecordedWhereCall {
   parameters: Record<string, unknown>;
 }
 
-// A chainable stub for `listUpcomingGatherings`'s query builder. It records
-// every `where` / `andWhere` call it is handed, so a test can read back the
-// exact schedule predicate the service asked Postgres for and the values it
-// bound. `getMany` resolves empty, which short-circuits `goingCountsFor`
-// before it reaches `events.manager`.
+// A chainable stub for `listUpcomingGatherings`'s query builder and the
+// card's next gathering read. It records every `where` / `andWhere` call it is
+// handed, so a test can read back the exact predicate the service asked
+// Postgres for and the values it bound. `getMany` resolves empty, which
+// short-circuits `goingCountsFor` before it reaches `events.manager`; `getOne`
+// resolves null, a card with no next gathering.
 const recordingGatheringsQueryBuilder = () => {
   const recordedWhereCalls: RecordedWhereCall[] = [];
   const queryBuilder: Record<string, jest.Mock> = {};
@@ -66,10 +71,11 @@ const recordingGatheringsQueryBuilder = () => {
       return queryBuilder;
     });
   }
-  for (const method of ['orderBy', 'addOrderBy', 'offset', 'limit']) {
+  for (const method of ['select', 'orderBy', 'addOrderBy', 'offset', 'limit']) {
     queryBuilder[method] = jest.fn().mockReturnValue(queryBuilder);
   }
   queryBuilder.getMany = jest.fn().mockResolvedValue([]);
+  queryBuilder.getOne = jest.fn().mockResolvedValue(null);
   return { queryBuilder, recordedWhereCalls };
 };
 
@@ -277,7 +283,7 @@ describe('CommunityPublicService', () => {
       const clauses = recordedWhereCalls.map((call) => call.clause);
       expect(
         clauses.some((clause) =>
-          clause.includes('gathering.visibility IN (:...visibleTiers)'),
+          clause.includes(`"gathering"."visibility" IN ('public', 'members')`),
         ),
       ).toBe(true);
       expect(clauses.some((clause) => clause.includes('NOT EXISTS'))).toBe(
@@ -343,6 +349,29 @@ describe('CommunityPublicService', () => {
     });
   });
 
+  // F5 (2026-12-03, effective role everywhere): a gathering a space leads
+  // lists here only for a viewer holding an effective role in that space,
+  // the rule browse applies, bound to the caller.
+  describe('listUpcomingGatherings space rule', () => {
+    it('binds the effective role space rule to the caller', async () => {
+      const { queryBuilder, recordedWhereCalls } =
+        recordingGatheringsQueryBuilder();
+      events.createQueryBuilder.mockReturnValue(queryBuilder);
+
+      await service.listUpcomingGatherings('queer-devs', 'viewer-1', 1);
+
+      const spaceRuleCall = recordedWhereCalls.find(
+        (call) =>
+          call.clause ===
+          effectiveRoleSpaceSql('gathering', 'spaceRuleViewerId', 'nobody'),
+      );
+      expect(spaceRuleCall).toBeDefined();
+      expect(spaceRuleCall?.parameters).toEqual({
+        spaceRuleViewerId: 'viewer-1',
+      });
+    });
+  });
+
   describe('getGateCard', () => {
     // The card an outsider sees instead of the hub. Its field list is closed
     // and it is the SAME closed list the anonymous teaser serves, which is why
@@ -378,6 +407,39 @@ describe('CommunityPublicService', () => {
       expect(card.name).toBe('Queer Devs');
       expect(card.accessTier).toBe(AccessTier.Request);
       expect(card.memberCount).toBe(34);
+    });
+
+    // F2: the card's next gathering (signed-out teaser and gate card alike)
+    // reads the `communityCardNext` row, which skips a gathering a moderator
+    // took down and any gathering a space leads.
+    it('reads the next gathering through the communityCardNext row, takedown and space arms included', async () => {
+      const { queryBuilder, recordedWhereCalls } =
+        recordingGatheringsQueryBuilder();
+      events.createQueryBuilder.mockReturnValue(queryBuilder);
+      communities.findOne.mockResolvedValue({
+        ...GATED_COMMUNITY,
+        accessTier: AccessTier.Request,
+      });
+      members.findOne.mockResolvedValue(null);
+
+      const card = await service.getGateCard('queer-devs', 'stranger');
+
+      const rowClause = eventReadSql('communityCardNext', 'gathering');
+      expect(recordedWhereCalls.map((call) => call.clause)).toContain(
+        rowClause,
+      );
+      expect(rowClause).toContain(
+        `NOT EXISTS (SELECT 1 FROM "content_moderation" "gathering_moderation"`,
+      );
+      expect(rowClause).toContain(`"gathering_space"."parent_id" IS NOT NULL`);
+      expect(rowClause).toContain(`"gathering"."visibility" IN ('public')`);
+      expect(
+        recordedWhereCalls.find((call) =>
+          call.clause.includes('"gathering"."community_id" = :communityId'),
+        )?.parameters,
+      ).toEqual({ communityId: GATED_COMMUNITY.id });
+      expect(queryBuilder.limit).toHaveBeenCalledWith(1);
+      expect(card.nextGathering).toBeNull();
     });
 
     it('serves the card to a non-member of an invite-tier community', async () => {

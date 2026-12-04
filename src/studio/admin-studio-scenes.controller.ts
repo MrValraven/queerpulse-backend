@@ -51,6 +51,7 @@ import {
 } from './dto/admin-studio-scenes.dto';
 import { StudioCursorQuery } from './dto/studio-cursor.query';
 import { StudioPage } from './studio-response';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Studio discovery: the staff scenes, in the `AdminTopicsController`
@@ -59,8 +60,8 @@ import { StudioPage } from './studio-response';
  * the scene releases), so none is re-closed with an empty `@StaffRoles()`.
  * `reorder` and `event-search` are declared ahead of the `:id` routes and `:id` uses
  * `ParseUUIDPipe`. `create` and `update` are listed in
- * `SHARED_UPLOAD_HANDLERS` (staff re-save each other's covers), paired with
- * `assertNoForeignUploadIntroduced` in the service.
+ * `@AcceptsStorageKeys('shared-upload')` (staff re-save each other's covers),
+ * paired with `checkImageSlot` in the service.
  */
 @Feature('studio')
 @ApiTags('Admin: Studio')
@@ -84,6 +85,7 @@ export class AdminStudioScenesController {
     return this.scenes.list();
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Post()
   @ApiOperation({ summary: 'Create a scene at the end of the home row.' })
   @ApiCreatedResponse({ description: '`AdminStudioScene`.' })
@@ -115,6 +117,7 @@ export class AdminStudioScenesController {
     return this.scenes.searchEvents(query.q);
   }
 
+  @AcceptsStorageKeys('shared-upload', 'studio-scene')
   @Patch(':id')
   @ApiOperation({ summary: 'Edit a scene.' })
   @ApiOkResponse({ description: '`AdminStudioScene`.' })

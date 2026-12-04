@@ -1150,6 +1150,24 @@ describe('StorageService', () => {
       ).rejects.toThrow(new BadRequestException('Invalid storage key'));
       expect(send).not.toHaveBeenCalled();
     });
+
+    // F7 neighbour: a landing key is signed-out readable, so a session-gated
+    // source never reaches it.
+    it.each([
+      [
+        'a DM image',
+        'message-images/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+      ],
+      [
+        'an event photo',
+        'gathering-photos/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+      ],
+    ])('refuses %s', async (_label, sessionGatedKey) => {
+      await expect(
+        buildService().copyObjectToStudioLandingScope(sessionGatedKey),
+      ).rejects.toThrow(new BadRequestException('Invalid storage key'));
+      expect(send).not.toHaveBeenCalled();
+    });
   });
 
   describe('copyObjectToHomepageLandingScope', () => {

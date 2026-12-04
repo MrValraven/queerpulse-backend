@@ -12,6 +12,7 @@ import { BlockFilterService } from '../social/block-filter.service';
 import { Profile } from '../users/entities/profile.entity';
 import { UsersService } from '../users/users.service';
 import { EventAudienceGateService } from './event-audience-gate.service';
+import { EventReadScopeService } from './event-read-scope.service';
 import { EventBookmarksService } from './event-bookmarks.service';
 import { EventsService } from './events.service';
 import { RsvpService } from './rsvp.service';
@@ -108,7 +109,7 @@ describe('EventsService.rosterCounts', () => {
       {} as unknown as ContentModerationService,
       {} as unknown as CommunityMembershipService,
       {} as unknown as EventBookmarksService,
-      {} as unknown as EventAudienceGateService,
+      {} as unknown as EventReadScopeService,
       {} as unknown as MediaCropService,
       {} as unknown as ListingLookupService,
       {} as unknown as EventEmitter2,
@@ -118,6 +119,7 @@ describe('EventsService.rosterCounts', () => {
         resolveForDisplay: jest.fn().mockResolvedValue(new Map()),
       } as unknown as ListingRunByService,
       {} as unknown as Repository<EventSlugHistory>,
+      {} as unknown as EventAudienceGateService,
     );
   });
 

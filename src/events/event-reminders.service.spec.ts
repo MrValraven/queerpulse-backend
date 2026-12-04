@@ -1,6 +1,8 @@
 import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { CommunityMembershipService } from '../communities/community-membership.service';
+import { ConnectionsService } from '../connections/connections.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationDeliveryService } from '../notifications/notification-delivery.service';
@@ -11,9 +13,13 @@ import { MemberPreferences } from '../preferences/entities/member-preferences.en
 import { GENERIC_PUSH_COPY } from '../push/generic-push-copy';
 import { PushPreviewPrivacyService } from '../push/push-preview-privacy.service';
 import { PushPayload, PushService } from '../push/push.service';
+import { BlockFilterService } from '../social/block-filter.service';
+import { EventCohost } from './entities/event-cohost.entity';
 import { EventRsvp } from './entities/event-rsvp.entity';
 import { MemberEventReminderPreferences } from './entities/member-event-reminder-preferences.entity';
 import { Event } from './entities/event.entity';
+import { EventAudienceGateService } from './event-audience-gate.service';
+import { EventReadScopeService } from './event-read-scope.service';
 import { EventRemindersService } from './event-reminders.service';
 
 describe('EventRemindersService', () => {
@@ -48,6 +54,11 @@ describe('EventRemindersService', () => {
   let hidingPreviewUserIds: string[];
   let memberPreferences: { find: jest.Mock };
   let push: { sendToUsers: jest.Mock };
+  // F46: the space rule per recipient. Read only when a due event names a
+  // lead community; defaults to admitting every candidate.
+  let audienceGate: jest.Mocked<
+    Pick<EventAudienceGateService, 'candidatesInsideHostingSpaces'>
+  >;
 
   beforeEach(async () => {
     events = {
@@ -104,10 +115,37 @@ describe('EventRemindersService', () => {
     contentModeration = {
       statesFor: jest.fn().mockResolvedValue(new Map()),
     };
+    audienceGate = {
+      candidatesInsideHostingSpaces: jest.fn<
+        ReturnType<EventAudienceGateService['candidatesInsideHostingSpaces']>,
+        Parameters<EventAudienceGateService['candidatesInsideHostingSpaces']>
+      >((events, candidateUserIdsByEventId) =>
+        Promise.resolve(
+          new Map(
+            events.map((event) => [
+              event.id,
+              new Set(candidateUserIdsByEventId.get(event.id) ?? []),
+            ]),
+          ),
+        ),
+      ),
+    };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         EventRemindersService,
         PushPreviewPrivacyService,
+        // The real read scope: `reminderFanOut` reads the moderation state
+        // through `contentModeration` below and nothing else, so the other
+        // dependencies are empty stand-ins.
+        EventReadScopeService,
+        { provide: getRepositoryToken(EventCohost), useValue: {} },
+        { provide: ConnectionsService, useValue: {} },
+        { provide: CommunityMembershipService, useValue: {} },
+        { provide: BlockFilterService, useValue: {} },
+        {
+          provide: EventAudienceGateService,
+          useValue: audienceGate,
+        },
         { provide: getRepositoryToken(Event), useValue: events },
         { provide: getRepositoryToken(EventRsvp), useValue: rsvps },
         {
@@ -259,6 +297,66 @@ describe('EventRemindersService', () => {
     expect(rsvps.createQueryBuilder).not.toHaveBeenCalled();
     expect(notifications.createForRecipients).not.toHaveBeenCalled();
     expect(push.sendToUsers).not.toHaveBeenCalled();
+  });
+
+  // F46: a member who left the space that leads the event stops hearing
+  // about it; their RSVP stays unclaimed so a return to the space before the
+  // doors open still reminds them.
+  it('skips an RSVP holder the space rule refuses and leaves their RSVP unclaimed', async () => {
+    const spaceEvent = {
+      id: 'e-space',
+      slug: 'space-circle',
+      hostId: 'host-1',
+      communityId: 'space-1',
+      startAt: new Date(),
+    };
+    events.find.mockResolvedValue([spaceEvent]);
+    rsvps.find.mockResolvedValue([
+      { id: 'r-stayed', userId: 'stayed', eventId: 'e-space' },
+      { id: 'r-left', userId: 'left', eventId: 'e-space' },
+    ]);
+    audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+      new Map([['e-space', new Set(['stayed'])]]),
+    );
+    claimQueryBuilder.execute.mockResolvedValue({
+      raw: [{ id: 'r-stayed', user_id: 'stayed' }],
+    });
+
+    await service.sendDueReminders();
+
+    expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledTimes(1);
+    expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledWith(
+      [spaceEvent],
+      new Map([['e-space', ['stayed', 'left']]]),
+    );
+    expect(claimQueryBuilder.where).toHaveBeenCalledWith(
+      'id IN (:...dueRsvpIds)',
+      { dueRsvpIds: ['r-stayed'] },
+    );
+    expect(notifications.createForRecipients).toHaveBeenCalledWith(
+      ['stayed'],
+      NotificationType.EventReminder,
+      expect.objectContaining({ eventId: 'e-space' }),
+    );
+  });
+
+  it('reads no space role when no due event names a lead community', async () => {
+    events.find.mockResolvedValue([
+      { id: 'e1', slug: 'x', communityId: null, startAt: new Date() },
+    ]);
+    rsvps.find.mockResolvedValue([{ id: 'r1', userId: 'a', eventId: 'e1' }]);
+    claimQueryBuilder.execute.mockResolvedValue({
+      raw: [{ id: 'r1', user_id: 'a' }],
+    });
+
+    await service.sendDueReminders();
+
+    expect(audienceGate.candidatesInsideHostingSpaces).not.toHaveBeenCalled();
+    expect(notifications.createForRecipients).toHaveBeenCalledWith(
+      ['a'],
+      NotificationType.EventReminder,
+      expect.any(Object),
+    );
   });
 
   it('sends no reminder for a removed event either', async () => {

@@ -21,8 +21,8 @@ import {
 } from '../storage/public-media-reference';
 import { mediaReferenceVersion } from '../storage/media-reference-version';
 import { StorageService } from '../storage/storage.service';
-import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
-import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
 import {
@@ -130,7 +130,7 @@ describe('ProfilesService.getBySlug visibility', () => {
   // an empty `postIds` before ever calling `boardResponses.createQueryBuilder`.
   let boardPosts: { find: jest.Mock };
   let boardResponses: { find: jest.Mock; createQueryBuilder?: jest.Mock };
-  let contentModeration: { statesForAnyType: jest.Mock };
+  let contentModeration: { statesFor: jest.Mock };
   // Captured so the featured-communities test below can hand it rows.
   let featuredCommunities: { createQueryBuilder: jest.Mock };
   const findEmpty = () => ({ find: jest.fn().mockResolvedValue([]) });
@@ -215,7 +215,7 @@ describe('ProfilesService.getBySlug visibility', () => {
     boardPosts = { find: jest.fn().mockResolvedValue([]) };
     boardResponses = { find: jest.fn().mockResolvedValue([]) };
     contentModeration = {
-      statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+      statesFor: jest.fn().mockResolvedValue(new Map()),
     };
     const groupMemberships = {
       ...findEmpty(),
@@ -317,18 +317,9 @@ describe('ProfilesService.getBySlug visibility', () => {
           useValue: { getRespondsWithin: jest.fn().mockResolvedValue(null) },
         },
         {
-          // SEC-136: delete-on-replace forgets an owner-free avatar key.
-          provide: MemberStorageKeysService,
-          useValue: {
-            forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
-          },
-        },
-        {
-          // ENG-752: delete-on-replace asks the reference check first.
-          provide: SlotPhotoKeysService,
-          useValue: {
-            replacedPhotosSafeToDelete: jest.fn().mockResolvedValue([]),
-          },
+          // F10: the avatar slot, over an empty in-memory store.
+          provide: ImageSlots,
+          useValue: new ImageSlots(new InMemoryImageSlotStore()),
         },
         { provide: PublicCopiesService, useValue: publicCopies },
       ],
@@ -760,7 +751,7 @@ describe('ProfilesService.getBySlug visibility', () => {
       ]);
       boardResponses.createQueryBuilder = jest.fn().mockReturnValue(qb);
       // The one responder row above has been taken down by a moderator.
-      contentModeration.statesForAnyType.mockResolvedValue(
+      contentModeration.statesFor.mockResolvedValue(
         new Map([['beatriz-user-id', { hidden: true, removed: false }]]),
       );
 
@@ -849,6 +840,34 @@ describe('ProfilesService.getBySlug visibility', () => {
       await expect(service.getBySlug('jo', 'viewer')).rejects.toMatchObject({
         response: { message: 'Profile not found' },
       });
+    });
+  });
+
+  describe('moderator takedown gate (F37n)', () => {
+    it('404s a member taken down under their user id, read through the member subject with both keys', async () => {
+      profiles.findOne.mockResolvedValue(profile());
+      contentModeration.statesFor.mockResolvedValue(
+        new Map([['owner-1', { hidden: false, removed: true }]]),
+      );
+      await expect(
+        service.getBySlug('jo', 'someone-else', 'member'),
+      ).rejects.toMatchObject({
+        response: { message: 'Profile not found' },
+      });
+      expect(contentModeration.statesFor).toHaveBeenCalledWith('member', [
+        'jo',
+        'owner-1',
+      ]);
+    });
+
+    it('lets the member open their own taken-down profile without a takedown read', async () => {
+      profiles.findOne.mockResolvedValue(profile());
+      contentModeration.statesFor.mockResolvedValue(
+        new Map([['jo', { hidden: true, removed: false }]]),
+      );
+      const res = await service.getBySlug('jo', 'owner-1');
+      expect(res.limited).toBe(false);
+      expect(contentModeration.statesFor).not.toHaveBeenCalled();
     });
   });
 
@@ -1446,7 +1465,7 @@ describe('ProfilesService.getBySlug visibility', () => {
       expect(parameters).toEqual({ memberTakedownSubjectType: 'member' });
       // Filtered in the query, so the page, the total and the facet counts
       // all agree, and no post-fetch lookup runs.
-      expect(contentModeration.statesForAnyType).not.toHaveBeenCalled();
+      expect(contentModeration.statesFor).not.toHaveBeenCalled();
     });
 
     it('applies the takedown gate to every facet count query as well', async () => {
@@ -1734,12 +1753,10 @@ describe('ProfilesService.getBySlug visibility', () => {
 
 describe('ProfilesService replace-list endpoints', () => {
   let service: ProfilesService;
-  // SEC-136: the owner-free avatar registry, rebuilt with every `build`.
-  let memberStorageKeys: { forgetDeletedKeys: jest.Mock };
-  // ENG-752: the media reference check the avatar delete goes through, and
-  // the bucket it deletes from, both rebuilt with every `build`. By default
-  // the check finds nothing else holding the replaced key.
-  let slotPhotoKeys: { replacedPhotosSafeToDelete: jest.Mock };
+  // F10: the avatar slot's store (bucket, member key registry and the media
+  // reference check), rebuilt with every `build`. By default the reference
+  // check finds nothing else holding a replaced key.
+  let imageSlotStore: InMemoryImageSlotStore;
   let storage: { deleteObjectByReference: jest.Mock };
   // Members-only images: the public copy registry, rebuilt with every
   // `build`. `publicCopyRegistryQuery` answers the `public_copies` read
@@ -1794,22 +1811,12 @@ describe('ProfilesService replace-list endpoints', () => {
     communityMembers?: RepoMock;
     txManager?: TxManager;
   }) => {
-    memberStorageKeys = {
-      forgetDeletedKeys: jest.fn().mockResolvedValue(undefined),
-    };
+    imageSlotStore = new InMemoryImageSlotStore();
     publicCopies = {
       discard: jest.fn().mockResolvedValue(0),
       discardStale: jest.fn().mockResolvedValue(0),
     };
     publicCopyRegistryQuery = jest.fn().mockResolvedValue([]);
-    slotPhotoKeys = {
-      replacedPhotosSafeToDelete: jest.fn(
-        (replacedValues: readonly (string | null | undefined)[]) =>
-          Promise.resolve(
-            replacedValues.filter((value): value is string => !!value),
-          ),
-      ),
-    };
     storage = { deleteObjectByReference: jest.fn().mockResolvedValue(true) };
     const module = await Test.createTestingModule({
       providers: [
@@ -1916,7 +1923,7 @@ describe('ProfilesService replace-list endpoints', () => {
         {
           provide: ContentModerationService,
           useValue: {
-            statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+            statesFor: jest.fn().mockResolvedValue(new Map()),
           },
         },
         {
@@ -1952,13 +1959,9 @@ describe('ProfilesService replace-list endpoints', () => {
           useValue: { getRespondsWithin: jest.fn().mockResolvedValue(null) },
         },
         {
-          // SEC-136: delete-on-replace forgets an owner-free avatar key.
-          provide: MemberStorageKeysService,
-          useValue: memberStorageKeys,
-        },
-        {
-          provide: SlotPhotoKeysService,
-          useValue: slotPhotoKeys,
+          // F10: the avatar slot retires a replaced avatar after commit.
+          provide: ImageSlots,
+          useValue: new ImageSlots(imageSlotStore),
         },
         {
           // Members-only images: public copy hygiene after an avatar change
@@ -2146,7 +2149,8 @@ describe('ProfilesService replace-list endpoints', () => {
       bio: null,
       location: null,
       now: null,
-      avatarUrl: 'avatars/11111111-2222-3333-4444-555555555555/old.jpg',
+      avatarUrl:
+        'avatars/11111111-2222-3333-4444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
       visibility: ProfileVisibility.Open,
       openTo: [],
       identities: [],
@@ -2171,21 +2175,22 @@ describe('ProfilesService replace-list endpoints', () => {
       },
     });
 
+    imageSlotStore.seedObject(
+      'avatars/11111111-2222-3333-4444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+    );
+
     const res = await service.updateMe('u1', { avatarUrl: null });
 
     // ENG-752: the reference check runs first and finds nothing else
-    // holding the key, so the object goes.
-    expect(slotPhotoKeys.replacedPhotosSafeToDelete).toHaveBeenCalledWith([
-      'avatars/11111111-2222-3333-4444-555555555555/old.jpg',
+    // holding the key, so the object goes once the save committed.
+    expect(imageSlotStore.deletedKeys).toEqual([
+      'avatars/11111111-2222-3333-4444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
     ]);
-    expect(storage.deleteObjectByReference).toHaveBeenCalledWith(
-      'avatars/11111111-2222-3333-4444-555555555555/old.jpg',
-    );
-    // SEC-136: the replaced object's owner-free registry row goes with it
-    // (a no-op for this legacy key, which the registry never held).
-    expect(memberStorageKeys.forgetDeletedKeys).toHaveBeenCalledWith([
-      'avatars/11111111-2222-3333-4444-555555555555/old.jpg',
-    ]);
+    expect(
+      imageSlotStore.hasObject(
+        'avatars/11111111-2222-3333-4444-555555555555/66666666-7777-4888-9999-000000000000.jpg',
+      ),
+    ).toBe(false);
     expect(p.avatarUrl).toBeNull();
     expect(txManager.save).toHaveBeenCalledWith(p);
     expect(profilesRepo.save).not.toHaveBeenCalled();
@@ -2199,7 +2204,7 @@ describe('ProfilesService replace-list endpoints', () => {
 
   it('updateMe keeps a replaced avatar another row still shows (ENG-752)', async () => {
     const legacyAvatarKey =
-      'avatars/11111111-2222-3333-4444-555555555555/old.jpg';
+      'avatars/11111111-2222-3333-4444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
     const p = {
       userId: 'u1',
       slug: 'jo',
@@ -2234,16 +2239,104 @@ describe('ProfilesService replace-list endpoints', () => {
     });
     // The same key is also a forum post photo, so the reference check
     // finds it still held and returns nothing to delete.
-    slotPhotoKeys.replacedPhotosSafeToDelete.mockResolvedValue([]);
+    imageSlotStore.seedObject(legacyAvatarKey);
+    imageSlotStore.markReferenced(legacyAvatarKey);
 
     const res = await service.updateMe('u1', { avatarUrl: null });
 
-    expect(slotPhotoKeys.replacedPhotosSafeToDelete).toHaveBeenCalledWith([
-      legacyAvatarKey,
-    ]);
-    expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
-    expect(memberStorageKeys.forgetDeletedKeys).not.toHaveBeenCalled();
+    expect(imageSlotStore.deletedKeys).toEqual([]);
+    expect(imageSlotStore.hasObject(legacyAvatarKey)).toBe(true);
     expect(res.avatarUrl).toBeNull();
+  });
+
+  // F10 (SEC-136): retiring an owner-free avatar key also forgets its
+  // registry row and crop, so the files route answers it with a 404.
+  it('updateMe retires a replaced owner-free avatar with its registry row', async () => {
+    const memberAvatarKey =
+      'member-avatars/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
+    const p = {
+      userId: 'u1',
+      slug: 'jo',
+      firstName: 'Jo',
+      lastName: 'Lee',
+      pronouns: null,
+      tagline: null,
+      bio: null,
+      location: null,
+      now: null,
+      avatarUrl: memberAvatarKey,
+      visibility: ProfileVisibility.Open,
+      openTo: [],
+      identities: [],
+      discoverableIdentities: [],
+      lookingFor: [],
+      tags: [],
+      verified: false,
+      joinedAt: new Date('2024-03-01T00:00:00.000Z'),
+    } as unknown as Profile;
+    const profilesRepo = {
+      findOne: jest.fn().mockResolvedValue(p),
+      createQueryBuilder: jest.fn(() => qbStub()),
+      save: jest.fn().mockResolvedValue(p),
+    };
+    service = await build({
+      profiles: profilesRepo,
+      groupMemberships: {
+        find: jest.fn().mockResolvedValue([]),
+        createQueryBuilder: jest.fn(() => qbStub()),
+      },
+    });
+    imageSlotStore.seedObject(memberAvatarKey);
+    imageSlotStore.registerMemberKey(memberAvatarKey, 'u1');
+
+    await service.updateMe('u1', { avatarUrl: null });
+
+    expect(imageSlotStore.deletedKeys).toEqual([memberAvatarKey]);
+    expect(imageSlotStore.hasRegistryRow(memberAvatarKey)).toBe(false);
+  });
+
+  // F10: the retire runs only once the save committed, so a failed save
+  // keeps the avatar the profile still shows.
+  it('updateMe retires nothing when the profile save fails', async () => {
+    const legacyAvatarKey =
+      'avatars/11111111-2222-3333-4444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
+    const p = {
+      userId: 'u1',
+      slug: 'jo',
+      firstName: 'Jo',
+      lastName: 'Lee',
+      pronouns: null,
+      tagline: null,
+      bio: null,
+      location: null,
+      now: null,
+      avatarUrl: legacyAvatarKey,
+      visibility: ProfileVisibility.Open,
+      openTo: [],
+      identities: [],
+      discoverableIdentities: [],
+      lookingFor: [],
+      tags: [],
+      verified: false,
+      joinedAt: new Date('2024-03-01T00:00:00.000Z'),
+    } as unknown as Profile;
+    const profilesRepo = {
+      findOne: jest.fn().mockResolvedValue(p),
+      createQueryBuilder: jest.fn(() => qbStub()),
+      save: jest.fn().mockResolvedValue(p),
+    };
+    const txManager = buildTxManager();
+    const saveError = new Error('profile save failed');
+    txManager.save.mockRejectedValue(saveError);
+    service = await build({ txManager, profiles: profilesRepo });
+    imageSlotStore.seedObject(legacyAvatarKey);
+
+    await expect(service.updateMe('u1', { avatarUrl: null })).rejects.toBe(
+      saveError,
+    );
+
+    expect(imageSlotStore.deletedKeys).toEqual([]);
+    expect(imageSlotStore.hasObject(legacyAvatarKey)).toBe(true);
   });
 
   it('replaceShapings rejects a duplicate kind with 400', async () => {

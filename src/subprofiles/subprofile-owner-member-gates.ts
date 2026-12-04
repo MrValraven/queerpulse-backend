@@ -1,5 +1,9 @@
 import type { EntityManager } from 'typeorm';
 import { UserStatus } from '../users/entities/user.entity';
+import {
+  MEMBER_MODERATION_SUBJECT,
+  MEMBER_MODERATION_SUBJECT_TYPE,
+} from '../content-moderation/moderation-subject';
 import { unlinkedPersonaSql } from './persona-creator-gates';
 
 /**
@@ -19,9 +23,9 @@ import { unlinkedPersonaSql } from './persona-creator-gates';
  * every subprofile read.
  */
 
-/** The `content_moderation.subject_type` a member is taken down under
- *  (`ProfilesService.MEMBER_SUBJECT_TYPE`). */
-export const MEMBER_TAKEDOWN_SUBJECT_TYPE = 'member';
+/** The `content_moderation.subject_type` a member is taken down under: the
+ *  seam's `MEMBER_MODERATION_SUBJECT_TYPE`, kept under this name. */
+export const MEMBER_TAKEDOWN_SUBJECT_TYPE = MEMBER_MODERATION_SUBJECT_TYPE;
 
 /**
  * True unless the member at `memberIdColumn` hid their profile from the
@@ -52,22 +56,20 @@ export function memberNotSelfHiddenSql(memberIdColumn: string): string {
 
 /**
  * True unless the member is under a moderator takedown: a `member` subject
- * keyed by slug OR user id, hidden or removed (the rule of
- * `ProfilesService.excludeTakenDownMembers`).
+ * keyed by slug OR user id, hidden or removed (`MEMBER_MODERATION_SUBJECT`
+ * under the `withheld` rule, as `excludeTakenDownMembers` applies it). The
+ * column holds a user id, so the slug key is the member's profile slug, read
+ * by a scalar subquery (`profiles.user_id` is the primary key, so it yields
+ * at most one row, and NULL for a member with no profile).
  */
 export function memberNotTakenDownSql(memberIdColumn: string): string {
-  return `NOT EXISTS (
-      SELECT 1 FROM "content_moderation" "member_gate_takedown"
-      WHERE "member_gate_takedown"."subject_type" = '${MEMBER_TAKEDOWN_SUBJECT_TYPE}'
-        AND ("member_gate_takedown"."hidden_at" IS NOT NULL OR "member_gate_takedown"."removed_at" IS NOT NULL)
-        AND (
-          "member_gate_takedown"."subject_id" = (${memberIdColumn})::text
-          OR "member_gate_takedown"."subject_id" IN (
-            SELECT "member_gate_takedown_profile"."slug" FROM "profiles" "member_gate_takedown_profile"
-            WHERE "member_gate_takedown_profile"."user_id" = ${memberIdColumn}
-          )
-        )
-    )`;
+  return MEMBER_MODERATION_SUBJECT.notTakenDownSql(
+    (column) =>
+      column === 'slug'
+        ? `(SELECT "member_gate_takedown_profile"."slug" FROM "profiles" "member_gate_takedown_profile" WHERE "member_gate_takedown_profile"."user_id" = ${memberIdColumn})`
+        : memberIdColumn,
+    { innerAlias: 'member_gate_takedown' },
+  );
 }
 
 /**

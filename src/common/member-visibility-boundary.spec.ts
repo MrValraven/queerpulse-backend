@@ -7,6 +7,7 @@ import {
   excludeTakenDownMembers,
   findVisibleMemberIds,
 } from './member-visibility-boundary';
+import { MEMBER_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 
 type QueryBuilderStub = Record<string, jest.Mock> & { andWhere: jest.Mock };
 
@@ -102,6 +103,27 @@ describe('member visibility boundary (ENG-756)', () => {
         memberTakedownSubjectType: MEMBER_TAKEDOWN_SUBJECT_TYPE,
       });
       expect(MEMBER_TAKEDOWN_SUBJECT_TYPE).toBe('member');
+    });
+
+    it('splices the member moderation subject SQL verbatim', () => {
+      const queryBuilder = queryBuilderStub();
+
+      excludeTakenDownMembers(asQueryBuilder(queryBuilder), 'author_profile');
+
+      const expected = MEMBER_MODERATION_SUBJECT.whereNotTakenDown(
+        'author_profile',
+        {
+          parameterName: 'memberTakedownSubjectType',
+          innerAlias: 'member_takedown',
+        },
+      );
+      expect(queryBuilder.andWhere).toHaveBeenCalledWith(
+        expected.sql,
+        expected.parameters,
+      );
+      expect(expected.sql).toBe(
+        'NOT EXISTS (SELECT 1 FROM "content_moderation" "member_takedown" WHERE "member_takedown"."subject_type" = :memberTakedownSubjectType AND "member_takedown"."subject_id" IN ("author_profile"."slug", "author_profile"."user_id"::text) AND ("member_takedown"."hidden_at" IS NOT NULL OR "member_takedown"."removed_at" IS NOT NULL))',
+      );
     });
   });
 

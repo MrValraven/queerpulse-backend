@@ -29,7 +29,8 @@ import { HandleOwner, HandlesService } from '../handles/handles.service';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
-import { assertNoForeignUploadIntroducedForPersona } from '../storage/assert-no-foreign-upload';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
 import { Profile } from '../users/entities/profile.entity';
 import { CreateSubprofileDTO } from './dto/create-subprofile.dto';
 import { ListSubprofileDirectoryQuery } from './dto/list-directory.query';
@@ -104,6 +105,7 @@ import {
 } from './tattoo-artist-vocab';
 import { listItemImageRefs, mapItemImageRefs } from './subprofile-item-images';
 import {
+  flashDayEventIdOutsideEverySpace,
   flashDayEventSlugOf,
   type FlashDayEventRef,
 } from './flash-day-event-links';
@@ -578,6 +580,7 @@ export class SubprofilesService {
     // deletes a persona they share (Task 4). Globally available via
     // `EventEmitterModule` at the app root.
     private readonly eventEmitter: EventEmitter2,
+    private readonly imageSlots: ImageSlots,
   ) {}
 
   // Public-to-private ordering of `SubprofileVisibility` — a higher rank is
@@ -1103,13 +1106,13 @@ export class SubprofilesService {
    * member's photo to their own entity. A persona is CO-OWNED, though, so its
    * edit form is seeded with an image a DIFFERENT collaborator may have
    * uploaded and re-sends it verbatim on save; a blanket rule would 403 that
-   * no-op. So these two handlers are listed in `SHARED_UPLOAD_HANDLERS`, which
-   * hands the decision here: a foreign upload is allowed ONLY when it is
+   * no-op. So these two handlers carry `@AcceptsStorageKeys('shared-upload')`,
+   * which hands the decision here: a foreign upload is allowed ONLY when it is
    * ALREADY the stored value (nothing changed). A foreign upload the persona
    * does not already carry is a new reference and is refused, exactly as the
    * interceptor would have.
    */
-  private assertNoForeignUploadIntroduced(
+  private async acceptPersonaImage(
     requesterUserId: string,
     incoming: string | null | undefined,
     alreadyStored: readonly (string | null | undefined)[],
@@ -1120,12 +1123,11 @@ export class SubprofilesService {
     // persona already stores it, or when it belongs to another persona the
     // requester co-owns (copying a persona); the write then copies it to a
     // key of this persona's own (`PersonaImageKeysService`).
-    return assertNoForeignUploadIntroducedForPersona(
+    await this.imageSlots.accept(
       requesterUserId,
       incoming,
       alreadyStored,
-      (storageKey, userId) =>
-        this.personaImageKeys.isMemberOfKeyPersona(storageKey, userId),
+      IMAGE_SLOT_POLICIES['persona-image'],
     );
   }
 
@@ -1138,12 +1140,8 @@ export class SubprofilesService {
     // Runs BEFORE any mutation: a collaborator may re-save the persona's
     // existing avatar/cover whoever uploaded it, but may not point either
     // field at a new upload that is not theirs.
-    await this.assertNoForeignUploadIntroduced(userId, dto.avatarUrl, [
-      sp.avatarUrl,
-    ]);
-    await this.assertNoForeignUploadIntroduced(userId, dto.coverUrl, [
-      sp.coverUrl,
-    ]);
+    await this.acceptPersonaImage(userId, dto.avatarUrl, [sp.avatarUrl]);
+    await this.acceptPersonaImage(userId, dto.coverUrl, [sp.coverUrl]);
     const prevLink = sp.linkVisibility;
     const prevHandle = sp.handle;
     const prevSlug = sp.slug;
@@ -1824,7 +1822,7 @@ export class SubprofilesService {
       // Runs before the upload check, so a new image answers with this code.
       assertClientConsentForNewImages(sectionEnum, items, existingRows);
 
-      // Co-owner upload rule (see `assertNoForeignUploadIntroduced`): a
+      // Co-owner upload rule (see `acceptPersonaImage`): a
       // collaborator may keep an item image another collaborator uploaded, but
       // may not introduce a foreign upload this section does not already hold.
       // Runs before the first write in this transaction.
@@ -1835,11 +1833,7 @@ export class SubprofilesService {
       );
       for (const item of items) {
         for (const imageRef of listItemImageRefs(item)) {
-          await this.assertNoForeignUploadIntroduced(
-            userId,
-            imageRef,
-            storedItemImages,
-          );
+          await this.acceptPersonaImage(userId, imageRef, storedItemImages);
         }
       }
       // T17: decided on the link state under the lock just taken. On an
@@ -2266,9 +2260,17 @@ export class SubprofilesService {
       ),
     ];
 
+    // F49n: an event a space hosts is never a "Part of" target, since the
+    // persona page that shows the link is readable by anyone. It reads as
+    // not found here, the same answer as a missing event.
     const [eventRows, communityRows] = await Promise.all([
       eventSlugs.length
-        ? this.events.find({ where: { slug: In(eventSlugs) } })
+        ? this.events.find({
+            where: {
+              slug: In(eventSlugs),
+              id: flashDayEventIdOutsideEverySpace(),
+            },
+          })
         : Promise.resolve([]),
       communitySlugs.length
         ? this.communities.find({ where: { slug: In(communitySlugs) } })
@@ -2309,10 +2311,15 @@ export class SubprofilesService {
         ownerIdsToBlockCheck.push(community.ownerId);
       }
     }
-    const blockedOwnerIds = await this.blockFilter.blockedUserIds(
-      sp.userId,
-      ownerIdsToBlockCheck,
-    );
+    // F62: an event a moderator took down is not visible here, the rule the
+    // persona page applies to its event chips. One read beside the block
+    // lookup.
+    const [blockedOwnerIds, takenDownEventIds] = await Promise.all([
+      this.blockFilter.blockedUserIds(sp.userId, ownerIdsToBlockCheck),
+      this.affiliationEligibility.takenDownEventIds(
+        eventRows.map((event) => event.id),
+      ),
+    ]);
 
     // Validate in memory, in item order, so the first invalid target still
     // throws with its own label — behaviour-identical to the old serial loop.
@@ -2324,6 +2331,7 @@ export class SubprofilesService {
           !event ||
           event.status !== EventStatus.Published ||
           event.visibility === EventVisibility.InviteOnly ||
+          takenDownEventIds.has(event.id) ||
           (event.hostId !== null && blockedOwnerIds.has(event.hostId))
         ) {
           throw new BadRequestException(

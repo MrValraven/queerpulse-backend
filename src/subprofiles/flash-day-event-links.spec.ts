@@ -1,6 +1,9 @@
 import { EventStatus, EventVisibility } from '../events/entities/event.entity';
+import { outsideEverySpaceSql } from '../events/event-read-surfaces';
 import {
+  flashDayEventIdOutsideEverySpace,
   flashDayEventSlugOf,
+  flashDayOutsideEverySpaceSql,
   isLinkableFlashDayEvent,
   toFlashDayEventRef,
 } from './flash-day-event-links';
@@ -131,6 +134,29 @@ describe('flash day event links', () => {
           }),
         ).toBe(false);
       }
+    });
+  });
+
+  // F49: a persona page is readable signed out, so a space's event is never
+  // linkable (the excluded-for-everyone space rule).
+  describe('the space fact', () => {
+    it('renders the excluded-for-everyone clause for a query builder alias', () => {
+      expect(flashDayOutsideEverySpaceSql('event')).toBe(
+        outsideEverySpaceSql('event'),
+      );
+      expect(flashDayOutsideEverySpaceSql('event')).toContain(
+        '"event_space"."parent_id" IS NOT NULL',
+      );
+    });
+
+    it('renders the same clause as a find option on the event id, binding no parameter', () => {
+      const idFilter = flashDayEventIdOutsideEverySpace();
+      const sql = idFilter.getSql?.('"Event"."id"') ?? '';
+
+      expect(sql).toBe(
+        `EXISTS (SELECT 1 FROM "events" "flash_day_event" WHERE "flash_day_event"."id" = "Event"."id" AND ${outsideEverySpaceSql('flash_day_event')})`,
+      );
+      expect(sql).not.toMatch(/(^|[^:]):[A-Za-z_]/);
     });
   });
 });

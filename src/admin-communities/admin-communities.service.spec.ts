@@ -1965,7 +1965,7 @@ describe('AdminCommunitiesService', () => {
       ).rejects.toThrow(NotFoundException);
     });
 
-    it('404s when the target is not on the roster', async () => {
+    it('404s COMMUNITY_MEMBER_ACCOUNT_INACTIVE when no active account answers to the slug', async () => {
       communities.findOne.mockResolvedValue(makeCommunity());
       profiles.createQueryBuilder.mockReturnValue(
         makeProfileSlugQueryBuilderStub([]),
@@ -1973,7 +1973,27 @@ describe('AdminCommunitiesService', () => {
 
       await expect(
         service.reassignOwner('circle-of-care', 'user-admin', 'ghost'),
-      ).rejects.toThrow(NotFoundException);
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_ACCOUNT_INACTIVE' },
+      });
+    });
+
+    it('404s COMMUNITY_MEMBER_NOT_ON_ROSTER when the target is not on the roster', async () => {
+      communities.findOne.mockResolvedValue(makeCommunity());
+      profiles.createQueryBuilder.mockReturnValue(
+        makeProfileSlugQueryBuilderStub([
+          makeProfile({ userId: 'user-elsewhere', slug: 'elsewhere' }),
+        ]),
+      );
+      communityMembers.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.reassignOwner('circle-of-care', 'user-admin', 'elsewhere'),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_NOT_ON_ROSTER' },
+      });
     });
 
     it('works even when the community currently has no owner', async () => {
@@ -2053,7 +2073,7 @@ describe('AdminCommunitiesService', () => {
       ).rejects.toThrow(NotFoundException);
     });
 
-    it('404s when the target is not on the roster', async () => {
+    it('404s COMMUNITY_MEMBER_ACCOUNT_INACTIVE when no active account answers to the slug', async () => {
       communities.findOne.mockResolvedValue(makeCommunity());
       profiles.createQueryBuilder.mockReturnValue(
         makeProfileSlugQueryBuilderStub([]),
@@ -2061,7 +2081,27 @@ describe('AdminCommunitiesService', () => {
 
       await expect(
         service.removeMember('circle-of-care', 'user-admin', 'ghost'),
-      ).rejects.toThrow(NotFoundException);
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_ACCOUNT_INACTIVE' },
+      });
+    });
+
+    it('404s COMMUNITY_MEMBER_NOT_ON_ROSTER when the target is not on the roster', async () => {
+      communities.findOne.mockResolvedValue(makeCommunity());
+      profiles.createQueryBuilder.mockReturnValue(
+        makeProfileSlugQueryBuilderStub([
+          makeProfile({ userId: 'user-elsewhere', slug: 'elsewhere' }),
+        ]),
+      );
+      communityMembers.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.removeMember('circle-of-care', 'user-admin', 'elsewhere'),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_NOT_ON_ROSTER' },
+      });
     });
 
     it('rejects removing the owner directly', async () => {

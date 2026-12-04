@@ -2,6 +2,11 @@ import { isGatedTier } from '../communities/community-gate';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import { AccessTier } from '../communities/entities/community.entity';
 import { resolveEffectiveRole } from '../communities/subcommunity-rules';
+import {
+  LISTING_MODERATION_SUBJECT,
+  POST_MODERATION_SUBJECT,
+} from '../content-moderation/moderation-subject';
+import { EVENT_MODERATION_SUBJECT_TYPE } from '../events/event-read-surfaces';
 import { forumThreadCommunityOpenSql } from '../forum/forum-community-closure';
 import { normalizeListingShopItems } from '../listings/listing-shop-items';
 import { PublicMediaReference } from './public-media-reference';
@@ -192,23 +197,16 @@ function isForumRowCommunityReadable(row: ForumThreadCommunityRow): boolean {
   });
 }
 
-// The forum's moderation subject types (`ForumPostsService.SUBJECT_TYPES`): a
-// takedown of an opening post is filed under `post`, of a reply under `reply`.
-const FORUM_POST_SUBJECT_TYPES_SQL = `('post', 'reply')`;
-
 // TRUE when the post aliased `p` (in thread `t`) may not be shown: the same
 // three conditions `toForumPostResponse` folds into `blanked`, plus the
-// thread-level tombstone every forum read gates on.
+// thread-level tombstone every forum read gates on. The takedown is the
+// forum's subject (`ForumPostsService.SUBJECT_TYPES`, which is
+// `POST_MODERATION_SUBJECT`): an opening post is filed under `post`, a reply
+// under `reply`, and a hide or a removal withdraws it.
 const FORUM_POST_WITHDRAWN_SQL = `(
     p."deleted_at" IS NOT NULL
     OR t."deleted_at" IS NOT NULL
-    OR EXISTS (
-      SELECT 1 FROM "content_moderation" "photo_moderation"
-      WHERE "photo_moderation"."subject_type" IN ${FORUM_POST_SUBJECT_TYPES_SQL}
-        AND "photo_moderation"."subject_id" = p."id"::text
-        AND ("photo_moderation"."hidden_at" IS NOT NULL
-          OR "photo_moderation"."removed_at" IS NOT NULL)
-    )
+    OR ${POST_MODERATION_SUBJECT.takenDownSql('p', { innerAlias: 'photo_moderation' })}
   )`;
 
 interface ForumPhotoRow extends ForumThreadCommunityRow {
@@ -353,17 +351,12 @@ export async function findForumPhotoKeyState(
 }
 
 // A listing is public only while it is `live` and carries no takedown on its
-// slug under the directory's subject types (`DirectoryService.SUBJECT_TYPES`,
-// `excludeModeratedListings`). The alias `listing` names the listings row.
+// slug under the listing subject types (`LISTING_MODERATION_SUBJECT`, the
+// source `DirectoryService.excludeModeratedListings` reads). The alias
+// `listing` names the listings row.
 const LISTING_WITHDRAWN_SQL = `(
     "listing"."status" <> 'live'
-    OR EXISTS (
-      SELECT 1 FROM "content_moderation" "listing_moderation"
-      WHERE "listing_moderation"."subject_type" IN ('business', 'listing')
-        AND "listing_moderation"."subject_id" = "listing"."slug"
-        AND ("listing_moderation"."hidden_at" IS NOT NULL
-          OR "listing_moderation"."removed_at" IS NOT NULL)
-    )
+    OR ${LISTING_MODERATION_SUBJECT.takenDownSql('listing', { innerAlias: 'listing_moderation' })}
   )`;
 
 // A review is taken down under the `review` subject type, keyed by its id
@@ -378,12 +371,12 @@ const REVIEW_TAKEN_DOWN_SQL = `EXISTS (
   )`;
 
 // An event cover stops being public once the event is taken down under the
-// `event` subject type, keyed by its id (`EventsService`). A cancelled event
-// keeps its cover: its page stays readable, cover included. The alias `event`
-// names the events row.
+// `event` subject type, keyed by its id (`EVENT_MODERATION_SUBJECT_TYPE`).
+// A cancelled event keeps its cover: its page stays readable, cover
+// included. The alias `event` names the events row.
 const EVENT_WITHDRAWN_SQL = `EXISTS (
     SELECT 1 FROM "content_moderation" "event_moderation"
-    WHERE "event_moderation"."subject_type" = 'event'
+    WHERE "event_moderation"."subject_type" = '${EVENT_MODERATION_SUBJECT_TYPE}'
       AND "event_moderation"."subject_id" = "event"."id"::text
       AND ("event_moderation"."hidden_at" IS NOT NULL
         OR "event_moderation"."removed_at" IS NOT NULL)
@@ -751,13 +744,7 @@ const COMMUNITY_PARENT_CLOSED_SQL = `(
 // three conditions `toCommunityPost` folds into `blanked`.
 const COMMUNITY_POST_WITHDRAWN_SQL = `(
     p."deleted_at" IS NOT NULL
-    OR EXISTS (
-      SELECT 1 FROM "content_moderation" "post_moderation"
-      WHERE "post_moderation"."subject_type" IN ('post', 'reply')
-        AND "post_moderation"."subject_id" = p."id"::text
-        AND ("post_moderation"."hidden_at" IS NOT NULL
-          OR "post_moderation"."removed_at" IS NOT NULL)
-    )
+    OR ${POST_MODERATION_SUBJECT.takenDownSql('p', { innerAlias: 'post_moderation' })}
   )`;
 
 interface CommunityPostPhotoKeyRow {

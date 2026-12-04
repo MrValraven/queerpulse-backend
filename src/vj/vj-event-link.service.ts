@@ -6,6 +6,7 @@ import type { CurrentUserData } from '../auth/decorators/current-user.decorator'
 import { isPlatformStaffTier } from '../auth/platform-staff-tier';
 import { Event } from '../events/entities/event.entity';
 import { gatheringPath } from '../events/event-paths';
+import { eventReadSql } from '../events/event-read-surfaces';
 import type { SetVjPackEventDto } from './dto/vj.dto';
 import { VjPack } from './entities/vj-pack.entity';
 import { readEventIdBody } from './vj-input';
@@ -47,13 +48,14 @@ export const VJ_EVENT_CARD_COLUMNS = [
   'visibility',
 ] as const;
 
-/** The published public and members events a pack may link to: starting no
- *  more than 12 hours ago and not yet over (an unset end counts as six hours
- *  after the start), soonest first, at most 50. Backed by
+/** The events a pack may link to: the `vjListed` row in
+ *  `EVENT_READ_SURFACES` (published, `public` or `members`), starting no more
+ *  than 12 hours ago and not yet over (an unset end counts as six hours after
+ *  the start), soonest first, at most 50. Backed by
  *  `IDX_events_status_start_at`. */
 export const VJ_UPCOMING_EVENTS_SQL = `SELECT "event"."id", "event"."title", "event"."slug", "event"."start_at", "event"."end_at", "event"."timezone", "event"."neighbourhood", "event"."is_online", "event"."status", "event"."visibility"
 FROM "events" "event"
-WHERE "event"."status" = 'published' AND "event"."visibility" IN ('public', 'members') AND "event"."start_at" >= now() - interval '12 hours' AND COALESCE("event"."end_at", "event"."start_at" + interval '6 hours') >= now()
+WHERE ${eventReadSql('vjListed', 'event')} AND "event"."start_at" >= now() - interval '12 hours' AND COALESCE("event"."end_at", "event"."start_at" + interval '6 hours') >= now()
 ORDER BY "event"."start_at" ASC, "event"."id" ASC
 LIMIT 50`;
 
@@ -66,16 +68,15 @@ LEFT JOIN "events" "event" ON "event"."id" = "pack"."event_id"
 WHERE "pack"."id" = $1::uuid`;
 
 /** `$1` event ids. The ids among them that a member's event listings leave
- *  out although their status and visibility would list them: an event
- *  moderation hid or removed (the rule of `EventsService
- *  .excludeModeratedEvents`), and an event hosted by a space (spaces never
- *  appear in Discover, `EventAudienceGateService.scopedVisibilityWhere`).
- *  Selects the id alone. Read only for a caller outside the platform staff
- *  tiers, so a VJ operator never reaches an event a plain member could not
- *  find. */
+ *  out although their status and visibility would list them: those failing
+ *  the `vjMemberClear` row in `EVENT_READ_SURFACES`, which clears an event
+ *  no moderator hid or removed and no space hosts (spaces never appear in
+ *  Discover). Selects the id alone. Read only for a caller outside the
+ *  platform staff tiers, so a VJ operator never reaches an event a plain
+ *  member could not find. */
 export const VJ_MEMBER_WITHHELD_EVENT_IDS_SQL = `SELECT "event"."id"
 FROM "events" "event"
-WHERE "event"."id" = ANY($1::uuid[]) AND (EXISTS (SELECT 1 FROM "content_moderation" "moderation" WHERE "moderation"."subject_type" = 'event' AND "moderation"."subject_id" = "event"."id"::text AND ("moderation"."hidden_at" IS NOT NULL OR "moderation"."removed_at" IS NOT NULL)) OR EXISTS (SELECT 1 FROM "communities" "host_community" WHERE "host_community"."id" = "event"."community_id" AND "host_community"."parent_id" IS NOT NULL))`;
+WHERE "event"."id" = ANY($1::uuid[]) AND NOT ${eventReadSql('vjMemberClear', 'event')}`;
 
 /** Who is reading an event card, list or pack: the account tier decides how
  *  much of an event the answer carries. */

@@ -16,6 +16,7 @@ import {
 } from '../connections/connection.events';
 import { ConnectionsService } from '../connections/connections.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { MEMBER_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { IdentityKind } from '../identities/entities/identity.entity';
 import { IdentityMailboxSyncService } from '../identities/identity-mailbox-sync.service';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -131,10 +132,6 @@ export async function loadReceivingStaffUserIds(
   );
 }
 
-/** The moderation subject type of a member takedown, as the profile read
- *  (`ProfilesService.assertNotTakenDown`) checks it. */
-const MEMBER_TAKEDOWN_SUBJECT_TYPE = 'member';
-
 /**
  * Task 18: the mailbox twin of `EnquiryContactability`, from
  * `MessageRequestsService.identityEnquiryContactability`.
@@ -248,22 +245,19 @@ export class MessageRequestsService {
     if (!recipientUser || recipientUser.status !== UserStatus.Active) {
       throw new NotFoundException('Member not found');
     }
-    const takedownSubjectIds = [recipient.slug, recipient.userId];
-    const [isBlockedEitherWay, isHiddenFromRequester, takedownStates] =
+    // The member subject reads the takedown under the slug and the user id,
+    // the same rule as the profile read (`ProfilesService.assertNotTakenDown`).
+    const [isBlockedEitherWay, isHiddenFromRequester, isTakenDown] =
       await Promise.all([
         this.blockFilter.isBlockedEitherWay(requesterId, recipient.userId),
         this.hiddenFrom.isHiddenFrom(recipient.userId, requesterId),
-        this.contentModeration.statesFor(
-          MEMBER_TAKEDOWN_SUBJECT_TYPE,
-          takedownSubjectIds,
-        ),
+        MEMBER_MODERATION_SUBJECT.isTakenDown(this.contentModeration, {
+          slug: recipient.slug,
+          userId: recipient.userId,
+        }),
       ]);
     const isSelfHidden =
       !!recipient.hiddenUntil && recipient.hiddenUntil > new Date();
-    const isTakenDown = takedownSubjectIds.some((subjectId) => {
-      const state = takedownStates.get(subjectId);
-      return !!state && (state.hidden || state.removed);
-    });
     if (
       isBlockedEitherWay ||
       isHiddenFromRequester ||

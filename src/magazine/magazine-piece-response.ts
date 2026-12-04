@@ -1159,7 +1159,7 @@ export function toIssueProduction(
     // through untouched, so a pasted link still works, and the write path is
     // unaffected: `StorageKeyOwnershipInterceptor` collapses a resolved
     // `/files/<key>` back to the bare key before `updateCover` compares it, so
-    // the unchanged-foreign-cover case `assertNoForeignUploadIntroduced` allows
+    // the unchanged-foreign-cover case `checkImageSlot` allows
     // still sees key against key.
     coverUrl: toImageUrl(issue.coverUrl) ?? '',
     coverlines: issue.coverlines,

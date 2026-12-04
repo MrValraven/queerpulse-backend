@@ -22,6 +22,8 @@ import { NotificationType } from '../notifications/entities/notification.entity'
 import { NotificationsService } from '../notifications/notifications.service';
 import { StorageService } from '../storage/storage.service';
 import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { ReportsService } from '../reports/reports.service';
 import {
   foldedHaystack,
@@ -286,16 +288,14 @@ describe('ListingsService', () => {
   // The takedown half of the public-link rule (ENG-742): which successor
   // slugs a moderator has hidden or removed. Empty by default.
   let contentModeration: { statesForAnyType: jest.Mock };
-  // SEC-160: copy on write. Hands every photo back as it is unless a case
-  // makes it answer with a copy.
   // ENG-743: `replacedPhotosSafeToDelete` passes every value through by
-  // default (nothing else references it); ENG-747: `discardSlotPhotoCopies`
-  // records the copies a failed write leaves.
-  let slotPhotoKeys: {
-    adoptPhotoKeyForSlot: jest.Mock;
-    replacedPhotosSafeToDelete: jest.Mock;
-    discardSlotPhotoCopies: jest.Mock;
-  };
+  // default (nothing else references it).
+  let slotPhotoKeys: { replacedPhotosSafeToDelete: jest.Mock };
+  // SEC-160: the listing photo slots run through the real `ImageSlots` over
+  // an in-memory store, which copies a library photo the requester owns
+  // that a case seeds. ENG-747: the store logs the copies a failed write
+  // discards.
+  let store: InMemoryImageSlotStore;
   let reports: { create: jest.Mock };
   // The stub `EntityManager` every `dataSource.transaction(...)` call in a
   // given test is handed — see `buildTransactionManager`'s doc comment for
@@ -370,12 +370,11 @@ describe('ListingsService', () => {
       statesForAnyType: jest.fn().mockResolvedValue(new Map()),
     };
     slotPhotoKeys = {
-      adoptPhotoKeyForSlot: jest.fn((value: string) => Promise.resolve(value)),
       replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
         Promise.resolve(values),
       ),
-      discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
     };
+    store = new InMemoryImageSlotStore();
     adminQueueNotifications = {
       announce: jest.fn().mockResolvedValue(undefined),
     };
@@ -442,6 +441,7 @@ describe('ListingsService', () => {
         },
         { provide: ContentModerationService, useValue: contentModeration },
         { provide: SlotPhotoKeysService, useValue: slotPhotoKeys },
+        { provide: ImageSlots, useValue: new ImageSlots(store) },
       ],
     }).compile();
     service = module.get(ListingsService);
@@ -5081,8 +5081,15 @@ describe('ListingsService', () => {
     const OWNER_ID = '11111111-1111-4111-8111-111111111111';
     const AVATAR_KEY = `avatars/${OWNER_ID}/22222222-2222-4222-8222-222222222222.webp`;
     const COPIED_PHOTO_KEY = `listing-photos/${OWNER_ID}/33333333-3333-4333-8333-333333333333.webp`;
-    const COPIED_COVER_KEY = `listing-covers/${OWNER_ID}/44444444-4444-4444-8444-444444444444.webp`;
     const OLD_PHOTO_KEY = `listing-photos/${OWNER_ID}/55555555-5555-4555-8555-555555555555.webp`;
+    const UUID_PATTERN =
+      '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+    const COPIED_PHOTO = new RegExp(
+      `^listing-photos/${OWNER_ID}/${UUID_PATTERN}\\.webp$`,
+    );
+    const COPIED_COVER = new RegExp(
+      `^listing-covers/${OWNER_ID}/${UUID_PATTERN}\\.webp$`,
+    );
 
     const lastSavedRow = (): Listing => {
       const saveCalls = listings.save.mock.calls as [Listing][];
@@ -5099,28 +5106,38 @@ describe('ListingsService', () => {
       ).storage;
 
     it('stores the listing-photo copy of an avatar picked for the gallery', async () => {
+      store.seedObject(AVATAR_KEY);
       listings.findOne.mockResolvedValue(baseListing({ ownerId: OWNER_ID }));
-      slotPhotoKeys.adoptPhotoKeyForSlot.mockImplementation((value: string) =>
-        Promise.resolve(value === AVATAR_KEY ? COPIED_PHOTO_KEY : value),
-      );
 
       await service.update('QPL-2026-0001', OWNER_ID, {
         photoGallery: [{ image: AVATAR_KEY, alt: 'The bar' }],
       });
 
-      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
-        AVATAR_KEY,
-        'listing-photo',
-        OWNER_ID,
-        expect.any(Array),
+      expect(store.copiedKeys).toEqual([expect.stringMatching(COPIED_PHOTO)]);
+      expect(lastSavedRow().photoGallery?.[0]?.image).toBe(store.copiedKeys[0]);
+      expect(store.hasObject(AVATAR_KEY)).toBe(true);
+    });
+
+    it('keeps a listing-kind photo the listing already stores, with no copy', async () => {
+      listings.findOne.mockResolvedValue(
+        baseListing({
+          ownerId: OWNER_ID,
+          photoGallery: [
+            { image: COPIED_PHOTO_KEY, alt: 'The bar', caption: '' },
+          ],
+        }),
       );
+
+      await service.update('QPL-2026-0001', OWNER_ID, {
+        photoGallery: [{ image: COPIED_PHOTO_KEY, alt: 'The bar' }],
+      });
+
+      expect(store.copiedKeys).toEqual([]);
       expect(lastSavedRow().photoGallery?.[0]?.image).toBe(COPIED_PHOTO_KEY);
     });
 
     it('adopts the cover as a listing-cover on create', async () => {
-      slotPhotoKeys.adoptPhotoKeyForSlot.mockImplementation((value: string) =>
-        Promise.resolve(value === AVATAR_KEY ? COPIED_COVER_KEY : value),
-      );
+      store.seedObject(AVATAR_KEY);
 
       await service.create(OWNER_ID, {
         name: 'Lux Café',
@@ -5134,16 +5151,12 @@ describe('ListingsService', () => {
         coverPhoto: { image: AVATAR_KEY, alt: 'Front door' },
       } as CreateListingDto);
 
-      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
-        AVATAR_KEY,
-        'listing-cover',
-        OWNER_ID,
-        [],
-      );
-      expect(lastSavedRow().coverPhoto?.image).toBe(COPIED_COVER_KEY);
+      expect(store.copiedKeys).toEqual([expect.stringMatching(COPIED_COVER)]);
+      expect(lastSavedRow().coverPhoto?.image).toBe(store.copiedKeys[0]);
     });
 
     it('copies one value sent to two slots once', async () => {
+      store.seedObject(AVATAR_KEY);
       listings.findOne.mockResolvedValue(baseListing({ ownerId: OWNER_ID }));
 
       await service.update('QPL-2026-0001', OWNER_ID, {
@@ -5151,11 +5164,9 @@ describe('ListingsService', () => {
         coverPhoto: { image: AVATAR_KEY, alt: 'The bar' },
       });
 
-      const avatarAdoptions =
-        slotPhotoKeys.adoptPhotoKeyForSlot.mock.calls.filter(
-          ([value]) => value === AVATAR_KEY,
-        );
-      expect(avatarAdoptions).toHaveLength(1);
+      expect(store.copiedKeys).toHaveLength(1);
+      expect(lastSavedRow().photoGallery?.[0]?.image).toBe(store.copiedKeys[0]);
+      expect(lastSavedRow().coverPhoto?.image).toBe(store.copiedKeys[0]);
     });
 
     it('never deletes a replaced avatar-kind photo from the member library', async () => {
@@ -5224,12 +5235,17 @@ describe('ListingsService', () => {
     it('removes the copies made before a later slot copy fails', async () => {
       const STORY_COVER_KEY = `story-covers/${OWNER_ID}/66666666-6666-4666-8666-666666666666.webp`;
       const copyFailure = new Error('copy failed');
+      store.seedObject(AVATAR_KEY);
+      store.seedObject(STORY_COVER_KEY);
       listings.findOne.mockResolvedValue(baseListing({ ownerId: OWNER_ID }));
-      slotPhotoKeys.adoptPhotoKeyForSlot.mockImplementation((value: string) =>
-        value === STORY_COVER_KEY
-          ? Promise.reject(copyFailure)
-          : Promise.resolve(value === AVATAR_KEY ? COPIED_PHOTO_KEY : value),
-      );
+      const copyToSlotKind = store.copyToSlotKind.bind(store);
+      jest
+        .spyOn(store, 'copyToSlotKind')
+        .mockImplementation((sourceKey, ownerUserId, slotKind) =>
+          sourceKey === STORY_COVER_KEY
+            ? Promise.reject(copyFailure)
+            : copyToSlotKind(sourceKey, ownerUserId, slotKind),
+        );
 
       await expect(
         service.update('QPL-2026-0001', OWNER_ID, {
@@ -5237,17 +5253,14 @@ describe('ListingsService', () => {
           coverPhoto: { image: STORY_COVER_KEY, alt: 'The bar' },
         }),
       ).rejects.toBe(copyFailure);
-      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
-        COPIED_PHOTO_KEY,
-      ]);
+      expect(store.copiedKeys).toEqual([expect.stringMatching(COPIED_PHOTO)]);
+      expect(store.deletedKeys).toEqual(store.copiedKeys);
       expect(listings.save).not.toHaveBeenCalled();
     });
 
     it('removes the copy when the create insert fails', async () => {
       const insertFailure = new Error('connection terminated');
-      slotPhotoKeys.adoptPhotoKeyForSlot.mockImplementation((value: string) =>
-        Promise.resolve(value === AVATAR_KEY ? COPIED_COVER_KEY : value),
-      );
+      store.seedObject(AVATAR_KEY);
       listings.save.mockRejectedValueOnce(insertFailure);
 
       await expect(
@@ -5263,9 +5276,9 @@ describe('ListingsService', () => {
           coverPhoto: { image: AVATAR_KEY, alt: 'Front door' },
         } as CreateListingDto),
       ).rejects.toBe(insertFailure);
-      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
-        COPIED_COVER_KEY,
-      ]);
+      expect(store.copiedKeys).toEqual([expect.stringMatching(COPIED_COVER)]);
+      expect(store.deletedKeys).toEqual(store.copiedKeys);
+      expect(store.hasObject(AVATAR_KEY)).toBe(true);
     });
 
     it('removes nothing when a failed write made no copy', async () => {
@@ -5284,7 +5297,8 @@ describe('ListingsService', () => {
           ],
         } as CreateListingDto),
       ).rejects.toBe(insertFailure);
-      expect(slotPhotoKeys.discardSlotPhotoCopies).not.toHaveBeenCalled();
+      expect(store.copiedKeys).toEqual([]);
+      expect(store.deletedKeys).toEqual([]);
     });
   });
 });

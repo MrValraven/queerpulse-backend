@@ -2,7 +2,8 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
-import { assertNoForeignUploadIntroducedForPersona } from '../storage/assert-no-foreign-upload';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
 import { isPersonaScopedExtension, isStorageKey } from '../storage/storage-key';
 import { StudioAudioUploadsService } from '../storage/studio-audio-uploads.service';
@@ -80,6 +81,7 @@ export class StudioReleasesService {
     private readonly personaImageKeys: PersonaImageKeysService,
     private readonly studioAudioUploads: StudioAudioUploadsService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly imageSlots: ImageSlots,
   ) {}
 
   async create(
@@ -419,12 +421,11 @@ export class StudioReleasesService {
     if (!isUsableCoverKey(coverKey)) {
       throw new BadRequestException('coverKey must be an uploaded image');
     }
-    await assertNoForeignUploadIntroducedForPersona(
+    await this.imageSlots.accept(
       userId,
       coverKey,
       [release.coverKey],
-      (storageKey, memberUserId) =>
-        this.personaImageKeys.isMemberOfKeyPersona(storageKey, memberUserId),
+      IMAGE_SLOT_POLICIES['persona-image'],
     );
     const rehomed = await this.personaImageKeys.rehomeKeys(
       manager,

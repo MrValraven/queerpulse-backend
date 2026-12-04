@@ -51,6 +51,7 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Member business directory listings (spec §3 Tier 4 "listings").
@@ -449,6 +450,7 @@ export class ListingsController {
   // patchable would be a hole rather than a policy; see
   // `listing-owner-personal-fields.ts` for the eight fields and the argument
   // for refusing rather than dropping them.
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':ref')
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({ summary: 'Update a listing the caller owns or co-manages' })
@@ -554,6 +556,7 @@ export class ListingsController {
   // service check that every named image is already in the listing's gallery
   // (`ListingsService.savePhotoFraming`), which is what keeps a caller from
   // attaching a file nobody put there.
+  @AcceptsStorageKeys('shared-upload', 'listing-framing-reference-urls')
   @Patch(':ref/photo-framing')
   @UseGuards(NotRestrictedGuard)
   @Throttle({ default: { limit: 30, ttl: seconds(60) } })

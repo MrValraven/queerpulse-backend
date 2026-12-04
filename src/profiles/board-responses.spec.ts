@@ -12,6 +12,8 @@ import { ConnectionStatus } from '../connections/entities/connection.entity';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { HandlesService } from '../handles/handles.service';
 import { MediaCropService } from '../media-crops/media-crops.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { StorageService } from '../storage/storage.service';
 import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
@@ -75,7 +77,7 @@ describe('ProfilesService board responses', () => {
   };
   let blockFilter: { isBlockedEitherWay: jest.Mock; excludeBlocked: jest.Mock };
   let hiddenFrom: { isHiddenFrom: jest.Mock; excludeHiddenFrom: jest.Mock };
-  let contentModeration: { statesForAnyType: jest.Mock };
+  let contentModeration: { statesFor: jest.Mock };
 
   // Chainable stages of the reciprocal-match query
   // (`ProfilesService.getBoardInsights`). Every real TypeORM chain method
@@ -182,7 +184,7 @@ describe('ProfilesService board responses', () => {
       excludeHiddenFrom: jest.fn((qb: unknown) => qb),
     };
     contentModeration = {
-      statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+      statesFor: jest.fn().mockResolvedValue(new Map()),
     };
 
     outerQb = chainableQb();
@@ -269,6 +271,10 @@ describe('ProfilesService board responses', () => {
           useValue: { deleteObjectByReference: jest.fn() },
         },
         { provide: ContentModerationService, useValue: contentModeration },
+        {
+          provide: ImageSlots,
+          useValue: new ImageSlots(new InMemoryImageSlotStore()),
+        },
         {
           provide: MediaCropService,
           useValue: { getMany: jest.fn().mockResolvedValue(new Map()) },
@@ -692,7 +698,7 @@ describe('ProfilesService board responses', () => {
       // Unlike block/hidden-from/active-status (SQL-only, see the wiring test
       // below), moderator takedown is real application code
       // (`dropTakenDown`) that this mock genuinely exercises.
-      contentModeration.statesForAnyType.mockResolvedValue(
+      contentModeration.statesFor.mockResolvedValue(
         new Map([['beatriz-user-id', { hidden: true, removed: false }]]),
       );
 

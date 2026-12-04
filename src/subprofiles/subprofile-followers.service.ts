@@ -19,10 +19,8 @@ import { toVisibleAvatarUrl } from '../common/member-ref';
 import { PAGE_SIZE, Paginated, normalizePage } from '../common/pagination';
 import { BlockFilterService } from '../social/block-filter.service';
 import { Profile } from '../users/entities/profile.entity';
-import {
-  SUBPROFILE_MODERATION_SUBJECT_TYPE,
-  isSubprofileUnderTakedown,
-} from './subprofile-takedown';
+import { PERSONA_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
+import { isSubprofileUnderTakedown } from './subprofile-takedown';
 import { SubprofileFollower } from './entities/subprofile-follower.entity';
 import { SubprofileMember } from './entities/subprofile-member.entity';
 import { SubprofileMembershipService } from './subprofile-membership.service';
@@ -316,6 +314,13 @@ export class SubprofileFollowersService {
     // `FOLLOWING_CURSOR_INVALID` and never reaches Postgres as a bad cast.
     const cursorPosition =
       before !== undefined ? decodeFollowingCursor(before) : null;
+    // The persona rule here is the `followedByViewer` variant of
+    // `PERSONA_PUBLIC_VISIBILITY`, written in property paths; its takedown
+    // arm is the persona subject with the type bound as a parameter.
+    const personaNotTakenDown = PERSONA_MODERATION_SUBJECT.whereNotTakenDown(
+      'sp',
+      { innerAlias: 'cm', parameterName: 'subprofileSubjectType' },
+    );
     const pageQuery = this.followers
       .createQueryBuilder('sf')
       .innerJoin(Subprofile, 'sp', 'sp.id = sf.subprofileId')
@@ -327,15 +332,7 @@ export class SubprofileFollowersService {
         openVisibility: SubprofileVisibility.Open,
       })
       .andWhere('sp.removedAt IS NULL')
-      .andWhere(
-        `NOT EXISTS (
-          SELECT 1 FROM "content_moderation" "cm"
-          WHERE "cm"."subject_type" = :subprofileSubjectType
-            AND "cm"."subject_id" = "sp"."id"::text
-            AND ("cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL)
-        )`,
-        { subprofileSubjectType: SUBPROFILE_MODERATION_SUBJECT_TYPE },
-      )
+      .andWhere(personaNotTakenDown.sql, personaNotTakenDown.parameters)
       // SEC-33: a persona whose creator is not active is withheld.
       .andWhere(personaCreatorActiveSql());
     // A block with the creator withholds a LINKED persona alone: an unlinked

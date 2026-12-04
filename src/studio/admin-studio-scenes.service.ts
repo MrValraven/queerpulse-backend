@@ -8,7 +8,8 @@ import { DataSource, EntityManager } from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
 import { escapeLikeTerm } from '../common/like-escape';
 import { foldedHaystack, foldedTextExpression } from '../search/search-text';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import {
   isMemberScopedKey,
   isStudioSceneScopedKey,
@@ -186,7 +187,12 @@ export class AdminStudioScenesService {
   ): Promise<AdminStudioScene> {
     // No stored cover on create: any upload that is not the admin's own is
     // refused (the cinema title pattern).
-    assertNoForeignUploadIntroduced(staffUserId, body.coverKey, []);
+    checkImageSlot(
+      staffUserId,
+      body.coverKey,
+      [],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     const coverKey = await this.toSceneScopedCover(body.coverKey);
     let sceneId: string;
     try {
@@ -227,9 +233,12 @@ export class AdminStudioScenesService {
     const scene = await this.findSceneOrThrow(sceneId);
     // A cover another staff member uploaded may be re-sent as stored; a new
     // foreign upload is refused.
-    assertNoForeignUploadIntroduced(staffUserId, body.coverKey, [
-      scene.coverKey,
-    ]);
+    checkImageSlot(
+      staffUserId,
+      body.coverKey,
+      [scene.coverKey],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     const coverKey = await this.toSceneScopedCover(body.coverKey);
     let replacedCoverKey: string | null = null;
     try {
@@ -446,7 +455,7 @@ export class AdminStudioScenesService {
   // A member-scoped upload (a legacy `<prefix>/<userId>/...` key or, since
   // SEC-136, an owner-free member avatar key) becomes a fresh scene-scoped
   // copy. Anything else is stored as sent: an empty value, an external URL,
-  // or the scene's own stored copy re-sent (`assertNoForeignUploadIntroduced`
+  // or the scene's own stored copy re-sent (`checkImageSlot`
   // refuses any other scene-scoped key).
   private async toSceneScopedCover(
     coverKey: string | null | undefined,

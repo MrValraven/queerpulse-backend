@@ -52,7 +52,7 @@ import {
 // M1 (storage-key impersonation): the group photo is a shared-upload surface
 // (any owner/admin of the group edits the same conversation), so the
 // interceptor exempts it and `updateGroup` draws the line via
-// `assertNoForeignUploadIntroduced` — a foreign photo key is allowed only when
+// `checkImageSlot`: a foreign photo key is allowed only when
 // it is already the stored value (an admin's no-op re-save); pointing the field
 // at a NEW foreign upload is refused.
 describe('GroupsService.updateGroup foreign photo ownership (M1)', () => {

@@ -1,4 +1,4 @@
-import { EventStatus, EventVisibility } from '../events/entities/event.entity';
+import { eventReadSql } from '../events/event-read-surfaces';
 import { SubprofileKind } from '../subprofiles/entities/subprofile.entity';
 import { StudioArtistRef, toStudioArtistRef } from './studio-response';
 import { listenablePersonaSql } from './studio-visibility';
@@ -160,34 +160,24 @@ export function artistRefFromColumns(columns: PersonaColumns): StudioArtistRef {
   });
 }
 
-/** `openUpcomingEventSql` without its start after now: published, open to
- *  browse, unmoderated and outside any space. The landing month count reads past events of the month. */
+/** `openUpcomingEventSql` without its start after now: the
+ *  `studioOpenBrowsable` row in `EVENT_READ_SURFACES`
+ *  (`src/events/event-read-surfaces.ts`): published, open to browse,
+ *  unmoderated and outside any space. The landing month count reads past
+ *  events of the month. */
 export function openBrowsableEventSql(eventAlias: string): string {
-  const event = `"${eventAlias}"`;
-  const moderation = `"${eventAlias}_moderation"`;
-  const space = `"${eventAlias}_space"`;
-  return `(${event}."status" = '${EventStatus.Published}'
-    AND ${event}."visibility" IN ('${EventVisibility.Public}', '${EventVisibility.Members}')
-    AND NOT EXISTS (
-      SELECT 1 FROM "content_moderation" ${moderation}
-       WHERE ${moderation}."subject_type" = 'event'
-         AND ${moderation}."subject_id" = ${event}."id"::text
-         AND (${moderation}."hidden_at" IS NOT NULL OR ${moderation}."removed_at" IS NOT NULL)
-    )
-    AND (${event}."community_id" IS NULL OR NOT EXISTS (SELECT 1 FROM "communities" ${space} WHERE ${space}."id" = ${event}."community_id" AND ${space}."parent_id" IS NOT NULL)))`;
+  return eventReadSql('studioOpenBrowsable', eventAlias);
 }
 
 /**
- * An event every member may browse right now: published, starting after
- * now, open to browse (public or members) and clear of moderator action
- * (hidden or removed), the exclusion `EventsService.list` applies through
- * `excludeModeratedEvents`. Network, extended network, invite-only and
- * community-scoped events stay out. So does every event a space hosts (a
- * community whose `parent_id` is set): the space rule of
- * `EventAudienceGateService.scopedVisibilityWhere` keeps those to viewers
- * who stand in the space, and this predicate applies its viewer-independent
- * half. The scene page (Task 8) adds the host block filter; the staff event
- * search (Task 9) reads it as written.
+ * An event every member may browse right now: the `studioOpenBrowsable` row
+ * in `EVENT_READ_SURFACES` plus a start after now. That row hides drafts and
+ * cancelled events, keeps the tiers open to browse (public or members), drops
+ * events under moderator action (hidden or removed) and every event a space
+ * hosts (a community whose `parent_id` is set). Network, extended network,
+ * invite-only and community-scoped events stay out. The scene page (Task 8)
+ * adds the host block filter; the staff event search (Task 9) reads it as
+ * written.
  */
 export function openUpcomingEventSql(eventAlias: string): string {
   return `(${openBrowsableEventSql(eventAlias)} AND "${eventAlias}"."start_at" > now())`;

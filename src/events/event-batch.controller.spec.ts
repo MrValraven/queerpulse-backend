@@ -1,7 +1,6 @@
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
 import { FEATURE_KEY } from '../common/feature.decorator';
-import { allowsSharedUploads } from '../storage/shared-upload-handlers';
 import { EventBatchThrottlerGuard } from './event-batch-throttler.guard';
 import { EventsController } from './events.controller';
 
@@ -95,9 +94,5 @@ describe('EventsController batch routes', () => {
         String(metadataKey).startsWith('THROTTLER:'),
       ),
     ).toBe(false);
-  });
-
-  it('keeps every cover in a batch body on the strict upload rule', () => {
-    expect(allowsSharedUploads('EventsController', 'createBatch')).toBe(false);
   });
 });

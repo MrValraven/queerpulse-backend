@@ -6,6 +6,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { EventBookmark } from './entities/event-bookmark.entity';
 import { EventRsvp, RsvpStatus } from './entities/event-rsvp.entity';
 import { Event, EventStatus } from './entities/event.entity';
+import { EventAudienceGateService } from './event-audience-gate.service';
 import { hasEnded } from './event-timing';
 
 /**
@@ -59,6 +60,9 @@ export class EventCapacityAlertsService {
     @InjectRepository(EventBookmark)
     private readonly bookmarks: Repository<EventBookmark>,
     private readonly notifications: NotificationsService,
+    // F46 neighbour: the space rule per recipient, as the reminder sweep
+    // applies it.
+    private readonly audienceGate: EventAudienceGateService,
   ) {}
 
   /**
@@ -134,7 +138,10 @@ export class EventCapacityAlertsService {
 
     try {
       await this.notifications.createForRecipients(
-        await this.interestedUserIds(event.id),
+        await this.insideHostingSpace(
+          event,
+          await this.interestedUserIds(event.id),
+        ),
         NotificationType.EventNearlyFull,
         {
           source: 'event',
@@ -157,6 +164,25 @@ export class EventCapacityAlertsService {
       );
       throw error;
     }
+  }
+
+  /**
+   * `userIds` without the ones who no longer stand in the space that leads
+   * the event (F46 neighbour, the space rule by effective role). The host and
+   * co-hosts pass. No read when no community leads the event.
+   */
+  private async insideHostingSpace(
+    event: Event,
+    userIds: string[],
+  ): Promise<string[]> {
+    if (!event.communityId || !userIds.length) return userIds;
+    const admittedByEventId =
+      await this.audienceGate.candidatesInsideHostingSpaces(
+        [event],
+        new Map([[event.id, userIds]]),
+      );
+    const admittedUserIds = admittedByEventId.get(event.id);
+    return userIds.filter((userId) => admittedUserIds?.has(userId) ?? false);
   }
 
   /**

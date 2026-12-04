@@ -23,7 +23,6 @@ import {
 import { ModAuditService } from '../moderation/mod-audit.service';
 import { PublicCopiesModule } from '../public-copies/public-copies.module';
 import { SavedModule } from '../saved/saved.module';
-import { STUDIO_LANDING_SCOPED_KEY_HANDLERS } from '../storage/shared-upload-handlers';
 import { UserRole } from '../users/entities/user.entity';
 import { AdminStudioAccessController } from './admin-studio-access.controller';
 import { AdminStudioCurationController } from './admin-studio-curation.controller';
@@ -1362,14 +1361,6 @@ describe('Studio controllers', () => {
           handlerNames.indexOf(idHandler),
         );
       }
-    });
-
-    it('names the photo handler putPhoto for the landing key allowlist', () => {
-      expect(
-        STUDIO_LANDING_SCOPED_KEY_HANDLERS.has(
-          `${AdminStudioLandingController.name}.putPhoto`,
-        ),
-      ).toBe(true);
     });
 
     it('registers the landing entities, services and listeners', () => {

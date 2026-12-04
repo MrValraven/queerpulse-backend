@@ -8,6 +8,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { MoreThan, Repository } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { IdentityKind } from '../identities/entities/identity.entity';
 import { IdentitiesService } from '../identities/identities.service';
 import {
@@ -141,13 +142,10 @@ type EnquiryQuotaState =
  */
 @Injectable()
 export class ListingEnquiriesService {
-  /**
-   * A directory business is taken down under either the `business` or the
-   * `listing` code, both keyed by the listing slug — same pair
-   * `DirectoryService` checks on every public read, kept in step deliberately:
-   * a listing that is not readable must not be contactable either.
-   */
-  private static readonly MODERATION_SUBJECT_TYPES = ['business', 'listing'];
+  // A directory business is taken down under either the `business` or the
+  // `listing` code, both keyed by the listing slug: `LISTING_MODERATION_SUBJECT`,
+  // the subject `DirectoryService` checks on every public read. A listing
+  // that is not readable must not be contactable either.
 
   /**
    * Counted caps, on top of the HTTP throttle on the route. The throttle tracks
@@ -667,12 +665,11 @@ export class ListingEnquiriesService {
     if (!listing) {
       throw new NotFoundException('Listing not found');
     }
-    const states = await this.contentModeration.statesForAnyType(
-      ListingEnquiriesService.MODERATION_SUBJECT_TYPES,
-      [slug],
-    );
-    const state = states.get(slug);
-    if (state && (state.hidden || state.removed)) {
+    if (
+      await LISTING_MODERATION_SUBJECT.isTakenDown(this.contentModeration, {
+        slug,
+      })
+    ) {
       throw new NotFoundException('Listing not found');
     }
     return listing;

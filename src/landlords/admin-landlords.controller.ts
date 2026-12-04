@@ -44,6 +44,7 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /** Moderator/admin moderation of the landlord directory. */
 @Feature('landlords')
@@ -69,6 +70,7 @@ export class AdminLandlordsController {
     return this.service.listForAdmin(query);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Post()
   @ApiOperation({ summary: 'Create a landlord directory entry as an admin' })
   @ApiCreatedResponse({ description: 'The newly created landlord detail.' })
@@ -281,6 +283,7 @@ export class AdminLandlordsController {
     return this.service.setStatus(id, dto, user.userId);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':id')
   @ApiOperation({ summary: 'Update a landlord directory entry' })
   @ApiOkResponse({ description: 'The updated landlord detail.' })

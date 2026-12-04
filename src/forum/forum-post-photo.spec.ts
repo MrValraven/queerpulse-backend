@@ -1,5 +1,6 @@
 import { mediaReferenceVersion } from '../storage/media-reference-version';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, HttpException } from '@nestjs/common';
+import { UPLOAD_ERROR_CODE } from '../storage/upload-error-codes';
 import {
   resetImageUrlBaseForTesting,
   setImageUrlBase,
@@ -7,6 +8,7 @@ import {
 import { ForumPostPhoto } from './entities/forum-post-photo.entity';
 import { ForumPost } from './entities/forum-post.entity';
 import {
+  assertPublicPostPhotoKeys,
   assertSinglePhotoSpelling,
   insertPostPhotos,
   normalizePostPhotos,
@@ -383,5 +385,79 @@ describe('toForumPostResponse — image and photos never disagree', () => {
     );
     expect(dto.image).toBeNull();
     expect(dto.photos).toEqual([]);
+  });
+});
+
+// F10: the forum photo check runs through the image slot module
+// (`public-photo-unchecked-owner`), with the same status and reason code.
+describe('assertPublicPostPhotoKeys', () => {
+  const OTHER_MEMBER = '22222222-2222-4222-8222-222222222222';
+  const MESSAGE_IMAGE = `message-images/${OWNER}/dddddddd-4444-4444-8444-dddddddddddd.jpg`;
+
+  function refusalOf(check: () => void): HttpException {
+    try {
+      check();
+    } catch (error) {
+      if (error instanceof HttpException) {
+        return error;
+      }
+      throw error;
+    }
+    throw new Error('Expected the forum photo check to refuse the value');
+  }
+
+  it('passes public photo keys, an empty image and no photos', () => {
+    expect(() =>
+      assertPublicPostPhotoKeys(
+        KEY_ONE,
+        [{ storageKey: KEY_TWO, alt: null }],
+        [],
+        OWNER,
+      ),
+    ).not.toThrow();
+    expect(() => assertPublicPostPhotoKeys('', [], [], OWNER)).not.toThrow();
+    expect(() =>
+      assertPublicPostPhotoKeys(undefined, [], [], OWNER),
+    ).not.toThrow();
+  });
+
+  it('refuses a new session-gated photo with 400 UPLOAD_NOT_PUBLIC_PHOTO, as image or in photos', () => {
+    const refusals = [
+      refusalOf(() => assertPublicPostPhotoKeys(MESSAGE_IMAGE, [], [], OWNER)),
+      refusalOf(() =>
+        assertPublicPostPhotoKeys(
+          undefined,
+          [{ storageKey: MESSAGE_IMAGE, alt: null }],
+          [],
+          OWNER,
+        ),
+      ),
+    ];
+
+    for (const refusal of refusals) {
+      expect(refusal.getStatus()).toBe(400);
+      expect(refusal.getResponse()).toMatchObject({
+        code: UPLOAD_ERROR_CODE.UPLOAD_NOT_PUBLIC_PHOTO,
+      });
+    }
+  });
+
+  it('keeps a photo the post already stores', () => {
+    expect(() =>
+      assertPublicPostPhotoKeys(
+        MESSAGE_IMAGE,
+        [{ storageKey: MESSAGE_IMAGE, alt: null }],
+        [MESSAGE_IMAGE],
+        OWNER,
+      ),
+    ).not.toThrow();
+  });
+
+  it('reads no owner: the interceptor already ran the strict rule', () => {
+    const foreignForumPhoto = `forum-photos/${OTHER_MEMBER}/eeeeeeee-5555-4555-8555-eeeeeeeeeeee.jpg`;
+
+    expect(() =>
+      assertPublicPostPhotoKeys(foreignForumPhoto, [], [], OWNER),
+    ).not.toThrow();
   });
 });

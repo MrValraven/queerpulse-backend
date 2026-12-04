@@ -155,7 +155,8 @@ import {
 } from './magazine-writer-response';
 import { validateArticleBlocks } from './magazine-article-blocks.validation';
 import { sanitizeArticleBlocks } from './article-html-sanitizer';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import {
   briefWithCommission,
   briefWithFiledWords,
@@ -596,17 +597,19 @@ export class MagazinePieceService {
       storedArticleImageRefs.push(article.heroImageKey);
     }
     if (dto.heroImageKey !== undefined) {
-      assertNoForeignUploadIntroduced(
+      checkImageSlot(
         actorId,
         dto.heroImageKey,
         storedArticleImageRefs,
+        IMAGE_SLOT_POLICIES['shared-image'],
       );
     }
     if (dto.socialImage !== undefined) {
-      assertNoForeignUploadIntroduced(
+      checkImageSlot(
         actorId,
         dto.socialImage,
         storedArticleImageRefs,
+        IMAGE_SLOT_POLICIES['shared-image'],
       );
     }
     if (blocks !== undefined) {
@@ -614,10 +617,11 @@ export class MagazinePieceService {
         undefined,
         blocks,
       )) {
-        assertNoForeignUploadIntroduced(
+        checkImageSlot(
           actorId,
           incomingImageRef,
           storedArticleImageRefs,
+          IMAGE_SLOT_POLICIES['shared-image'],
         );
       }
     }
@@ -2650,9 +2654,12 @@ export class MagazinePieceService {
     // cover a DIFFERENT editor uploaded), so a foreign key reaches here. Allow
     // it only when it is UNCHANGED (already the stored cover); a new foreign
     // reference is refused. Runs BEFORE any mutation.
-    assertNoForeignUploadIntroduced(requesterUserId, dto.coverUrl, [
-      issue.coverUrl,
-    ]);
+    checkImageSlot(
+      requesterUserId,
+      dto.coverUrl,
+      [issue.coverUrl],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     Object.assign(issue, {
       ...(dto.coverUrl !== undefined ? { coverUrl: dto.coverUrl } : {}),
       ...(dto.coverlines !== undefined ? { coverlines: dto.coverlines } : {}),

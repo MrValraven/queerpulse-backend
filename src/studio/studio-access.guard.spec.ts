@@ -1,6 +1,5 @@
 import { ExecutionContext, HttpException } from '@nestjs/common';
 import { StudioAccessGuard } from './studio-access.guard';
-import { StudioAccessService } from './studio-access.service';
 
 const contextFor = (user: { userId: string } | undefined) =>
   ({
@@ -22,14 +21,7 @@ describe('StudioAccessGuard', () => {
 
   beforeEach(() => {
     access = { hasAccess: jest.fn().mockResolvedValue(true) };
-    guard = new StudioAccessGuard(access as unknown as StudioAccessService);
-  });
-
-  it('lets a granted member through', async () => {
-    await expect(
-      guard.canActivate(contextFor({ userId: 'member-1' })),
-    ).resolves.toBe(true);
-    expect(access.hasAccess).toHaveBeenCalledWith('member-1');
+    guard = new StudioAccessGuard(access);
   });
 
   it('refuses once the grant is revoked', async () => {

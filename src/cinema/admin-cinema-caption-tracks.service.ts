@@ -4,7 +4,8 @@ import { DataSource, EntityManager } from 'typeorm';
 import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { ModAuditService } from '../moderation/mod-audit.service';
 import { StorageService } from '../storage/storage.service';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import {
   AdminCinemaTitle,
   AdminCinemaTitleReader,
@@ -350,7 +351,12 @@ export class AdminCinemaCaptionTracksService {
     alreadyStoredKeys: string[],
   ): Promise<void> {
     assertCinemaUploadKey(vttKey, 'cinema-captions');
-    assertNoForeignUploadIntroduced(actorId, vttKey, alreadyStoredKeys);
+    checkImageSlot(
+      actorId,
+      vttKey,
+      alreadyStoredKeys,
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     let prefixBytes: Uint8Array;
     try {
       prefixBytes = await this.storage.readObjectPrefixBytes(vttKey);

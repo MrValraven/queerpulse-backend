@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ArrayContains, Not, Repository } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   Listing,
   ListingOperatingState,
@@ -87,9 +88,9 @@ export interface AttachableListingRef extends ListingRef {
 @Injectable()
 export class ListingLookupService {
   // A directory business is reported (and taken down) under either the
-  // `business` or the `listing` code, both keyed by the listing slug. The same
-  // pair `DirectoryService.SUBJECT_TYPES` checks before it renders the page.
-  private static readonly MODERATION_SUBJECT_TYPES = ['business', 'listing'];
+  // `business` or the `listing` code, both keyed by the listing slug: the
+  // `LISTING_MODERATION_SUBJECT` the directory checks before it renders the
+  // page.
 
   constructor(
     @InjectRepository(Listing) private readonly listings: Repository<Listing>,
@@ -146,14 +147,10 @@ export class ListingLookupService {
    */
   private async isPublicPageRendered(listing: Listing): Promise<boolean> {
     if (listing.isHiddenByOwner) return false;
-    const states = await this.contentModeration.statesForAnyType(
-      ListingLookupService.MODERATION_SUBJECT_TYPES,
-      [listing.slug],
-    );
-    const moderationState = states.get(listing.slug);
-    return (
-      !moderationState || (!moderationState.hidden && !moderationState.removed)
-    );
+    return !(await LISTING_MODERATION_SUBJECT.isTakenDown(
+      this.contentModeration,
+      listing,
+    ));
   }
 
   /**

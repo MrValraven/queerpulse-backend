@@ -50,6 +50,7 @@ import {
   ConnectionRequestedEvent,
 } from './connection.events';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { MEMBER_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { BlockFilterService } from '../social/block-filter.service';
 import { Block } from '../social/entities/block.entity';
 import { HiddenFromService } from '../social/hidden-from.service';
@@ -60,10 +61,7 @@ import {
   MemberUnblockedEvent,
 } from '../social/social.events';
 import { toVisibleAvatarUrl } from '../common/member-ref';
-import {
-  MEMBER_TAKEDOWN_SUBJECT_TYPE,
-  findVisibleMemberIds,
-} from '../common/member-visibility-boundary';
+import { findVisibleMemberIds } from '../common/member-visibility-boundary';
 import {
   Notification,
   NotificationType,
@@ -494,15 +492,10 @@ export class ConnectionsService {
     if (target.hiddenUntil && target.hiddenUntil > new Date()) {
       throw new NotFoundException('Member not found');
     }
-    const subjectIds = [target.slug, target.userId];
-    const states = await this.contentModeration.statesFor(
-      MEMBER_TAKEDOWN_SUBJECT_TYPE,
-      subjectIds,
+    const isTakenDown = await MEMBER_MODERATION_SUBJECT.isTakenDown(
+      this.contentModeration,
+      { slug: target.slug, userId: target.userId },
     );
-    const isTakenDown = subjectIds.some((subjectId) => {
-      const state = states.get(subjectId);
-      return !!state && (state.hidden || state.removed);
-    });
     if (isTakenDown) {
       throw new NotFoundException('Member not found');
     }
@@ -1522,8 +1515,9 @@ export class ConnectionsService {
    * capped at `DEFAULT_LIST_LIMIT`, unlike `getAcceptedConnectionUserIds`
    * (whose cap is fine for the UI lists it backs, e.g. "Say hello" -> "Message"
    * button state). This backs an internal SQL predicate instead of a rendered
-   * list: `EventsService.scopedVisibilityWhere`'s browse/search OR-in on
-   * `host_id` for `network`-visibility gatherings. Truncating that id-set
+   * list: the `discoverable` audience in `src/events/event-read-surfaces.ts`,
+   * whose browse/search OR-in on `host_id` admits `network`-visibility
+   * gatherings. Truncating that id-set
    * would silently make a viewer's own 201st+ connection's `network`-only
    * gathering invisible in browse/search — a real UX bug for a privacy
    * feature (someone's own connection can't find their gathering), even

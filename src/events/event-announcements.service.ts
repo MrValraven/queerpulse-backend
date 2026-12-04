@@ -22,6 +22,7 @@ import {
 } from './entities/event-invite.entity';
 import { EventRsvp, RsvpStatus } from './entities/event-rsvp.entity';
 import { Event } from './entities/event.entity';
+import { EventAudienceGateService } from './event-audience-gate.service';
 
 /**
  * LOC-06 — a host reaching the people who are coming.
@@ -56,6 +57,9 @@ export class EventAnnouncementsService {
     private readonly announcements: Repository<EventAnnouncement>,
     @InjectRepository(Profile) private readonly profiles: Repository<Profile>,
     private readonly notifications: NotificationsService,
+    // F46 neighbour: the space rule per recipient, as the reminder sweep
+    // applies it.
+    private readonly audienceGate: EventAudienceGateService,
   ) {}
 
   /**
@@ -78,7 +82,10 @@ export class EventAnnouncementsService {
       throw new BadRequestException('Write something to send');
     }
 
-    const recipientIds = await this.resolveRecipients(event.id, actorId);
+    const recipientIds = await this.insideHostingSpace(
+      event,
+      await this.resolveRecipients(event.id, actorId),
+    );
     const saved = await this.announcements.save(
       this.announcements.create({
         eventId: event.id,
@@ -198,6 +205,28 @@ export class EventAnnouncementsService {
         ...invites.map((invite) => invite.inviteeId),
       ]),
     ].filter((recipientId) => recipientId !== actorId);
+  }
+
+  /**
+   * `recipientIds` without the ones who no longer stand in the space that
+   * leads the event (F46 neighbour, the space rule by effective role): the
+   * bell row names a gathering whose page they can no longer open. The host
+   * and co-hosts pass. No read when no community leads the event.
+   */
+  private async insideHostingSpace(
+    event: Event,
+    recipientIds: string[],
+  ): Promise<string[]> {
+    if (!event.communityId || !recipientIds.length) return recipientIds;
+    const admittedByEventId =
+      await this.audienceGate.candidatesInsideHostingSpaces(
+        [event],
+        new Map([[event.id, recipientIds]]),
+      );
+    const admittedUserIds = admittedByEventId.get(event.id);
+    return recipientIds.filter(
+      (recipientId) => admittedUserIds?.has(recipientId) ?? false,
+    );
   }
 
   private async hasStake(eventId: string, userId: string): Promise<boolean> {

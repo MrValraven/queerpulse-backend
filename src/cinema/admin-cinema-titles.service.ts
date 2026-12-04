@@ -7,7 +7,8 @@ import { isUniqueViolation } from '../common/db-errors';
 import { storageKeyFromImageUrl } from '../common/image-url';
 import { normalizePage, type Paginated } from '../common/pagination';
 import { ModAuditService } from '../moderation/mod-audit.service';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import type { User } from '../users/entities/user.entity';
 import {
   AdminCinemaTitleReader,
@@ -184,7 +185,12 @@ export class AdminCinemaTitlesService {
     const coverKey = toCoverKey(dto.coverImageUrl);
     assertCinemaUploadKey(coverKey, 'cinema-poster');
     // Nothing is stored yet, so any cover key someone else uploaded is new.
-    assertNoForeignUploadIntroduced(actor.userId, coverKey, []);
+    checkImageSlot(
+      actor.userId,
+      coverKey,
+      [],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     const slug = await this.resolveCreateSlug(dto);
     const createdTitleId = await this.withSlugConflict(() =>
       this.dataSource.transaction(async (manager) => {
@@ -239,9 +245,12 @@ export class AdminCinemaTitlesService {
         if (changedFields.includes('coverImageUrl')) {
           const coverKey = toCoverKey(dto.coverImageUrl);
           assertCinemaUploadKey(coverKey, 'cinema-poster');
-          assertNoForeignUploadIntroduced(actor.userId, coverKey, [
-            title.coverImageUrl,
-          ]);
+          checkImageSlot(
+            actor.userId,
+            coverKey,
+            [title.coverImageUrl],
+            IMAGE_SLOT_POLICIES['shared-image'],
+          );
         }
         for (const fieldName of changedFields) {
           this.applyField(title, dto, fieldName);

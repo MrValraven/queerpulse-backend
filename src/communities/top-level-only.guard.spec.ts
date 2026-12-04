@@ -32,7 +32,9 @@ const EXPECTED_COUNTS: Record<
     helperUses: 5,
     communityQuerySites: 13,
   },
-  'landing/landing.service.ts': { helperUses: 1, communityQuerySites: 1 },
+  // The second site is `getSpaceGatheringIds`, which reads spaces on purpose
+  // to keep space events off the landing page (F47).
+  'landing/landing.service.ts': { helperUses: 1, communityQuerySites: 2 },
   'member-suggestions/member-suggestions.service.ts': {
     helperUses: 1,
     communityQuerySites: 1,

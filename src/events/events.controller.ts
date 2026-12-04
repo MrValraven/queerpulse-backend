@@ -68,6 +68,7 @@ import {
   ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 @Feature('events')
 @ApiTags('Events')
@@ -273,6 +274,7 @@ export class EventsController {
     return this.eventsService.getBySlug(slug, user.userId, query.viewAs);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':slug')
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({
@@ -469,6 +471,10 @@ export class EventsController {
   @ApiCreatedResponse({ description: 'The member was promoted to going.' })
   @ApiBadRequestResponse({
     description: 'That member is not on the waitlist, or the event is full.',
+  })
+  @ApiConflictResponse({
+    description:
+      '`code: WAITLIST_MEMBER_OUTSIDE_SPACE`: the member no longer has a role in the space hosting the event; their waitlist place stays.',
   })
   @ApiForbiddenResponse({
     description: 'Only the host or a co-host can do that.',

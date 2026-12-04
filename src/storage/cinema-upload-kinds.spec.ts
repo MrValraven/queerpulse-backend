@@ -1,5 +1,4 @@
 import { storageKeyOwnerId } from './storage-key';
-import { SHARED_UPLOAD_HANDLERS } from './shared-upload-handlers';
 import {
   CINEMA_CAPTION_UPLOAD_TYPES,
   CINEMA_POSTER_UPLOAD_TYPES,
@@ -45,22 +44,6 @@ describe('Cinema upload kinds', () => {
   it('parses a poster key', () => {
     expect(storageKeyOwnerId(`cinema-posters/${USER_ID}/${UUID}.webp`)).toBe(
       USER_ID,
-    );
-  });
-
-  it('lists the new admin handlers as shared upload surfaces', () => {
-    for (const handler of [
-      'AdminCinemaTitlesController.create',
-      'AdminCinemaTitlesController.update',
-      'AdminCinemaTitlePartsController.createCaptionTrack',
-      'AdminCinemaTitlePartsController.replaceCaptionFile',
-      'AdminCinemaCollectionsController.create',
-      'AdminCinemaCollectionsController.update',
-    ]) {
-      expect(SHARED_UPLOAD_HANDLERS.has(handler)).toBe(true);
-    }
-    expect(SHARED_UPLOAD_HANDLERS.has('AdminTitlesController.create')).toBe(
-      false,
     );
   });
 });

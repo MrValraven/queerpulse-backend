@@ -8,6 +8,7 @@ import {
   POST_AUTHOR_FILTER_COLUMN_SQL,
 } from './forum-posts.service';
 import { forumThreadNotHeldByArchiveSql } from './forum-community-closure';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   FORUM_COMMUNITY_ARCHIVED_CODE,
   forumThreadLiveSql,
@@ -1040,6 +1041,24 @@ describe('ForumPostsService.searchByText visibility', () => {
     expect(moderationCall?.[1]).toEqual({
       searchModerationSubjectTypes: ['post', 'reply'],
     });
+  });
+
+  it('spells the search takedown gate through the post moderation subject', async () => {
+    const { service, andWhereCalls } = buildSearch();
+
+    await service.searchByText('viewer-1', 'gp', 6);
+
+    const expected = POST_MODERATION_SUBJECT.whereNotTakenDown('p', {
+      parameterName: 'searchModerationSubjectTypes',
+      innerAlias: '__search_moderation',
+    });
+    const moderationCall = andWhereCalls().find((call) =>
+      String(call[0]).includes('__search_moderation'),
+    );
+    expect(moderationCall?.[0]).toBe(expected.sql);
+    expect(expected.sql).toContain(
+      '"__search_moderation"."subject_id" = "p"."id"::text',
+    );
   });
 
   it('matches accent-folded full text and ranks by relevance', async () => {

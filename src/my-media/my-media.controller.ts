@@ -21,6 +21,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { MyMediaService } from './my-media.service';
 import { DeleteMyMediaDto } from './dto/delete-my-media.dto';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 @UseGuards(ActiveMemberGuard)
 @ApiTags('Account — My uploads')
@@ -37,6 +38,7 @@ export class MyMediaController {
     return await this.myMedia.listMine(user.userId);
   }
 
+  @AcceptsStorageKeys('persona')
   @ApiOperation({ summary: 'Delete one image the current member uploaded.' })
   @ApiOkResponse({ description: 'The object was deleted.' })
   @ApiForbiddenResponse({

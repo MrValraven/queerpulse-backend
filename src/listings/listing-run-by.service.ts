@@ -6,6 +6,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Not, Repository } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   ListingCoManager,
   ListingCoManagerStatus,
@@ -66,9 +67,8 @@ export const RUN_BY_NOT_MANAGER_MESSAGE =
 @Injectable()
 export class ListingRunByService {
   // A directory business is reported (and taken down) under either code,
-  // keyed by its slug: the pair `ListingLookupService` and
-  // `DirectoryService.SUBJECT_TYPES` read.
-  private static readonly MODERATION_SUBJECT_TYPES = ['business', 'listing'];
+  // keyed by its slug: the `LISTING_MODERATION_SUBJECT` that
+  // `ListingLookupService` and `DirectoryService` read.
 
   constructor(
     @InjectRepository(Listing) private readonly listings: Repository<Listing>,
@@ -222,14 +222,10 @@ export class ListingRunByService {
   }
 
   private async moderatedSlugs(slugs: readonly string[]): Promise<Set<string>> {
-    const states = await this.contentModeration.statesForAnyType(
-      ListingRunByService.MODERATION_SUBJECT_TYPES,
-      slugs,
+    const takenDownRows = await LISTING_MODERATION_SUBJECT.takenDownAmong(
+      this.contentModeration,
+      slugs.map((slug) => ({ slug })),
     );
-    const moderated = new Set<string>();
-    for (const [slug, state] of states) {
-      if (state.hidden || state.removed) moderated.add(slug);
-    }
-    return moderated;
+    return new Set([...takenDownRows].map((row) => row.slug));
   }
 }

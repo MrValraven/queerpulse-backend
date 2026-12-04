@@ -12,7 +12,8 @@ import { UpdateUsernameDto } from '../profiles/dto/update-username.dto';
 import { Profile } from '../users/entities/profile.entity';
 import { User } from '../users/entities/user.entity';
 import { WorkItem } from '../profiles/entities/work-item.entity';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { AdminBotSummary, toBotSummary } from './admin-bots-response';
 
 /**
@@ -61,15 +62,18 @@ export class AdminBotsService {
     const botUserId = await this.requireSystemAccount(userId);
     // Runs BEFORE delegating the write: any admin may re-save the avatar
     // another admin sourced for the shared house account, but may not point it
-    // at a NEW foreign upload (see `assertNoForeignUploadIntroduced`). The
+    // at a NEW foreign upload (see `checkImageSlot`). The
     // interceptor has already collapsed any `/files/<key>` URL to its bare key,
     // matching the bare key stored on the profile row.
     const storedProfile = await this.profileRows.findOne({
       where: { userId: botUserId },
     });
-    assertNoForeignUploadIntroduced(requesterUserId, dto.avatarUrl, [
-      storedProfile?.avatarUrl,
-    ]);
+    checkImageSlot(
+      requesterUserId,
+      dto.avatarUrl,
+      [storedProfile?.avatarUrl],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     return this.profiles.updateMe(botUserId, dto);
   }
 
@@ -103,10 +107,11 @@ export class AdminBotsService {
     });
     const storedImages = storedWorkItems.map((workItem) => workItem.imageUrl);
     for (const item of dto.items) {
-      assertNoForeignUploadIntroduced(
+      checkImageSlot(
         requesterUserId,
         item.imageUrl,
         storedImages,
+        IMAGE_SLOT_POLICIES['shared-image'],
       );
     }
     return this.profiles.replaceWork(botUserId, dto.items);

@@ -24,6 +24,7 @@ import {
   toEventBatchTemplateView,
   type ResolvedEventBatchTemplate,
 } from './event-batch-template.service';
+import { EventReadScopeService } from './event-read-scope.service';
 
 const HOST_ID = '11111111-1111-4111-8111-111111111111';
 const COHOST_ID = '22222222-2222-4222-8222-222222222222';
@@ -198,10 +199,22 @@ describe('EventBatchTemplateService', () => {
     listingLookup = {
       findAttachable: jest.fn().mockResolvedValue(VENUE_REF),
     };
+    // A real read scope over the stubs: `batchTemplate` reads the takedown
+    // through `contentModeration` and nothing else, so the dependencies it
+    // never reaches are empty stand-ins.
+    const readScope = new EventReadScopeService(
+      events as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      contentModeration as never,
+      {} as never,
+    );
     service = new EventBatchTemplateService(
       events as never,
       cohosts as never,
-      contentModeration as never,
+      readScope,
       membership as never,
       runByListings as never,
       listingLookup as never,

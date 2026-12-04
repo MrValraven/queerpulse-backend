@@ -11,6 +11,7 @@ import {
   ContentModerationService,
   ContentModerationState,
 } from '../content-moderation/content-moderation.service';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   COMMUNITY_POST_CREATED,
   COMMUNITY_REPLY_CREATED,
@@ -21,11 +22,8 @@ import { nameMarksFor } from '../community-badges/community-badge-response';
 import { CommunityNameMarksService } from '../community-badges/community-name-marks.service';
 import { Event } from '../events/entities/event.entity';
 import { EventPhoto } from '../events/entities/event-photo.entity';
-import { StorageService } from '../storage/storage.service';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
-import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
-import { planSlotPhotoAdoption } from '../storage/slot-photo-adoption';
-import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
 import { escapeLikeTerm } from '../common/like-escape';
 import { foldedHaystack, foldedSearchTerm } from '../search/search-text';
 import { MemberLookup, MemberRef } from '../common/member-ref';
@@ -228,7 +226,6 @@ export class CommunityPostsService {
     // directly.
     private readonly governanceLog: CommunityGovernanceLogService,
     private readonly contentModeration: ContentModerationService,
-    private readonly storage: StorageService,
     private readonly eventEmitter: EventEmitter2,
     // The effective-role resolver (own roster row, plus the role parent staff
     // inherit inside a space). Every gate in this service reads it.
@@ -236,16 +233,19 @@ export class CommunityPostsService {
     // One batched read per page of the worn flair and recent-gift mark shown
     // beside each author's name.
     private readonly nameMarks: CommunityNameMarksService,
-    // SEC-160: a post photo chosen from the member's library as another
-    // kind (an avatar, a story cover) is stored as a `work-image` copy.
-    private readonly slotPhotoKeys: SlotPhotoKeysService,
+    // The post photo slot (`community-post-photo` policy). SEC-160: a photo
+    // chosen from the member's library as another kind (an avatar, a story
+    // cover) is stored as a `work-image` copy; ENG-743: a replaced photo is
+    // retired after the edit commits.
+    private readonly imageSlots: ImageSlots,
   ) {}
 
   private readonly logger = new Logger(CommunityPostsService.name);
 
   // A community post/reply can be taken down under either taxonomy code
-  // (`post` / `reply`), keyed by the row's uuid — reads check both.
-  private static readonly SUBJECT_TYPES = ['post', 'reply'];
+  // (`post` / `reply`), keyed by the row's uuid. Reads check both, as
+  // `POST_MODERATION_SUBJECT` lists them.
+  private static readonly SUBJECT_TYPES = POST_MODERATION_SUBJECT.subjectTypes;
 
   // The takedown codes the community moderation queue has to check, which is
   // the post/reply pair plus `event_photo` (TS-13). Kept apart from
@@ -254,8 +254,7 @@ export class CommunityPostsService {
   // disjoint space, so the wider list can never let one table's takedown
   // answer for another's row.
   private static readonly REPORT_SUBJECT_TYPES = [
-    'post',
-    'reply',
+    ...POST_MODERATION_SUBJECT.subjectTypes,
     'event_photo',
   ];
 
@@ -405,25 +404,27 @@ export class CommunityPostsService {
 
     const kind = dto.kind ?? PostKind.Post;
     const isAnnouncement = kind === PostKind.Announcement;
-    // SEC-160: ownership first (the interceptor already ran the strict rule;
-    // this is the service backstop), then the photo is stored as a key of
-    // the post's own kind, so the raw key route applies the post's read
-    // rules to it (SEC-124).
-    assertNoForeignUploadIntroduced(authorId, dto.image, []);
-    // ENG-746: a session-gated or non-image key (a chat or event photo, a
-    // menu file) would save and then show to its author alone, so it is
-    // refused with the reason code every other photo slot sends.
-    assertPublicPhotoKey(dto.image, [], { isCopiedToSlotKind: true });
+    // The `community-post-photo` slot policy. SEC-160: ownership first (the
+    // interceptor already ran the strict rule; this is the service
+    // backstop). ENG-746: then the public photo rule, because a
+    // session-gated or non-image key (a chat or event photo, a menu file)
+    // would save and then show to its author alone, so it is refused with
+    // the reason code every other photo slot sends. Then the photo is stored
+    // as a key of the post's own kind, so the raw key route applies the
+    // post's read rules to it (SEC-124).
+    const imageWrite = this.imageSlots.begin(authorId);
     const image =
-      (await this.slotPhotoKeys.adoptPhotoKeyForSlot(
+      (await imageWrite.accept(
         dto.image ?? null,
-        'work-image',
-        authorId,
+        [],
+        IMAGE_SLOT_POLICIES['community-post-photo'],
       )) ?? null;
 
-    let saved: CommunityPost;
-    try {
-      saved = await this.posts.save(
+    // ENG-747: when the save fails, the write discards a copy made for this
+    // post, so it never stays as an orphan with its crop row. Best effort;
+    // the save's own error is what the caller gets.
+    const saved = await imageWrite.commit(() =>
+      this.posts.save(
         this.posts.create({
           communityId: community.id,
           authorId,
@@ -438,15 +439,8 @@ export class CommunityPostsService {
           // `PATCH ... { pinned: false }`.
           pinned: isAnnouncement,
         }),
-      );
-    } catch (error) {
-      // ENG-747: a copy made for this post would stay as an orphan with its
-      // crop row. Best effort; the save's own error is what the caller gets.
-      if (image !== (dto.image ?? null)) {
-        await this.slotPhotoKeys.discardSlotPhotoCopies([image]);
-      }
-      throw error;
-    }
+      ),
+    );
     await this.notifyRosterOfPost(community, saved, authorId, isAnnouncement);
     await this.mentions.notify(dto.body, authorId, {
       actorId: authorId,
@@ -1589,12 +1583,10 @@ export class CommunityPostsService {
     // one transaction below — never as a separate write, or a failure would
     // record a "previous body" for an edit that never landed (phantom revision).
     let pendingEdit: CommunityPostEdit | null = null;
-    // Captured only when the image is genuinely swapped/cleared, so the object
-    // the post USED to reference can be deleted after the write commits.
-    let replacedImage: string | null = null;
-    // ENG-747: the copy `adoptPhotoKeyForSlot` made for this edit, if any, so
-    // a failed write can remove it.
-    let copiedImage: string | null = null;
+    // The post photo slot write: it records the copy made for this edit, if
+    // any, so a failed write can remove it, and the photo the edit replaces,
+    // so it can be retired after the write commits.
+    const imageWrite = this.imageSlots.begin(actorId);
     if (
       dto.body !== undefined ||
       dto.kind !== undefined ||
@@ -1621,52 +1613,28 @@ export class CommunityPostsService {
         // value truly changes do we mark the old object for deletion.
         const nextImage = dto.image || null;
         if (nextImage !== post.image) {
-          // SEC-160: ownership first, then a library photo of another kind
-          // is stored as a `work-image` copy. The value the post already
-          // stores never reaches here (the comparison above), so a resent
-          // photo is never copied again.
-          assertNoForeignUploadIntroduced(actorId, nextImage, [post.image]);
-          // ENG-746: same public photo rule as `createPost`; the value the
-          // post already stores never reaches here, so a post whose photo
-          // already fails to show can still be edited.
-          assertPublicPhotoKey(nextImage, [post.image], {
-            isCopiedToSlotKind: true,
-          });
-          replacedImage = post.image;
+          // The `community-post-photo` slot policy. SEC-160: ownership
+          // first. ENG-746: then the same public photo rule as `createPost`.
+          // Then a library photo of another kind is stored as a `work-image`
+          // copy. The value the post already stores never reaches here (the
+          // comparison above), so a resent photo is never copied again and a
+          // post whose photo already fails to show can still be edited.
           post.image =
-            (await this.slotPhotoKeys.adoptPhotoKeyForSlot(
+            (await imageWrite.accept(
               nextImage,
-              'work-image',
-              actorId,
               [post.image],
+              IMAGE_SLOT_POLICIES['community-post-photo'],
             )) ?? null;
-          if (post.image !== nextImage) {
-            copiedImage = post.image;
-          }
         }
       }
     }
 
-    let saved: CommunityPost;
-    try {
-      saved = await this.posts.manager.transaction(async (manager) => {
-        if (pendingEdit) {
-          await manager.save(pendingEdit);
-        }
-        return manager.save(post);
-      });
-    } catch (error) {
-      // ENG-747: the edit rolled back, so the copy made for it would stay as
-      // an orphan with its crop row. Best effort; the edit's own error is
-      // what the caller gets.
-      if (copiedImage) {
-        await this.slotPhotoKeys.discardSlotPhotoCopies([copiedImage]);
-      }
-      throw error;
-    }
-    // Delete-on-replace, post-commit + best-effort: the superseded image object
-    // is orphaned once the new value has committed. A non-key value (external
-    // URL) no-ops; a storage failure must never fail the edit.
+    // ENG-747: when the edit rolls back, the write discards the copy made for
+    // it, so it never stays as an orphan with its crop row; the edit's own
+    // error is what the caller gets.
+    // Delete on replace, after commit and best effort: the superseded photo
+    // is orphaned once the new value has committed. A non-key value
+    // (external URL) is skipped; a storage failure never fails the edit.
     // SEC-160: a stored photo of another kind predates copy on write and is
     // the member's own library photo (an avatar, a story cover), which may
     // still show elsewhere, so it is left in place for the orphan sweep.
@@ -1674,25 +1642,14 @@ export class CommunityPostsService {
     // member also shows on another post, a forum post or a listing, so it is
     // deleted only when the reference check finds nothing else holding it
     // (and kept when that check cannot run).
-    if (
-      replacedImage &&
-      planSlotPhotoAdoption(replacedImage, 'work-image').action === 'keep'
-    ) {
-      try {
-        const deletableImages =
-          await this.slotPhotoKeys.replacedPhotosSafeToDelete([replacedImage]);
-        for (const deletableImage of deletableImages) {
-          await this.storage.deleteObjectByReference(deletableImage);
+    return imageWrite.commit(() =>
+      this.posts.manager.transaction(async (manager) => {
+        if (pendingEdit) {
+          await manager.save(pendingEdit);
         }
-      } catch (error) {
-        this.logger.warn(
-          `Failed to delete replaced image for post ${saved.id}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-    }
-    return saved;
+        return manager.save(post);
+      }),
+    );
   }
 
   // Shared by `deletePost` (nested) and `deleteFlatPost` (flat) — the

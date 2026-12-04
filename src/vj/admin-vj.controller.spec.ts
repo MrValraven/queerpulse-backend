@@ -17,7 +17,6 @@ import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { RolesOrStaffGuard } from '../auth/guards/roles-or-staff.guard';
 import { FEATURE_KEY } from '../common/feature.decorator';
 import { Event } from '../events/entities/event.entity';
-import { VJ_KEY_HANDLERS } from '../storage/shared-upload-handlers';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { UserRole } from '../users/entities/user.entity';
 import { AdminVjController } from './admin-vj.controller';
@@ -292,12 +291,6 @@ describe('AdminVjController routes', () => {
         Reflect.getMetadata(HEADERS_METADATA, handlerOf(handlerName)),
       ).toBeUndefined();
     }
-  });
-
-  it('names the preview handler setClipPreview for the key interceptor', () => {
-    expect(pathOf('setClipPreview')).toBe('clips/:id/preview');
-    expect(VJ_KEY_HANDLERS.has('AdminVjController.setClipPreview')).toBe(true);
-    expect(VJ_KEY_HANDLERS.has('AdminVjController.createClip')).toBe(true);
   });
 });
 

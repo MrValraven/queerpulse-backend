@@ -27,7 +27,7 @@ import {
   MadeTogetherSource,
   toMadeTogetherView,
 } from './subprofile-credits-response';
-import { SUBPROFILE_MODERATION_SUBJECT_TYPE } from './subprofile-takedown';
+import { PERSONA_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   VISIBLE_SECTIONS_BY_KIND_JSON,
   VISIBLE_SECTIONS_PARAMETER,
@@ -121,6 +121,13 @@ export class SubprofileMadeTogetherService {
    * `IDX_subprofile_items_credited_recent`.
    */
   private async loadWindow(viewerId: string): Promise<SubprofileItem[]> {
+    // The author rule here is the `listenable` variant of
+    // `PERSONA_PUBLIC_VISIBILITY`, written in property paths; its takedown
+    // arm is the persona subject with the type bound as a parameter.
+    const authorNotTakenDown = PERSONA_MODERATION_SUBJECT.whereNotTakenDown(
+      'sp',
+      { innerAlias: 'cm', parameterName: 'subprofileSubjectType' },
+    );
     const qb = this.items
       .createQueryBuilder('item')
       .innerJoin(Subprofile, 'sp', 'sp.id = item.subprofileId')
@@ -145,15 +152,7 @@ export class SubprofileMadeTogetherService {
       .andWhere('sp.visibility = :open', { open: SubprofileVisibility.Open })
       .andWhere('sp.removedAt IS NULL')
       .andWhere('sp.handle IS NOT NULL')
-      .andWhere(
-        `NOT EXISTS (
-          SELECT 1 FROM "content_moderation" "cm"
-          WHERE "cm"."subject_type" = :subprofileSubjectType
-            AND "cm"."subject_id" = "sp"."id"::text
-            AND ("cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL)
-        )`,
-        { subprofileSubjectType: SUBPROFILE_MODERATION_SUBJECT_TYPE },
-      )
+      .andWhere(authorNotTakenDown.sql, authorNotTakenDown.parameters)
       // SEC-33: an author whose creator is not active is withheld.
       .andWhere(personaCreatorActiveSql());
     // A block with the creator withholds a LINKED author alone: an unlinked

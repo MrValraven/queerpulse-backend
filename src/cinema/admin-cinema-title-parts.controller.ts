@@ -45,6 +45,7 @@ import {
   ReplaceCinemaContentNotesDto,
   UpdateCinemaCreditDto,
 } from './dto/admin-cinema-credit.dto';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * The parts of a film the editor changes one at a time: credits, content
@@ -52,9 +53,9 @@ import {
  * so the editor shows what is stored. Maintainer routes: Moderator, Admin or
  * the `editorial` grant.
  *
- * `createCaptionTrack` and `replaceCaptionFile` are listed in
- * `SHARED_UPLOAD_HANDLERS` (any maintainer edits any caption track) and pair
- * with `assertNoForeignUploadIntroduced` in the service.
+ * `createCaptionTrack` and `replaceCaptionFile` are marked
+ * `@AcceptsStorageKeys('shared-upload')` (any maintainer edits any caption
+ * track) and pair with `checkImageSlot` in the service.
  */
 @Feature('cinema')
 @ApiTags('Admin: Cinema')
@@ -146,6 +147,7 @@ export class AdminCinemaTitlePartsController {
     return this.credits.replaceContentNotes(user.userId, titleId, body);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Post('titles/:id/caption-tracks')
   @ApiOperation({ summary: 'Add a WebVTT caption track to a film.' })
   @ApiCreatedResponse({ description: 'The film, with the new track.' })
@@ -178,6 +180,7 @@ export class AdminCinemaTitlePartsController {
     return this.captionTracks.updateTrack(user.userId, trackId, body);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Put('caption-tracks/:trackId/file')
   @ApiOperation({ summary: "Replace a caption track's WebVTT file." })
   @ApiOkResponse({ description: 'The film.' })

@@ -1,3 +1,4 @@
+import { Raw } from 'typeorm';
 import { toImageUrlByReference } from '../common/image-url';
 import { eventCoverPhotoReference } from '../storage/public-media-reference';
 import {
@@ -5,6 +6,7 @@ import {
   EventStatus,
   EventVisibility,
 } from '../events/entities/event.entity';
+import { outsideEverySpaceSql } from '../events/event-read-surfaces';
 import type { ItemStructured } from './entities/subprofile-item.entity';
 
 // The public face of an event a `flash_days` item links to: the picker's
@@ -69,13 +71,37 @@ export function flashDayEventSlugOf(
 }
 
 // A flash day may link only to an event anyone can see: published, with
-// visibility `public`. Members-only, network, community and invite-only
-// events, drafts and cancelled events all fail.
+// visibility `public`, and hosted outside every space (F49). Members-only,
+// network, community and invite-only events, drafts and cancelled events all
+// fail here. The space fact needs the lead community, which these rows do not
+// carry, so every read of a linkable event applies it in the query: the
+// picker's query builder through `flashDayOutsideEverySpaceSql`, the
+// `find`-based save and read checks through `flashDayEventIdOutsideEverySpace`.
 export function isLinkableFlashDayEvent(
   event: Pick<Event, 'status' | 'visibility'>,
 ): boolean {
   return (
     event.status === EventStatus.Published &&
     event.visibility === EventVisibility.Public
+  );
+}
+
+// The space fact of the flash day rule (F49) for a query builder over
+// `eventAlias`: a persona page is readable by anyone, signed out included, so
+// a space's event (a lead community with a `parent_id`) is never linkable, the
+// excluded-for-everyone form of the space rule. Binds no parameter.
+export function flashDayOutsideEverySpaceSql(eventAlias: string): string {
+  return outsideEverySpaceSql(eventAlias);
+}
+
+// The same space fact as a `find` option on `Event.id`, for the reads that
+// load events with `find` (`where: { id: flashDayEventIdOutsideEverySpace() }`).
+// The rule reads the row again by primary key under the plain alias
+// `flash_day_event`, since the `find()` alias is not one `outsideEverySpaceSql`
+// accepts. One query: the space subquery runs inside it.
+export function flashDayEventIdOutsideEverySpace() {
+  return Raw(
+    (eventIdColumn) =>
+      `EXISTS (SELECT 1 FROM "events" "flash_day_event" WHERE "flash_day_event"."id" = ${eventIdColumn} AND ${outsideEverySpaceSql('flash_day_event')})`,
   );
 }

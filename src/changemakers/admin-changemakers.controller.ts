@@ -34,6 +34,7 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 @UseGuards(ActiveMemberGuard, RolesOrStaffGuard)
 @Roles(UserRole.Admin)
@@ -67,6 +68,7 @@ export class AdminChangemakersController {
     return this.changemakers.updateStats(dto);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Post()
   @ApiOperation({ summary: 'Create a new (draft) changemaker profile.' })
   @ApiCreatedResponse({ description: 'The created draft changemaker profile.' })
@@ -80,6 +82,7 @@ export class AdminChangemakersController {
     return this.changemakers.create(user.userId, dto);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':id')
   @ApiOperation({ summary: 'Update a changemaker profile by id.' })
   @ApiOkResponse({ description: 'The updated changemaker profile.' })

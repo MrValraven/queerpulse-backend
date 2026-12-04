@@ -62,6 +62,7 @@ import {
   UpdateStudioLandingArtistCardDto,
   UpdateStudioLandingSettingsDto,
 } from './dto/admin-studio-landing.dto';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Studio landing page: the staff content routes, in the
@@ -234,6 +235,7 @@ export class AdminStudioLandingController {
     return this.content.deleteArtistCard(cardId);
   }
 
+  @AcceptsStorageKeys('studio-landing')
   @Put('photos/:slot')
   @ApiOperation({ summary: 'Set the hero or manifesto photo.' })
   @ApiOkResponse({ description: '`AdminStudioLandingPhoto`.' })

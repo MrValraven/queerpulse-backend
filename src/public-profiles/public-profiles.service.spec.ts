@@ -304,7 +304,7 @@ describe('PublicProfilesService', () => {
           // 404 body), so the mapper never runs on a taken-down profile.
           provide: ContentModerationService,
           useValue: {
-            statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+            statesFor: jest.fn().mockResolvedValue(new Map()),
           },
         },
         {
@@ -523,9 +523,9 @@ describe('PublicProfilesService', () => {
     it('makes no copy for a taken-down member', async () => {
       (
         service as unknown as {
-          contentModeration: { statesForAnyType: jest.Mock };
+          contentModeration: { statesFor: jest.Mock };
         }
-      ).contentModeration.statesForAnyType.mockResolvedValue(
+      ).contentModeration.statesFor.mockResolvedValue(
         new Map([['u1', { hidden: true, removed: false }]]),
       );
 
@@ -679,7 +679,7 @@ describe('PublicProfilesService', () => {
     const internals = () =>
       service as unknown as {
         handles: { previousProfileOwnerOf: jest.Mock };
-        contentModeration: { statesForAnyType: jest.Mock };
+        contentModeration: { statesFor: jest.Mock };
       };
 
     const reservedFor = (userId: string) => {
@@ -724,16 +724,35 @@ describe('PublicProfilesService', () => {
     it('gives the plain 404 when a takedown stands against the former owner', async () => {
       fixtures = [published({ slug: 'ada-l' })];
       reservedFor('u1');
-      internals().contentModeration.statesForAnyType.mockResolvedValue(
+      internals().contentModeration.statesFor.mockResolvedValue(
         new Map([['u1', { hidden: true, removed: false }]]),
       );
 
       const takenDown = await bodyOf('ada');
 
       internals().handles.previousProfileOwnerOf.mockResolvedValue(null);
-      internals().contentModeration.statesForAnyType.mockResolvedValue(
-        new Map(),
+      internals().contentModeration.statesFor.mockResolvedValue(new Map());
+      fixtures = [];
+      expect(takenDown).toEqual(await bodyOf('no-such-slug'));
+    });
+
+    // F37n: the forward reads the member subject under the old slug, the
+    // current slug and the user id in one lookup.
+    it('gives the plain 404 when a takedown was filed under the old slug', async () => {
+      fixtures = [published({ slug: 'ada-l' })];
+      reservedFor('u1');
+      internals().contentModeration.statesFor.mockResolvedValue(
+        new Map([['ada', { hidden: false, removed: true }]]),
       );
+
+      const takenDown = await bodyOf('ada');
+
+      expect(internals().contentModeration.statesFor).toHaveBeenLastCalledWith(
+        'member',
+        ['ada-l', 'u1', 'ada', 'u1'],
+      );
+      internals().handles.previousProfileOwnerOf.mockResolvedValue(null);
+      internals().contentModeration.statesFor.mockResolvedValue(new Map());
       fixtures = [];
       expect(takenDown).toEqual(await bodyOf('no-such-slug'));
     });

@@ -9,14 +9,12 @@ import { Message } from '../messaging/entities/message.entity';
 import { toBareKey } from './bare-key';
 import { MemberStorageKeysService } from './member-storage-keys.service';
 import {
-  isHomepageLandingScopedKey,
-  isMemberAvatarKey,
-  isPublicCopyKey,
-  isStudioAudioKey,
-  isStudioKeptAudioKey,
-  isStudioLandingScopedKey,
-  isStudioSceneScopedKey,
-} from './storage-key';
+  KEY_SCOPES,
+  KEY_SCOPE_ORDER,
+  isKeyInScope,
+  keyScopeOf,
+} from './key-scopes';
+import { isStudioAudioKey, isStudioKeptAudioKey } from './storage-key';
 import { StorageService, StoredObject } from './storage.service';
 
 // How many keys are checked for references per resolver call. The resolver's
@@ -191,11 +189,15 @@ export class StorageMaintenanceService {
             }
             // SEC-136: an owner-free member avatar key has a registry row
             // (and maybe a reframe crop) naming its owner; both go with the
-            // object, so `GET /files/*` answers it with a 404 at once.
-            if (isMemberAvatarKey(toBareKey(orphanKey))) {
-              await this.memberStorageKeys.forgetDeletedKeys([
-                toBareKey(orphanKey),
-              ]);
+            // object, so `GET /files/*` answers it with a 404 at once. The
+            // scope's `sweep.isRegistryForgottenOnDelete` says so.
+            const orphanBareKey = toBareKey(orphanKey);
+            const orphanScope = keyScopeOf(orphanBareKey);
+            if (
+              orphanScope !== null &&
+              KEY_SCOPES[orphanScope].sweep.isRegistryForgottenOnDelete
+            ) {
+              await this.memberStorageKeys.forgetDeletedKeys([orphanBareKey]);
             }
             deletedCount += 1;
           }
@@ -209,9 +211,9 @@ export class StorageMaintenanceService {
   /**
    * SEC-136: which of `storageKeys` nothing references, by the same checks
    * the orphan sweep runs before a delete (the reference resolver plus the
-   * message, Studio track, scene cover, Studio landing photo, homepage
-   * landing photo and slot image, and public copy lookups), in batches of
-   * `REFERENCE_RESOLVE_BATCH_SIZE`.
+   * message and Studio track lookups and each key scope's reference queries:
+   * scene cover, Studio landing photo, homepage landing photo and slot image,
+   * and public copy), in batches of `REFERENCE_RESOLVE_BATCH_SIZE`.
    * Keys may be bare or in `/files/<key>` form; the result holds bare keys.
    * No grace window and no age check: the caller (the member avatar re-key
    * CLI's `--delete-old`) decides what it asks about. When the resolver is
@@ -275,24 +277,15 @@ export class StorageMaintenanceService {
     const messageReferencedKeys = await this.keysReferencedByMessages(bareKeys);
     const studioTrackReferencedKeys =
       await this.keysReferencedByStudioTracks(bareKeys);
-    const sceneCoverReferencedKeys =
-      await this.keysReferencedByStudioScenes(bareKeys);
-    const landingPhotoReferencedKeys =
-      await this.keysReferencedByStudioLandingPhotos(bareKeys);
-    const homepageLandingPhotoReferencedKeys =
-      await this.keysReferencedByHomepageLandingPhotos(bareKeys);
-    const publicCopyReferencedKeys =
-      await this.keysReferencedByPublicCopies(bareKeys);
+    const scopeRowReferencedKeys =
+      await this.keysReferencedByScopeRows(bareKeys);
     const referencedKeys = new Set<string>();
     for (const bareKey of bareKeys) {
       if (
         resolution.references.has(bareKey) ||
         messageReferencedKeys.has(bareKey) ||
         studioTrackReferencedKeys.has(bareKey) ||
-        sceneCoverReferencedKeys.has(bareKey) ||
-        landingPhotoReferencedKeys.has(bareKey) ||
-        homepageLandingPhotoReferencedKeys.has(bareKey) ||
-        publicCopyReferencedKeys.has(bareKey)
+        scopeRowReferencedKeys.has(bareKey)
       ) {
         referencedKeys.add(bareKey);
       }
@@ -371,104 +364,44 @@ export class StorageMaintenanceService {
     return referenced;
   }
 
-  // Studio discovery: a scene cover is a scene-scoped copy with no
-  // `MediaReferenceSource`, so without this check the sweep would delete a
-  // live scene's cover. Only scene-scoped keys are asked about; the staff
-  // upload each one was copied from is left unreferenced and reclaimed.
-  private async keysReferencedByStudioScenes(
-    bareKeys: string[],
-  ): Promise<Set<string>> {
-    const sceneScopedKeys = bareKeys.filter((bareKey) =>
-      isStudioSceneScopedKey(bareKey),
-    );
-    if (sceneScopedKeys.length === 0) {
-      return new Set();
-    }
-    const rows: { cover_key: string }[] = await this.dataSource.query(
-      `SELECT "cover_key" FROM "studio_scenes" WHERE "cover_key" = ANY($1)`,
-      [sceneScopedKeys],
-    );
-    return new Set(rows.map((row) => row.cover_key));
-  }
-
-  // Studio landing: a Studio page photo is a landing-scoped copy with no
-  // `MediaReferenceSource`, so without this check the sweep would delete a
-  // live photo. Only landing-scoped keys are asked about; the staff upload
-  // each one was copied from, and a photo a later save replaced, are left
-  // unreferenced and reclaimed.
-  private async keysReferencedByStudioLandingPhotos(
-    bareKeys: string[],
-  ): Promise<Set<string>> {
-    const landingScopedKeys = bareKeys.filter((bareKey) =>
-      isStudioLandingScopedKey(bareKey),
-    );
-    if (landingScopedKeys.length === 0) {
-      return new Set();
-    }
-    const rows: { image_key: string }[] = await this.dataSource.query(
-      `SELECT "image_key" FROM "studio_landing_photos" WHERE "image_key" = ANY($1)`,
-      [landingScopedKeys],
-    );
-    return new Set(rows.map((row) => row.image_key));
-  }
-
-  // Homepage landing: a member slot's homepage photo is a
-  // homepage-landing-scoped copy stored inside `landing_feature.copy` jsonb
-  // with no `MediaReferenceSource`, so without this check the sweep would
-  // delete a live photo. Only homepage-landing-scoped keys are asked about;
-  // the staff upload each one was copied from, and a photo a later save
-  // replaced or cleared, are left unreferenced and reclaimed. A slot keeps
-  // its photo only while the featured member's profile still exists, so a
-  // deleted member's homepage photo is reclaimed as well.
+  // A key scope's copy (a Studio scene cover, a Studio page photo, a homepage
+  // landing photo or slot image, a public copy) has no `MediaReferenceSource`:
+  // the row that stores it is its only reference, so without these queries
+  // the sweep would delete a live copy. Each scope lists its queries in
+  // `KEY_SCOPES[scope].sweep.referenceSql`, run here in `KEY_SCOPE_ORDER`
+  // and only with that scope's keys. The upload each copy was made from, a
+  // copy a later save or sync replaced, and a copy whose row is gone are
+  // answered by no row and reclaimed.
   //
-  // A community, event or story slot stores its own homepage-landing copy
-  // of the target's image as `landing_feature.copy.imageKey` (the landing
-  // image sync keeps it in step with the source). Any slot row that stores
-  // the key keeps it; a copy a later sync replaced is left unreferenced and
-  // reclaimed.
-  private async keysReferencedByHomepageLandingPhotos(
+  // Homepage landing: a member slot keeps its photo only while the featured
+  // member's profile still exists, so a deleted member's homepage photo is
+  // reclaimed as well; any slot row that stores a key as its own copy of the
+  // target's image (`landing_feature.copy.imageKey`) keeps it.
+  private async keysReferencedByScopeRows(
     bareKeys: string[],
   ): Promise<Set<string>> {
-    const homepageLandingScopedKeys = bareKeys.filter((bareKey) =>
-      isHomepageLandingScopedKey(bareKey),
-    );
-    if (homepageLandingScopedKeys.length === 0) {
-      return new Set();
+    const referenced = new Set<string>();
+    for (const scope of KEY_SCOPE_ORDER) {
+      const scopeKeys = bareKeys.filter((bareKey) =>
+        isKeyInScope(bareKey, scope),
+      );
+      if (scopeKeys.length === 0) {
+        continue;
+      }
+      for (const referenceQuery of KEY_SCOPES[scope].sweep.referenceSql) {
+        const rows: Record<string, string>[] = await this.dataSource.query(
+          referenceQuery.sql,
+          [scopeKeys],
+        );
+        rows.forEach((row) => {
+          const referencedKey = row[referenceQuery.column];
+          if (referencedKey) {
+            referenced.add(referencedKey);
+          }
+        });
+      }
     }
-    const rows: { photo_key: string }[] = await this.dataSource.query(
-      `SELECT lf."copy"->>'photoKey' AS "photo_key" FROM "landing_feature" lf JOIN "profiles" p ON p."user_id" = lf."target_id" WHERE lf."section" = 'member' AND lf."copy"->>'photoKey' = ANY($1)`,
-      [homepageLandingScopedKeys],
-    );
-    const slotImageRows: { image_key: string }[] = await this.dataSource.query(
-      `SELECT lf."copy"->>'imageKey' AS "image_key" FROM "landing_feature" lf WHERE lf."copy"->>'imageKey' = ANY($1)`,
-      [homepageLandingScopedKeys],
-    );
-    return new Set([
-      ...rows.map((row) => row.photo_key),
-      ...slotImageRows.map((row) => row.image_key),
-    ]);
-  }
-
-  // Members-only images: a public copy (`public-copies/...`) is referenced
-  // only by its `public_copies` row, which has no `MediaReferenceSource`, so
-  // without this check the sweep would delete a live copy. Only public copy
-  // keys are asked about. A copy whose row is gone (pruned, replaced, or
-  // cascaded away with its member, community or persona) is answered by no
-  // row and reclaimed.
-  private async keysReferencedByPublicCopies(
-    bareKeys: string[],
-  ): Promise<Set<string>> {
-    const publicCopyKeys = bareKeys.filter((bareKey) =>
-      isPublicCopyKey(bareKey),
-    );
-    if (publicCopyKeys.length === 0) {
-      return new Set();
-    }
-    const rows: { public_key: string }[] = await this.dataSource.query(
-      `SELECT "public_key" FROM "public_copies" WHERE "public_key" = ANY($1)`,
-      [publicCopyKeys],
-    );
-    return new Set(rows.map((row) => row.public_key));
+    return referenced;
   }
 
   private logSummary(

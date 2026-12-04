@@ -683,6 +683,14 @@ export class PersonaImageKeysService {
     if (!isPersonaScopedExtension(extension)) {
       return this.dropUnhomeable(candidate.sourceKey);
     }
+    // A session-gated source (a DM image, an event photo) is refused by the
+    // persona scope (`isAcceptedPersonaSource` in `key-scopes.ts`), since
+    // every signed-in active member reads a persona-scoped key. Its reference
+    // is dropped, so the write still saves and the private bytes stay where
+    // they are.
+    if (parseStorageKey(candidate.sourceKey)?.requiresSession !== false) {
+      return this.dropUnhomeable(candidate.sourceKey);
+    }
     try {
       return await this.storage.copyObjectToPersonaScope(candidate.sourceKey, {
         allowsPersonaScopedSource: candidate.isPersonaScopedSource,

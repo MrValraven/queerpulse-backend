@@ -112,7 +112,10 @@ describe('AdminCommunityModeratorsService', () => {
       communityMembers.findOne.mockResolvedValue(null);
       await expect(
         service.addModerator('circle-of-care', 'user-nobody', 'admin-1'),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_NOT_ON_ROSTER' },
+      });
     });
 
     it('rejects promoting the owner (founder is already a moderator)', async () => {
@@ -178,7 +181,10 @@ describe('AdminCommunityModeratorsService', () => {
       communityMembers.findOne.mockResolvedValue(null);
       await expect(
         service.removeModerator('circle-of-care', 'user-nobody', 'admin-1'),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_NOT_ON_ROSTER' },
+      });
     });
 
     it('rejects removing the owner/founder (last-owner guard)', async () => {

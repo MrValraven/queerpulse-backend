@@ -51,6 +51,7 @@ import {
   CreateCinemaTitleDto,
   UpdateCinemaTitleDto,
 } from './dto/admin-cinema-title.dto';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 // The staff film editor. Maintainer: Moderator, Admin or the `editorial`
 // staff grant. ActiveMemberGuard runs first so a suspended staff member is
@@ -91,6 +92,7 @@ export class AdminCinemaTitlesController {
     return this.titles.get(titleId);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Post()
   @ApiOperation({ summary: 'Create a draft title.' })
   @ApiCreatedResponse({ description: '`AdminCinemaTitle` (draft).' })
@@ -105,6 +107,7 @@ export class AdminCinemaTitlesController {
     return this.titles.create(user, dto);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':id')
   @ApiOperation({ summary: 'Edit the fields sent; null clears a field.' })
   @ApiOkResponse({ description: '`AdminCinemaTitle`.' })

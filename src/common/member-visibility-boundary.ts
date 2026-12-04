@@ -3,6 +3,10 @@ import type { BlockFilterService } from '../social/block-filter.service';
 import type { HiddenFromService } from '../social/hidden-from.service';
 import type { Profile } from '../users/entities/profile.entity';
 import { UserStatus } from '../users/entities/user.entity';
+import {
+  MEMBER_MODERATION_SUBJECT,
+  MEMBER_MODERATION_SUBJECT_TYPE,
+} from '../content-moderation/moderation-subject';
 
 /**
  * ENG-756: THE visible-member boundary, in one place. "May this viewer see
@@ -19,8 +23,9 @@ import { UserStatus } from '../users/entities/user.entity';
  */
 
 /** The `content_moderation.subject_type` a member takedown is filed under,
- *  keyed by the member's slug OR raw user id. */
-export const MEMBER_TAKEDOWN_SUBJECT_TYPE = 'member';
+ *  keyed by the member's slug OR raw user id. The seam's
+ *  `MEMBER_MODERATION_SUBJECT_TYPE`, kept under this name for its readers. */
+export const MEMBER_TAKEDOWN_SUBJECT_TYPE = MEMBER_MODERATION_SUBJECT_TYPE;
 
 /** The block and hidden-from gates the boundary applies, as their services
  *  spell them. */
@@ -64,24 +69,21 @@ export function applyMemberVisibilityGates<E extends ObjectLiteral>(
  * or count in SQL and so cannot filter after the fetch: a `member` subject
  * keyed by slug OR user id, withheld when it is hidden or removed. The
  * unique `(subject_type, subject_id)` index serves both keys. Applies to
- * every viewer, staff included.
+ * every viewer, staff included. Spelled by `MEMBER_MODERATION_SUBJECT`
+ * under the `withheld` rule.
  *
- * `alias` is spliced into raw SQL, so pass a fixed alias (never user input).
+ * `alias` must be a plain SQL identifier (the seam refuses anything else).
  * Call at most once per query builder (fixed bound parameter name).
  */
 export function excludeTakenDownMembers<E extends ObjectLiteral>(
   qb: SelectQueryBuilder<E>,
   alias = 'p',
 ): void {
-  qb.andWhere(
-    `NOT EXISTS (
-      SELECT 1 FROM "content_moderation" "member_takedown"
-      WHERE "member_takedown"."subject_type" = :memberTakedownSubjectType
-        AND "member_takedown"."subject_id" IN ("${alias}"."slug", "${alias}"."user_id"::text)
-        AND ("member_takedown"."hidden_at" IS NOT NULL OR "member_takedown"."removed_at" IS NOT NULL)
-    )`,
-    { memberTakedownSubjectType: MEMBER_TAKEDOWN_SUBJECT_TYPE },
-  );
+  const notTakenDown = MEMBER_MODERATION_SUBJECT.whereNotTakenDown(alias, {
+    parameterName: 'memberTakedownSubjectType',
+    innerAlias: 'member_takedown',
+  });
+  qb.andWhere(notTakenDown.sql, notTakenDown.parameters);
 }
 
 /**

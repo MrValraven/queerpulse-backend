@@ -41,6 +41,7 @@ import { ForumCoAuthorBlockListener } from './forum-co-author-block.listener';
 import { ForumFundingService } from './forum-funding.service';
 import { ForumSubscriptionsService } from './forum-subscriptions.service';
 import { FORUM_THREAD_CREATED } from './forum.events';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   forumCommunityOpenToEveryoneSql,
   forumThreadNotHeldByArchiveSql,
@@ -5805,6 +5806,15 @@ describe('ForumThreadsService', () => {
         );
         expect(takedownSql).toContain(
           '("moderation"."hidden_at" IS NOT NULL OR "moderation"."removed_at" IS NOT NULL)',
+        );
+        // F38: the OP takedown is the post moderation subject's own SQL.
+        expect(takedownSql).toContain(
+          POST_MODERATION_SUBJECT.takenDownSql('op', {
+            innerAlias: 'moderation',
+          }),
+        );
+        expect(takedownSql).toContain(
+          '"moderation"."subject_id" = "op"."id"::text',
         );
       },
     );

@@ -30,7 +30,8 @@ import { allocateUniqueSlug, slugify } from '../common/slug.util';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { foldedHaystack, foldedSearchTerm } from '../search/search-text';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { Profile } from '../users/entities/profile.entity';
 import { VerificationLevel } from '../verification/verification-level';
 import { VerificationService } from '../verification/verification.service';
@@ -633,10 +634,15 @@ export class LandlordsService {
     dto: CreateLandlordDto,
   ): Promise<LandlordDetailDTO> {
     // No stored baseline on create, so any foreign photo key is refused (see
-    // `assertNoForeignUploadIntroduced`). The admin create form presigns its
+    // `checkImageSlot`). The admin create form presigns its
     // own upload in the acting admin's session, so `owner === requester` and a
     // legitimate create passes; only a copied foreign key is blocked.
-    assertNoForeignUploadIntroduced(requesterUserId, dto.photo, []);
+    checkImageSlot(
+      requesterUserId,
+      dto.photo,
+      [],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     const saved = await this.createWithUniqueSlug(
       dto,
       LandlordStatus.Live,
@@ -653,9 +659,12 @@ export class LandlordsService {
     const landlord = await this.loadByIdOr404(id);
     // Runs BEFORE mutating: a moderator/admin may re-save the photo whichever
     // staffer sourced it uploaded, but may not point it at a NEW foreign key.
-    assertNoForeignUploadIntroduced(requesterUserId, dto.photo, [
-      landlord.photo,
-    ]);
+    checkImageSlot(
+      requesterUserId,
+      dto.photo,
+      [landlord.photo],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     applyLandlord(landlord, dto);
     const saved = await this.landlords.save(landlord);
     return this.detailFromEntity(saved);

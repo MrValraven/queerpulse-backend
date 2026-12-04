@@ -57,6 +57,7 @@ import { EventCommunitiesService } from './event-communities.service';
 import { EventInvitesService } from './event-invites.service';
 import { EventLineupService } from './event-lineup.service';
 import { EventPhotosService } from './event-photos.service';
+import { EventReadScopeService } from './event-read-scope.service';
 import { EventReminderPreferencesService } from './event-reminder-preferences.service';
 import { EventAttendanceRetentionService } from './event-attendance-retention.service';
 import { EventRemindersService } from './event-reminders.service';
@@ -211,6 +212,8 @@ import {
     // circular dependency a direct `RsvpService` -> `EventsService` edge
     // would create (`EventsService` already injects `RsvpService`).
     EventAudienceGateService,
+    // Which events each read surface hides (`EVENT_READ_SURFACES`).
+    EventReadScopeService,
     // A month of events (2026-11-02): which starting event a member may copy,
     // and what drops for them, behind `GET /events/:slug/batch-template`.
     EventBatchTemplateService,
@@ -228,6 +231,7 @@ import {
   exports: [
     EventsService,
     EventAudienceGateService,
+    EventReadScopeService,
     EventLineupService,
     RsvpService,
     EventAnnouncementsService,

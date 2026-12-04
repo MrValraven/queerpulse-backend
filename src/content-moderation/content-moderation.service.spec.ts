@@ -191,6 +191,31 @@ describe('ContentModerationService', () => {
 
       expect(result.get('p1')).toEqual({ hidden: true, removed: true });
     });
+
+    // F36: hidden under `post`, removed under `reply`. The row form reads the
+    // merged state as removed, so a read path keeps the subject as a
+    // tombstone; `excludeHidden` below gives the same answer in SQL.
+    it('reads a subject hidden under one type and removed under another as removed', async () => {
+      const { service, states } = build();
+      states.find.mockResolvedValue([
+        moderationRow({
+          subjectType: 'post',
+          subjectId: 'p1',
+          hiddenAt: new Date(),
+          removedAt: null,
+        }),
+        moderationRow({
+          subjectType: 'reply',
+          subjectId: 'p1',
+          hiddenAt: new Date(),
+          removedAt: new Date(),
+        }),
+      ]);
+
+      const result = await service.statesForAnyType(['post', 'reply'], ['p1']);
+
+      expect(result.get('p1')).toEqual({ hidden: true, removed: true });
+    });
   });
 
   describe('revert', () => {
@@ -234,6 +259,35 @@ describe('ContentModerationService', () => {
       expect(params).toEqual({
         moderationFilterSubjectTypes: ['post', 'reply'],
       });
+    });
+
+    // F36: the list form merges the state across every subject type the way
+    // `statesForAnyType` does. A subject hidden under `post` and removed under
+    // `reply` is removed, so it stays as a tombstone: the row is dropped only
+    // while a hidden row exists under some type AND no removed row exists
+    // under any type.
+    it('keeps a subject hidden under one type and removed under another, as the row form does', () => {
+      const { service } = build();
+      const andWhere = jest.fn<
+        SelectQueryBuilder<ObjectLiteral>,
+        [string, Record<string, unknown>]
+      >();
+      const qb = { andWhere } as unknown as SelectQueryBuilder<ObjectLiteral>;
+      andWhere.mockReturnValue(qb);
+
+      service.excludeHidden(qb, ['post', 'reply'], '"p"."id"');
+
+      const sql = andWhere.mock.calls[0]![0].replace(/\s+/g, ' ');
+      // The hidden probe no longer requires the same row to be unremoved:
+      // a per-row `removed_at IS NULL` test answered the mixed case wrongly.
+      expect(sql).not.toContain('"removed_at" IS NULL');
+      expect(sql).toContain(
+        'NOT EXISTS ( SELECT 1 FROM "content_moderation" "__moderation_filter" WHERE "__moderation_filter"."subject_type" IN (:...moderationFilterSubjectTypes) AND "__moderation_filter"."subject_id" = "p"."id"::text AND "__moderation_filter"."hidden_at" IS NOT NULL )',
+      );
+      // A removal filed under ANY of the types keeps the row.
+      expect(sql).toContain(
+        'OR EXISTS ( SELECT 1 FROM "content_moderation" "__moderation_filter_removed" WHERE "__moderation_filter_removed"."subject_type" IN (:...moderationFilterSubjectTypes) AND "__moderation_filter_removed"."subject_id" = "p"."id"::text AND "__moderation_filter_removed"."removed_at" IS NOT NULL )',
+      );
     });
   });
 });

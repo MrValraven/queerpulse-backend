@@ -5,15 +5,16 @@ import { EventAudienceGateService } from './event-audience-gate.service';
 import { EventBookmark } from './entities/event-bookmark.entity';
 import { EventCohost } from './entities/event-cohost.entity';
 import { Event } from './entities/event.entity';
-import { BlockFilterService } from '../social/block-filter.service';
+import { EventReadScopeService } from './event-read-scope.service';
 
 /**
  * Event bookmarks ("saved events"). Kept out of the already-large
  * `EventsService`; `EventsService` injects this for the read-side helpers it
  * needs (the `saved` list branch + the batch `isBookmarked` flag), and the
  * controller injects it for the write endpoints. This service depends only on
- * repositories and `EventAudienceGateService` (never back on `EventsService`),
- * so it closes no DI cycle — same reasoning `EventAudienceGateService`'s own
+ * repositories, `EventAudienceGateService` and `EventReadScopeService`, and
+ * never back on `EventsService`, so it closes no DI cycle: the same reasoning
+ * `EventAudienceGateService`'s own
  * class doc already lays out for why `EventsService`/`RsvpService` both
  * inject IT rather than one another.
  */
@@ -26,9 +27,9 @@ export class EventBookmarksService {
     @InjectRepository(EventCohost)
     private readonly cohosts: Repository<EventCohost>,
     private readonly audienceGate: EventAudienceGateService,
-    // SEC-111: the saved list drops an event whose host and the viewer
-    // blocked each other, as the detail and the browse do.
-    private readonly blockFilter: BlockFilterService,
+    // The saved list's surface (`savedList`). SEC-111: it drops an event whose
+    // host and the viewer blocked each other, as the detail and the browse do.
+    private readonly readScope: EventReadScopeService,
   ) {}
 
   /**
@@ -91,8 +92,8 @@ export class EventBookmarksService {
    * the page is fetched WITHOUT a visibility predicate, then run through
    * `EventAudienceGateService.filterViewable` — full per-event VIEWABILITY
    * (organizer bypass, invite_only, extended_network, everything
-   * `assertViewable` checks), not the cheaper `scopedVisibilityWhere`
-   * browse-discovery predicate fix round 2 used. That predicate has no
+   * `assertViewable` checks), not the cheaper browse-discovery predicate
+   * fix round 2 used (now the `discoverable` audience). That predicate has no
    * invite_only branch, no extended_network branch, and no organizer bypass
    * — reusing it here wrongly HID an invited member's own bookmarked
    * invite_only event, a 2nd-degree viewer's bookmarked extended_network
@@ -123,12 +124,16 @@ export class EventBookmarksService {
     skip: number,
     take: number,
   ): Promise<Event[]> {
+    const readScope = await this.readScope.open('savedList', userId);
     const savedQb = this.events
       .createQueryBuilder('e')
       .innerJoin(EventBookmark, 'b', 'b.event_id = e.id')
       .where('b.user_id = :userId', { userId });
-    // SEC-111: in-query, so a page of saved events comes back full.
-    this.blockFilter.excludeBlocked(savedQb, userId, '"e"."host_id"');
+    // SEC-111: blocks in-query (`savedList`), and moderator takedowns with
+    // them, so a page of saved events comes back full. Drafts and the
+    // audience (the space rule inside it) are judged on the rows below, the
+    // way the detail gate answers them, organizers passing.
+    readScope.applyTo(savedQb, 'e');
     const events = await savedQb
       // Order by the bookmark's own timestamp — "most-recently-saved first".
       // Raw column (`b.created_at`), resolved directly in the main query's SQL;
@@ -146,7 +151,7 @@ export class EventBookmarksService {
       .offset(skip)
       .limit(take)
       .getMany();
-    return this.audienceGate.filterViewable(events, userId);
+    return (await readScope.keep(events)).events;
   }
 
   /**

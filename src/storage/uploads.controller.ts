@@ -64,6 +64,7 @@ import {
   ApiUnauthorizedResponse,
   ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from './accepts-storage-keys.decorator';
 
 // The refusal a confirm answers for a key the caller could not presign.
 const UPLOAD_NOT_YOURS_BODY = codedErrorBody(
@@ -403,6 +404,7 @@ export class UploadsController {
   // cannot upload `studio_persona_kind_not_allowed`, as the presign does);
   // for a VJ key, an Admin or a `vj_operator` grant holder, as the VJ
   // presign allows. Anyone else meets 403 UPLOAD_NOT_YOURS.
+  @AcceptsStorageKeys('vj')
   @Post('confirm')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Check an uploaded object before attaching it' })
@@ -543,6 +545,7 @@ export class UploadsController {
   // itself (see storage-key.ts) so this can't be spoofed by passing someone
   // else's key. A persona-scoped key is checked against its persona's
   // members instead.
+  @AcceptsStorageKeys('persona')
   @Post('crop')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Save (or clear) the crop for an uploaded image' })

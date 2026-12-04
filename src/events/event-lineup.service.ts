@@ -28,6 +28,8 @@ import {
 } from './entities/event-lineup-entry.entity';
 import { EventRsvp, RsvpStatus } from './entities/event-rsvp.entity';
 import { Event, EventStatus } from './entities/event.entity';
+import { EventReadScopeService } from './event-read-scope.service';
+import { EVENT_MODERATION_SUBJECT_TYPE } from './event-read-surfaces';
 import { EventLineupDTO, toLineupEntryView } from './event-response';
 import {
   EVENT_LINEUP_ANSWERED,
@@ -52,11 +54,6 @@ const OPEN_STATUSES = [
   EventLineupEntryStatus.Pending,
   EventLineupEntryStatus.Accepted,
 ];
-
-// The taxonomy code a moderator takedown is recorded under for a gathering,
-// the same value `EventsService.SUBJECT_TYPE` uses for its detail gate. Kept
-// as its own constant here because that one is private to `EventsService`.
-const EVENT_MODERATION_SUBJECT_TYPE = 'event';
 
 /**
  * The rule that decides whether one member may be invited to one lineup.
@@ -99,6 +96,8 @@ export class EventLineupService {
     private readonly blockFilter: BlockFilterService,
     private readonly contentModeration: ContentModerationService,
     private readonly eventEmitter: EventEmitter2,
+    // The invite page's takedown rule (`lineupInvite`).
+    private readonly readScope: EventReadScopeService,
   ) {}
 
   // Same visibility gate as attendees: a draft, gated or taken-down event
@@ -269,7 +268,7 @@ export class EventLineupService {
     if (!event) {
       throw new NotFoundException('Event not found');
     }
-    await this.assertEventNotTakenDown(event.id);
+    await this.assertEventNotTakenDown(event);
     // Both ids are null when the inviter's account and the host's account
     // are erased; the invite then shows no inviter card.
     const inviterUserId = entry.invitedById ?? event.hostId;
@@ -292,7 +291,7 @@ export class EventLineupService {
     if (entry.status !== EventLineupEntryStatus.Pending) {
       throw new ConflictException('This invite has already been answered');
     }
-    await this.assertEventNotTakenDown(entry.eventId);
+    await this.assertEventIdNotTakenDown(entry.eventId);
     const nextStatus =
       outcome === 'accepted'
         ? EventLineupEntryStatus.Accepted
@@ -327,8 +326,21 @@ export class EventLineupService {
   // --- internals ---
 
   // The invite page and its answer 404 once a moderator has hidden or removed
-  // the gathering, with the same message as an unknown invite id.
-  private async assertEventNotTakenDown(eventId: string): Promise<void> {
+  // the gathering, with the same message as an unknown invite id. The rule is
+  // the `lineupInvite` surface.
+  private async assertEventNotTakenDown(event: Event): Promise<void> {
+    const kept = await (
+      await this.readScope.open('lineupInvite', null)
+    ).keep([event]);
+    if (!kept.verdictFor(event.id).isViewable) {
+      throw new NotFoundException('Invite not found');
+    }
+  }
+
+  // `respond` holds only the entry's event id at its takedown check (the row
+  // is read after the answer is written), so it reads the same moderation
+  // state by id. Same rule and message as `assertEventNotTakenDown`.
+  private async assertEventIdNotTakenDown(eventId: string): Promise<void> {
     const moderation = await this.contentModeration.stateFor(
       EVENT_MODERATION_SUBJECT_TYPE,
       eventId,

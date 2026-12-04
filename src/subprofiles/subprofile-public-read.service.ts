@@ -65,6 +65,7 @@ import {
   hasQualifyingOwner,
   SubprofileAffiliationEligibilityService,
 } from './subprofile-affiliation-eligibility.service';
+import { flashDayEventIdOutsideEverySpace } from './flash-day-event-links';
 import {
   Subprofile,
   SubprofileLinkVisibility,
@@ -114,9 +115,11 @@ import {
   type CardTableSummary,
 } from './subprofile-table-summary';
 import {
-  isSubprofileUnderTakedown,
-  SUBPROFILE_MODERATION_SUBJECT_TYPE,
-} from './subprofile-takedown';
+  isTakenDownState,
+  PERSONA_MODERATION_SUBJECT,
+} from '../content-moderation/moderation-subject';
+import { EVENT_MODERATION_SUBJECT_TYPE } from '../events/event-read-surfaces';
+import { isSubprofileUnderTakedown } from './subprofile-takedown';
 import {
   AffiliationView,
   CollaboratorView,
@@ -309,44 +312,34 @@ export class SubprofilePublicReadService {
   // a public surface with no per-viewer staff role, so (like the directory) a
   // takedown withholds it entirely. Owner-facing reads (`listMine`/`getOwned`)
   // don't re-check this state, so the owner still sees + manages their persona.
-  // One spelling, shared with the follow/endorse write gates. See
-  // `subprofile-takedown.ts`.
-  private static readonly SUBJECT_TYPE = SUBPROFILE_MODERATION_SUBJECT_TYPE;
+  // One spelling, shared with the follow/endorse write gates:
+  // `PERSONA_MODERATION_SUBJECT` (`content-moderation/moderation-subject.ts`).
 
   // NOT EXISTS predicate dropping any persona under a `subprofile` takedown
   // (hidden OR removed) from a persona query builder (alias `sp`), in-query so
   // the capped result stays consistent. Mirrors
-  // `DirectoryService.excludeModeratedListings`. `content_moderation.subject_id`
-  // is varchar while `sp.id` is uuid, so the id is cast to text.
+  // `DirectoryService.excludeModeratedListings`. The subject keys the persona
+  // by its uuid as text and binds the subject type as a parameter.
   private excludeModeratedSubprofiles(
     qb: SelectQueryBuilder<Subprofile>,
   ): void {
-    qb.andWhere(
-      `NOT EXISTS (
-        SELECT 1 FROM "content_moderation" "cm"
-        WHERE "cm"."subject_type" = :subprofileSubjectType
-          AND "cm"."subject_id" = "sp"."id"::text
-          AND ("cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL)
-      )`,
-      { subprofileSubjectType: SubprofilePublicReadService.SUBJECT_TYPE },
-    );
+    const notTakenDown = PERSONA_MODERATION_SUBJECT.whereNotTakenDown('sp', {
+      innerAlias: 'cm',
+      parameterName: 'subprofileSubjectType',
+    });
+    qb.andWhere(notTakenDown.sql, notTakenDown.parameters);
   }
 
   // Post-fetch variant for the `find`-based public reads (`listForProfile`,
-  // `listPublicHandles`) that hold rows rather than a query builder. Returns
-  // the subset whose id carries no takedown.
+  // `listPublicHandles`) that hold rows. Returns the subset whose id carries
+  // no takedown, in input order; one read, none for an empty page.
   private async dropModeratedSubprofiles<Row extends { id: string }>(
     rows: Row[],
   ): Promise<Row[]> {
-    if (!rows.length) return rows;
-    const states = await this.contentModeration.statesFor(
-      SubprofilePublicReadService.SUBJECT_TYPE,
-      rows.map((row) => row.id),
+    return PERSONA_MODERATION_SUBJECT.dropTakenDown(
+      this.contentModeration,
+      rows,
     );
-    return rows.filter((row) => {
-      const state = states.get(row.id);
-      return !state || (!state.hidden && !state.removed);
-    });
   }
 
   // Batched `private` gate for a list read: keeps every non-private row, and a
@@ -2066,6 +2059,11 @@ export class SubprofilePublicReadService {
   // time, so a target that goes private/gets deleted/becomes blocked after
   // linking silently disappears rather than 500ing or leaking it.
   //
+  // An event a moderator took down (hidden or removed under
+  // `EVENT_MODERATION_SUBJECT_TYPE`) drops for every viewer, the owner
+  // included (F62). One fixed read for the whole batch, beside the block
+  // lookup.
+  //
   // A target is ALSO dropped once none of the persona's owners belongs to it:
   // they left or were removed from the community, or are no longer going to
   // the event (RSVP cancelled or moved off `going`, taken off the lineup or
@@ -2108,11 +2106,18 @@ export class SubprofilePublicReadService {
 
     // The two entity queries — ONE for events, ONE for communities,
     // regardless of how many personas/rows are being resolved. The owners of
-    // every persona involved load alongside them (a fixed two queries).
+    // every persona involved load alongside them (a fixed two queries). The
+    // events read keeps only events outside every space (F49n), so a saved
+    // link to a space's event drops from the persona page.
     const [eventRows, communityRows, ownerIdsBySubprofileId] =
       await Promise.all([
         eventSlugs.length
-          ? this.events.find({ where: { slug: In(eventSlugs) } })
+          ? this.events.find({
+              where: {
+                slug: In(eventSlugs),
+                id: flashDayEventIdOutsideEverySpace(),
+              },
+            })
           : Promise.resolve([]),
         communitySlugs.length
           ? this.communities.find({ where: { slug: In(communitySlugs) } })
@@ -2138,12 +2143,22 @@ export class SubprofilePublicReadService {
       // Set for community targets, null for events.
       communityKind: CommunityKind | null;
     };
+    const isAnonymousViewer = viewerId === ANONYMOUS_VIEWER_ID;
+    // A persona's event affiliation is the member's own disclosure as well,
+    // so a signed-in viewer sees every tier but `invite_only`. An ANONYMOUS
+    // viewer sees `public` events only, the rule the community chips below
+    // follow (user decision 2026-12-04, F62). A `members`, `network` or
+    // `community` event names itself to the audience its host published it
+    // to, and the signed-out internet is the audience of a `public` event
+    // alone.
     const eventBySlug = new Map<string, ResolvedTarget>(
       eventRows
         .filter(
           (event) =>
             event.status === EventStatus.Published &&
-            event.visibility !== EventVisibility.InviteOnly,
+            (isAnonymousViewer
+              ? event.visibility === EventVisibility.Public
+              : event.visibility !== EventVisibility.InviteOnly),
         )
         .map((event) => [
           event.slug,
@@ -2173,7 +2188,6 @@ export class SubprofilePublicReadService {
     // entirely, and on this platform "who belongs to this group" is exactly
     // the fact an outing risk attaches to. Signed-in members are a different
     // audience: the community is already discoverable to them.
-    const isAnonymousViewer = viewerId === ANONYMOUS_VIEWER_ID;
     // An archived community is hidden from non-members and rejected at save,
     // so its link drops here too; the owner's next "Part of" save clears it.
     const communityBySlug = new Map<string, ResolvedTarget>(
@@ -2217,14 +2231,20 @@ export class SubprofilePublicReadService {
     const visibleEventIds = new Set(
       [...eventBySlug.values()].map((target) => target.targetId),
     );
-    const [blockedOwnerIds, eligibleKeys] = await Promise.all([
-      this.blockFilter.blockedUserIds(viewerId, ownerIds),
-      this.affiliationEligibility.eligibleTargetKeys(
-        allPersonaOwnerIds,
-        eventRows.filter((event) => visibleEventIds.has(event.id)),
-        [...communityBySlug.values()].map((target) => target.targetId),
-      ),
-    ]);
+    const [blockedOwnerIds, eligibleKeys, eventModerationStates] =
+      await Promise.all([
+        this.blockFilter.blockedUserIds(viewerId, ownerIds),
+        this.affiliationEligibility.eligibleTargetKeys(
+          allPersonaOwnerIds,
+          eventRows.filter((event) => visibleEventIds.has(event.id)),
+          [...communityBySlug.values()].map((target) => target.targetId),
+        ),
+        // F62: the takedown state of every visible event, one read keyed by
+        // the event id the moderation row is filed under. No ids, no read.
+        this.contentModeration.statesFor(EVENT_MODERATION_SUBJECT_TYPE, [
+          ...visibleEventIds,
+        ]),
+      ]);
 
     for (const row of rows) {
       const target =
@@ -2235,6 +2255,8 @@ export class SubprofilePublicReadService {
             : undefined;
       if (
         !target ||
+        (row.targetType === 'event' &&
+          isTakenDownState(eventModerationStates.get(target.targetId))) ||
         (target.ownerId !== null && blockedOwnerIds.has(target.ownerId)) ||
         !hasQualifyingOwner(
           eligibleKeys,

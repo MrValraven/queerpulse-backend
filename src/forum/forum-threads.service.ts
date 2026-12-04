@@ -58,6 +58,7 @@ import {
   ContentModerationService,
   ContentModerationState,
 } from '../content-moderation/content-moderation.service';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { ModAuditService } from '../moderation/mod-audit.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -392,12 +393,9 @@ export function forumOpNotTakenDownSql(threadAlias: string): string {
   return `NOT EXISTS (
            SELECT 1
              FROM "forum_post" "op"
-             JOIN "content_moderation" "moderation"
-               ON "moderation"."subject_id" = "op"."id"::text
-              AND "moderation"."subject_type" IN ('post', 'reply')
             WHERE "op"."thread_id" = ${threadAlias}."id"
               AND "op"."is_op" = true
-              AND ("moderation"."hidden_at" IS NOT NULL OR "moderation"."removed_at" IS NOT NULL)
+              AND ${POST_MODERATION_SUBJECT.takenDownSql('op', { innerAlias: 'moderation' })}
          )`;
 }
 
@@ -449,14 +447,12 @@ const TOP_WINDOW_MIN_THREADS = 20;
 // it.
 const CATEGORY_MOVE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-// `content_moderation.subject_type` values a forum post can be filed under —
-// the same pair `ForumPostsService.SUBJECT_TYPES` holds (a forum post is
-// reportable as either `post` or `reply` depending on the report form it came
-// through, both keyed by the post's uuid). Replicated here rather than imported
-// because that constant is `private static` on the sibling service, exactly as
-// `MODERATOR_ROLES` below is replicated. Keep the two in sync: this one exists
-// only so a hidden or removed OP's words stay out of a thread card's `excerpt`.
-const OP_MODERATION_SUBJECT_TYPES: readonly string[] = ['post', 'reply'];
+// `content_moderation.subject_type` values a forum post can be filed under:
+// `POST_MODERATION_SUBJECT`'s pair (a forum post is reportable as either
+// `post` or `reply` depending on the report form it came through, both keyed
+// by the post's uuid). Used so a hidden or removed OP's words stay out of a
+// thread card's `excerpt`.
+const OP_MODERATION_SUBJECT_TYPES = POST_MODERATION_SUBJECT.subjectTypes;
 
 // What a thread card assumes about an OP nobody has moderated.
 const OP_NOT_MODERATED: ContentModerationState = {
@@ -1654,7 +1650,7 @@ export class ForumThreadsService {
     const photos = normalizePostPhotos(input.photos);
     // The opening post stores nothing yet, so a photo the forum photo
     // reference could not serve is refused with the rest.
-    assertPublicPostPhotoKeys(input.image, photos, []);
+    assertPublicPostPhotoKeys(input.image, photos, [], authorId);
     const resolvedPoll = this.resolvePoll(input.poll, publishedAt);
     const resolved: ResolvedThreadFields = {
       isOfficial,
@@ -3899,6 +3895,20 @@ export class ForumThreadsService {
       // `escapeLikeTerm` neutralizes `%`/`_` so they match literally. One bound
       // parameter feeds both branches.
       const foldedPattern = foldedSearchTerm('forumSearchPattern');
+      // A tombstoned post keeps its body only so it can be restored, and a
+      // post a moderator hid or removed is text that was deliberately taken
+      // down. Either one matching would make this filter an oracle: type a
+      // phrase, see whether a thread comes back, learn what the removed post
+      // said. `ForumPostsService.searchByText` excludes both for exactly
+      // this reason and this stays in step with it: `POST_MODERATION_SUBJECT`
+      // under the `withheld` rule.
+      const searchPostNotTakenDown = POST_MODERATION_SUBJECT.whereNotTakenDown(
+        '__search_post',
+        {
+          parameterName: 'forumSearchSubjectTypes',
+          innerAlias: '__search_post_moderation',
+        },
+      );
       qb.andWhere(
         `(
           ${foldedHaystack('t', FORUM_THREAD_SEARCH_COLUMNS)} LIKE ${foldedPattern} ESCAPE '\\'
@@ -3907,26 +3917,12 @@ export class ForumThreadsService {
             WHERE "__search_post"."thread_id" = t.id
               AND "__search_post"."deleted_at" IS NULL
               AND ${foldedHaystack('__search_post', FORUM_POST_SEARCH_COLUMNS)} LIKE ${foldedPattern} ESCAPE '\\'
-              AND NOT EXISTS (
-                SELECT 1 FROM "content_moderation" "__search_post_moderation"
-                WHERE "__search_post_moderation"."subject_type" IN (:...forumSearchSubjectTypes)
-                  AND "__search_post_moderation"."subject_id" = "__search_post"."id"::text
-                  AND (
-                    "__search_post_moderation"."hidden_at" IS NOT NULL
-                    OR "__search_post_moderation"."removed_at" IS NOT NULL
-                  )
-              )
+              AND ${searchPostNotTakenDown.sql}
           )
         )`,
         {
           forumSearchPattern: `%${escapeLikeTerm(term)}%`,
-          // A tombstoned post keeps its body only so it can be restored, and a
-          // post a moderator hid or removed is text that was deliberately taken
-          // down. Either one matching would make this filter an oracle: type a
-          // phrase, see whether a thread comes back, learn what the removed post
-          // said. `ForumPostsService.searchByText` excludes both for exactly
-          // this reason and this stays in step with it.
-          forumSearchSubjectTypes: OP_MODERATION_SUBJECT_TYPES,
+          ...searchPostNotTakenDown.parameters,
         },
       );
     }

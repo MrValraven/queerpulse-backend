@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
+  ApiConflictResponse,
   ApiCookieAuth,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
@@ -251,6 +252,10 @@ export class AdminMusicEventsController {
 
   @Post(':slug/waitlist/:memberSlug/promote')
   @ApiOperation({ summary: 'Move a waitlisted guest onto the guest list.' })
+  @ApiConflictResponse({
+    description:
+      '`code: WAITLIST_MEMBER_OUTSIDE_SPACE`: the guest no longer has a role in the space hosting the event; their waitlist place stays.',
+  })
   promote(
     @CurrentUser() user: CurrentUserData,
     @Param('slug') slug: string,

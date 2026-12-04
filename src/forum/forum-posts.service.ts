@@ -17,6 +17,7 @@ import {
   ContentModerationService,
   ContentModerationState,
 } from '../content-moderation/content-moderation.service';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { MentionNotificationService } from '../mentions/mention-notification.service';
 import {
   ownRosterRowCountsSql,
@@ -284,8 +285,9 @@ export class ForumPostsService {
 
   // A forum post can be reported (and thus taken down) under either taxonomy
   // code — the thread OP reports as `post`, a nested comment as `reply` — both
-  // keyed by the post's uuid. Reads check both.
-  private static readonly SUBJECT_TYPES = ['post', 'reply'];
+  // keyed by the post's uuid. Reads check both, as `POST_MODERATION_SUBJECT`
+  // lists them.
+  private static readonly SUBJECT_TYPES = POST_MODERATION_SUBJECT.subjectTypes;
 
   // Backs the `hasPosted` flag on `GET /forum/threads/counts` (see
   // `ForumController.threadCounts`) — a cheap EXISTS check, backed by
@@ -453,17 +455,13 @@ export class ForumPostsService {
     );
 
     // Moderation takedowns, both kinds. `ContentModerationService.excludeHidden`
-    // drops hidden-but-not-removed only; search additionally drops removed, so
-    // this is written out rather than delegated.
-    qb.andWhere(
-      `NOT EXISTS (
-        SELECT 1 FROM "content_moderation" "__search_moderation"
-        WHERE "__search_moderation"."subject_type" IN (:...searchModerationSubjectTypes)
-          AND "__search_moderation"."subject_id" = "p"."id"::text
-          AND ("__search_moderation"."hidden_at" IS NOT NULL OR "__search_moderation"."removed_at" IS NOT NULL)
-      )`,
-      { searchModerationSubjectTypes: ForumPostsService.SUBJECT_TYPES },
-    );
+    // drops hidden-but-not-removed only; search additionally drops removed,
+    // which is `POST_MODERATION_SUBJECT` under the `withheld` rule.
+    const searchNotTakenDown = POST_MODERATION_SUBJECT.whereNotTakenDown('p', {
+      parameterName: 'searchModerationSubjectTypes',
+      innerAlias: '__search_moderation',
+    });
+    qb.andWhere(searchNotTakenDown.sql, searchNotTakenDown.parameters);
 
     // Relevance first, newest reply as the tiebreaker. The rank alias is
     // dot-free so TypeORM's ORDER BY re-parse leaves it alone. Several replies
@@ -908,7 +906,7 @@ export class ForumPostsService {
     const normalizedPhotos = normalizePostPhotos(photos);
     // A new reply stores nothing yet, so any photo the forum photo reference
     // could not serve is refused before the insert.
-    assertPublicPostPhotoKeys(image, normalizedPhotos, []);
+    assertPublicPostPhotoKeys(image, normalizedPhotos, [], user.userId);
 
     const parentPost = parentPostId
       ? await this.loadReplyParentOr400(parentPostId, thread.id)
@@ -1321,6 +1319,7 @@ export class ForumPostsService {
         image,
         photos ? normalizePostPhotos(photos) : [],
         [post.image, ...storedPhotoRows.map((row) => row.storageKey)],
+        user.userId,
       );
     }
 

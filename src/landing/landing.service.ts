@@ -3,7 +3,9 @@ import { InjectRepository } from '@nestjs/typeorm';
 import {
   DataSource,
   In,
+  IsNull,
   MoreThanOrEqual,
+  Not,
   Repository,
   SelectQueryBuilder,
 } from 'typeorm';
@@ -33,6 +35,10 @@ import {
   EventStatus,
   EventVisibility,
 } from '../events/entities/event.entity';
+import {
+  EVENT_MODERATION_SUBJECT_TYPE,
+  eventReadSql,
+} from '../events/event-read-surfaces';
 import { hasEnded } from '../events/event-timing';
 import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
@@ -103,11 +109,6 @@ const MAX_ELIGIBLE_RESULTS = 30;
 /** The window behind the public `joinedThisMonth` number. */
 const JOINED_THIS_MONTH_WINDOW_DAYS = 30;
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
-
-/** The `content_moderation.subject_type` a gathering is reported and taken
- *  down under: the same value `EventsService.SUBJECT_TYPE` (private there) and
- *  `EVENT_MODERATION_SUBJECT_TYPE` in `event-reminders.service.ts` use. */
-const GATHERING_MODERATION_SUBJECT_TYPE = 'event';
 
 /** The `content_moderation.subject_type` a community is taken down under,
  *  keyed by its slug as `CommunitiesService` writes it, or by its id: the
@@ -256,30 +257,41 @@ function changemakerHiddenReason(
 /** JS form of the gathering eligibility rule: published, visible to everyone
  *  (`EventVisibility.Public` alone qualifies; members-only, invite-only,
  *  network and community-scoped gatherings stay off the homepage), still
- *  ahead by `hasEnded`'s reading, and clear of any moderator takedown. Keep in sync with
- *  `gatheringEligibilityQuery`'s SQL. A cancelled gathering fails the
+ *  ahead by `hasEnded`'s reading, clear of any moderator takedown, and hosted
+ *  outside every space (F47: the homepage is read signed out, and a space's
+ *  event reaches only the people with a role in that space). Keep in
+ *  sync with the `landingFeature` row in `EVENT_READ_SURFACES`
+ *  (`src/events/event-read-surfaces.ts`), which `gatheringEligibilityQuery`
+ *  renders, and with its agreement spec in
+ *  `src/events/event-read-surfaces.spec.ts`. A cancelled gathering fails the
  *  `Published` check, since cancelling moves `status` to `Cancelled`. */
 function isGatheringEligible(
   event: Event,
   isTakenDown: boolean,
+  isSpaceEvent: boolean,
   now: Date,
 ): boolean {
-  return gatheringHiddenReason(event, isTakenDown, now) === null;
+  return gatheringHiddenReason(event, isTakenDown, isSpaceEvent, now) === null;
 }
 
 /** Checked in the order an admin most needs to hear it: a cancelled or draft
  *  gathering reads as that before anything else. A moderator takedown reads
  *  as `not_public`, like an archived community: the public can no longer see
- *  it either way. */
+ *  it either way. An event a space hosts reads as `space_event`, so the admin
+ *  hears that the space is the cause. The row mirror of the `landingFeature`
+ *  surface: keep in sync with that row in `EVENT_READ_SURFACES` and the
+ *  agreement spec in `src/events/event-read-surfaces.spec.ts`. */
 function gatheringHiddenReason(
   event: Event,
   isTakenDown: boolean,
+  isSpaceEvent: boolean,
   now: Date,
 ): LandingHiddenReason {
   if (event.status === EventStatus.Cancelled) return 'cancelled';
   if (event.status !== EventStatus.Published) return 'unpublished';
   if (event.visibility !== EventVisibility.Public) return 'not_public';
   if (isTakenDown) return 'not_public';
+  if (isSpaceEvent) return 'space_event';
   if (hasEnded(event, now)) return 'ended';
   return null;
 }
@@ -464,18 +476,25 @@ export class LandingService {
     // for every story on the page.
     // The featured communities' takedowns ride in the same wave: a takedown
     // is keyed by the community slug, which only the loaded row carries.
-    const [ownerProfilesByUserId, authorsById, takenDownCommunityIds] =
-      await Promise.all([
-        this.getProfilesByIds(
-          [...communitiesById.values()]
-            .map((community) => community.ownerId)
-            .filter((ownerId): ownerId is string => ownerId !== null),
-        ),
-        this.getAuthorsByIds(
-          [...storiesById.values()].map((article) => article.authorId),
-        ),
-        this.getTakenDownCommunityIds([...communitiesById.values()]),
-      ]);
+    // The featured gatherings' space test rides in it too (F47): it reads
+    // the lead community each loaded event names.
+    const [
+      ownerProfilesByUserId,
+      authorsById,
+      takenDownCommunityIds,
+      spaceGatheringIds,
+    ] = await Promise.all([
+      this.getProfilesByIds(
+        [...communitiesById.values()]
+          .map((community) => community.ownerId)
+          .filter((ownerId): ownerId is string => ownerId !== null),
+      ),
+      this.getAuthorsByIds(
+        [...storiesById.values()].map((article) => article.authorId),
+      ),
+      this.getTakenDownCommunityIds([...communitiesById.values()]),
+      this.getSpaceGatheringIds([...gatheringsById.values()]),
+    ]);
 
     const members = memberFeatures.flatMap((feature) => {
       const profile = profilesById.get(feature.targetId);
@@ -528,7 +547,15 @@ export class LandingService {
       const event = gatheringsById.get(feature.targetId);
       if (!event) return [];
       const isTakenDown = takenDownGatheringIds.has(event.id);
-      if (!isGatheringEligible(event, isTakenDown, now)) return [];
+      if (
+        !isGatheringEligible(
+          event,
+          isTakenDown,
+          spaceGatheringIds.has(event.id),
+          now,
+        )
+      )
+        return [];
       return [toLandingGatheringFeatureDTO(feature, event)];
     });
 
@@ -633,17 +660,21 @@ export class LandingService {
         this.getGatheringsByIds(targetIds),
         this.getTakenDownGatheringIds(targetIds),
       ]);
+      const spaceGatheringIds = await this.getSpaceGatheringIds([
+        ...gatheringsById.values(),
+      ]);
       const now = new Date();
       return features.map((feature) => {
         const event = gatheringsById.get(feature.targetId);
         if (!event)
           return toAdminLandingFeatureDTO(feature, null, false, 'deleted');
         const isTakenDown = takenDownGatheringIds.has(event.id);
+        const isSpaceEvent = spaceGatheringIds.has(event.id);
         return toAdminLandingFeatureDTO(
           feature,
           gatheringSummary(event),
-          isGatheringEligible(event, isTakenDown, now),
-          gatheringHiddenReason(event, isTakenDown, now),
+          isGatheringEligible(event, isTakenDown, isSpaceEvent, now),
+          gatheringHiddenReason(event, isTakenDown, isSpaceEvent, now),
         );
       });
     }
@@ -920,31 +951,20 @@ export class LandingService {
       });
   }
 
-  /** SQL form of `isGatheringEligible` (Published + Public visibility + not
-   *  ended + not taken down). "Not ended" is `hasEnded`'s rule inverted: the
-   *  end instant, or the start when the host gave no end, is still ahead.
-   *  Quoted snake_case column names throughout, since TypeORM leaves an
-   *  `alias.property` path inside a function call or before `::text`
-   *  unrewritten. Keep in sync with `isGatheringEligible`. */
+  /** SQL form of `isGatheringEligible`: the `landingFeature` row in
+   *  `EVENT_READ_SURFACES` (Published + Public visibility + not taken down +
+   *  outside every space) plus not ended. "Not ended" is `hasEnded`'s rule
+   *  inverted: the end
+   *  instant, or the start when the host gave no end, is still ahead. Quoted
+   *  snake_case column names, since TypeORM leaves an `alias.property` path
+   *  inside a function call unrewritten. Keep in sync with
+   *  `isGatheringEligible`. */
   private gatheringEligibilityQuery(): SelectQueryBuilder<Event> {
     return this.events
       .createQueryBuilder('gathering')
-      .where('gathering.status = :status', { status: EventStatus.Published })
-      .andWhere('gathering.visibility = :visibility', {
-        visibility: EventVisibility.Public,
-      })
+      .where(eventReadSql('landingFeature', 'gathering'))
       .andWhere(
         'COALESCE("gathering"."end_at", "gathering"."start_at") > now()',
-      )
-      .andWhere(
-        `NOT EXISTS (
-          SELECT 1 FROM "content_moderation" "moderation"
-          WHERE "moderation"."subject_type" = :gatheringSubjectType
-            AND "moderation"."subject_id" = "gathering"."id"::text
-            AND ("moderation"."hidden_at" IS NOT NULL
-              OR "moderation"."removed_at" IS NOT NULL)
-        )`,
-        { gatheringSubjectType: GATHERING_MODERATION_SUBJECT_TYPE },
       );
   }
 
@@ -1468,6 +1488,39 @@ export class LandingService {
     return new Map(events.map((event) => [event.id, event]));
   }
 
+  /** The ids among `events` a space hosts (a lead community with a
+   *  `parent_id`), the `landingFeature` row's `excludedForEveryone` space
+   *  fact on loaded rows (F47). One community read for the batch, none when
+   *  no event names a lead community. */
+  private async getSpaceGatheringIds(
+    events: readonly Event[],
+  ): Promise<Set<string>> {
+    const leadCommunityIds = [
+      ...new Set(
+        events
+          .map((event) => event.communityId)
+          .filter((communityId): communityId is string => !!communityId),
+      ),
+    ];
+    if (!leadCommunityIds.length) return new Set();
+    const leadCommunities = await this.communities.find({
+      where: { id: In(leadCommunityIds), parentId: Not(IsNull()) },
+      select: { id: true, parentId: true },
+    });
+    const spaceIds = new Set(
+      leadCommunities
+        .filter((community) => !!community.parentId)
+        .map((community) => community.id),
+    );
+    return new Set(
+      events
+        .filter(
+          (event) => !!event.communityId && spaceIds.has(event.communityId),
+        )
+        .map((event) => event.id),
+    );
+  }
+
   /** The subset of `eventIds` a moderator has hidden or removed. One query
    *  for the whole batch, read beside `getGatheringsByIds` so a takedown drops
    *  a featured gathering on the very next public read. */
@@ -1477,7 +1530,7 @@ export class LandingService {
     if (!eventIds.length) return new Set();
     const rows = await this.contentModeration.find({
       where: {
-        subjectType: GATHERING_MODERATION_SUBJECT_TYPE,
+        subjectType: EVENT_MODERATION_SUBJECT_TYPE,
         subjectId: In(eventIds),
       },
       select: { subjectId: true, hiddenAt: true, removedAt: true },
@@ -1629,10 +1682,18 @@ export class LandingService {
       ]);
       if (!event) return DELETED_TARGET_STATE;
       const isTakenDown = takenDownGatheringIds.has(event.id);
+      const isSpaceEvent = (await this.getSpaceGatheringIds([event])).has(
+        event.id,
+      );
       const now = new Date();
       return {
-        eligible: isGatheringEligible(event, isTakenDown, now),
-        hiddenReason: gatheringHiddenReason(event, isTakenDown, now),
+        eligible: isGatheringEligible(event, isTakenDown, isSpaceEvent, now),
+        hiddenReason: gatheringHiddenReason(
+          event,
+          isTakenDown,
+          isSpaceEvent,
+          now,
+        ),
         summary: gatheringSummary(event),
         memberProfile: null,
         imageSourceValue: event.coverImageUrl,

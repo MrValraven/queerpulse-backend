@@ -5,10 +5,17 @@ import {
   STUDIO_AUDIO_UPLOAD_TYPES,
   VJ_CLIP_UPLOAD_TYPES,
   VJ_PREVIEW_UPLOAD_TYPES,
-  VJ_THUMBNAIL_UPLOAD_TYPES,
 } from './upload-content-types';
 import { UPLOAD_KIND_SPECS, UploadKindSpec } from './upload-kinds';
 import type { VjClipMimeType } from '../vj/vj.contract';
+import { KEY_SCOPES, isKeyInScope, keyScopeOf } from './key-scopes';
+import { UUID_SEGMENT, escapeForRegex } from './storage-key-segments';
+
+export { UUID_SEGMENT };
+
+// The facts of every key scope (persona, member avatars, Studio scene and
+// landing, homepage landing, public copies, VJ) live in `key-scopes.ts`. The
+// scope exports below are derived from that table and keep their names.
 
 // The single authority on what a storage key looks like. Both alternations are
 // derived from the tables that already own them, so adding an upload kind or an
@@ -47,13 +54,6 @@ const IMAGE_EXTENSIONS = Object.values(IMAGE_UPLOAD_TYPES).map(
 const DOCUMENT_EXTENSIONS = Object.values(DOCUMENT_UPLOAD_TYPES).map(
   (spec) => spec.extension,
 );
-
-function escapeForRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-export const UUID_SEGMENT =
-  '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 
 // Extension matching is case-sensitive (only lowercase accepted) while UUID
 // hex-digit matching accepts both cases. This asymmetry is safe: the upload
@@ -100,7 +100,7 @@ const SPECS_BY_PREFIX = new Map<string, UploadKindSpec>(
  * and records each one in `persona_storage_keys`, which is what authorizes
  * and serves it.
  */
-export const PERSONA_SCOPED_PREFIX = 'persona';
+export const PERSONA_SCOPED_PREFIX = KEY_SCOPES.persona.prefix;
 
 /**
  * The read policy of a persona-scoped key: readable by every signed-in active
@@ -110,21 +110,12 @@ export const PERSONA_SCOPED_PREFIX = 'persona';
  * each image, whose key names nobody. 10 MB is the largest of those three
  * caps.
  */
-export const PERSONA_SCOPED_KIND_SPEC: UploadKindSpec = {
-  prefix: PERSONA_SCOPED_PREFIX,
-  maxBytes: 10 * 1024 * 1024,
-  requiresSession: false,
-  signedOutReadable: false,
-};
-
-// Images only: a persona holds avatars, covers and item images.
-const PERSONA_SCOPED_KEY_PATTERN = new RegExp(
-  `^${escapeForRegex(PERSONA_SCOPED_PREFIX)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${IMAGE_EXTENSIONS.map(escapeForRegex).join('|')})$`,
-);
+export const PERSONA_SCOPED_KIND_SPEC: UploadKindSpec =
+  KEY_SCOPES.persona.kindSpec;
 
 /** Whether a value is a persona-scoped key (`persona/<uuid>/<uuid><ext>`). */
 export function isPersonaScopedKey(value: string): boolean {
-  return typeof value === 'string' && PERSONA_SCOPED_KEY_PATTERN.test(value);
+  return isKeyInScope(value, 'persona');
 }
 
 /** Whether an image extension (`.jpg`) may end a persona-scoped key. */
@@ -150,7 +141,7 @@ export function isPersonaScopedExtension(extension: string): boolean {
  * `isMemberScopedKey`) first. Legacy `avatars/<userId>/...` keys keep
  * parsing and keep their owner segment until the re-key CLI moves them.
  */
-export const MEMBER_AVATAR_PREFIX = 'member-avatars';
+export const MEMBER_AVATAR_PREFIX = KEY_SCOPES['member-avatars'].prefix;
 
 /**
  * The read policy of an owner-free member avatar key: the same as the legacy
@@ -158,22 +149,13 @@ export const MEMBER_AVATAR_PREFIX = 'member-avatars';
  * `GET /files/*`: an opt-in public profile shows a `public-copies` copy and a
  * featured homepage slot a `homepage-landing` copy.
  */
-export const MEMBER_AVATAR_SCOPED_KIND_SPEC: UploadKindSpec = {
-  prefix: MEMBER_AVATAR_PREFIX,
-  maxBytes: UPLOAD_KIND_SPECS.avatar.maxBytes,
-  requiresSession: false,
-  signedOutReadable: false,
-};
-
-// Images only: an avatar is always an image.
-const MEMBER_AVATAR_KEY_PATTERN = new RegExp(
-  `^${escapeForRegex(MEMBER_AVATAR_PREFIX)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${IMAGE_EXTENSIONS.map(escapeForRegex).join('|')})$`,
-);
+export const MEMBER_AVATAR_SCOPED_KIND_SPEC: UploadKindSpec =
+  KEY_SCOPES['member-avatars'].kindSpec;
 
 /** Whether a value is an owner-free member avatar key
  *  (`member-avatars/<uuid>/<uuid><ext>`). */
 export function isMemberAvatarKey(value: string): boolean {
-  return typeof value === 'string' && MEMBER_AVATAR_KEY_PATTERN.test(value);
+  return isKeyInScope(value, 'member-avatars');
 }
 
 /**
@@ -198,27 +180,17 @@ export function isMemberScopedKey(value: string): boolean {
  * cover, and the orphan sweep keeps exactly those, so a copy whose write
  * rolled back is never served and is reclaimed.
  */
-export const STUDIO_SCENE_SCOPED_PREFIX = 'studio-scene';
+export const STUDIO_SCENE_SCOPED_PREFIX = KEY_SCOPES['studio-scene'].prefix;
 
 /** The read policy of a scene-scoped key: readable by every signed-in active
  *  member, like the `work-image` it is copied from, with the same 10 MB cap.
  *  Members-only on `GET /files/*`. */
-export const STUDIO_SCENE_SCOPED_KIND_SPEC: UploadKindSpec = {
-  prefix: STUDIO_SCENE_SCOPED_PREFIX,
-  maxBytes: 10 * 1024 * 1024,
-  requiresSession: false,
-  signedOutReadable: false,
-};
-
-const STUDIO_SCENE_SCOPED_KEY_PATTERN = new RegExp(
-  `^${escapeForRegex(STUDIO_SCENE_SCOPED_PREFIX)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${IMAGE_EXTENSIONS.map(escapeForRegex).join('|')})$`,
-);
+export const STUDIO_SCENE_SCOPED_KIND_SPEC: UploadKindSpec =
+  KEY_SCOPES['studio-scene'].kindSpec;
 
 /** Whether a value is a scene-scoped key (`studio-scene/<uuid>/<uuid><ext>`). */
 export function isStudioSceneScopedKey(value: string): boolean {
-  return (
-    typeof value === 'string' && STUDIO_SCENE_SCOPED_KEY_PATTERN.test(value)
-  );
+  return isKeyInScope(value, 'studio-scene');
 }
 
 /**
@@ -232,29 +204,19 @@ export function isStudioSceneScopedKey(value: string): boolean {
  * `studio_landing_photos` row stores it, and the orphan sweep keeps exactly
  * those, so a copy whose write rolled back is never served and is reclaimed.
  */
-export const STUDIO_LANDING_SCOPED_PREFIX = 'studio-landing';
+export const STUDIO_LANDING_SCOPED_PREFIX = KEY_SCOPES['studio-landing'].prefix;
 
 /** The read policy of a landing-scoped key: signed-out readable, because its
  *  key names nobody and the Studio page that stores it is public. The files
  *  route serves it only while a `studio_landing_photos` row stores it. Same
  *  10 MB cap as the `work-image` it is copied from. */
-export const STUDIO_LANDING_SCOPED_KIND_SPEC: UploadKindSpec = {
-  prefix: STUDIO_LANDING_SCOPED_PREFIX,
-  maxBytes: 10 * 1024 * 1024,
-  requiresSession: false,
-  signedOutReadable: true,
-};
-
-const STUDIO_LANDING_SCOPED_KEY_PATTERN = new RegExp(
-  `^${escapeForRegex(STUDIO_LANDING_SCOPED_PREFIX)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${IMAGE_EXTENSIONS.map(escapeForRegex).join('|')})$`,
-);
+export const STUDIO_LANDING_SCOPED_KIND_SPEC: UploadKindSpec =
+  KEY_SCOPES['studio-landing'].kindSpec;
 
 /** Whether a value is a landing-scoped key
  *  (`studio-landing/<uuid>/<uuid><ext>`). */
 export function isStudioLandingScopedKey(value: string): boolean {
-  return (
-    typeof value === 'string' && STUDIO_LANDING_SCOPED_KEY_PATTERN.test(value)
-  );
+  return isKeyInScope(value, 'studio-landing');
 }
 
 /**
@@ -273,28 +235,19 @@ export function isStudioLandingScopedKey(value: string): boolean {
  * sweep keeps exactly the keys a slot stores, so a copy whose write rolled
  * back is never served and is reclaimed.
  */
-export const HOMEPAGE_LANDING_SCOPED_PREFIX = 'homepage-landing';
+export const HOMEPAGE_LANDING_SCOPED_PREFIX =
+  KEY_SCOPES['homepage-landing'].prefix;
 
 /** The read policy of a homepage-landing-scoped key: signed-out readable,
  *  because its key names nobody and the homepage that stores it is public.
  *  10 MB, the largest cap of the kinds it is copied from. */
-export const HOMEPAGE_LANDING_SCOPED_KIND_SPEC: UploadKindSpec = {
-  prefix: HOMEPAGE_LANDING_SCOPED_PREFIX,
-  maxBytes: 10 * 1024 * 1024,
-  requiresSession: false,
-  signedOutReadable: true,
-};
-
-const HOMEPAGE_LANDING_SCOPED_KEY_PATTERN = new RegExp(
-  `^${escapeForRegex(HOMEPAGE_LANDING_SCOPED_PREFIX)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${IMAGE_EXTENSIONS.map(escapeForRegex).join('|')})$`,
-);
+export const HOMEPAGE_LANDING_SCOPED_KIND_SPEC: UploadKindSpec =
+  KEY_SCOPES['homepage-landing'].kindSpec;
 
 /** Whether a value is a homepage-landing-scoped key
  *  (`homepage-landing/<uuid>/<uuid><ext>`). */
 export function isHomepageLandingScopedKey(value: string): boolean {
-  return (
-    typeof value === 'string' && HOMEPAGE_LANDING_SCOPED_KEY_PATTERN.test(value)
-  );
+  return isKeyInScope(value, 'homepage-landing');
 }
 
 /**
@@ -313,68 +266,46 @@ export function isHomepageLandingScopedKey(value: string): boolean {
  * exists and the surface is still public with the same source, and the
  * registry's nightly prune removes copies whose surface closed.
  */
-export const PUBLIC_COPY_PREFIX = 'public-copies';
+export const PUBLIC_COPY_PREFIX = KEY_SCOPES['public-copies'].prefix;
 
 /** The read policy of a public copy key: signed-out readable, because its key
  *  names nobody and the files route serves it only while its surface stays
  *  public. 10 MB, the largest cap of the image kinds it is copied from. */
-export const PUBLIC_COPY_SCOPED_KIND_SPEC: UploadKindSpec = {
-  prefix: PUBLIC_COPY_PREFIX,
-  maxBytes: 10 * 1024 * 1024,
-  requiresSession: false,
-  signedOutReadable: true,
-};
+export const PUBLIC_COPY_SCOPED_KIND_SPEC: UploadKindSpec =
+  KEY_SCOPES['public-copies'].kindSpec;
 
 /** `public-copies/<uuid>/<uuid><ext>`, images only. */
-export const PUBLIC_COPY_KEY_PATTERN = new RegExp(
-  `^${escapeForRegex(PUBLIC_COPY_PREFIX)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${IMAGE_EXTENSIONS.map(escapeForRegex).join('|')})$`,
-);
+export const PUBLIC_COPY_KEY_PATTERN: RegExp =
+  KEY_SCOPES['public-copies'].pattern;
 
 /** Whether a value is a public copy key (`public-copies/<uuid>/<uuid><ext>`). */
 export function isPublicCopyKey(key: string): boolean {
-  return typeof key === 'string' && PUBLIC_COPY_KEY_PATTERN.test(key);
+  return isKeyInScope(key, 'public-copies');
 }
 
-const VJ_CLIP_EXTENSIONS = Object.values(VJ_CLIP_UPLOAD_TYPES).map(
-  (spec) => spec.extension,
-);
-
-const VJ_THUMBNAIL_EXTENSIONS = Object.values(VJ_THUMBNAIL_UPLOAD_TYPES).map(
-  (spec) => spec.extension,
-);
-
-const VJ_PREVIEW_EXTENSIONS = Object.values(VJ_PREVIEW_UPLOAD_TYPES).map(
-  (spec) => spec.extension,
-);
-
 /** `vj-clips/<uuid>/<uuid>.mp4|.webm|.gif`, as `presignVjUpload` mints it. */
-export const VJ_CLIP_KEY_PATTERN = new RegExp(
-  `^${escapeForRegex(UPLOAD_KIND_SPECS.vj_clip.prefix)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${VJ_CLIP_EXTENSIONS.map(escapeForRegex).join('|')})$`,
-);
+export const VJ_CLIP_KEY_PATTERN: RegExp = KEY_SCOPES['vj-clips'].pattern;
 
 /** `vj-thumbnails/<uuid>/<uuid>.webp`, as `presignVjUpload` mints it. */
-export const VJ_THUMBNAIL_KEY_PATTERN = new RegExp(
-  `^${escapeForRegex(UPLOAD_KIND_SPECS.vj_thumbnail.prefix)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${VJ_THUMBNAIL_EXTENSIONS.map(escapeForRegex).join('|')})$`,
-);
+export const VJ_THUMBNAIL_KEY_PATTERN: RegExp =
+  KEY_SCOPES['vj-thumbnails'].pattern;
 
 /** `vj-previews/<uuid>/<uuid>.webm|.mp4`, as `presignVjUpload` mints it. */
-export const VJ_PREVIEW_KEY_PATTERN = new RegExp(
-  `^${escapeForRegex(UPLOAD_KIND_SPECS.vj_preview.prefix)}/${UUID_SEGMENT}/${UUID_SEGMENT}(${VJ_PREVIEW_EXTENSIONS.map(escapeForRegex).join('|')})$`,
-);
+export const VJ_PREVIEW_KEY_PATTERN: RegExp = KEY_SCOPES['vj-previews'].pattern;
 
 /** Whether a value is a VJ clip key. */
 export function isVjClipKey(value: string): boolean {
-  return typeof value === 'string' && VJ_CLIP_KEY_PATTERN.test(value);
+  return isKeyInScope(value, 'vj-clips');
 }
 
 /** Whether a value is a VJ thumbnail key. */
 export function isVjThumbnailKey(value: string): boolean {
-  return typeof value === 'string' && VJ_THUMBNAIL_KEY_PATTERN.test(value);
+  return isKeyInScope(value, 'vj-thumbnails');
 }
 
 /** Whether a value is a VJ animated preview key. */
 export function isVjPreviewKey(value: string): boolean {
-  return typeof value === 'string' && VJ_PREVIEW_KEY_PATTERN.test(value);
+  return isKeyInScope(value, 'vj-previews');
 }
 
 /** Whether a value is a VJ clip, thumbnail or preview key. */
@@ -422,32 +353,9 @@ export function parseStorageKey(value: string): UploadKindSpec | null {
   if (typeof value !== 'string') {
     return null;
   }
-  if (PERSONA_SCOPED_KEY_PATTERN.test(value)) {
-    return PERSONA_SCOPED_KIND_SPEC;
-  }
-  if (MEMBER_AVATAR_KEY_PATTERN.test(value)) {
-    return MEMBER_AVATAR_SCOPED_KIND_SPEC;
-  }
-  if (STUDIO_SCENE_SCOPED_KEY_PATTERN.test(value)) {
-    return STUDIO_SCENE_SCOPED_KIND_SPEC;
-  }
-  if (STUDIO_LANDING_SCOPED_KEY_PATTERN.test(value)) {
-    return STUDIO_LANDING_SCOPED_KIND_SPEC;
-  }
-  if (HOMEPAGE_LANDING_SCOPED_KEY_PATTERN.test(value)) {
-    return HOMEPAGE_LANDING_SCOPED_KIND_SPEC;
-  }
-  if (PUBLIC_COPY_KEY_PATTERN.test(value)) {
-    return PUBLIC_COPY_SCOPED_KIND_SPEC;
-  }
-  if (VJ_CLIP_KEY_PATTERN.test(value)) {
-    return UPLOAD_KIND_SPECS.vj_clip;
-  }
-  if (VJ_THUMBNAIL_KEY_PATTERN.test(value)) {
-    return UPLOAD_KIND_SPECS.vj_thumbnail;
-  }
-  if (VJ_PREVIEW_KEY_PATTERN.test(value)) {
-    return UPLOAD_KIND_SPECS.vj_preview;
+  const scope = keyScopeOf(value);
+  if (scope !== null) {
+    return KEY_SCOPES[scope].kindSpec;
   }
   const match = STORAGE_KEY_PATTERN.exec(value);
   if (!match) {

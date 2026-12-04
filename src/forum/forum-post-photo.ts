@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { EntityManager, In } from 'typeorm';
-import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { ForumPostPhotoDto, MAX_POST_PHOTOS } from './dto/forum-post-photo.dto';
 import { ForumPostPhoto } from './entities/forum-post-photo.entity';
 
@@ -81,15 +82,27 @@ export function normalizePostPhotos(
  * `isPublicPhotoKey`, so a new value of another kind is refused here with its
  * reason code. `alreadyStored` is what the post holds now (`[]` for a new
  * post), so an edit that resends a photo the post already carries still saves.
+ *
+ * F10: each value goes through the image slot module under the
+ * `public-photo-unchecked-owner` policy. `requesterUserId` is the member
+ * writing the post: the reply author, the editing author or the thread
+ * author. The ownership interceptor already ran the strict rule on the
+ * request, so this policy reads no owner.
  */
 export function assertPublicPostPhotoKeys(
   image: string | undefined,
   photos: readonly PostPhotoInput[],
   alreadyStored: readonly (string | null | undefined)[],
+  requesterUserId: string,
 ): void {
-  assertPublicPhotoKey(image, alreadyStored);
-  for (const photo of photos) {
-    assertPublicPhotoKey(photo.storageKey, alreadyStored);
+  const slotValues = [image, ...photos.map((photo) => photo.storageKey)];
+  for (const slotValue of slotValues) {
+    checkImageSlot(
+      requesterUserId,
+      slotValue,
+      alreadyStored,
+      IMAGE_SLOT_POLICIES['public-photo-unchecked-owner'],
+    );
   }
 }
 

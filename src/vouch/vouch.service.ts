@@ -73,6 +73,25 @@ const DAILY_VOUCH_LIMIT = 20;
  *  tomorrow" and never offer an immediate retry. */
 export const VOUCH_DAILY_LIMIT_CODE = 'VOUCH_DAILY_LIMIT';
 
+/** Machine-readable code on the 404 for a member who cannot be vouched for
+ *  or un-vouched: no active account behind the slug, or (SEC-19) a block
+ *  either way, which answers exactly like the missing account so the code
+ *  never reveals the block. */
+export const VOUCH_MEMBER_NOT_FOUND_CODE = 'VOUCH_MEMBER_NOT_FOUND';
+
+/** Machine-readable code on the withdraw 404 when the caller holds no active
+ *  vouch for the member. */
+export const VOUCH_NOT_FOUND_CODE = 'VOUCH_NOT_FOUND';
+
+function vouchMemberNotFound(): NotFoundException {
+  return new NotFoundException({
+    statusCode: 404,
+    error: 'Not Found',
+    message: 'Member not found',
+    code: VOUCH_MEMBER_NOT_FOUND_CODE,
+  });
+}
+
 // Start of the current UTC calendar day — the lower bound of the "vouches
 // given today" count. UTC (not local) so the reset instant is deterministic
 // across deploy regions, same convention as `invites.service.ts`'s monthly
@@ -206,7 +225,7 @@ export class VouchService {
       .where('p.slug = :slug', { slug: voucheeSlug })
       .getOne();
     if (!vouchee) {
-      throw new NotFoundException('Member not found');
+      throw vouchMemberNotFound();
     }
     const voucheeId = vouchee.userId;
     if (voucheeId === voucherId) {
@@ -221,7 +240,7 @@ export class VouchService {
     // same 404 as the inactive miss above, so a block reads as an absent
     // member, the way the profile read answers it.
     if (await this.blockFilter.isBlockedEitherWay(voucherId, voucheeId)) {
-      throw new NotFoundException('Member not found');
+      throw vouchMemberNotFound();
     }
 
     // Empty/whitespace-only notes are stored as null, not "".
@@ -403,7 +422,7 @@ export class VouchService {
       where: { slug: voucheeSlug },
     });
     if (!vouchee) {
-      throw new NotFoundException('Member not found');
+      throw vouchMemberNotFound();
     }
     // Soft-delete: keep the row (history + admin trust graph) but stamp
     // withdrawnAt so it drops out of every count/list. Only an ACTIVE row can
@@ -412,7 +431,12 @@ export class VouchService {
       where: { voucherId, voucheeId: vouchee.userId, withdrawnAt: IsNull() },
     });
     if (!active) {
-      throw new NotFoundException('No vouch to withdraw');
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        message: 'No vouch to withdraw',
+        code: VOUCH_NOT_FOUND_CODE,
+      });
     }
     await this.dataSource.transaction(async (manager) => {
       // CONDITIONAL claim on the row still being active. `active` was read

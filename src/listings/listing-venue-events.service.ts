@@ -1,12 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { FindOptionsWhere, In, MoreThanOrEqual, Repository } from 'typeorm';
-import {
-  Event,
-  EventStatus,
-  EventVenueConfirmation,
-  EventVisibility,
-} from '../events/entities/event.entity';
+import { In, Repository } from 'typeorm';
+import { Event, EventVenueConfirmation } from '../events/entities/event.entity';
+import { EventReadScopeService } from '../events/event-read-scope.service';
 import { Profile } from '../users/entities/profile.entity';
 import {
   DetachedVenueEventDTO,
@@ -50,7 +46,15 @@ export const VENUE_EVENT_ITEM_CAP = 50;
  * to. A gathering scoped `invite_only`, `network`, `extended_network` or
  * `community` is invisible here on purpose: surfacing it would disclose a
  * private gathering to somebody outside its audience in the name of asking
- * about a page appearance that could never happen.
+ * about a page appearance that could never happen. A gathering a moderator
+ * took down, one whose host and the owner have blocked each other either
+ * way, and a space's gathering the owner holds no effective role in (the
+ * space rule, user decision 2026-12-03) are left out too: the
+ * `venueOwnerInbox` row in `EVENT_READ_SURFACES`.
+ *
+ * DETACH READS WIDER (user decision 2026-12-03): the owner can take their
+ * business's name off any gathering that names it, whatever its takedown,
+ * block or space state, so detach reads the event by id and listing alone.
  *
  * Kept as its own service rather than folded into `ListingsService` for the
  * same reason `ListingOwnerPendingService` is: it reads and writes a table
@@ -67,23 +71,19 @@ export class ListingVenueEventsService {
     // lives in `EventsModule`.
     @InjectRepository(Event) private readonly events: Repository<Event>,
     @InjectRepository(Profile) private readonly profiles: Repository<Profile>,
+    // The `venueOwnerInbox` row: status, tiers, takedown and the owner's
+    // blocks, applied in-query so `take` and the counts stay exact.
+    private readonly readScope: EventReadScopeService,
   ) {}
-
-  /** The visibility tiers that can reach a venue's public page, and therefore
-   *  the only ones this surface has any business showing or asking about. */
-  private static readonly PAGE_VISIBLE_TIERS = [
-    EventVisibility.Public,
-    EventVisibility.Members,
-  ];
 
   /**
    * OWNER ONLY: every upcoming gathering that names this business as its
    * venue, split into the ones still awaiting the owner's decision and the
    * ones already carried on the public page.
    *
-   * Both reads are single-table `findAndCount`s with no join, so neither can
-   * hit the `.skip()/.take()`-with-a-joined-ORDER-BY trap; `take` bounds the
-   * rows while the count stays the full total. Hosts are resolved in one
+   * Both reads are single-table `getManyAndCount`s with no join, so neither
+   * can hit the `.skip()/.take()`-with-a-joined-ORDER-BY trap; `take` bounds
+   * the rows while the count stays the full total. Hosts are resolved in one
    * batched profile lookup across both arrays.
    *
    * Soonest first, unlike the newest-first owner pending inbox: an owner
@@ -96,40 +96,44 @@ export class ListingVenueEventsService {
   ): Promise<ListingVenueEventsDTO> {
     const listing = await this.loadOwnedOr404(ref, userId);
     const now = new Date();
-    const shared = {
-      listingId: listing.id,
-      status: EventStatus.Published,
-      visibility: In(ListingVenueEventsService.PAGE_VISIBLE_TIERS),
-    };
+    // The `venueOwnerInbox` row in `EVENT_READ_SURFACES`, opened for the
+    // owner: published, only the tiers that can reach a venue's public page
+    // (`public`, `members`), clear of any moderator takedown, no host the
+    // owner and they have blocked either way, and a space's gathering only
+    // when the owner holds an effective role in that space or organizes it.
+    const readScope = await this.readScope.open('venueOwnerInbox', userId);
 
     // A gathering that is UNDERWAY is still upcoming, matching browse's
     // 'upcoming' predicate in `EventsService.list`. An owner deciding about
     // tonight's party needs it in this inbox for as long as it is happening.
-    // Find-options cannot write that disjunct inline, so it is two arms of an
-    // OR built from ONE scope: both arms carry the listing, the published
-    // status, the visible tiers and the confirmation state, and differ only in
-    // which timestamp they test, so neither can widen the other.
-    // `endAt: MoreThanOrEqual(now)` carries the `end_at IS NOT NULL` half for
-    // free, since SQL never matches a NULL against `>=`.
-    const stillAhead = (
-      venueConfirmation: EventVenueConfirmation,
-    ): FindOptionsWhere<Event>[] => [
-      { ...shared, venueConfirmation, startAt: MoreThanOrEqual(now) },
-      { ...shared, venueConfirmation, endAt: MoreThanOrEqual(now) },
-    ];
+    // One parenthesised conjunct, so its `OR` cannot widen the listing, the
+    // confirmation state or the row's filters beside it. `end_at IS NOT NULL`
+    // is stated because a gathering with no stated end is over once it began.
+    const stillAhead = (venueConfirmation: EventVenueConfirmation) =>
+      readScope
+        .applyTo(
+          this.events
+            .createQueryBuilder('event')
+            .where('"event"."listing_id" = :listingId', {
+              listingId: listing.id,
+            })
+            .andWhere('"event"."venue_confirmation" = :venueConfirmation', {
+              venueConfirmation,
+            })
+            .andWhere(
+              '("event"."start_at" >= :now OR ("event"."end_at" IS NOT NULL AND "event"."end_at" >= :now))',
+              { now },
+            ),
+          'event',
+        )
+        .orderBy('event.startAt', 'ASC')
+        .take(VENUE_EVENT_ITEM_CAP)
+        .getManyAndCount();
 
     const [[pendingRows, pendingCount], [confirmedRows, confirmedCount]] =
       await Promise.all([
-        this.events.findAndCount({
-          where: stillAhead(EventVenueConfirmation.Pending),
-          order: { startAt: 'ASC' },
-          take: VENUE_EVENT_ITEM_CAP,
-        }),
-        this.events.findAndCount({
-          where: stillAhead(EventVenueConfirmation.Confirmed),
-          order: { startAt: 'ASC' },
-          take: VENUE_EVENT_ITEM_CAP,
-        }),
+        stillAhead(EventVenueConfirmation.Pending),
+        stillAhead(EventVenueConfirmation.Confirmed),
       ]);
 
     const hosts = await this.hostsByUserId([...pendingRows, ...confirmedRows]);
@@ -167,7 +171,11 @@ export class ListingVenueEventsService {
     userId: string,
   ): Promise<VenueEventAttachmentDTO> {
     const listing = await this.loadOwnedOr404(ref, userId);
-    const event = await this.loadAttachedEventOr404(listing.id, eventId);
+    const event = await this.loadAttachedEventOr404(
+      listing.id,
+      eventId,
+      userId,
+    );
 
     if (
       event.venueConfirmation !== EventVenueConfirmation.Confirmed ||
@@ -202,6 +210,10 @@ export class ListingVenueEventsService {
    * `venue_detached_listing_id` is what makes this stick: `EventsService`
    * refuses to re-attach that listing to that gathering, so the host cannot
    * undo the owner's decision by pressing the venue picker again.
+   *
+   * Any gathering that names this venue can be detached, whatever its
+   * takedown, block or space state (user decision 2026-12-03): the owner's
+   * say over their own page does not wait on the inbox row.
    */
   async detach(
     ref: string,
@@ -209,7 +221,7 @@ export class ListingVenueEventsService {
     userId: string,
   ): Promise<DetachedVenueEventDTO> {
     const listing = await this.loadOwnedOr404(ref, userId);
-    const event = await this.loadAttachedEventOr404(listing.id, eventId);
+    const event = await this.loadNamingEventOr404(listing.id, eventId);
 
     const detachedAt = new Date();
     const hasFreeTextVenue =
@@ -234,21 +246,47 @@ export class ListingVenueEventsService {
     };
   }
 
-  /** The gathering, scoped to THIS listing. A gathering that is not attached
-   *  here (or never was) is a 404 rather than a 403: an owner has no business
-   *  learning, from this endpoint, that some uuid is an event at all. */
+  /** The gathering for confirm, scoped to THIS listing. A gathering that is
+   *  not attached here (or never was) is a 404, which keeps a 403 from
+   *  telling an owner, through this endpoint, that some uuid is an event at
+   *  all. The same 404 covers a gathering the inbox leaves out (taken
+   *  down, a host blocked either way, or a space's gathering the owner holds
+   *  no role in), so none is confirmed to exist. */
   private async loadAttachedEventOr404(
     listingId: string,
     eventId: string,
+    ownerId: string,
   ): Promise<Event> {
-    const event = await this.events.findOne({
-      where: {
-        id: eventId,
-        listingId,
-        status: EventStatus.Published,
-        visibility: In(ListingVenueEventsService.PAGE_VISIBLE_TIERS),
-      },
-    });
+    // The `venueOwnerInbox` row, the same scope as `listForOwner`.
+    const readScope = await this.readScope.open('venueOwnerInbox', ownerId);
+    const event = await readScope
+      .applyTo(
+        this.events
+          .createQueryBuilder('event')
+          .where('"event"."id" = :eventId', { eventId })
+          .andWhere('"event"."listing_id" = :listingId', { listingId }),
+        'event',
+      )
+      .getOne();
+    if (!event) {
+      throw new NotFoundException('Event not found at this venue');
+    }
+    return event;
+  }
+
+  /** The gathering for detach: any event naming THIS listing, read by id and
+   *  listing alone, so a takedown, a block either way or a space never keeps
+   *  the owner's business name on it (user decision 2026-12-03). An event
+   *  that names another venue, or none, is the same 404 as before. */
+  private async loadNamingEventOr404(
+    listingId: string,
+    eventId: string,
+  ): Promise<Event> {
+    const event = await this.events
+      .createQueryBuilder('event')
+      .where('"event"."id" = :eventId', { eventId })
+      .andWhere('"event"."listing_id" = :listingId', { listingId })
+      .getOne();
     if (!event) {
       throw new NotFoundException('Event not found at this venue');
     }

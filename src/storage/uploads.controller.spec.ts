@@ -18,7 +18,6 @@ import { ALLOWED_IMAGE_TYPES } from './upload-content-types';
 import { UPLOAD_KIND_SPECS } from './upload-kinds';
 import { StudioAudioUploadsService } from './studio-audio-uploads.service';
 import { UploadsController } from './uploads.controller';
-import { allowsVjKeys } from './shared-upload-handlers';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 
 const user: CurrentUserData = {
@@ -279,10 +278,6 @@ describe('UploadsController', () => {
         'vj-thumbnails/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.webp',
         'vj-previews/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.webm',
       ];
-
-      it('lets the ownership interceptor pass a VJ key to confirm', () => {
-        expect(allowsVjKeys('UploadsController', 'confirm')).toBe(true);
-      });
 
       it.each(VJ_KEYS)(
         'refuses a caller with no VJ access for %s',

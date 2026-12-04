@@ -45,6 +45,14 @@ import {
   RSVP_GUEST_CAP_MESSAGE,
 } from './gathering-extras';
 
+/**
+ * F61, the space rule by effective role: the host picked a waitlisted member
+ * who no longer holds a role in the space leading the event, so the manual
+ * promote refuses them. Their waitlist place stays, so a rejoin lets either
+ * promote seat them later.
+ */
+export const WAITLIST_MEMBER_OUTSIDE_SPACE = 'WAITLIST_MEMBER_OUTSIDE_SPACE';
+
 /** What an RSVP resolved to, as every RSVP route answers it. */
 export interface RsvpResult {
   status: RsvpStatus;
@@ -742,6 +750,21 @@ export class RsvpService {
       if (!target || target.status !== RsvpStatus.Waitlisted) {
         throw new BadRequestException('That member is not on the waitlist');
       }
+      // F61: a member who left the space leading the event keeps their
+      // waitlist place and gets no seat. Nothing is written, so a rejoin
+      // lets the host (or the sweep) promote them later.
+      const [admittedTarget] = await this.waitersInsideHostingSpace(event, [
+        target,
+      ]);
+      if (!admittedTarget) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: WAITLIST_MEMBER_OUTSIDE_SPACE,
+          message:
+            'That member no longer has a role in the space hosting this event, so they cannot be promoted',
+        });
+      }
       if (event.capacity !== null) {
         // Seats, not rows (LOC-07) — and the promoted member's own party has
         // to fit, not just their single row.
@@ -1069,6 +1092,9 @@ export class RsvpService {
   // when capacity is unlimited). No-op unless the event is published. Returns the
   // ids of every promoted member so the caller can notify them.
   //
+  // F61: when a community leads the event, a waiter the space rule refuses is
+  // passed over and keeps their place (`waitersInsideHostingSpace`).
+  //
   // Bulk, not per-attendee: this runs under the caller's `pessimistic_write`
   // lock on the Event row, so every extra round trip here extends how long
   // that lock (and every other RSVP mutation on this event) is held. The old
@@ -1085,6 +1111,37 @@ export class RsvpService {
     const rsvpRepo = manager.getRepository(EventRsvp);
 
     if (event.capacity === null) {
+      if (RsvpService.hasLeadCommunity(event)) {
+        // F61: a community leads the event, so only the waiters the space
+        // rule admits are promoted. The waiting rows are read first, then
+        // their space roles, then one UPDATE by id. A refused member keeps
+        // their row and place untouched.
+        const waiting = await rsvpRepo.find({
+          where: { eventId: event.id, status: RsvpStatus.Waitlisted },
+          select: { id: true, userId: true },
+        });
+        const admittedWaiters = await this.waitersInsideHostingSpace(
+          event,
+          waiting,
+        );
+        if (!admittedWaiters.length) {
+          return [];
+        }
+        const admittedWaiterIds = admittedWaiters.map((rsvp) => rsvp.id);
+        const admittedResult = await rsvpRepo
+          .createQueryBuilder()
+          .update(EventRsvp)
+          .set({ status: RsvpStatus.Going, waitlistPosition: null })
+          .where('id IN (:...admittedWaiterIds)', { admittedWaiterIds })
+          .andWhere('status = :waitlisted', {
+            waitlisted: RsvpStatus.Waitlisted,
+          })
+          .returning('*')
+          .execute();
+        return (admittedResult.raw as PromotedRsvpRow[]).map(
+          (row) => row.user_id,
+        );
+      }
       // Unlimited capacity — every waitlisted attendee is promoted, so there's
       // no need to know the seat count or the promotion order up front: one
       // bulk UPDATE clears the whole waitlist in a single round trip.
@@ -1117,10 +1174,17 @@ export class RsvpService {
     if (freeSeats <= 0) {
       return [];
     }
-    const waitingInOrder = await rsvpRepo.find({
+    const waitingRows = await rsvpRepo.find({
       where: { eventId: event.id, status: RsvpStatus.Waitlisted },
       order: { waitlistPosition: 'ASC' },
     });
+    // F61: a member the space rule refuses is skipped, keeping their row and
+    // place, and the next admitted waiter takes the seat. The filter keeps
+    // queue order.
+    const waitingInOrder = await this.waitersInsideHostingSpace(
+      event,
+      waitingRows,
+    );
     // Strictly in queue order, and a party that does not fit does NOT let a
     // smaller party behind it jump the line: the member at the head of the
     // waitlist keeps their place until the room genuinely has room for them.
@@ -1143,6 +1207,46 @@ export class RsvpService {
       .where('id IN (:...waitlistHeadIds)', { waitlistHeadIds })
       .execute();
     return waitlistHeads.map((rsvp) => rsvp.userId);
+  }
+
+  /** Whether a community leads `event`. Only then can the space rule refuse
+   *  anyone, so an event with no lead community skips every role read. */
+  private static hasLeadCommunity(event: Event): boolean {
+    return event.communityId !== null && event.communityId !== undefined;
+  }
+
+  /**
+   * `waiters` without the ones the space rule refuses (F61, the effective-role
+   * rule `EventAudienceGateService.candidatesInsideHostingSpaces` applies for
+   * reminders and announcements): when a space leads `event`, its host and
+   * co-hosts pass and anyone else needs an effective role in the space.
+   * Keeps the input order, so the FIFO sweep stays FIFO. No read at all when
+   * no community leads the event or nobody is waiting.
+   *
+   * Lock order: the caller holds the `pessimistic_write` lock on the event
+   * row and has already read the waiting rows under it. The gate reads the
+   * communities, rosters and co-host rows through its own repositories as
+   * plain snapshot SELECTs, which take no row locks and never wait on one,
+   * so they cannot deadlock with this transaction. The write that follows is
+   * by id, on rows this transaction already read under the event lock.
+   */
+  private async waitersInsideHostingSpace<Waiter extends { userId: string }>(
+    event: Event,
+    waiters: Waiter[],
+  ): Promise<Waiter[]> {
+    if (!RsvpService.hasLeadCommunity(event) || !waiters.length) {
+      return waiters;
+    }
+    const admittedByEventId =
+      await this.audienceGate.candidatesInsideHostingSpaces(
+        [event],
+        new Map([[event.id, waiters.map((waiter) => waiter.userId)]]),
+      );
+    const admittedUserIds = admittedByEventId.get(event.id);
+    if (!admittedUserIds) {
+      return [];
+    }
+    return waiters.filter((waiter) => admittedUserIds.has(waiter.userId));
   }
 
   /**

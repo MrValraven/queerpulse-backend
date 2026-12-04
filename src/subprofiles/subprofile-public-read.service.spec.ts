@@ -7,7 +7,11 @@ import {
   Community,
   CommunityKind,
 } from '../communities/entities/community.entity';
-import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import {
+  ContentModerationService,
+  type ContentModerationState,
+} from '../content-moderation/content-moderation.service';
+import { EVENT_MODERATION_SUBJECT_TYPE } from '../events/event-read-surfaces';
 import {
   Event,
   EventStatus,
@@ -698,11 +702,6 @@ describe('SubprofilePublicReadService', () => {
       expect(moderatedCall![0]).toEqual(
         expect.stringContaining('content_moderation'),
       );
-      // Keyed on the persona uuid, which the report pipeline stores.
-      expect(moderatedCall![0]).toEqual(
-        expect.stringContaining('"cm"."subject_id" = "sp"."id"::text'),
-      );
-      expect(moderatedCall![0]).not.toContain('sp.slug');
       expect(moderatedCall![1]).toEqual({
         subprofileSubjectType: 'subprofile',
       });
@@ -3352,6 +3351,148 @@ describe('SubprofilePublicReadService', () => {
       const result = await service.resolveAffiliationsFor('viewer-1', ['sp-1']);
 
       expect(result.get('sp-1')).toBeUndefined();
+    });
+
+    // F49n: the events read keeps only events outside every space, so a
+    // saved link to a space's event comes back missing and drops.
+    it('drops a saved link to an event a space hosts', async () => {
+      const eventsRepository = module.get<{ find: jest.Mock }>(
+        getRepositoryToken(Event),
+      );
+      eventsRepository.find.mockResolvedValue([]);
+      affiliationEligibility.eligibleTargetKeys.mockResolvedValue(
+        new Set([
+          eligibilityKey('community', 'community-1', 'user-1'),
+          eligibilityKey('event', 'event-1', 'user-1'),
+        ]),
+      );
+
+      const result = await service.resolveAffiliationsFor('viewer-1', ['sp-1']);
+
+      const shownSlugs = (result.get('sp-1') ?? []).map(
+        (view) => view.targetSlug,
+      );
+      expect(shownSlugs).toEqual(['book-club']);
+      const [findOptions] = eventsRepository.find.mock.calls[0] as [
+        { where: { slug: unknown; id: unknown } },
+      ];
+      expect(findOptions.where.slug).toEqual(In(['pride-picnic']));
+      const idOperator = findOptions.where.id as FindOperator<string>;
+      expect(idOperator).toBeInstanceOf(FindOperator);
+      expect(idOperator.getSql?.('"Event"."id"')).toContain(
+        '"flash_day_event_space"."parent_id" IS NOT NULL',
+      );
+    });
+
+    // F62: a moderator takedown drops the event chip for every viewer.
+    it.each<[string, ContentModerationState]>([
+      ['hidden', { hidden: true, removed: false }],
+      ['removed', { hidden: false, removed: true }],
+    ])(
+      'drops the chip of a %s event for a signed-in viewer',
+      async (_takedownLabel, moderationState) => {
+        affiliationEligibility.eligibleTargetKeys.mockResolvedValue(
+          new Set([
+            eligibilityKey('community', 'community-1', 'user-1'),
+            eligibilityKey('event', 'event-1', 'user-1'),
+          ]),
+        );
+        contentModeration.statesFor.mockResolvedValue(
+          new Map<string, ContentModerationState>([
+            ['event-1', moderationState],
+          ]),
+        );
+
+        const result = await service.resolveAffiliationsFor('viewer-1', [
+          'sp-1',
+        ]);
+
+        const shownSlugs = (result.get('sp-1') ?? []).map(
+          (view) => view.targetSlug,
+        );
+        expect(shownSlugs).toEqual(['book-club']);
+        expect(contentModeration.statesFor).toHaveBeenCalledWith(
+          EVENT_MODERATION_SUBJECT_TYPE,
+          ['event-1'],
+        );
+      },
+    );
+
+    describe('event tiers by viewer (F62)', () => {
+      const anonymousViewerId = '00000000-0000-0000-0000-000000000000';
+      const publicEvent: Partial<Event> = {
+        id: 'event-1',
+        slug: 'pride-picnic',
+        title: 'Pride Picnic',
+        status: EventStatus.Published,
+        visibility: EventVisibility.Public,
+        hostId: null,
+        coverImageUrl: null,
+      };
+      const membersEvent: Partial<Event> = {
+        id: 'event-2',
+        slug: 'members-mixer',
+        title: 'Members Mixer',
+        status: EventStatus.Published,
+        visibility: EventVisibility.Members,
+        hostId: null,
+        coverImageUrl: null,
+      };
+      const affiliationRows: Partial<SubprofileAffiliation>[] = [
+        {
+          subprofileId: 'sp-1',
+          targetType: 'event',
+          targetSlug: 'pride-picnic',
+          role: 'attending',
+          position: 0,
+        },
+        {
+          subprofileId: 'sp-1',
+          targetType: 'event',
+          targetSlug: 'members-mixer',
+          role: 'attending',
+          position: 1,
+        },
+      ];
+
+      beforeEach(() => {
+        module
+          .get<{
+            find: jest.Mock;
+          }>(getRepositoryToken(SubprofileAffiliation))
+          .find.mockResolvedValue(affiliationRows);
+        module
+          .get<{ find: jest.Mock }>(getRepositoryToken(Event))
+          .find.mockResolvedValue([publicEvent, membersEvent] as Event[]);
+        affiliationEligibility.eligibleTargetKeys.mockResolvedValue(
+          new Set([
+            eligibilityKey('event', 'event-1', 'user-1'),
+            eligibilityKey('event', 'event-2', 'user-1'),
+          ]),
+        );
+      });
+
+      it('shows a signed-out viewer the public event chip and no members-tier chip', async () => {
+        const result = await service.resolveAffiliationsFor(anonymousViewerId, [
+          'sp-1',
+        ]);
+
+        const shownSlugs = (result.get('sp-1') ?? []).map(
+          (view) => view.targetSlug,
+        );
+        expect(shownSlugs).toEqual(['pride-picnic']);
+      });
+
+      it('keeps the members-tier event chip for a signed-in viewer', async () => {
+        const result = await service.resolveAffiliationsFor('viewer-1', [
+          'sp-1',
+        ]);
+
+        const shownSlugs = (result.get('sp-1') ?? []).map(
+          (view) => view.targetSlug,
+        );
+        expect(shownSlugs).toEqual(['pride-picnic', 'members-mixer']);
+      });
     });
   });
 

@@ -63,6 +63,10 @@ import {
   TOP_LEVEL_WHERE,
 } from '../communities/subcommunity-rules';
 import {
+  communityMemberAccountInactiveError,
+  communityMemberNotOnRosterError,
+} from '../communities/community-roster-errors';
+import {
   AdminCommunityDetailDTO,
   AdminCommunityListDTO,
   AdminCommunityModeratorDTO,
@@ -929,10 +933,11 @@ export class AdminCommunitiesService {
    * row -> `mod` if one existed), plus clearing `needsOwnerReviewAt` — the
    * flag this endpoint is the intended way to resolve.
    *
-   *  - Target must already be on this community's roster: 404 otherwise,
-   *    matching `offerOwnership`'s "Member not found" for an unknown
-   *    target (a reassignment is a promotion of an existing member, never a
-   *    way to force someone onto the roster).
+   *  - Target must already be on this community's roster: 404
+   *    `COMMUNITY_MEMBER_NOT_ON_ROSTER` otherwise, and 404
+   *    `COMMUNITY_MEMBER_ACCOUNT_INACTIVE` for a slug with no active account
+   *    (a reassignment is a promotion of an existing member, never a way to
+   *    force someone onto the roster).
    *  - The house account can never become an owner — mirrors
    *    `offerOwnership`'s same guardrail.
    *  - Idempotent: reassigning to the member who already owns the community
@@ -952,13 +957,13 @@ export class AdminCommunitiesService {
       memberSlug,
     );
     if (!targetUserId) {
-      throw new NotFoundException('Member not found');
+      throw communityMemberAccountInactiveError();
     }
     const targetMembership = await this.communityMembers.findOne({
       where: { communityId: community.id, userId: targetUserId },
     });
     if (!targetMembership) {
-      throw new NotFoundException('Member not found');
+      throw communityMemberNotOnRosterError();
     }
 
     const previousOwnerId = community.ownerId;
@@ -1040,8 +1045,10 @@ export class AdminCommunitiesService {
    * shape for an admin actor, who is typically on neither the roster nor the
    * mod team of the community they're moderating from the platform side.
    *
-   *  - 404 if `memberSlug` is not on this community's roster (mirrors
-   *    `removeMember`'s "Member not found").
+   *  - 404 `COMMUNITY_MEMBER_NOT_ON_ROSTER` if `memberSlug` is not on this
+   *    community's roster, and 404 `COMMUNITY_MEMBER_ACCOUNT_INACTIVE` if no
+   *    active account answers to it. Staff see both causes apart; the
+   *    community route answers both with the roster code.
    *  - 400 if the target is the owner — same "the owner cannot be removed"
    *    guardrail `removeMember` enforces, worded identically. An admin who
    *    needs the owner gone reassigns ownership first (`reassignOwner`), then
@@ -1083,13 +1090,13 @@ export class AdminCommunitiesService {
       memberSlug,
     );
     if (!targetUserId) {
-      throw new NotFoundException('Member not found');
+      throw communityMemberAccountInactiveError();
     }
     const targetMembership = await this.communityMembers.findOne({
       where: { communityId: community.id, userId: targetUserId },
     });
     if (!targetMembership) {
-      throw new NotFoundException('Member not found');
+      throw communityMemberNotOnRosterError();
     }
 
     if (targetMembership.role === RosterRole.Owner) {

@@ -4,6 +4,7 @@ import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { AdminQueueNotificationsModule } from '../admin-queue-notifications/admin-queue-notifications.module';
 import { ContentModerationModule } from '../content-moderation/content-moderation.module';
 import { Event } from '../events/entities/event.entity';
+import { EventsModule } from '../events/events.module';
 import { IdentitiesModule } from '../identities/identities.module';
 import { MediaCropsModule } from '../media-crops/media-crops.module';
 import { MessagingModule } from '../messaging/messaging.module';
@@ -190,6 +191,11 @@ import {
     // plain functions alone and imports no module that imports this one, so
     // the edge is one-directional and needs no `forwardRef`.
     SubprofilesModule,
+    // `EventReadScopeService`, the `venueOwnerInbox` read in
+    // `ListingVenueEventsService` (takedowns and blocks in-query). Plain
+    // import: `EventsModule` reaches `ListingLookupModule` only, never this
+    // module, so the edge is one-directional.
+    EventsModule,
   ],
   controllers: [
     // FIRST, and that is load-bearing rather than stylistic. Nest resolves

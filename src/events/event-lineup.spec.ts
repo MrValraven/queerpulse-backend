@@ -8,6 +8,7 @@ import {
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { CommunityMembershipService } from '../communities/community-membership.service';
 import { ConnectionsService } from '../connections/connections.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -18,9 +19,12 @@ import {
   EventLineupEntry,
   EventLineupEntryStatus,
 } from './entities/event-lineup-entry.entity';
+import { EventCohost } from './entities/event-cohost.entity';
 import { EventRsvp } from './entities/event-rsvp.entity';
 import { Event, EventStatus } from './entities/event.entity';
+import { EventAudienceGateService } from './event-audience-gate.service';
 import { EventLineupService, MAX_LINEUP_ENTRIES } from './event-lineup.service';
+import { EventReadScopeService } from './event-read-scope.service';
 import { EVENT_LINEUP_ANSWERED, EVENT_LINEUP_INVITED } from './event.events';
 import { EventsService } from './events.service';
 import { GatheringFamily } from './gathering-family';
@@ -156,6 +160,13 @@ describe('EventLineupService (lineup invites)', () => {
         { provide: BlockFilterService, useValue: blockFilter },
         { provide: ContentModerationService, useValue: contentModeration },
         { provide: EventEmitter2, useValue: eventEmitter },
+        // The real read scope: `lineupInvite` reads the moderation state
+        // through `contentModeration` above and nothing else, so the
+        // dependencies it never reaches are empty stand-ins.
+        EventReadScopeService,
+        { provide: getRepositoryToken(EventCohost), useValue: {} },
+        { provide: CommunityMembershipService, useValue: {} },
+        { provide: EventAudienceGateService, useValue: {} },
       ],
     }).compile();
     service = module.get(EventLineupService);

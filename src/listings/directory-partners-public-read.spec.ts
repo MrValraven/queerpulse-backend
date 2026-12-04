@@ -2,14 +2,14 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { ArrayContains, DataSource, In, Not } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
-import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { Event } from '../events/entities/event.entity';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SafeSpaceBadgeService } from '../safe-space-nominations/safe-space-badge.service';
 import { SafeSpaceMemberVouch } from '../safe-space-vouches/entities/safe-space-vouch.entity';
 import { SavedItem } from '../saved/entities/saved-item.entity';
-import { StorageService } from '../storage/storage.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { Profile } from '../users/entities/profile.entity';
 import { DirectoryService } from './directory.service';
 import { DirectoryPartnerPick } from './entities/directory-partner-pick.entity';
@@ -230,26 +230,16 @@ describe('DirectoryService directory partners', () => {
           useValue: { find: jest.fn().mockResolvedValue([]) },
         },
         { provide: ContentModerationService, useValue: contentModeration },
-        // SEC-160: copy on write hands every photo back as it is here.
+        // The review photo slot; no case here writes a review.
         {
-          provide: SlotPhotoKeysService,
-          useValue: {
-            adoptPhotoKeyForSlot: jest.fn((value: string) =>
-              Promise.resolve(value),
-            ),
-            // ENG-743: nothing else references a replaced photo here.
-            replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
-              Promise.resolve(values),
-            ),
-            discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
-          },
+          provide: ImageSlots,
+          useValue: new ImageSlots(new InMemoryImageSlotStore()),
         },
         { provide: NotificationsService, useValue: { create: jest.fn() } },
         {
           provide: MediaCropService,
           useValue: { getMany: jest.fn().mockResolvedValue(new Map()) },
         },
-        { provide: StorageService, useValue: {} },
         {
           provide: DataSource,
           useValue: { transaction: jest.fn(), manager: dataSourceManager },

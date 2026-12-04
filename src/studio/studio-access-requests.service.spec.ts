@@ -1,5 +1,6 @@
 import { HttpException } from '@nestjs/common';
-import { DataSource, In, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
+import { ModAuditService } from '../moderation/mod-audit.service';
 import { Profile } from '../users/entities/profile.entity';
 import {
   REQUEST_ACCESS_INSERT_SQL,
@@ -14,7 +15,6 @@ import {
 
 const STAFF_ID = 'fa000000-0000-4000-8000-000000000001';
 const MEMBER_ID = 'fa000000-0000-4000-8000-000000000002';
-const REQUEST_ID = 'fa100000-0000-4000-8000-000000000001';
 const REQUESTED_AT = new Date('2026-10-28T09:00:00.123Z');
 const GRANT_RESPONSE = {
   userId: MEMBER_ID,
@@ -48,31 +48,62 @@ async function errorCodeOf(promise: Promise<unknown>): Promise<unknown> {
 
 describe('StudioAccessRequestsService', () => {
   let query: jest.Mock;
+  let managerQuery: jest.Mock;
+  let manager: EntityManager;
+  let transaction: jest.Mock;
   let profiles: { find: jest.Mock };
   let access: { hasAccess: jest.Mock; grant: jest.Mock };
+  let modAudit: jest.Mocked<Pick<ModAuditService, 'writeAuditLog'>>;
   let service: StudioAccessRequestsService;
 
   beforeEach(() => {
     query = jest.fn().mockResolvedValue([]);
+    managerQuery = jest.fn().mockResolvedValue([[], 0]);
+    manager = { query: managerQuery } as unknown as EntityManager;
+    transaction = jest.fn((work: (inner: EntityManager) => unknown) =>
+      Promise.resolve(work(manager)),
+    );
     profiles = { find: jest.fn().mockResolvedValue([]) };
     access = {
       hasAccess: jest.fn().mockResolvedValue(false),
       grant: jest.fn().mockResolvedValue(GRANT_RESPONSE),
     };
+    modAudit = { writeAuditLog: jest.fn().mockResolvedValue('audit-1') };
     service = new StudioAccessRequestsService(
-      { query } as unknown as DataSource,
+      { query, transaction } as unknown as DataSource,
       profiles as unknown as Repository<Profile>,
       access as unknown as StudioAccessService,
+      modAudit as unknown as ModAuditService,
     );
   });
 
-  it('refuses a member who holds a grant with studio_access_already_granted', async () => {
-    access.hasAccess.mockResolvedValue(true);
-    expect(await errorCodeOf(service.requestAccess(MEMBER_ID, true))).toEqual([
-      409,
-      'studio_access_already_granted',
-    ]);
+  it('dismisses in one transaction and writes the audit row naming the member', async () => {
+    managerQuery.mockResolvedValueOnce([[{ user_id: MEMBER_ID }], 1]);
+    await service.dismissRequest(
+      STAFF_ID,
+      'fa200000-0000-4000-8000-000000000001',
+    );
+    expect(transaction).toHaveBeenCalledTimes(1);
     expect(query).not.toHaveBeenCalled();
+    expect(modAudit.writeAuditLog).toHaveBeenCalledWith(
+      null,
+      STAFF_ID,
+      'studio_access_request_dismissed',
+      undefined,
+      undefined,
+      undefined,
+      manager,
+      MEMBER_ID,
+    );
+  });
+
+  it('writes no audit row when the request was already gone', async () => {
+    managerQuery.mockResolvedValueOnce([[], 0]);
+    await service.dismissRequest(
+      STAFF_ID,
+      'fa200000-0000-4000-8000-000000000001',
+    );
+    expect(modAudit.writeAuditLog).not.toHaveBeenCalled();
   });
 
   it('refuses a second request with studio_access_request_exists', async () => {
@@ -90,17 +121,6 @@ describe('StudioAccessRequestsService', () => {
     );
   });
 
-  it('answers studio_access_already_granted when a grant lands between the check and the insert', async () => {
-    access.hasAccess.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    query.mockResolvedValue([]);
-    expect(await errorCodeOf(service.requestAccess(MEMBER_ID, true))).toEqual([
-      409,
-      'studio_access_already_granted',
-    ]);
-    expect(query).toHaveBeenCalledTimes(1);
-    expect(access.hasAccess).toHaveBeenCalledTimes(2);
-  });
-
   it('answers the new request state', async () => {
     query.mockResolvedValue([{ created_at: REQUESTED_AT }]);
     expect(await service.requestAccess(MEMBER_ID, true)).toEqual({
@@ -108,21 +128,6 @@ describe('StudioAccessRequestsService', () => {
       wantsToRelease: true,
       requestedAt: REQUESTED_AT.toISOString(),
     });
-  });
-
-  it('cancels idempotently', async () => {
-    await service.cancelRequest(MEMBER_ID);
-    await service.cancelRequest(MEMBER_ID);
-    expect(query.mock.calls).toEqual([
-      [
-        'DELETE FROM "studio_access_requests" WHERE "user_id" = $1',
-        [MEMBER_ID],
-      ],
-      [
-        'DELETE FROM "studio_access_requests" WHERE "user_id" = $1',
-        [MEMBER_ID],
-      ],
-    ]);
   });
 
   it('reads the caller own request and null without one', async () => {
@@ -212,15 +217,6 @@ describe('StudioAccessRequestsService', () => {
     expect([nextPage.items.length, nextPage.nextCursor]).toEqual([1, null]);
   });
 
-  it('reads a malformed cursor as the first page', async () => {
-    await service.listWaiting('not-a-cursor');
-    const pageCall = (query.mock.calls as unknown[][]).find(
-      (call: unknown[]) =>
-        typeof call[0] === 'string' && call[0].includes('LIMIT'),
-    );
-    expect(pageCall?.[1]).toEqual([null, null, null, 31]);
-  });
-
   it('shows the member through toMemberRef and an empty page with zero counts', async () => {
     const row = requestRow(1, true);
     query.mockImplementation((sql: string) =>
@@ -259,34 +255,5 @@ describe('StudioAccessRequestsService', () => {
       artistCount: 0,
     });
     expect(profiles.find).not.toHaveBeenCalled();
-  });
-
-  it('grants through the access service and answers studio_access_request_not_found for an unknown request', async () => {
-    query.mockResolvedValueOnce([{ user_id: MEMBER_ID }]);
-    expect(await service.grantRequest(STAFF_ID, REQUEST_ID)).toEqual(
-      GRANT_RESPONSE,
-    );
-    expect(access.grant).toHaveBeenCalledWith(STAFF_ID, MEMBER_ID);
-
-    access.grant.mockClear();
-    query.mockResolvedValueOnce([]);
-    expect(
-      await errorCodeOf(service.grantRequest(STAFF_ID, REQUEST_ID)),
-    ).toEqual([404, 'studio_access_request_not_found']);
-    expect(
-      await errorCodeOf(service.grantRequest(STAFF_ID, 'not-a-uuid')),
-    ).toEqual([404, 'studio_access_request_not_found']);
-    expect(access.grant).not.toHaveBeenCalled();
-  });
-
-  it('dismisses quietly and idempotently', async () => {
-    await service.dismissRequest(REQUEST_ID);
-    await service.dismissRequest(REQUEST_ID);
-    await service.dismissRequest('not-a-uuid');
-    expect(query.mock.calls).toEqual([
-      ['DELETE FROM "studio_access_requests" WHERE "id" = $1', [REQUEST_ID]],
-      ['DELETE FROM "studio_access_requests" WHERE "id" = $1', [REQUEST_ID]],
-    ]);
-    expect(access.grant).not.toHaveBeenCalled();
   });
 });

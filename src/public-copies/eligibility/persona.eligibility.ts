@@ -1,12 +1,4 @@
-import {
-  SubprofileStatus,
-  SubprofileVisibility,
-} from '../../subprofiles/entities/subprofile.entity';
-import {
-  personaCreatorActiveSql,
-  unlinkedPersonaSql,
-} from '../../subprofiles/persona-creator-gates';
-import { SUBPROFILE_MODERATION_SUBJECT_TYPE } from '../../subprofiles/subprofile-takedown';
+import { personaPublicVisibilitySql } from '../../subprofiles/persona-public-visibility';
 import {
   STUDIO_ARTIST_KIND_LIST_SQL,
   openUpcomingEventSql,
@@ -57,21 +49,15 @@ export function personaItemImageTargetRef(
  * - published;
  * - `open` visibility (`private` and `network` are refused);
  * - unlinked (a linked persona names its owner, so it is members only);
- * - no moderator takedown (`content_moderation`, subject type
- *   `subprofile`, keyed by the persona id, hidden or removed).
+ * - no moderator takedown (`PERSONA_MODERATION_SUBJECT`, hidden or
+ *   removed).
+ * The `signedOutPage` variant of `PERSONA_PUBLIC_VISIBILITY`.
  */
-const PUBLIC_PERSONA_PAGE_WHERE_SQL = `(${personaCreatorActiveSql('sp')}
-      AND "sp"."removed_at" IS NULL
-      AND "sp"."status" = '${SubprofileStatus.Published}'
-      AND "sp"."visibility" = '${SubprofileVisibility.Open}'
-      AND ${unlinkedPersonaSql('sp')}
-      AND NOT EXISTS (
-        SELECT 1 FROM "content_moderation" "persona_moderation"
-        WHERE "persona_moderation"."subject_type" = '${SUBPROFILE_MODERATION_SUBJECT_TYPE}'
-          AND "persona_moderation"."subject_id" = "sp"."id"::text
-          AND ("persona_moderation"."hidden_at" IS NOT NULL
-            OR "persona_moderation"."removed_at" IS NOT NULL)
-      ))`;
+const PUBLIC_PERSONA_PAGE_WHERE_SQL = personaPublicVisibilitySql(
+  'signedOutPage',
+  'sp',
+  { moderationAlias: 'persona_moderation' },
+);
 
 /** An approved landing preview, its track and release, under the aliases
  *  `landing_preview`, `landing_track` and `landing_release`, as

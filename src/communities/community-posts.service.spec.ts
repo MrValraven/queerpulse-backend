@@ -17,8 +17,8 @@ import { BlockFilterService } from '../social/block-filter.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Event } from '../events/entities/event.entity';
 import { EventPhoto } from '../events/entities/event-photo.entity';
-import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
-import { StorageService } from '../storage/storage.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { Profile } from '../users/entities/profile.entity';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
 import { CommunityMembershipService } from './community-membership.service';
@@ -284,17 +284,13 @@ describe('CommunityPostsService', () => {
     excludeHidden: jest.Mock;
     stateFor: jest.Mock;
   };
-  let storage: { deleteObjectByReference: jest.Mock };
-  // SEC-160: the copy-on-write slot helper. Returns the value unchanged by
-  // default, so every test that does not seed it stores what it sent.
-  // ENG-743: `replacedPhotosSafeToDelete` passes every value through by
-  // default (nothing else references it); ENG-747: `discardSlotPhotoCopies`
-  // records the copies a failed write leaves.
-  let slotPhotoKeys: {
-    adoptPhotoKeyForSlot: jest.Mock;
-    replacedPhotosSafeToDelete: jest.Mock;
-    discardSlotPhotoCopies: jest.Mock;
-  };
+  // SEC-160: the post photo slot runs through the real `ImageSlots` over an
+  // in-memory store. A test that wants a copy seeds the source object; the
+  // store logs every copy made (`copiedKeys`) and every object deleted
+  // (`deletedKeys`), whether a failed write discarded it (ENG-747) or a
+  // committed edit retired it (ENG-743). Nothing is referenced elsewhere
+  // unless a test marks it.
+  let imageSlotStore: InMemoryImageSlotStore;
   // `listCommunityReports`'s open-report query (`createQueryBuilder`, default
   // empty) — the `posts`/`replies` repos it also reads from are the same
   // mocks every other test in this file already sets up.
@@ -414,19 +410,7 @@ describe('CommunityPostsService', () => {
       excludeHidden: jest.fn((qb: unknown) => qb),
       stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
     };
-    storage = {
-      deleteObjectByReference: jest.fn().mockResolvedValue(undefined),
-    };
-    slotPhotoKeys = {
-      adoptPhotoKeyForSlot: jest.fn((value: string | null | undefined) =>
-        Promise.resolve(value),
-      ),
-      replacedPhotosSafeToDelete: jest.fn(
-        (values: readonly (string | null | undefined)[]) =>
-          Promise.resolve(values.filter(Boolean)),
-      ),
-      discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
-    };
+    imageSlotStore = new InMemoryImageSlotStore();
     notifications = {
       createForRecipients: jest.fn().mockResolvedValue(undefined),
       // `recordTakedown`'s single-recipient write (PRD-147).
@@ -480,14 +464,13 @@ describe('CommunityPostsService', () => {
           useValue: governanceLog,
         },
         { provide: ContentModerationService, useValue: contentModeration },
-        { provide: StorageService, useValue: storage },
         { provide: EventEmitter2, useValue: eventEmitter },
         {
           provide: CommunityMembershipService,
           useValue: communityMembership,
         },
         { provide: CommunityNameMarksService, useValue: nameMarks },
-        { provide: SlotPhotoKeysService, useValue: slotPhotoKeys },
+        { provide: ImageSlots, useValue: new ImageSlots(imageSlotStore) },
       ],
     }).compile();
     service = module.get(CommunityPostsService);
@@ -973,12 +956,15 @@ describe('CommunityPostsService', () => {
   });
 
   // SEC-160: copy on write. A post photo chosen from the member's library as
-  // another kind is stored as the `work-image` copy the slot helper returns.
+  // another kind is stored as the `work-image` copy the image slot makes.
   describe('post photo copy on write (SEC-160)', () => {
     const AUTHOR_ID = '11111111-1111-4111-8111-111111111111';
     const OTHER_MEMBER_ID = '22222222-2222-4222-8222-222222222222';
     const LIBRARY_STORY_COVER = `story-covers/${AUTHOR_ID}/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jpg`;
-    const ADOPTED_COPY = `work/${AUTHOR_ID}/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.jpg`;
+    // The shape of the `work-image` copy the in-memory store mints.
+    const COPIED_WORK_IMAGE = new RegExp(
+      `^work/${AUTHOR_ID}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.jpg$`,
+    );
     const STORED_POST_PHOTO = `work/${AUTHOR_ID}/cccccccc-cccc-4ccc-8ccc-cccccccccccc.jpg`;
     const FOREIGN_STORY_COVER = `story-covers/${OTHER_MEMBER_ID}/dddddddd-dddd-4ddd-8ddd-dddddddddddd.jpg`;
 
@@ -987,19 +973,18 @@ describe('CommunityPostsService', () => {
     });
 
     it('stores the work-image copy of a library photo on create', async () => {
-      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      imageSlotStore.seedObject(LIBRARY_STORY_COVER);
       await service.createPost('queer-devs', AUTHOR_ID, {
         body: 'hi',
         image: LIBRARY_STORY_COVER,
       });
-      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
-        LIBRARY_STORY_COVER,
-        'work-image',
-        AUTHOR_ID,
-      );
+      expect(imageSlotStore.copiedKeys).toHaveLength(1);
+      const copiedImage = imageSlotStore.copiedKeys[0];
+      expect(copiedImage).toMatch(COPIED_WORK_IMAGE);
       expect(posts.save).toHaveBeenCalledWith(
-        expect.objectContaining({ image: ADOPTED_COPY }),
+        expect.objectContaining({ image: copiedImage }),
       );
+      expect(imageSlotStore.hasObject(LIBRARY_STORY_COVER)).toBe(true);
     });
 
     it('refuses another member photo on create before any copy is made', async () => {
@@ -1009,7 +994,7 @@ describe('CommunityPostsService', () => {
           image: FOREIGN_STORY_COVER,
         }),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(slotPhotoKeys.adoptPhotoKeyForSlot).not.toHaveBeenCalled();
+      expect(imageSlotStore.copiedKeys).toEqual([]);
       expect(posts.save).not.toHaveBeenCalled();
     });
 
@@ -1019,25 +1004,19 @@ describe('CommunityPostsService', () => {
         authorId: AUTHOR_ID,
         image: STORED_POST_PHOTO,
       });
-      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      imageSlotStore.seedObject(LIBRARY_STORY_COVER);
+      imageSlotStore.seedObject(STORED_POST_PHOTO);
       await service.updatePost('queer-devs', 'p1', AUTHOR_ID, {
         image: LIBRARY_STORY_COVER,
       });
-      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
-        LIBRARY_STORY_COVER,
-        'work-image',
-        AUTHOR_ID,
-        [STORED_POST_PHOTO],
-      );
+      expect(imageSlotStore.copiedKeys).toHaveLength(1);
+      const copiedImage = imageSlotStore.copiedKeys[0];
+      expect(copiedImage).toMatch(COPIED_WORK_IMAGE);
       expect(posts.save).toHaveBeenCalledWith(
-        expect.objectContaining({ image: ADOPTED_COPY }),
+        expect.objectContaining({ image: copiedImage }),
       );
-      expect(storage.deleteObjectByReference).toHaveBeenCalledWith(
-        STORED_POST_PHOTO,
-      );
-      expect(storage.deleteObjectByReference).not.toHaveBeenCalledWith(
-        LIBRARY_STORY_COVER,
-      );
+      expect(imageSlotStore.deletedKeys).toEqual([STORED_POST_PHOTO]);
+      expect(imageSlotStore.hasObject(LIBRARY_STORY_COVER)).toBe(true);
     });
 
     it('leaves a stored library photo of another kind in place when it is replaced', async () => {
@@ -1046,11 +1025,13 @@ describe('CommunityPostsService', () => {
         authorId: AUTHOR_ID,
         image: LIBRARY_STORY_COVER,
       });
+      imageSlotStore.seedObject(LIBRARY_STORY_COVER);
       await service.updatePost('queer-devs', 'p1', AUTHOR_ID, { image: null });
       expect(posts.save).toHaveBeenCalledWith(
         expect.objectContaining({ image: null }),
       );
-      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+      expect(imageSlotStore.deletedKeys).toEqual([]);
+      expect(imageSlotStore.hasObject(LIBRARY_STORY_COVER)).toBe(true);
     });
 
     it('never copies again when an edit resends the stored photo', async () => {
@@ -1062,8 +1043,8 @@ describe('CommunityPostsService', () => {
       await service.updatePost('queer-devs', 'p1', AUTHOR_ID, {
         image: STORED_POST_PHOTO,
       });
-      expect(slotPhotoKeys.adoptPhotoKeyForSlot).not.toHaveBeenCalled();
-      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+      expect(imageSlotStore.copiedKeys).toEqual([]);
+      expect(imageSlotStore.deletedKeys).toEqual([]);
     });
 
     it('stores the copy on the flat edit route too', async () => {
@@ -1072,18 +1053,15 @@ describe('CommunityPostsService', () => {
         authorId: AUTHOR_ID,
         image: null,
       });
-      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      imageSlotStore.seedObject(LIBRARY_STORY_COVER);
       await service.updateFlatPost('p1', AUTHOR_ID, {
         image: LIBRARY_STORY_COVER,
       });
-      expect(slotPhotoKeys.adoptPhotoKeyForSlot).toHaveBeenCalledWith(
-        LIBRARY_STORY_COVER,
-        'work-image',
-        AUTHOR_ID,
-        [null],
-      );
+      expect(imageSlotStore.copiedKeys).toHaveLength(1);
+      const copiedImage = imageSlotStore.copiedKeys[0];
+      expect(copiedImage).toMatch(COPIED_WORK_IMAGE);
       expect(posts.save).toHaveBeenCalledWith(
-        expect.objectContaining({ image: ADOPTED_COPY }),
+        expect.objectContaining({ image: copiedImage }),
       );
     });
 
@@ -1098,7 +1076,7 @@ describe('CommunityPostsService', () => {
           image: FOREIGN_STORY_COVER,
         }),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(slotPhotoKeys.adoptPhotoKeyForSlot).not.toHaveBeenCalled();
+      expect(imageSlotStore.copiedKeys).toEqual([]);
       expect(posts.save).not.toHaveBeenCalled();
     });
 
@@ -1110,12 +1088,13 @@ describe('CommunityPostsService', () => {
         authorId: AUTHOR_ID,
         image: STORED_POST_PHOTO,
       });
-      slotPhotoKeys.replacedPhotosSafeToDelete.mockResolvedValue([]);
+      imageSlotStore.seedObject(STORED_POST_PHOTO);
+      imageSlotStore.markReferenced(STORED_POST_PHOTO);
+      const referenceCheck = jest.spyOn(imageSlotStore, 'unreferencedValues');
       await service.updatePost('queer-devs', 'p1', AUTHOR_ID, { image: null });
-      expect(slotPhotoKeys.replacedPhotosSafeToDelete).toHaveBeenCalledWith([
-        STORED_POST_PHOTO,
-      ]);
-      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+      expect(referenceCheck).toHaveBeenCalledWith([STORED_POST_PHOTO]);
+      expect(imageSlotStore.deletedKeys).toEqual([]);
+      expect(imageSlotStore.hasObject(STORED_POST_PHOTO)).toBe(true);
     });
 
     it('keeps the edit when the reference check fails', async () => {
@@ -1124,20 +1103,22 @@ describe('CommunityPostsService', () => {
         authorId: AUTHOR_ID,
         image: STORED_POST_PHOTO,
       });
-      slotPhotoKeys.replacedPhotosSafeToDelete.mockRejectedValue(
-        new Error('connection terminated'),
-      );
+      imageSlotStore.seedObject(STORED_POST_PHOTO);
+      jest
+        .spyOn(imageSlotStore, 'unreferencedValues')
+        .mockRejectedValue(new Error('connection terminated'));
       await expect(
         service.updatePost('queer-devs', 'p1', AUTHOR_ID, { image: null }),
       ).resolves.toBeDefined();
-      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+      expect(imageSlotStore.deletedKeys).toEqual([]);
+      expect(imageSlotStore.hasObject(STORED_POST_PHOTO)).toBe(true);
     });
 
     // ENG-747: a copy made for a write that then fails is removed, and the
     // write's own error still reaches the caller.
     it('discards the copy when the create save fails', async () => {
       const saveFailure = new Error('connection terminated');
-      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      imageSlotStore.seedObject(LIBRARY_STORY_COVER);
       posts.save.mockRejectedValueOnce(saveFailure);
       await expect(
         service.createPost('queer-devs', AUTHOR_ID, {
@@ -1145,9 +1126,11 @@ describe('CommunityPostsService', () => {
           image: LIBRARY_STORY_COVER,
         }),
       ).rejects.toBe(saveFailure);
-      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
-        ADOPTED_COPY,
-      ]);
+      expect(imageSlotStore.copiedKeys).toHaveLength(1);
+      const copiedImage = imageSlotStore.copiedKeys[0] ?? '';
+      expect(imageSlotStore.deletedKeys).toEqual([copiedImage]);
+      expect(imageSlotStore.hasObject(copiedImage)).toBe(false);
+      expect(imageSlotStore.hasObject(LIBRARY_STORY_COVER)).toBe(true);
     });
 
     it('discards nothing when a failed create stored no copy', async () => {
@@ -1159,7 +1142,8 @@ describe('CommunityPostsService', () => {
           image: STORED_POST_PHOTO,
         }),
       ).rejects.toBe(saveFailure);
-      expect(slotPhotoKeys.discardSlotPhotoCopies).not.toHaveBeenCalled();
+      expect(imageSlotStore.copiedKeys).toEqual([]);
+      expect(imageSlotStore.deletedKeys).toEqual([]);
     });
 
     it('discards the copy and deletes nothing when the edit rolls back', async () => {
@@ -1169,17 +1153,18 @@ describe('CommunityPostsService', () => {
         authorId: AUTHOR_ID,
         image: STORED_POST_PHOTO,
       });
-      slotPhotoKeys.adoptPhotoKeyForSlot.mockResolvedValue(ADOPTED_COPY);
+      imageSlotStore.seedObject(LIBRARY_STORY_COVER);
+      imageSlotStore.seedObject(STORED_POST_PHOTO);
       posts.manager.transaction.mockRejectedValueOnce(rollback);
       await expect(
         service.updatePost('queer-devs', 'p1', AUTHOR_ID, {
           image: LIBRARY_STORY_COVER,
         }),
       ).rejects.toBe(rollback);
-      expect(slotPhotoKeys.discardSlotPhotoCopies).toHaveBeenCalledWith([
-        ADOPTED_COPY,
-      ]);
-      expect(storage.deleteObjectByReference).not.toHaveBeenCalled();
+      expect(imageSlotStore.copiedKeys).toHaveLength(1);
+      const copiedImage = imageSlotStore.copiedKeys[0];
+      expect(imageSlotStore.deletedKeys).toEqual([copiedImage]);
+      expect(imageSlotStore.hasObject(STORED_POST_PHOTO)).toBe(true);
     });
   });
 
@@ -1202,7 +1187,7 @@ describe('CommunityPostsService', () => {
       await expect(refusal).rejects.toMatchObject({
         response: { code: 'UPLOAD_NOT_PUBLIC_PHOTO' },
       });
-      expect(slotPhotoKeys.adoptPhotoKeyForSlot).not.toHaveBeenCalled();
+      expect(imageSlotStore.copiedKeys).toEqual([]);
       expect(posts.save).not.toHaveBeenCalled();
     });
 

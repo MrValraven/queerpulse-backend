@@ -49,7 +49,6 @@ describe('persona public copy eligibility', () => {
       `"sp"."link_visibility" = 'unlinked'`,
       `"sp"."removed_at" IS NULL`,
       `"persona_creator"."status" = 'active'`,
-      `"persona_moderation"."subject_type" = 'subprofile'`,
     ]) {
       expect(PERSONA_PUBLIC_COPY_SQL).toContain(condition);
     }

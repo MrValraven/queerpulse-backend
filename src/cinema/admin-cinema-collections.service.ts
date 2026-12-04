@@ -3,7 +3,8 @@ import { DataSource, EntityManager, In } from 'typeorm';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { toImageUrl } from '../common/image-url';
 import { ModAuditService } from '../moderation/mod-audit.service';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import {
   type AdminCinemaCollection,
   type CinemaCollectionOrderDto,
@@ -151,7 +152,12 @@ export class AdminCinemaCollectionsService {
     dto: CreateCinemaCollectionDto,
   ): Promise<AdminCinemaCollection> {
     assertCinemaUploadKey(dto.coverImageUrl, 'cinema-poster');
-    assertNoForeignUploadIntroduced(actor.userId, dto.coverImageUrl, []);
+    checkImageSlot(
+      actor.userId,
+      dto.coverImageUrl,
+      [],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     return this.withSlugConflict(() =>
       this.dataSource.transaction(async (manager) => {
         await manager.query(LOCK_CINEMA_COLLECTIONS_SQL);
@@ -198,9 +204,12 @@ export class AdminCinemaCollectionsService {
     return this.withSlugConflict(() =>
       this.dataSource.transaction(async (manager) => {
         const collection = await this.lockCollection(manager, collectionId);
-        assertNoForeignUploadIntroduced(actor.userId, dto.coverImageUrl, [
-          collection.coverImageUrl,
-        ]);
+        checkImageSlot(
+          actor.userId,
+          dto.coverImageUrl,
+          [collection.coverImageUrl],
+          IMAGE_SLOT_POLICIES['shared-image'],
+        );
         const changes: Partial<CinemaCollection> = {};
         if (dto.title !== undefined) changes.title = dto.title;
         if (dto.slug !== undefined && dto.slug !== collection.slug) {

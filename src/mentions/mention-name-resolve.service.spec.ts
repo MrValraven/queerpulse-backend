@@ -109,8 +109,9 @@ function buildService(options: {
       return profileQuery;
     }),
   };
+  // `MEMBER_MODERATION_SUBJECT` reads its one subject type with `statesFor`.
   const contentModeration = {
-    statesForAnyType: jest.fn((_types: string[], subjectIds: string[]) =>
+    statesFor: jest.fn((_subjectType: string, subjectIds: string[]) =>
       Promise.resolve(
         new Map(
           subjectIds
@@ -398,7 +399,19 @@ describe('MentionNameResolveService, member profile gates', () => {
 
     await service.resolve(VIEWER_ID, MEMBER_REFS);
 
-    expect(contentModeration.statesForAnyType).not.toHaveBeenCalled();
+    expect(contentModeration.statesFor).not.toHaveBeenCalled();
+  });
+
+  it('reads member takedowns under the member subject type, by slug and user id', async () => {
+    const { service, contentModeration } = buildService(seats);
+
+    await service.resolve(VIEWER_ID, MEMBER_REFS);
+
+    expect(contentModeration.statesFor).toHaveBeenCalledTimes(1);
+    const [subjectType, subjectIds] = contentModeration.statesFor.mock
+      .calls[0] as [string, string[]];
+    expect(subjectType).toBe('member');
+    expect(subjectIds).toEqual(expect.arrayContaining(['ana-sousa', ANA_ID]));
   });
 });
 
@@ -518,7 +531,12 @@ describe('MentionNameResolveService, event mentions', () => {
         ),
       } as unknown as CommunityMembershipService,
       { find: jest.fn() } as unknown as Repository<CommunityMember>,
-      { findOne: jest.fn() } as unknown as Repository<Community>,
+      // `filterViewable` reads the lead communities' parent links through
+      // `find` (the space rule); no row means no lead is a space.
+      {
+        findOne: jest.fn(),
+        find: jest.fn().mockResolvedValue([]),
+      } as unknown as Repository<Community>,
       {
         find: jest.fn().mockResolvedValue([]),
       } as unknown as Repository<EventCommunity>,

@@ -29,15 +29,15 @@ import { ConnectionsService } from '../connections/connections.service';
 import { ConnectionStatus } from '../connections/entities/connection.entity';
 import { directoryTierClause } from '../profiles/member-directory.query';
 import type { MemberPhotoFraming } from '../profiles/member-photo-framing';
-import {
-  Event,
-  EventStatus,
-  EventVisibility,
-} from '../events/entities/event.entity';
+import { Event } from '../events/entities/event.entity';
 import {
   ACCEPTED_GUEST_STATUS_SQL,
   acceptedGuestExistsSql,
 } from '../events/event-community-hosting';
+import {
+  effectiveRoleSpaceSql,
+  eventReadSql,
+} from '../events/event-read-surfaces';
 import { ForumPost } from '../forum/entities/forum-post.entity';
 import { ForumPostVote } from '../forum/entities/forum-post-vote.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
@@ -45,7 +45,11 @@ import {
   forumThreadCommunityOpenSql,
   forumThreadNotHeldByArchiveSql,
 } from '../forum/forum-community-closure';
-import { FORUM_THREAD_VISIBLE_SQL } from '../forum/forum-threads.service';
+import {
+  FORUM_THREAD_VISIBLE_SQL,
+  forumOpNotTakenDownSql,
+} from '../forum/forum-threads.service';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   ArticleLocale,
   DEFAULT_ARTICLE_LOCALE,
@@ -426,71 +430,48 @@ export class FeedService {
   ) {}
 
   /**
-   * Takedown subject codes, matching what each domain's OWN read path already
-   * filters on so the feed can never disagree with the surface it links to:
-   * `event` (`EventsService.SUBJECT_TYPE`), and `post`/`reply` for community
-   * posts and forum OPs (`CommunityPostsService.SUBJECT_TYPES` /
-   * `ForumPostsService.SUBJECT_TYPES` — a forum thread is reported through its
-   * OP *post*, keyed by that post's uuid, which is why the thread predicate
-   * below goes through `forum_post` rather than the thread id).
-   */
-  private static readonly EVENT_SUBJECT_TYPES = ['event'];
-  private static readonly POST_SUBJECT_TYPES = ['post', 'reply'];
-
-  /**
-   * Drops rows whose subject carries a moderator takedown — hidden OR removed.
+   * Drops community posts that carry a moderator takedown, hidden OR removed:
+   * `POST_MODERATION_SUBJECT` under the `withheld` rule, the subject the
+   * community post read paths check (`post`/`reply`, keyed by the post's
+   * uuid), so the feed can never disagree with the surface it links to.
    *
    * BOTH states are excluded, unlike `ContentModerationService.excludeHidden`
    * (which keeps removed rows so a thread can render them as `[removed]`): the
    * aggregated feed has no tombstone rendering, so a removed item would surface
-   * with its real title, summary and deep link. Same shape and same reasoning as
-   * `EventsService.excludeModeratedEvents`, applied in-query so a fixed-size
-   * candidate page isn't under-filled and the merge boundary stays exact.
+   * with its real title, summary and deep link. The event arm drops taken-down
+   * events the same way through its `EVENT_READ_SURFACES` row
+   * (`feedGeneral`/`feedCommunities`, rendered by `eventReadSql`). Applied
+   * in-query so a fixed-size candidate page isn't under-filled and the merge
+   * boundary stays exact.
    *
-   * `subjectIdColumn` is spliced verbatim into raw SQL — pass a literal alias
-   * reference, never user input. It is cast to `text` because
-   * `content_moderation.subject_id` is `varchar` while every candidate id is a
-   * `uuid`. Call at most once per query builder (fixed bound-parameter name).
+   * `postAlias` must be a plain SQL identifier (the seam refuses anything
+   * else). Call at most once per query builder (fixed bound-parameter name).
    */
-  private excludeModerated<E extends ObjectLiteral>(
+  private excludeModeratedPosts<E extends ObjectLiteral>(
     qb: SelectQueryBuilder<E>,
-    subjectTypes: readonly string[],
-    subjectIdColumn: string,
+    postAlias: string,
   ): void {
-    qb.andWhere(
-      `NOT EXISTS (
-        SELECT 1 FROM "content_moderation" "feed_cm"
-        WHERE "feed_cm"."subject_type" IN (:...feedModerationSubjectTypes)
-          AND "feed_cm"."subject_id" = ${subjectIdColumn}::text
-          AND ("feed_cm"."hidden_at" IS NOT NULL OR "feed_cm"."removed_at" IS NOT NULL)
-      )`,
-      { feedModerationSubjectTypes: [...subjectTypes] },
-    );
+    const notTakenDown = POST_MODERATION_SUBJECT.whereNotTakenDown(postAlias, {
+      parameterName: 'feedModerationSubjectTypes',
+      innerAlias: 'feed_cm',
+    });
+    qb.andWhere(notTakenDown.sql, notTakenDown.parameters);
   }
 
   /**
-   * The forum variant of {@link excludeModerated}: a thread has no
-   * `content_moderation` row of its own — moderators take down its OPENING
+   * The forum variant of {@link excludeModeratedPosts}: a thread has no
+   * `content_moderation` row of its own. Moderators take down its OPENING
    * POST (`forum_post.is_op`), which is what the client reports and what
    * `ForumPostsService` reads. A thread whose OP is hidden or removed is
    * therefore dropped from the feed, where only its title and category would
    * have shown anyway (with a deep link straight into the withheld body).
+   * The predicate is the forum's own `forumOpNotTakenDownSql`, so the feed and
+   * the forum funding views drop the same threads.
    */
   private excludeModeratedForumThreads(
     qb: SelectQueryBuilder<ForumThread>,
   ): void {
-    qb.andWhere(
-      `NOT EXISTS (
-        SELECT 1 FROM "forum_post" "feed_op"
-        JOIN "content_moderation" "feed_cm"
-          ON "feed_cm"."subject_type" IN (:...feedModerationSubjectTypes)
-         AND "feed_cm"."subject_id" = "feed_op"."id"::text
-        WHERE "feed_op"."thread_id" = t.id
-          AND "feed_op"."is_op" = true
-          AND ("feed_cm"."hidden_at" IS NOT NULL OR "feed_cm"."removed_at" IS NOT NULL)
-      )`,
-      { feedModerationSubjectTypes: [...FeedService.POST_SUBJECT_TYPES] },
-    );
+    qb.andWhere(forumOpNotTakenDownSql('"t"'));
   }
 
   /**
@@ -1007,7 +988,7 @@ export class FeedService {
         // hidden/removed post must not reach the feed, which has no tombstone
         // rendering and would surface its real title, 220-char body excerpt
         // and deep link.
-        this.excludeModerated(qb, FeedService.POST_SUBJECT_TYPES, '"cp"."id"');
+        this.excludeModeratedPosts(qb, 'cp');
         if (membershipScoped) {
           // `communities` tab (Task 6): drop the access-tier gate entirely
           // and restrict to communities the viewer belongs to — this also
@@ -1285,38 +1266,25 @@ export class FeedService {
         }));
       }
       case 'gathering': {
-        // Only surface events a general/unpersonalized feed reasonably can:
-        // published (not draft/cancelled) and not invite-only (an
-        // invite-only event's existence shouldn't leak to non-invitees via
-        // the feed — that would need a per-viewer invite check this
-        // aggregation doesn't do). The general feed's set is exactly
-        // public/members — unchanged. The `communities` tab (membershipScoped
-        // below) ALSO admits `community`-visibility gatherings: fix round 2
-        // (Task B) — the membership EXISTS check right below already proves
-        // the viewer is on that exact community's roster, so a `community`
-        // -visibility event hosted under it is provably theirs to see; it was
-        // simply never in the base visibility set for this case to widen.
-        // `network`/`extended_network`/`invite_only` are deliberately NOT
-        // added here — those aren't "provably visible because of THIS
-        // community membership" the way `community` is; they need the real
-        // per-event/per-viewer connection or invite check
-        // (`EventAudienceGateService`), which this read-time aggregation
-        // doesn't run (same reasoning invite_only was already excluded for).
-        const visibilities = membershipScoped
-          ? [
-              EventVisibility.Public,
-              EventVisibility.Members,
-              EventVisibility.Community,
-            ]
-          : [EventVisibility.Public, EventVisibility.Members];
+        // Status, tiers and takedown come from the surface row in
+        // `EVENT_READ_SURFACES`: `feedGeneral` (published, public/members,
+        // no moderator takedown) on the general tabs, `feedCommunities` on
+        // the `communities` tab. That row also admits `community`-visibility
+        // gatherings (fix round 2, Task B): the membership EXISTS check right
+        // below proves the viewer is on that exact community's roster, so a
+        // `community`-visibility event hosted under it is provably theirs to
+        // see. `network`/`extended_network`/`invite_only` stay out of both
+        // rows: they need the per-event, per-viewer connection or invite
+        // check (`EventAudienceGateService`), which this read-time
+        // aggregation doesn't run. Blocks, mutes, sensitive tags, the
+        // membership arm and the space rule run at this site, as both rows
+        // state.
+        const gatheringSurface = membershipScoped
+          ? 'feedCommunities'
+          : 'feedGeneral';
         const qb = this.events
           .createQueryBuilder('e')
-          .where('e.status = :status', { status: EventStatus.Published })
-          .andWhere('e.visibility IN (:...visibilities)', { visibilities });
-        // Same takedown exclusion `EventsService.excludeModeratedEvents`
-        // applies to browse + search, so a moderator-hidden gathering can no
-        // longer be reached through the feed instead.
-        this.excludeModerated(qb, FeedService.EVENT_SUBJECT_TYPES, '"e"."id"');
+          .where(eventReadSql(gatheringSurface, 'e'));
         if (membershipScoped) {
           // `communities` tab (Task 6): gatherings that reach the viewer
           // through a community they belong to. Two ways in (2026-10-08
@@ -1351,29 +1319,15 @@ export class FeedService {
           // This arm filters gatherings purely on `EventVisibility`, so a
           // space's Public/Members gathering would otherwise reach every
           // viewer's general feed regardless of whether they belong to that
-          // space. Admits a flat/global event, an event hosted by a
-          // top-level community, or an event hosted by a space the viewer
-          // has a roster row in. Mirrors the `community_post`/`forum_thread`
-          // arms' space exclusion, expressed against `EXISTS`/`NOT EXISTS`
-          // since this source carries no access-tier gate of its own to
-          // extend.
-          qb.andWhere(
-            `(
-              e.community_id IS NULL
-              OR NOT EXISTS (
-                SELECT 1 FROM "communities" "evc"
-                WHERE "evc"."id" = e.community_id
-                  AND "evc"."parent_id" IS NOT NULL
-              )
-              OR EXISTS (
-                SELECT 1 FROM "community_members" "mem"
-                WHERE "mem"."community_id" = e.community_id
-                  AND "mem"."user_id" = :viewerId
-                  AND ${ownRosterRowCountsSql('e.community_id', 'viewerId')}
-              )
-            )`,
-            { viewerId },
-          );
+          // space. The space rule by effective role, the one browse and the
+          // detail gate apply (`effectiveRoleSpaceSql`): a flat/global event,
+          // an event hosted by a top-level community, or an event hosted by
+          // a space the viewer holds an effective role in (their own space
+          // roster row under a parent row, or parent staff). Discovery, so
+          // no organizer pass, as in browse.
+          qb.andWhere(effectiveRoleSpaceSql('e', 'viewerId', 'nobody'), {
+            viewerId,
+          });
         }
         if (mutedCommunityIds.length && !membershipScoped) {
           // General tabs: hidden only when EVERY hosting community is muted

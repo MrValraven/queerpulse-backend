@@ -6,7 +6,8 @@ import {
 } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { ModAuditService } from '../moderation/mod-audit.service';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import {
   isStudioLandingScopedKey,
   parseStorageKey,
@@ -124,7 +125,12 @@ export class AdminStudioLandingPhotosService {
     if (!isOwnUpload && !isStoredKeyResent) {
       throw studioError('studio_landing_photo_not_yours');
     }
-    assertNoForeignUploadIntroduced(staffUserId, body.imageKey, [storedKey]);
+    checkImageSlot(
+      staffUserId,
+      body.imageKey,
+      [storedKey],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     const freshCopyKey = isOwnUpload
       ? await this.copyUpload(body.imageKey)
       : null;

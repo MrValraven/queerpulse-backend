@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
-import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { extractMentions } from '../common/mentions';
 import type {
   CreateEventBatchDto,
@@ -187,9 +188,12 @@ export class EventBatchService {
         row,
         schedule,
       );
-      assertPublicPhotoKey(plannedInput.coverImageUrl, [
-        resolved.templateFields.coverImageUrl,
-      ]);
+      checkImageSlot(
+        callerId,
+        plannedInput.coverImageUrl,
+        [resolved.templateFields.coverImageUrl],
+        IMAGE_SLOT_POLICIES['public-photo-unchecked-owner'],
+      );
     }
 
     const savedEvents = await this.dataSource.transaction(

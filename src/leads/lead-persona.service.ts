@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DataSource, EntityManager, In, Not } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { isTakenDownState } from '../content-moderation/moderation-subject';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { Subprofile } from '../subprofiles/entities/subprofile.entity';
 import type { PersonaWallPersonaRow } from '../subprofiles/persona-wall-response';
@@ -125,10 +126,7 @@ export class LeadPersonaService {
     ]);
     const records = new Map<string, LeadPersonaRecord>();
     for (const persona of personas) {
-      const takedownState = takedownStates.get(persona.id);
-      const isTakenDown = Boolean(
-        takedownState?.hidden || takedownState?.removed,
-      );
+      const isTakenDown = isTakenDownState(takedownStates.get(persona.id));
       records.set(persona.id, {
         row: {
           id: persona.id,

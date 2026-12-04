@@ -12,6 +12,7 @@ import {
   personaColumnsFromRow,
   personaColumnsSql,
 } from './studio-discovery-sql';
+import { STUDIO_ACCESS } from './studio-access.feature';
 import { StudioOwnershipService } from './studio-ownership.service';
 import {
   blockedWithAnyLinkedPersonaMemberSql,
@@ -98,10 +99,7 @@ function eligibleSupporterSql(
       WHERE "supporter_user"."id" = ${userIdExpression}
         AND "supporter_user"."status" = '${UserStatus.Active}'
    )
-   AND EXISTS (
-     SELECT 1 FROM "studio_access_grants" "supporter_grant"
-      WHERE "supporter_grant"."user_id" = ${userIdExpression}
-   )
+   AND ${STUDIO_ACCESS.holdsGrantSql('supporter_grant', userIdExpression)}
    AND (
      (
        ${shownAsExpression} IS NOT NULL

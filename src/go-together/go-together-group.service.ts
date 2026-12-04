@@ -83,8 +83,30 @@ function groupNotFound(): NotFoundException {
   return new NotFoundException('Group not found');
 }
 
-function memberNotFound(): NotFoundException {
-  return new NotFoundException('Member not found');
+/** The member a group action names is no longer seated in the group: an
+ *  unknown ref, or a member who left or was moved out. */
+export const GO_TOGETHER_MEMBER_NOT_IN_GROUP_CODE =
+  'GO_TOGETHER_MEMBER_NOT_IN_GROUP';
+
+/** The member is seated in the group but their account has no profile any
+ *  more (the account was deleted), so a block has no one to name. */
+export const GO_TOGETHER_MEMBER_ACCOUNT_GONE_CODE =
+  'GO_TOGETHER_MEMBER_ACCOUNT_GONE';
+
+function memberNotInGroup(): NotFoundException {
+  return new NotFoundException({
+    statusCode: 404,
+    message: 'Member not found',
+    code: GO_TOGETHER_MEMBER_NOT_IN_GROUP_CODE,
+  });
+}
+
+function memberAccountGone(): NotFoundException {
+  return new NotFoundException({
+    statusCode: 404,
+    message: 'Member not found',
+    code: GO_TOGETHER_MEMBER_ACCOUNT_GONE_CODE,
+  });
 }
 
 /** A filed report as the group sheet gets it back: everything `POST
@@ -297,7 +319,7 @@ export class GoTogetherGroupService {
       where: { userId: target.userId },
       select: { userId: true, slug: true },
     });
-    if (!profile) throw memberNotFound();
+    if (!profile) throw memberAccountGone();
     // PRD-423: the block remembers the matched chat the group talks in, so
     // the block list names this member by first name alone, the only name
     // the group ever showed.
@@ -369,7 +391,7 @@ export class GoTogetherGroupService {
     const target = await this.entries.findOne({
       where: { id: memberRef, groupId, status: 'grouped' },
     });
-    if (!target) throw memberNotFound();
+    if (!target) throw memberNotInGroup();
     if (target.userId === userId) {
       throw new BadRequestException('You cannot target yourself');
     }

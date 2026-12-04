@@ -36,7 +36,8 @@ import {
   CompanyValue,
   CompanyWorkItem,
 } from './entities/company.entity';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 
 // `imageUrl` is optional on the request shape (`CompanyWorkItemDto`) but
 // non-nullable-and-required-to-be-`null`-or-`string` on the entity column —
@@ -288,9 +289,10 @@ export class CompaniesService {
       throw new ForbiddenException('Only the owner can update this company');
     }
 
-    // Runs BEFORE any mutation (`CompaniesController.update` is on
-    // `SHARED_UPLOAD_HANDLERS`, so the interceptor's foreign-upload check is
-    // exempted for this handler): a co-manager may re-save a work item whose
+    // Runs BEFORE any mutation (`CompaniesController.update` is marked
+    // `@AcceptsStorageKeys('shared-upload')`, so the interceptor's
+    // foreign-upload check is exempted for this handler, and `checkImageSlot`
+    // below is the backstop): a co-manager may re-save a work item whose
     // image a different collaborator uploaded, but may not point any work
     // item's image at a NEW upload that is not theirs. Each incoming per-item
     // image is compared against the full set of currently stored work-item
@@ -301,10 +303,11 @@ export class CompaniesService {
         (workItem) => workItem.imageUrl,
       );
       for (const incomingWorkItem of dto.work) {
-        assertNoForeignUploadIntroduced(
+        checkImageSlot(
           userId,
           incomingWorkItem.imageUrl,
           alreadyStoredWorkImageKeys,
+          IMAGE_SLOT_POLICIES['shared-image'],
         );
       }
     }

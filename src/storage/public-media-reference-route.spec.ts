@@ -10,6 +10,7 @@ import {
   isForumThreadCommunityReadable,
 } from './public-media-reference-route';
 import { forumThreadCommunityOpenSql } from '../forum/forum-community-closure';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 
 const STORAGE_KEY =
   'work/11111111-2222-4333-8444-555555555555/66666666-7777-4888-9999-000000000000.jpg';
@@ -362,6 +363,45 @@ describe('forum photo lookups carry the community closures', () => {
       findForumPhotoKeyState({ query }, STORAGE_KEY, false, VIEWER.userId),
     ).resolves.toMatchObject({ isCommunityReadableByViewer: false });
   });
+});
+
+// F38n: the post takedown inside the withdrawn columns is the post
+// moderation subject's own SQL, so its subject types and hide or removal rule
+// come from one place.
+describe('post photo lookups read the takedown through the post subject', () => {
+  it.each([
+    ['findForumPhotoByReference', 'photo_moderation'],
+    ['findForumPhotoKeyState', 'photo_moderation'],
+    ['findCommunityPostPhotoKeyState', 'post_moderation'],
+  ])(
+    '%s withdraws a post hidden or removed as post or reply',
+    async (lookup, innerAlias) => {
+      const query = jest.fn().mockResolvedValue([]);
+      if (lookup === 'findForumPhotoByReference') {
+        await findForumPhotoByReference({ query }, 'post-1', 0, VIEWER.userId);
+      } else if (lookup === 'findForumPhotoKeyState') {
+        await findForumPhotoKeyState(
+          { query },
+          STORAGE_KEY,
+          false,
+          VIEWER.userId,
+        );
+      } else {
+        await findCommunityPostPhotoKeyState({ query }, STORAGE_KEY, VIEWER);
+      }
+      const [sql] = query.mock.calls[0] as [string, unknown[]];
+      expect(sql).toContain(
+        POST_MODERATION_SUBJECT.takenDownSql('p', { innerAlias }),
+      );
+      expect(sql).toContain(
+        `"${innerAlias}"."subject_type" IN ('post', 'reply')`,
+      );
+      expect(sql).toContain(`"${innerAlias}"."subject_id" = "p"."id"::text`);
+      expect(sql).toContain(
+        `("${innerAlias}"."hidden_at" IS NOT NULL OR "${innerAlias}"."removed_at" IS NOT NULL)`,
+      );
+    },
+  );
 });
 
 describe('findForumPhotoByReference', () => {

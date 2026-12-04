@@ -270,6 +270,12 @@ describe('Studio vocabulary', () => {
     );
   });
 
+  it('names the access request dismissal in the audit trail', () => {
+    expect(STUDIO_AUDIT_ACTIONS.accessRequestDismissed).toBe(
+      'studio_access_request_dismissed',
+    );
+  });
+
   it('names the two dispute decisions in the audit trail', () => {
     expect(STUDIO_AUDIT_ACTIONS.disputeUpheld).toBe(
       'studio_release_dispute_upheld',
@@ -611,7 +617,7 @@ describe('studioError', () => {
   );
 
   it('lists every contract code exactly once', () => {
-    expect(new Set(STUDIO_ERROR_CODES).size).toBe(152);
+    expect(new Set(STUDIO_ERROR_CODES).size).toBe(153);
   });
 
   it('answers a missing spotlight artist as a NotFoundException with its code', () => {
@@ -1033,6 +1039,11 @@ describe('Studio landing errors', () => {
       'studio_access_request_not_found',
       404,
       'This request is no longer waiting.',
+    ],
+    [
+      'studio_member_not_found',
+      404,
+      'There is no member with this id: the account was deleted or never existed.',
     ],
   ] as const)('answers %s with %i and its reason', (code, status, message) => {
     const error = studioError(code);

@@ -3,6 +3,8 @@ import { CommunityPostReply } from '../communities/entities/community-post-reply
 import { CommunityPost } from '../communities/entities/community-post.entity';
 import { truncateCharacters } from '../common/text-characters';
 import { ContentModeration } from '../content-moderation/entities/content-moderation.entity';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
+import { EVENT_MODERATION_SUBJECT_TYPE } from '../events/event-read-surfaces';
 import { ForumPost } from '../forum/entities/forum-post.entity';
 import { Message } from '../messaging/entities/message.entity';
 import { MESSAGE_SUBJECT_TYPE } from '../messaging/message-visibility-predicates';
@@ -10,12 +12,11 @@ import { Notification } from '../notifications/entities/notification.entity';
 
 /**
  * `content_moderation.subject_type` values a forum post, a community post and
- * a community reply can be taken down under, keyed by the row's uuid. The
- * same pair `ForumPostsService.SUBJECT_TYPES` and
- * `CommunityPostsService.SUBJECT_TYPES` hold (both are private to their
- * services, so it is repeated here; keep them in sync).
+ * a community reply can be taken down under, keyed by the row's uuid:
+ * `POST_MODERATION_SUBJECT`'s pair, which `ForumPostsService` and
+ * `CommunityPostsService` read too.
  */
-const POST_MODERATION_SUBJECT_TYPES: readonly string[] = ['post', 'reply'];
+const POST_MODERATION_SUBJECT_TYPES = POST_MODERATION_SUBJECT.subjectTypes;
 
 /**
  * `content_moderation.subject_type` for a whole community, keyed by the
@@ -24,13 +25,6 @@ const POST_MODERATION_SUBJECT_TYPES: readonly string[] = ['post', 'reply'];
  * sync.
  */
 const COMMUNITY_MODERATION_SUBJECT_TYPE = 'community';
-
-/**
- * `content_moderation.subject_type` for a gathering, keyed by the event's
- * uuid. The same value as `EventsService.SUBJECT_TYPE`, which is private to
- * that service, so it is repeated here; keep them in sync.
- */
-const EVENT_MODERATION_SUBJECT_TYPE = 'event';
 
 /**
  * Characters of a gathering's description an `event` mention copies into its
@@ -272,7 +266,9 @@ async function takenDownSourceIdsOf(
       moderationRow.subjectType === COMMUNITY_MODERATION_SUBJECT_TYPE
     ) {
       takenDown.communitySlugs.add(moderationRow.subjectId);
-    } else if (moderationRow.subjectType === EVENT_MODERATION_SUBJECT_TYPE) {
+    } else if (
+      moderationRow.subjectType === (EVENT_MODERATION_SUBJECT_TYPE as string)
+    ) {
       takenDown.events.add(moderationRow.subjectId);
     } else {
       takenDown.posts.add(moderationRow.subjectId);

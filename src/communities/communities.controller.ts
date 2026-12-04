@@ -61,6 +61,7 @@ import {
   ApiUnauthorizedResponse,
   ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 @Feature('communities')
 @ApiTags('Communities')
@@ -199,6 +200,7 @@ export class CommunitiesController {
     return created;
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':slug')
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({

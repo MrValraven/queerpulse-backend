@@ -12,7 +12,8 @@ import {
   Paginated,
 } from '../common/pagination';
 import { MediaCropService } from '../media-crops/media-crops.service';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { Profile } from '../users/entities/profile.entity';
 import { UpdateAuthorDto } from './dto/update-author.dto';
 import { validateDeckSlides } from './deck-slides.validation';
@@ -947,10 +948,11 @@ export class MagazineService {
     // somebody else. Allow it only when it is ALREADY the stored value; a new
     // foreign reference is refused. Runs BEFORE any mutation.
     if (dto.avatarUrl !== undefined && dto.avatarUrl !== null) {
-      assertNoForeignUploadIntroduced(
+      checkImageSlot(
         requesterUserId,
         dto.avatarUrl,
         author.avatarUrl ? [author.avatarUrl] : [],
+        IMAGE_SLOT_POLICIES['shared-image'],
       );
     }
 
@@ -1077,10 +1079,11 @@ export class MagazineService {
       dto.cover,
       slides,
     )) {
-      assertNoForeignUploadIntroduced(
+      checkImageSlot(
         requesterUserId,
         incomingImageRef,
         noStoredBaseline,
+        IMAGE_SLOT_POLICIES['shared-image'],
       );
     }
 
@@ -1138,10 +1141,11 @@ export class MagazineService {
       deck.slides,
     );
     if (dto.cover !== undefined) {
-      assertNoForeignUploadIntroduced(
+      checkImageSlot(
         requesterUserId,
         dto.cover,
         storedDeckImageRefs,
+        IMAGE_SLOT_POLICIES['shared-image'],
       );
     }
     if (incomingSlides !== undefined) {
@@ -1149,10 +1153,11 @@ export class MagazineService {
         undefined,
         incomingSlides,
       )) {
-        assertNoForeignUploadIntroduced(
+        checkImageSlot(
           requesterUserId,
           incomingImageRef,
           storedDeckImageRefs,
+          IMAGE_SLOT_POLICIES['shared-image'],
         );
       }
     }

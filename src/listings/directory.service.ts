@@ -3,7 +3,6 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
-  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -20,10 +19,14 @@ import {
   SelectQueryBuilder,
 } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
-import { StorageService } from '../storage/storage.service';
-import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
-import { planSlotPhotoAdoption } from '../storage/slot-photo-adoption';
-import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
+import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
+import {
+  EVENT_MODERATION_SUBJECT_TYPE,
+  effectiveRoleSpaceSql,
+  outsideEverySpaceSql,
+} from '../events/event-read-surfaces';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
 import { codedErrorBody } from '../common/coded-error';
 import { isUniqueViolation } from '../common/db-errors';
 import { escapeLikeTerm } from '../common/like-escape';
@@ -56,7 +59,6 @@ import {
 } from '../safe-space-vouches/entities/safe-space-vouch.entity';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
-import { ReportSubjectType } from '../reports/entities/report.entity';
 import { SafeSpaceBadgeService } from '../safe-space-nominations/safe-space-badge.service';
 import { CreateListingReviewDto } from './dto/create-review.dto';
 import {
@@ -79,7 +81,6 @@ import {
   isAdultListing,
 } from './listing-categories';
 import {
-  LISTING_MODERATION_SUBJECT_TYPES,
   PUBLIC_LINK_COLUMNS,
   publiclyLinkableListings,
   takenDownListingSlugs,
@@ -179,8 +180,8 @@ export const ADULT_DIRECTORY_LIMIT = 100;
 
 /**
  * How far back a gathering still makes a listing "host gatherings"
- * (`DirectoryCardDTO.hostsGatherings`): any published public gathering that
- * starts within the last 180 days, or later.
+ * (`DirectoryCardDTO.hostsGatherings`): any published public gathering outside
+ * every space that starts within the last 180 days, or later.
  */
 export const HOSTED_GATHERING_LOOKBACK_DAYS = 180;
 
@@ -240,10 +241,6 @@ export class DirectoryService {
     // Batched crop lookup (`MediaCropService.getMany`) for `photoGallery`'s
     // per-slot `photoCrops` sibling.
     private readonly mediaCropService: MediaCropService,
-    // A review edit that replaces or clears its photo leaves the previous
-    // object in the bucket serving forever otherwise. Best-effort delete, same
-    // posture as `ListingsService.deleteOrphanedObjects`.
-    private readonly storage: StorageService,
     // The helpful-vote write and the recount of `listing_reviews.helpful` are
     // two statements that must not be observable apart, so they run in one
     // transaction.
@@ -254,17 +251,20 @@ export class DirectoryService {
     // in one place and no card path re-derives "open means lifted_at IS NULL"
     // for itself.
     private readonly safeSpaceBadges: SafeSpaceBadgeService,
+    // The review photo slot (`IMAGE_SLOT_POLICIES['listing-review-photo']`).
     // SEC-160: copy on write, so a review photo is always a listing-kind key,
-    // which the raw key route's review holder check covers.
-    private readonly slotPhotoKeys: SlotPhotoKeysService,
+    // which the raw key route's review holder check covers. ENG-743: a photo
+    // an edit replaces or clears is deleted after the save when nothing else
+    // shows it.
+    private readonly imageSlots: ImageSlots,
   ) {}
-
-  private readonly logger = new Logger(DirectoryService.name);
 
   // A directory business is reported (and taken down) under either the
   // `business` code (what the directory's own report control sends) or the
   // `listing` code, both keyed by the listing slug. Reads check both.
-  private static readonly SUBJECT_TYPES = [...LISTING_MODERATION_SUBJECT_TYPES];
+  private static readonly SUBJECT_TYPES = [
+    ...LISTING_MODERATION_SUBJECT.subjectTypes,
+  ];
 
   // A review is reported (and taken down) under the `review` code, keyed by the
   // review's uuid. A hidden OR removed review is dropped from every public
@@ -374,15 +374,11 @@ export class DirectoryService {
   // business from everyone here; the owner still manages it through the
   // owner/admin routes, which do not go through this service.
   private excludeModeratedListings(qb: SelectQueryBuilder<Listing>): void {
-    qb.andWhere(
-      `NOT EXISTS (
-        SELECT 1 FROM "content_moderation" "cm"
-        WHERE "cm"."subject_type" IN (:...listingSubjectTypes)
-          AND "cm"."subject_id" = listing.slug
-          AND ("cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL)
-      )`,
-      { listingSubjectTypes: DirectoryService.SUBJECT_TYPES },
+    const notTakenDown = LISTING_MODERATION_SUBJECT.whereNotTakenDown(
+      'listing',
+      { innerAlias: 'cm', parameterName: 'listingSubjectTypes' },
     );
+    qb.andWhere(notTakenDown.sql, notTakenDown.parameters);
   }
 
   // Post-query variant for the `find`-based reads (`listByMemberSlug`,
@@ -393,15 +389,10 @@ export class DirectoryService {
   private async dropModeratedListings<ListingLike extends { slug: string }>(
     rows: ListingLike[],
   ): Promise<ListingLike[]> {
-    if (!rows.length) return rows;
-    const states = await this.contentModeration.statesForAnyType(
-      DirectoryService.SUBJECT_TYPES,
-      rows.map((row) => row.slug),
+    return LISTING_MODERATION_SUBJECT.dropTakenDown(
+      this.contentModeration,
+      rows,
     );
-    return rows.filter((row) => {
-      const state = states.get(row.slug);
-      return !state || (!state.hidden && !state.removed);
-    });
   }
 
   /**
@@ -464,6 +455,11 @@ export class DirectoryService {
   // confirmation, since only the listing's own team can set it. A gathering a
   // moderator took down (hidden OR removed, `$6`) never counts.
   //
+  // A gathering a space hosts never counts either (F48). The card reads the
+  // same for every viewer, signed out included, so the space rule takes its
+  // excluded-for-everyone form (`outsideEverySpaceSql`): a space's event can
+  // never reveal itself on the card to someone outside the space.
+  //
   // Quoted snake_case throughout: raw SQL handed to `query` is never
   // rewritten by TypeORM.
   private static readonly HOSTED_GATHERINGS_SQL = `
@@ -490,32 +486,53 @@ export class DirectoryService {
                  AND "cm"."subject_id" = "event"."id"::text
                  AND ("cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL)
             )
+            AND ${outsideEverySpaceSql('event')}
        )`;
-
-  // Gatherings are reported (and taken down) under the `event` code, keyed by
-  // the event's uuid, the same code `EventsService` filters its public reads on.
-  private static readonly EVENT_SUBJECT_TYPE: string = ReportSubjectType.Event;
 
   // `find`-options twin of the takedown clause in `HOSTED_GATHERINGS_SQL`, for
   // the detail's Upcoming block, in-query so `take` still fills with visible
   // rows. The id is cast to text because `content_moderation.subject_id` is
-  // varchar while an event id is uuid. Mirrors
-  // `EventsService.excludeModeratedEvents`.
+  // varchar while an event id is uuid. Mirrors the takedown fact of
+  // `EVENT_READ_SURFACES` (src/events/event-read-surfaces.ts).
   //
   // The cast is `CAST(... AS text)`, never `::text`: inside a `find()` the
   // column arrives as `Event.id`, and TypeORM only rewrites that path into a
   // quoted column when a space, `=`, `)` or `,` follows it. `Event.id::text`
   // reached Postgres raw, folded to `event.id`, and 500'd every venue page
   // with "missing FROM-clause entry for table "event"".
-  private static notTakenDownEventId() {
+  //
+  // The same operator carries the space rule (F5): a gathering a space hosts
+  // shows only to a viewer with an effective role in that space, or to its
+  // host and co-hosts (`effectiveRoleSpaceSql`). A viewer with no id gets the
+  // excluded-for-everyone form (`outsideEverySpaceSql`). The helpers render
+  // SQL under a plain lowercase alias, which the `find()` alias `Event` is
+  // not, so the rule reads the same row again by primary key under
+  // `upcoming_event`.
+  private static visibleUpcomingEventId(viewerUserId: string) {
+    const hasViewer = viewerUserId !== '';
+    const spaceRuleSql = hasViewer
+      ? effectiveRoleSpaceSql(
+          'upcoming_event',
+          'upcomingViewerId',
+          'hostOrCohost',
+        )
+      : outsideEverySpaceSql('upcoming_event');
     return Raw(
       (eventIdColumn) => `NOT EXISTS (
         SELECT 1 FROM "content_moderation" "cme"
         WHERE "cme"."subject_type" = :eventSubjectType
           AND "cme"."subject_id" = CAST(${eventIdColumn} AS text)
           AND ("cme"."hidden_at" IS NOT NULL OR "cme"."removed_at" IS NOT NULL)
+      ) AND EXISTS (
+        SELECT 1 FROM "events" "upcoming_event"
+        WHERE "upcoming_event"."id" = ${eventIdColumn} AND ${spaceRuleSql}
       )`,
-      { eventSubjectType: DirectoryService.EVENT_SUBJECT_TYPE },
+      hasViewer
+        ? {
+            eventSubjectType: EVENT_MODERATION_SUBJECT_TYPE,
+            upcomingViewerId: viewerUserId,
+          }
+        : { eventSubjectType: EVENT_MODERATION_SUBJECT_TYPE },
     );
   }
 
@@ -556,7 +573,7 @@ export class DirectoryService {
         EventVisibility.Public,
         EventVenueConfirmation.Confirmed,
         HOSTED_GATHERING_LOOKBACK_DAYS,
-        DirectoryService.EVENT_SUBJECT_TYPE,
+        EVENT_MODERATION_SUBJECT_TYPE,
       ],
     );
     return new Set(hostingRows.map((row) => row.listingId));
@@ -1161,11 +1178,15 @@ export class DirectoryService {
     // conjunct of this scope and can widen nothing: the venue arms differ only
     // in which timestamp they test.
     //
-    // A gathering a moderator took down never shows, on either pair of arms.
-    // Both scopes spread this one object so no arm can lose the exclusion.
-    const notTakenDownScope = { id: DirectoryService.notTakenDownEventId() };
+    // A gathering a moderator took down never shows, on either pair of arms,
+    // and a gathering a space hosts shows only to a viewer with a role in that
+    // space or to its organizers (F5). Both scopes spread this one object so
+    // no arm can lose either exclusion.
+    const visibleEventScope = {
+      id: DirectoryService.visibleUpcomingEventId(viewerUserId),
+    };
     const upcomingScope = {
-      ...notTakenDownScope,
+      ...visibleEventScope,
       listingId: listing.id,
       status: EventStatus.Published,
       visibility: In([EventVisibility.Public, EventVisibility.Members]),
@@ -1185,7 +1206,7 @@ export class DirectoryService {
     // its venue. A gathering matching both pairs is one row, which
     // `toListingUpcomingEvent` reads as `runBy`.
     const runByScope = {
-      ...notTakenDownScope,
+      ...visibleEventScope,
       runByListingId: listing.id,
       status: EventStatus.Published,
       visibility: upcomingScope.visibility,
@@ -1540,49 +1561,48 @@ export class DirectoryService {
         ),
       );
     }
-    // The review photo is served by public photo reference, which 404s any
-    // key outside `isPublicPhotoKey`. Nothing is stored yet, so such a key is
-    // refused with its reason code before the insert.
-    assertPublicPhotoKey(dto.photo, [], { isCopiedToSlotKind: true });
     const profile = await this.profiles.findOne({ where: { userId } });
     const reviewerName = profile
       ? `${profile.firstName} ${profile.lastName}`.trim()
       : 'A QueerPulse member';
-    // SEC-160: a library photo of another kind (an avatar, a story cover) is
-    // stored as a `listing-photo` copy, so the review's read rules apply to it.
+    // The review photo is served by public photo reference, which 404s any
+    // key outside `isPublicPhotoKey`. Nothing is stored yet, so such a key is
+    // refused with its reason code before the insert. SEC-160: a library
+    // photo of another kind (an avatar, a story cover) is stored as a
+    // `listing-photo` copy, so the review's read rules apply to it.
     // ENG-747: copied last, right before the insert, so only the insert can
-    // fail after it, and that failure removes the copy below.
-    const photo = await this.slotPhotoKeys.adoptPhotoKeyForSlot(
+    // fail after it, and the write's commit removes the copy when it does.
+    const photoWrite = this.imageSlots.begin(userId);
+    const photo = await photoWrite.accept(
       dto.photo ?? '',
-      'listing-photo',
-      userId,
+      [],
+      IMAGE_SLOT_POLICIES['listing-review-photo'],
     );
     let saved: ListingReview;
     try {
-      saved = await this.reviews.save(
-        this.reviews.create({
-          listingId: listing.id,
-          reviewerId: userId,
-          reviewerName,
-          byline: profile?.pronouns ?? '',
-          stars: dto.stars,
-          text: dto.text,
-          // `''` is the "no photo" representation, matching every other image
-          // field here; the global `StorageKeyOwnershipInterceptor` has already
-          // normalised a resolved `/files/<key>` URL back to a bare key and
-          // rejected any key the caller did not upload.
-          photo,
-          helpful: 0,
-        }),
+      saved = await photoWrite.commit(() =>
+        this.reviews.save(
+          this.reviews.create({
+            listingId: listing.id,
+            reviewerId: userId,
+            reviewerName,
+            byline: profile?.pronouns ?? '',
+            stars: dto.stars,
+            text: dto.text,
+            // `''` is the "no photo" representation, matching every other
+            // image field here; the global `StorageKeyOwnershipInterceptor`
+            // has already normalised a resolved `/files/<key>` URL back to a
+            // bare key and rejected any key the caller did not upload.
+            photo,
+            helpful: 0,
+          }),
+        ),
       );
     } catch (error) {
       // ENG-747: the review did not land (a duplicate answered 409 below, or
-      // any other failed insert), so the copy made for it would stay as an
-      // orphan with its crop row. Best effort, and the insert's own error
-      // still decides the answer below.
-      if (photo !== (dto.photo ?? '')) {
-        await this.slotPhotoKeys.discardSlotPhotoCopies([photo]);
-      }
+      // any other failed insert), so `commit` has already removed the copy
+      // made for it with its crop row, best effort, and rethrown the insert's
+      // own error, which still decides the answer below.
       // One member gets one review per listing, guarded by the partial unique
       // index `UQ_listing_reviews_reviewer` (member reviews only). A duplicate
       // submit — a double-tap or a rating-spam attempt — surfaces as a clean 409
@@ -1692,14 +1712,13 @@ export class DirectoryService {
     const previousPhoto = review.photo;
     // Same rule as `addReview`; the stored photo passes as it is, so a review
     // whose photo already fails to show can still be edited.
-    assertPublicPhotoKey(photo, [previousPhoto], { isCopiedToSlotKind: true });
     // SEC-160: a library photo of another kind is stored as a
     // `listing-photo` copy; the photo the review already holds passes as it is.
-    const storedPhoto = await this.slotPhotoKeys.adoptPhotoKeyForSlot(
+    const photoWrite = this.imageSlots.begin(userId);
+    const storedPhoto = await photoWrite.accept(
       photo,
-      'listing-photo',
-      userId,
       [previousPhoto],
+      IMAGE_SLOT_POLICIES['listing-review-photo'],
     );
     const isChanged =
       review.stars !== dto.stars ||
@@ -1712,31 +1731,21 @@ export class DirectoryService {
     if (isChanged) {
       review.editedAt = new Date();
     }
-    let saved: ListingReview;
-    try {
-      saved = await this.reviews.save(review);
-    } catch (error) {
-      // ENG-747: the edit did not land, so a copy made for it is removed
-      // (best effort) and the save's own error goes on unchanged.
-      if (storedPhoto !== photo) {
-        await this.slotPhotoKeys.discardSlotPhotoCopies([storedPhoto]);
-      }
-      throw error;
-    }
-
-    // The superseded object would otherwise keep serving from the bucket with
-    // nothing referencing it. Best-effort and post-commit, mirroring
-    // `ListingsService.deleteOrphanedObjects`: the row already committed, and a
-    // stranded object is a storage cost rather than a correctness problem.
+    // ENG-747: when the edit does not land, `commit` removes a copy made for
+    // it (best effort) and the save's own error goes on unchanged.
+    //
+    // Once the save lands, `commit` deletes the superseded photo, which would
+    // otherwise keep serving from the bucket with nothing referencing it.
+    // Best-effort and post-commit, mirroring
+    // `ListingsService.deleteOrphanedObjects`: the row already committed, and
+    // a stranded object costs storage and breaks nothing.
     // SEC-160: a previous photo of another kind predates copy on write and is
     // the member's own library photo, so it is left for the orphan sweep.
-    if (
-      previousPhoto &&
-      previousPhoto !== storedPhoto &&
-      planSlotPhotoAdoption(previousPhoto, 'listing-photo').action === 'keep'
-    ) {
-      await this.deleteOrphanedReviewPhoto(previousPhoto, saved.id);
-    }
+    // ENG-743: a `listing-photo` key can be a library photo the member also
+    // shows on a listing, another review or a forum post, so it is deleted
+    // only when the reference check finds nothing else holding it, and kept
+    // when that check cannot run.
+    const saved = await photoWrite.commit(() => this.reviews.save(review));
 
     const profile = await this.profiles.findOne({
       where: { userId },
@@ -1751,32 +1760,6 @@ export class DirectoryService {
           }
         : null,
     );
-  }
-
-  /** Best-effort delete of a review photo no row references any more. Never
-   * throws: the review write it follows has already committed.
-   *
-   * ENG-743: a `listing-photo` key can be a library photo the member also
-   * shows on a listing, another review or a forum post, so it is deleted
-   * only when the reference check finds nothing else holding it, and kept
-   * when that check cannot run. */
-  private async deleteOrphanedReviewPhoto(
-    reference: string,
-    reviewId: string,
-  ): Promise<void> {
-    try {
-      const deletableReferences =
-        await this.slotPhotoKeys.replacedPhotosSafeToDelete([reference]);
-      for (const deletableReference of deletableReferences) {
-        await this.storage.deleteObjectByReference(deletableReference);
-      }
-    } catch (error) {
-      this.logger.warn(
-        `Failed to delete superseded photo for review ${reviewId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
   }
 
   /**

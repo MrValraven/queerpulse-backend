@@ -7,6 +7,7 @@ import {
   studioAudioMaxBytesForKind,
   studioError,
 } from '../studio/studio.constants';
+import { STUDIO_ACCESS } from '../studio/studio-access.feature';
 import { StudioAudioUpload } from './entities/studio-audio-upload.entity';
 import {
   PresignedUpload,
@@ -174,10 +175,7 @@ export class StudioAudioUploadsService {
   }> {
     const rows: UploadCheckRow[] = await this.uploads.query(
       `SELECT
-         EXISTS (
-           SELECT 1 FROM "studio_access_grants" "grant"
-            WHERE "grant"."user_id" = $1
-         ) AS "has_grant",
+         ${STUDIO_ACCESS.holdsGrantSql('grant', '$1')} AS "has_grant",
          (
            SELECT "persona"."kind"::text FROM "subprofiles" "persona"
             WHERE "persona"."id" = $2

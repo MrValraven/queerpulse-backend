@@ -21,6 +21,7 @@ import { ContentModerationService } from '../content-moderation/content-moderati
 import { Listing } from '../listings/entities/listing.entity';
 import { Event, EventStatus } from '../events/entities/event.entity';
 import { EventAudienceGateService } from '../events/event-audience-gate.service';
+import { EVENT_MODERATION_SUBJECT_TYPE } from '../events/event-read-surfaces';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import { isThreadHeldByArchive } from '../forum/forum-community-closure';
 import { ConversationParticipant } from '../messaging/entities/conversation-participant.entity';
@@ -56,10 +57,10 @@ const PLATFORM_STAFF_ROLES = [UserRole.Moderator, UserRole.Admin];
 
 /**
  * `content_moderation.subject_type` a gathering is taken down under, keyed by
- * the event's uuid. The same value as `EventsService.SUBJECT_TYPE`, which is
- * private to that service, so it is repeated here; keep them in sync.
+ * the event's uuid. Owned by `src/events/event-read-surfaces.ts`; re-exported
+ * here for the mentions inbox and name resolver that import it from this file.
  */
-export const EVENT_MODERATION_SUBJECT_TYPE = 'event';
+export { EVENT_MODERATION_SUBJECT_TYPE };
 
 /**
  * The forum's member-facing publish gate for one loaded thread: published at

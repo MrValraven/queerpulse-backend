@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, SelectQueryBuilder } from 'typeorm';
 import { shownAvatarValue } from '../common/member-ref';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { MEMBER_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { HandlesService } from '../handles/handles.service';
 import { MemberPreferences } from '../preferences/entities/member-preferences.entity';
 import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
@@ -35,10 +36,6 @@ const NOT_FOUND_MESSAGE = 'Profile not found';
 
 @Injectable()
 export class PublicProfilesService {
-  // A member is taken down under the `member` subject type, keyed by slug or
-  // userId (see `Report.subjectId`) — the gate below checks both.
-  private static readonly MEMBER_SUBJECT_TYPE = 'member';
-
   constructor(
     @InjectRepository(Profile) private readonly profiles: Repository<Profile>,
     @InjectRepository(SocialLink)
@@ -146,7 +143,12 @@ export class PublicProfilesService {
     // not-found answer as every other gate above, for the same reason: the
     // rejection must not distinguish "taken down" from "never existed". Checked
     // by slug OR userId, matching how a member is addressed in a report.
-    if (await this.isTakenDown([profile.slug, profile.userId])) {
+    if (
+      await MEMBER_MODERATION_SUBJECT.isTakenDown(this.contentModeration, {
+        slug: profile.slug,
+        userId: profile.userId,
+      })
+    ) {
       throw new NotFoundException(NOT_FOUND_MESSAGE);
     }
 
@@ -276,18 +278,18 @@ export class PublicProfilesService {
   }
 
   /**
-   * Whether a moderator takedown stands against any of these subject ids. A
-   * member is addressed in a report by slug OR userId, so both are passed.
+   * Whether a moderator takedown stands against any of these member keys,
+   * read through `MEMBER_MODERATION_SUBJECT` (slug or user id, hidden or
+   * removed) in one batched lookup.
    */
-  private async isTakenDown(subjectIds: string[]): Promise<boolean> {
-    const moderationStates = await this.contentModeration.statesForAnyType(
-      [PublicProfilesService.MEMBER_SUBJECT_TYPE],
-      subjectIds,
+  private async isAnyTakenDown(
+    memberKeys: readonly { slug: string; userId: string }[],
+  ): Promise<boolean> {
+    const takenDown = await MEMBER_MODERATION_SUBJECT.takenDownAmong(
+      this.contentModeration,
+      memberKeys,
     );
-    return subjectIds.some((subjectId) => {
-      const state = moderationStates.get(subjectId);
-      return !!state && (state.hidden || state.removed);
-    });
+    return takenDown.size > 0;
   }
 
   /**
@@ -342,7 +344,14 @@ export class PublicProfilesService {
     if (!moved) {
       throw new NotFoundException(NOT_FOUND_MESSAGE);
     }
-    if (await this.isTakenDown([slug, moved.slug, moved.userId])) {
+    // The requested old slug, the current slug and the user id: a report
+    // filed under any of the three keeps the forward closed.
+    if (
+      await this.isAnyTakenDown([
+        { slug: moved.slug, userId: moved.userId },
+        { slug, userId: moved.userId },
+      ])
+    ) {
       throw new NotFoundException(NOT_FOUND_MESSAGE);
     }
     throw new NotFoundException({

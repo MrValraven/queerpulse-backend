@@ -31,11 +31,20 @@ export async function hiddenCommunityIdsFor(
  * Callers skip the predicate when the id list is empty: `IN ()` is invalid
  * SQL. Negated (`NOT (...)`), it selects exactly the gatherings the list
  * removed.
+ *
+ * `eventAlias` and `parameterName` let `EventReadScopeService` state the same
+ * rule under its own alias and prefixed parameter; with no arguments the
+ * output is the `e` / `hiddenCommunityIds` form above, unchanged. Both are
+ * spliced verbatim, so each must be a literal written in code (the read scope
+ * checks its alias against `^[a-z_][a-z0-9_]*$` first).
  */
-export function keepUnlessEveryHostHiddenSql(): string {
+export function keepUnlessEveryHostHiddenSql(
+  eventAlias = 'e',
+  parameterName = 'hiddenCommunityIds',
+): string {
   return `(
-    (e.community_id IS NULL AND NOT ${acceptedGuestExistsSql('"e"."id"', 'hidden_any_guest', 'TRUE')})
-    OR (e.community_id IS NOT NULL AND e.community_id NOT IN (:...hiddenCommunityIds))
-    OR ${acceptedGuestExistsSql('"e"."id"', 'hidden_guest', '"hidden_guest"."community_id" NOT IN (:...hiddenCommunityIds)')}
+    (${eventAlias}.community_id IS NULL AND NOT ${acceptedGuestExistsSql(`"${eventAlias}"."id"`, 'hidden_any_guest', 'TRUE')})
+    OR (${eventAlias}.community_id IS NOT NULL AND ${eventAlias}.community_id NOT IN (:...${parameterName}))
+    OR ${acceptedGuestExistsSql(`"${eventAlias}"."id"`, 'hidden_guest', `"hidden_guest"."community_id" NOT IN (:...${parameterName})`)}
   )`;
 }

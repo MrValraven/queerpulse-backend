@@ -1,3 +1,4 @@
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { CommunityBadgeRuleType } from './community-badges.catalog';
 
 /** One member's four badge counts in one top-level community. */
@@ -24,6 +25,10 @@ export function progressForRule(
       return counts.postsAndReplies;
   }
 }
+
+/** The badge counts' takedown rule: a removal drops the post or reply, a
+ *  hide alone keeps it counted (`POST_MODERATION_SUBJECT`). */
+const REMOVED_ONLY = { rule: 'removed', innerAlias: 'cm' } as const;
 
 /**
  * The shared counts CTE, read by progress and by the award insert alike.
@@ -54,8 +59,7 @@ export const COMMUNITY_MEMBER_COUNTS_CTE = `WITH "roster" AS (
   FROM "community_posts" "p"
   WHERE "p"."community_id" = $1 AND "p"."deleted_at" IS NULL
     AND "p"."author_id" IN (SELECT "user_id" FROM "roster")
-    AND NOT EXISTS (SELECT 1 FROM "content_moderation" "cm"
-      WHERE "cm"."subject_type" IN ('post', 'reply') AND "cm"."subject_id" = "p"."id"::text AND "cm"."removed_at" IS NOT NULL)
+    AND ${POST_MODERATION_SUBJECT.notTakenDownSql('p', REMOVED_ONLY)}
   GROUP BY "p"."author_id"
 ),
 "replied" AS (
@@ -63,8 +67,7 @@ export const COMMUNITY_MEMBER_COUNTS_CTE = `WITH "roster" AS (
   FROM "community_post_replies" "rp" JOIN "community_posts" "p" ON "p"."id" = "rp"."post_id"
   WHERE "p"."community_id" = $1 AND "rp"."deleted_at" IS NULL
     AND "rp"."author_id" IN (SELECT "user_id" FROM "roster")
-    AND NOT EXISTS (SELECT 1 FROM "content_moderation" "cm"
-      WHERE "cm"."subject_type" IN ('post', 'reply') AND "cm"."subject_id" = "rp"."id"::text AND "cm"."removed_at" IS NOT NULL)
+    AND ${POST_MODERATION_SUBJECT.notTakenDownSql('rp', REMOVED_ONLY)}
   GROUP BY "rp"."author_id"
 ),
 "member_counts" AS (

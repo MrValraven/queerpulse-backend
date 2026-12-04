@@ -191,8 +191,8 @@ export class ContentModerationService {
   }
 
   /**
-   * Appends a `NOT EXISTS` predicate to `qb` that drops rows whose subject is
-   * hidden-but-not-removed under any of `subjectTypes` — the in-query mirror
+   * Appends a predicate to `qb` that drops rows whose subject is
+   * hidden-but-not-removed across `subjectTypes`, the in-query mirror
    * of `BlockFilterService.excludeHidden`, for exactly the same reason:
    * filtering AFTER a fixed-size fetch under-fills a page, and under an
    * OFFSET-paginated query it permanently skips the row just past the hidden
@@ -200,6 +200,14 @@ export class ContentModerationService {
    * order). A removed (tombstoned) subject is deliberately NOT excluded here
    * — read paths still render it (blanked, as `[removed]`) rather than drop
    * it, matching `ContentModerationState`'s `hidden`/`removed` split.
+   *
+   * The state is merged over every type in `subjectTypes` exactly as
+   * {@link statesForAnyType} merges it (removed beats hidden): a subject
+   * hidden under one type and removed under another reads as removed, so it
+   * stays as a tombstone. Hence two probes: a hidden row under any type, and
+   * no removed row under any type. With one type the unique
+   * `(subject_type, subject_id)` key leaves a single row, and the two probes
+   * read that row's own hidden and removed stamps.
    *
    * Callers must skip calling this for a staff viewer (owner/mod), who sees
    * hidden-but-not-removed content — this method has no viewer-role
@@ -216,12 +224,19 @@ export class ContentModerationService {
     subjectIdColumn: string,
   ): SelectQueryBuilder<E> {
     return qb.andWhere(
-      `NOT EXISTS (
-        SELECT 1 FROM "content_moderation" "__moderation_filter"
-        WHERE "__moderation_filter"."subject_type" IN (:...moderationFilterSubjectTypes)
-          AND "__moderation_filter"."subject_id" = ${subjectIdColumn}::text
-          AND "__moderation_filter"."hidden_at" IS NOT NULL
-          AND "__moderation_filter"."removed_at" IS NULL
+      `(
+        NOT EXISTS (
+          SELECT 1 FROM "content_moderation" "__moderation_filter"
+          WHERE "__moderation_filter"."subject_type" IN (:...moderationFilterSubjectTypes)
+            AND "__moderation_filter"."subject_id" = ${subjectIdColumn}::text
+            AND "__moderation_filter"."hidden_at" IS NOT NULL
+        )
+        OR EXISTS (
+          SELECT 1 FROM "content_moderation" "__moderation_filter_removed"
+          WHERE "__moderation_filter_removed"."subject_type" IN (:...moderationFilterSubjectTypes)
+            AND "__moderation_filter_removed"."subject_id" = ${subjectIdColumn}::text
+            AND "__moderation_filter_removed"."removed_at" IS NOT NULL
+        )
       )`,
       { moderationFilterSubjectTypes: [...subjectTypes] },
     );

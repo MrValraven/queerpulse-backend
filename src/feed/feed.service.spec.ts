@@ -31,12 +31,17 @@ import { ConnectionsService } from '../connections/connections.service';
 import { ConnectionStatus } from '../connections/entities/connection.entity';
 import { ForumPost } from '../forum/entities/forum-post.entity';
 import { parentStaffOfSpaceSql } from '../communities/subcommunity-rules';
+import { effectiveRoleSpaceSql } from '../events/event-read-surfaces';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
 import {
   forumThreadCommunityOpenSql,
   forumThreadNotHeldByArchiveSql,
 } from '../forum/forum-community-closure';
-import { FORUM_THREAD_VISIBLE_SQL } from '../forum/forum-threads.service';
+import {
+  FORUM_THREAD_VISIBLE_SQL,
+  forumOpNotTakenDownSql,
+} from '../forum/forum-threads.service';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { MagazineAuthor } from '../magazine/entities/magazine-author.entity';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -835,18 +840,34 @@ describe('FeedService', () => {
       expect(postCall?.[1]).toEqual({
         feedModerationSubjectTypes: ['post', 'reply'],
       });
+      // F38: the post gate is the post moderation subject's own SQL.
+      expect(postCall?.[0]).toBe(
+        POST_MODERATION_SUBJECT.whereNotTakenDown('cp', {
+          parameterName: 'feedModerationSubjectTypes',
+          innerAlias: 'feed_cm',
+        }).sql,
+      );
 
-      // A forum thread carries no takedown row of its own — its OP post does.
+      // A forum thread carries no takedown row of its own; its OP post does,
+      // and the feed reuses the forum's own OP takedown predicate.
       const threadCall = predicateOf(threadQb, 'content_moderation');
+      expect(threadCall?.[0]).toBe(forumOpNotTakenDownSql('"t"'));
       expect(threadCall?.[0]).toContain('"forum_post"');
-      expect(threadCall?.[0]).toContain('"feed_op"."is_op" = true');
-      expect(threadCall?.[1]).toEqual({
-        feedModerationSubjectTypes: ['post', 'reply'],
-      });
+      expect(threadCall?.[0]).toContain('"op"."is_op" = true');
+      expect(threadCall?.[0]).toContain(
+        '"moderation"."subject_type" IN (\'post\', \'reply\')',
+      );
 
-      const eventCall = predicateOf(eventQb, 'content_moderation');
+      // The gathering takedown rides the `feedGeneral` surface predicate,
+      // which the arm passes to `where` with the subject type inlined.
+      const eventCall = eventQb.where.mock.calls.find(
+        (call) =>
+          typeof call[0] === 'string' && call[0].includes('content_moderation'),
+      );
       expect(eventCall?.[0]).toContain('"e"."id"::text');
-      expect(eventCall?.[1]).toEqual({ feedModerationSubjectTypes: ['event'] });
+      expect(eventCall?.[0]).toContain(
+        `"e_moderation"."subject_type" = 'event'`,
+      );
     });
   });
 
@@ -1064,18 +1085,10 @@ describe('FeedService', () => {
 
       await service.getFeed('viewer-1', 'communities', undefined);
 
-      expect(qb.where).toHaveBeenCalledWith('e.status = :status', {
-        status: EventStatus.Published,
-      });
-      expect(qb.andWhere).toHaveBeenCalledWith(
-        'e.visibility IN (:...visibilities)',
-        {
-          visibilities: [
-            EventVisibility.Public,
-            EventVisibility.Members,
-            EventVisibility.Community,
-          ],
-        },
+      expect(qb.where).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `"e"."status" = 'published' AND "e"."visibility" IN ('public', 'members', 'community')`,
+        ),
       );
     });
 
@@ -1085,11 +1098,10 @@ describe('FeedService', () => {
 
       await service.getFeed('viewer-1', 'gatherings', undefined);
 
-      expect(qb.andWhere).toHaveBeenCalledWith(
-        'e.visibility IN (:...visibilities)',
-        {
-          visibilities: [EventVisibility.Public, EventVisibility.Members],
-        },
+      expect(qb.where).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `"e"."status" = 'published' AND "e"."visibility" IN ('public', 'members') AND`,
+        ),
       );
     });
 
@@ -1114,47 +1126,74 @@ describe('FeedService', () => {
 
       await service.getFeed('viewer-1', 'gatherings', undefined);
 
+      // The space rule by effective role (`effectiveRoleSpaceSql`), the one
+      // browse and the detail gate apply.
       expect(eventQueryBuilder.andWhere).toHaveBeenCalledWith(
-        expect.stringMatching(
-          /e\.community_id IS NULL\s*OR NOT EXISTS \(\s*SELECT 1 FROM "communities" "evc"\s*WHERE "evc"\."id" = e\.community_id\s*AND "evc"\."parent_id" IS NOT NULL\s*\)\s*OR EXISTS \(\s*SELECT 1 FROM "community_members" "mem"\s*WHERE "mem"\."community_id" = e\.community_id\s*AND "mem"\."user_id" = :viewerId/,
+        effectiveRoleSpaceSql('e', 'viewerId', 'nobody'),
+        { viewerId: 'viewer-1' },
+      );
+      expect(eventQueryBuilder.andWhere).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `("e"."community_id" IS NULL OR NOT EXISTS (SELECT 1 FROM "communities" "e_space" WHERE "e_space"."id" = "e"."community_id" AND "e_space"."parent_id" IS NOT NULL) OR EXISTS (SELECT 1 FROM "community_members" "e_space_member" WHERE "e_space_member"."community_id" = "e"."community_id" AND "e_space_member"."user_id" = :viewerId`,
         ),
         { viewerId: 'viewer-1' },
       );
     });
 
     it('still admits a space’s gathering to a viewer on its roster', async () => {
-      // The `EXISTS` roster arm inside the same predicate: without it, a
-      // space's own member would lose the space's gatherings from every
-      // feed tab, "communities" included.
+      // The own roster arm inside the same predicate: without it, a space's
+      // own member would lose the space's gatherings from every feed tab,
+      // "communities" included.
       const eventQueryBuilder = qbStub([]);
       events.createQueryBuilder.mockReturnValue(eventQueryBuilder);
 
       await service.getFeed('viewer-1', 'gatherings', undefined);
 
       const spaceGateCall = eventQueryBuilder.andWhere.mock.calls.find(
-        (call) => typeof call[0] === 'string' && call[0].includes('"evc"'),
+        (call) => typeof call[0] === 'string' && call[0].includes('"e_space"'),
+      );
+      expect(spaceGateCall).toBeDefined();
+      expect(String(spaceGateCall?.[0])).toContain(
+        'OR EXISTS (SELECT 1 FROM "community_members" "e_space_member"',
+      );
+    });
+
+    // F5 (2026-12-03, effective role everywhere): a parent owner, co-owner or
+    // mod reaches every space under the parent with no space roster row, so
+    // the general tabs admit their space gatherings as browse already did.
+    it('admits a space’s gathering to parent staff on the "gatherings" tab', async () => {
+      const eventQueryBuilder = qbStub([]);
+      events.createQueryBuilder.mockReturnValue(eventQueryBuilder);
+
+      await service.getFeed('viewer-1', 'gatherings', undefined);
+
+      const spaceGateCall = eventQueryBuilder.andWhere.mock.calls.find(
+        (call) => typeof call[0] === 'string' && call[0].includes('"e_space"'),
       );
       expect(spaceGateCall).toBeDefined();
       expect(String(spaceGateCall?.[0])).toMatch(
-        /OR EXISTS \(\s*SELECT 1 FROM "community_members" "mem"/,
+        /OR EXISTS \(\s*SELECT 1 FROM "communities" "staff_sc"\s*JOIN "community_members" "staff_pm"/,
       );
+      // Discovery: no organizer pass, as in browse.
+      expect(String(spaceGateCall?.[0])).not.toContain('"e"."host_id"');
+      expect(String(spaceGateCall?.[0])).not.toContain('event_cohosts');
     });
 
     // A leftover space membership row a cascade missed must not resurface a
     // space's gathering on the general "gatherings" tab either: the same
-    // parent-row condition rides the OR EXISTS roster arm above.
-    it('ANDs the parent-row condition onto the gathering OR EXISTS roster arm on the "gatherings" tab', async () => {
+    // parent-row condition rides the own roster arm above.
+    it('ANDs the parent-row condition onto the gathering own roster arm on the "gatherings" tab', async () => {
       const eventQueryBuilder = qbStub([]);
       events.createQueryBuilder.mockReturnValue(eventQueryBuilder);
 
       await service.getFeed('viewer-1', 'gatherings', undefined);
 
       const spaceGateCall = eventQueryBuilder.andWhere.mock.calls.find(
-        (call) => typeof call[0] === 'string' && call[0].includes('"evc"'),
+        (call) => typeof call[0] === 'string' && call[0].includes('"e_space"'),
       );
       expect(spaceGateCall).toBeDefined();
       expect(String(spaceGateCall?.[0])).toMatch(
-        /OR EXISTS \(\s*SELECT 1 FROM "community_members" "mem"\s*WHERE "mem"\."community_id" = e\.community_id\s*AND "mem"\."user_id" = :viewerId\s*AND EXISTS \(\s*SELECT 1 FROM "communities" "own_c"/,
+        /"e_space_member"\."user_id" = :viewerId AND EXISTS \(\s*SELECT 1 FROM "communities" "own_c"/,
       );
       expect(String(spaceGateCall?.[0])).toContain(
         '"own_c"."parent_id" IS NULL',
@@ -3636,7 +3675,7 @@ describe('FeedService', () => {
 
       await service.getFeed('viewer-1', 'gatherings', undefined);
 
-      const spaceCall = predicateOf(eventQueryBuilder, '"evc"');
+      const spaceCall = predicateOf(eventQueryBuilder, '"e_space"');
       expect(spaceCall).toBeDefined();
       expect(String(spaceCall?.[0])).not.toContain('event_communities');
     });

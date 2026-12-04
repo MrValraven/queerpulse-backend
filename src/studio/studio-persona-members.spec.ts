@@ -44,9 +44,6 @@ describe('Studio persona members', () => {
       `"chosen_persona"."id" = "purchase"."shown_as_subprofile_id"`,
     );
     expect(sql).toContain(`"chosen_persona"."removed_at" IS NULL`);
-    expect(sql).toContain(
-      `"chosen_persona_moderation"."subject_type" = 'subprofile'`,
-    );
   });
 
   // SEC-33: lists other people read also need the chosen persona's creator

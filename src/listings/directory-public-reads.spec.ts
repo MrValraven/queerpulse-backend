@@ -3,18 +3,22 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, FindOperator } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
-import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import {
   Event,
   EventStatus,
   EventVenueConfirmation,
   EventVisibility,
 } from '../events/entities/event.entity';
+import {
+  effectiveRoleSpaceSql,
+  outsideEverySpaceSql,
+} from '../events/event-read-surfaces';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SafeSpaceMemberVouch } from '../safe-space-vouches/entities/safe-space-vouch.entity';
 import { SavedItem } from '../saved/entities/saved-item.entity';
-import { StorageService } from '../storage/storage.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { Profile } from '../users/entities/profile.entity';
 import { SafeSpaceBadgeService } from '../safe-space-nominations/safe-space-badge.service';
 import {
@@ -207,19 +211,10 @@ describe('DirectoryService public reads', () => {
           provide: getRepositoryToken(SafeSpaceMemberVouch),
           useValue: { find: jest.fn().mockResolvedValue([]) },
         },
-        // SEC-160: copy on write hands every photo back as it is here.
+        // The review photo slot; no case here writes a review.
         {
-          provide: SlotPhotoKeysService,
-          useValue: {
-            adoptPhotoKeyForSlot: jest.fn((value: string) =>
-              Promise.resolve(value),
-            ),
-            // ENG-743: nothing else references a replaced photo here.
-            replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
-              Promise.resolve(values),
-            ),
-            discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
-          },
+          provide: ImageSlots,
+          useValue: new ImageSlots(new InMemoryImageSlotStore()),
         },
         {
           provide: ContentModerationService,
@@ -233,7 +228,6 @@ describe('DirectoryService public reads', () => {
           provide: MediaCropService,
           useValue: { getMany: jest.fn().mockResolvedValue(new Map()) },
         },
-        { provide: StorageService, useValue: {} },
         {
           provide: DataSource,
           useValue: { transaction: jest.fn(), manager: dataSourceManager },
@@ -401,6 +395,7 @@ describe('DirectoryService public reads', () => {
         expect(idFilter.type).toBe('raw');
         expect(idFilter.objectLiteralParameters).toEqual({
           eventSubjectType: 'event',
+          upcomingViewerId: MEMBER_VIEWER_ID,
         });
         const sql = idFilter.getSql?.('"Event"."id"') ?? '';
         expect(sql).toContain('NOT EXISTS');
@@ -413,6 +408,44 @@ describe('DirectoryService public reads', () => {
         expect(sql).not.toContain('::text');
         expect(sql).toContain('"hidden_at" IS NOT NULL');
         expect(sql).toContain('"removed_at" IS NOT NULL');
+      }
+    });
+
+    it('shows a space gathering only to a viewer with a role in the space or its organizers, on every arm (F5)', async () => {
+      await service.getDirectoryBySlug('casa-t', MEMBER_VIEWER_ID);
+
+      const arms = upcomingArms();
+      expect(arms).toHaveLength(4);
+      for (const arm of arms) {
+        const idFilter = arm['id'] as FindOperator<unknown>;
+        const sql = idFilter.getSql?.('"Event"."id"') ?? '';
+        expect(sql).toContain('FROM "events" "upcoming_event"');
+        expect(sql).toContain(
+          `"upcoming_event"."id" = "Event"."id" AND ${effectiveRoleSpaceSql(
+            'upcoming_event',
+            'upcomingViewerId',
+            'hostOrCohost',
+          )}`,
+        );
+        expect(sql).not.toContain('::text');
+      }
+    });
+
+    it('drops every space gathering for a viewer with no id (F5)', async () => {
+      await service.getDirectoryBySlug('casa-t', '');
+
+      const arms = upcomingArms();
+      expect(arms).toHaveLength(4);
+      for (const arm of arms) {
+        const idFilter = arm['id'] as FindOperator<unknown>;
+        expect(idFilter.objectLiteralParameters).toEqual({
+          eventSubjectType: 'event',
+        });
+        const sql = idFilter.getSql?.('"Event"."id"') ?? '';
+        expect(sql).toContain(
+          `"upcoming_event"."id" = "Event"."id" AND ${outsideEverySpaceSql('upcoming_event')}`,
+        );
+        expect(sql).not.toContain(':upcomingViewerId');
       }
     });
 
@@ -768,6 +801,24 @@ describe('DirectoryService public reads', () => {
       expect(sql).toContain(
         '("cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL)',
       );
+    });
+
+    // F48: the card reads the same for every viewer, so a space's gathering
+    // never sets the flag (the excluded-for-everyone space rule).
+    it('never counts a gathering a space hosts, in the same one query', async () => {
+      (queryBuilder['getMany'] as jest.Mock).mockResolvedValue([
+        makeListing({ id: 'listing-1' }),
+      ]);
+
+      await service.listDirectory({});
+
+      expect(listings.query).toHaveBeenCalledTimes(1);
+      const [sql, parameters] = listings.query.mock.calls[0] as [
+        string,
+        unknown[],
+      ];
+      expect(sql).toContain(`AND ${outsideEverySpaceSql('event')}`);
+      expect(parameters).toHaveLength(6);
     });
 
     it('makes no gatherings query for an empty page', async () => {

@@ -384,7 +384,7 @@ export const REPORT_SUBJECTS: Readonly<
     takedown: {
       isSupported: true,
       honouredBy:
-        '`EventsService.excludeModeratedEvents` filters a taken-down event out of event reads.',
+        '`EVENT_READ_SURFACES` (src/events/event-read-surfaces.ts) filters a taken-down event out of event reads.',
     },
     fanOut: {
       reportedMember: 'none',

@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { MemberLookup } from '../common/member-ref';
-import { SUBPROFILE_MODERATION_SUBJECT_TYPE } from '../subprofiles/subprofile-takedown';
+import { PERSONA_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { Profile } from '../users/entities/profile.entity';
 import { StudioPurchaseStatus } from './entities/studio-purchase.entity';
 import { keysetCursorParameters, toKeysetPage } from './studio-keyset-page';
@@ -77,15 +77,7 @@ export const LIVE_DOWNLOAD_TRACKS_SQL = `SELECT "purchase"."id" AS "purchase_id"
        "track"."withheld_at" AS "withheld_at",
        "release"."status"::text AS "release_status",
        "persona"."removed_at" AS "persona_removed_at",
-       EXISTS (
-         SELECT 1 FROM "content_moderation" "persona_moderation"
-          WHERE "persona_moderation"."subject_type" = '${SUBPROFILE_MODERATION_SUBJECT_TYPE}'
-            AND "persona_moderation"."subject_id" = "persona"."id"::text
-            AND (
-              "persona_moderation"."hidden_at" IS NOT NULL
-              OR "persona_moderation"."removed_at" IS NOT NULL
-            )
-       ) AS "is_persona_moderated"
+       ${PERSONA_MODERATION_SUBJECT.takenDownSql('persona', { innerAlias: 'persona_moderation' })} AS "is_persona_moderated"
   FROM "studio_purchases" "purchase"
   INNER JOIN "studio_tracks" "track"
     ON ("purchase"."item_kind"::text = 'release' AND "track"."release_id" = "purchase"."release_id")

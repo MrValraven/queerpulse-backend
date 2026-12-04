@@ -8,7 +8,6 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { toImageUrl } from '../common/image-url';
 import { CommunityMembershipService } from '../communities/community-membership.service';
-import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import {
   AttachableListingRef,
   ListingLookupService,
@@ -38,11 +37,7 @@ import {
   type EventBatchTemplateFields,
   type EventBatchTemplateView,
 } from './event-batch';
-
-// The taxonomy code a moderator takedown is recorded under for a gathering,
-// the same value `EventsService.SUBJECT_TYPE` uses for its detail gate. Kept
-// as its own constant here because that one is private to `EventsService`.
-const EVENT_MODERATION_SUBJECT_TYPE = 'event';
+import { EventReadScopeService } from './event-read-scope.service';
 
 /**
  * The starting event as one caller may copy it: the event itself, the fields
@@ -92,7 +87,8 @@ export class EventBatchTemplateService {
     @InjectRepository(Event) private readonly events: Repository<Event>,
     @InjectRepository(EventCohost)
     private readonly cohosts: Repository<EventCohost>,
-    private readonly contentModeration: ContentModerationService,
+    // The starting event's takedown rule (`batchTemplate`).
+    private readonly readScope: EventReadScopeService,
     private readonly membership: CommunityMembershipService,
     private readonly runByListings: ListingRunByService,
     private readonly listingLookup: ListingLookupService,
@@ -141,12 +137,12 @@ export class EventBatchTemplateService {
       template.visibility === EventVisibility.Network ||
       template.visibility === EventVisibility.ExtendedNetwork;
     if (isNetworkTier && !isHost) throw eventBatchTemplateNetworkCohost();
-    const moderation = await this.contentModeration.stateFor(
-      EVENT_MODERATION_SUBJECT_TYPE,
-      template.id,
-    );
-    // A taken-down event must not come back as thirty-one copies of itself.
-    if (moderation.hidden || moderation.removed) {
+    // A taken-down event must not come back as thirty-one copies of itself
+    // (`batchTemplate`).
+    const kept = await (
+      await this.readScope.open('batchTemplate', null)
+    ).keep([template]);
+    if (!kept.verdictFor(template.id).isViewable) {
       throw eventBatchTemplateNotFound();
     }
 

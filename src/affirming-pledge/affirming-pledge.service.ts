@@ -16,6 +16,22 @@ import { User } from '../users/entities/user.entity';
 export const AFFIRMING_PLEDGE_REQUIRED_CODE = 'AFFIRMING_PLEDGE_REQUIRED';
 
 /**
+ * Machine-readable code on the 404 the pledge read and accept answer when the
+ * caller's own account row is gone (deleted after the session was issued).
+ */
+export const AFFIRMING_PLEDGE_ACCOUNT_NOT_FOUND_CODE =
+  'AFFIRMING_PLEDGE_ACCOUNT_NOT_FOUND';
+
+function pledgeAccountNotFound(): NotFoundException {
+  return new NotFoundException({
+    statusCode: 404,
+    error: 'Not Found',
+    message: 'Member not found',
+    code: AFFIRMING_PLEDGE_ACCOUNT_NOT_FOUND_CODE,
+  });
+}
+
+/**
  * The pledge revision in force. Bumping it does NOT re-prompt existing
  * acceptors today (we store only the acceptance timestamp, not a version) —
  * it is surfaced so the frontend copy and a future re-consent flow have a
@@ -55,7 +71,7 @@ export class AffirmingPledgeService {
       select: { id: true, affirmingPledgeAcceptedAt: true },
     });
     if (!user) {
-      throw new NotFoundException('Member not found');
+      throw pledgeAccountNotFound();
     }
     return this.toStatus(user.affirmingPledgeAcceptedAt);
   }
@@ -80,7 +96,7 @@ export class AffirmingPledgeService {
       select: { id: true, affirmingPledgeAcceptedAt: true },
     });
     if (!user) {
-      throw new NotFoundException('Member not found');
+      throw pledgeAccountNotFound();
     }
     if (!user.affirmingPledgeAcceptedAt) {
       await this.users.update(

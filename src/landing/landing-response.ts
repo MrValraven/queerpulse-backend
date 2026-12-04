@@ -166,6 +166,8 @@ export type LandingHiddenReason =
   | 'deleted'
   | 'cancelled'
   | 'ended'
+  // F47: the event is hosted by a space, which keeps it off the homepage.
+  | 'space_event'
   | null;
 
 export interface AdminTargetSummary {

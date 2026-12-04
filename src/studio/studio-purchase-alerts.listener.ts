@@ -4,6 +4,7 @@ import { DataSource } from 'typeorm';
 import { reportBackgroundError } from '../common/report-background-error';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { STUDIO_ACCESS } from './studio-access.feature';
 import {
   STUDIO_PURCHASE_CLAIMED,
   STUDIO_PURCHASE_CONFIRMED,
@@ -49,10 +50,7 @@ export const PURCHASE_ALERT_SQL = `SELECT "purchase"."id" AS "purchase_id",
 export const PURCHASE_ALERT_RECIPIENTS_SQL = `SELECT "member"."user_id" AS "user_id"
   FROM "subprofile_members" "member"
  WHERE "member"."subprofile_id" = $1
-   AND EXISTS (
-     SELECT 1 FROM "studio_access_grants" "member_grant"
-      WHERE "member_grant"."user_id" = "member"."user_id"
-   )
+   AND ${STUDIO_ACCESS.holdsGrantSql('member_grant', '"member"."user_id"')}
    AND NOT EXISTS (
      SELECT 1 FROM "blocks" "claim_alert_block"
       WHERE ("claim_alert_block"."blocker_id" = "member"."user_id" AND "claim_alert_block"."blocked_id" = $2::uuid)

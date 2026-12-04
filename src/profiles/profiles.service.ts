@@ -28,6 +28,7 @@ import {
 import { ConnectionsService } from '../connections/connections.service';
 import { ConnectionStatus } from '../connections/entities/connection.entity';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { MEMBER_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { HandlesService } from '../handles/handles.service';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -36,9 +37,8 @@ import {
   communityAvatarPhotoReference,
   communityCoverPhotoReference,
 } from '../storage/public-media-reference';
-import { StorageService } from '../storage/storage.service';
-import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
-import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
 import {
   applyMemberVisibilityGates as applySharedMemberVisibilityGates,
   excludeTakenDownMembers as excludeSharedTakenDownMembers,
@@ -194,11 +194,6 @@ function photoFramingPhotoChanged(): ConflictException {
 export class ProfilesService {
   private readonly logger = new Logger(ProfilesService.name);
 
-  // A member is reported (and taken down) under the `member` subject type,
-  // keyed by EITHER the member's slug OR their raw userId (see
-  // `Report.subjectId`'s doc) — the read gate below checks both.
-  private static readonly MEMBER_SUBJECT_TYPE = 'member';
-
   private static isStaffRole(role: string | undefined): boolean {
     return role === UserRole.Admin || role === UserRole.Moderator;
   }
@@ -234,7 +229,6 @@ export class ProfilesService {
     private readonly blockFilter: BlockFilterService,
     private readonly hiddenFrom: HiddenFromService,
     private readonly handles: HandlesService,
-    private readonly storage: StorageService,
     private readonly contentModeration: ContentModerationService,
     // Batched crop lookup (`MediaCropService.getMany`) for a work item's
     // `imageUrl` sibling `crop`.
@@ -254,13 +248,10 @@ export class ProfilesService {
     // Owner-only: whether the caller has an active Ambassador grant, read on
     // the owner path only. See buildFullProfile.
     private readonly ambassadorStatus: AmbassadorStatusService,
-    // SEC-136: a new avatar lives under an owner-free key recorded in
-    // `member_storage_keys`; delete-on-replace drops that row with the object.
-    private readonly memberStorageKeys: MemberStorageKeysService,
-    // ENG-752: the media reference check, so a replaced avatar is deleted
-    // only when no forum post photo, event cover or community cover still
-    // shows the same key.
-    private readonly slotPhotoKeys: SlotPhotoKeysService,
+    // F10: the avatar slot. Retires a replaced avatar after commit through
+    // the media reference check (ENG-752), and forgets an owner-free avatar
+    // key's registry row with its object (SEC-136).
+    private readonly imageSlots: ImageSlots,
     // Members-only images: the opt-in public page emits public copies of the
     // avatar and work images. `updateMe` drops them once they go out of date
     // (hygiene only: the files route already stops serving them).
@@ -1181,21 +1172,17 @@ export class ProfilesService {
    * (`Report.subjectId`), so both are checked and the strongest state wins —
    * either a hide or a removal takes the profile down for a non-staff,
    * non-owner viewer (callers gate the owner/staff bypass before calling).
+   * The member subject and its two keys live in `MEMBER_MODERATION_SUBJECT`.
    */
   private async assertNotTakenDown(
     slug: string,
     userId: string,
   ): Promise<void> {
-    const subjectIds = [slug, userId];
-    const states = await this.contentModeration.statesForAnyType(
-      [ProfilesService.MEMBER_SUBJECT_TYPE],
-      subjectIds,
+    const isTakenDown = await MEMBER_MODERATION_SUBJECT.isTakenDown(
+      this.contentModeration,
+      { slug, userId },
     );
-    const takenDown = subjectIds.some((subjectId) => {
-      const state = states.get(subjectId);
-      return !!state && (state.hidden || state.removed);
-    });
-    if (takenDown) {
+    if (isTakenDown) {
       throw new NotFoundException('Profile not found');
     }
   }
@@ -1226,25 +1213,10 @@ export class ProfilesService {
   private async dropTakenDown<T extends { slug: string; userId: string }>(
     candidates: T[],
   ): Promise<T[]> {
-    if (!candidates.length) {
-      return candidates;
-    }
-    const states = await this.contentModeration.statesForAnyType(
-      [ProfilesService.MEMBER_SUBJECT_TYPE],
-      candidates.flatMap((candidate) => [candidate.slug, candidate.userId]),
+    return MEMBER_MODERATION_SUBJECT.dropTakenDown(
+      this.contentModeration,
+      candidates,
     );
-    if (!states.size) {
-      return candidates;
-    }
-    return candidates.filter((candidate) => {
-      const isTakenDown = [candidate.slug, candidate.userId].some(
-        (subjectId) => {
-          const state = states.get(subjectId);
-          return !!state && (state.hidden || state.removed);
-        },
-      );
-      return !isTakenDown;
-    });
   }
 
   async updateMe(
@@ -1380,73 +1352,57 @@ export class ProfilesService {
     if (shouldLeavePhotoFramingOut) {
       Reflect.deleteProperty(profile, 'photoFraming');
     }
-    try {
-      // A changed avatar always saves inside a transaction, so the explicit
-      // framing reset below commits atomically with the new avatar. Setting
-      // `photoFraming = null` on the entity is not enough on its own: when
-      // save's internal re-read already sees NULL, TypeORM leaves the column
-      // out of its UPDATE, and a framing for the OLD photo committed between
-      // that re-read and the UPDATE would survive onto the new one. The
-      // explicit UPDATE runs after the save's UPDATE, inside the same
-      // transaction: a framing write that committed earlier is cleared here,
-      // and one that arrives later blocks on this row lock, then matches zero
-      // rows against the new `avatar_url` and answers 409.
-      if (archivedStatus || hasAvatarChanged) {
-        await this.dataSource.transaction(async (manager) => {
-          await manager.save(profile);
-          if (archivedStatus) {
-            await manager.save(archivedStatus);
-          }
-          if (hasAvatarChanged) {
-            await manager.update(Profile, { userId }, { photoFraming: null });
-          }
-        });
-      } else {
-        await this.profiles.save(profile);
-      }
-    } finally {
-      if (shouldLeavePhotoFramingOut) {
-        profile.photoFraming = loadedPhotoFraming;
-      }
-    }
-    if (featuredCommunityIds !== undefined) {
-      await this.writeFeaturedCommunities(userId, featuredCommunityIds);
-    }
-    // Delete-on-replace: once the new avatar has committed, the object the old
-    // `avatarUrl` referenced may be orphaned. Only when it actually changed
-    // AND was one of our bucket objects: an external Google/Unsplash URL is
-    // never ours to delete. ENG-752: a legacy `avatars/<userId>/` key can
-    // also sit on a forum post photo, event cover or community cover (those
-    // slots keep the key as sent), so the delete goes through the orphan
-    // sweep's reference check and keeps any key another row still shows.
-    // Best-effort + post-commit: a storage hiccup must never fail the
-    // profile update.
-    if (previousAvatarUrl && previousAvatarUrl !== profile.avatarUrl) {
+    // F10: the avatar is an image slot. The ownership interceptor already
+    // ran the strict rule on this request, so the slot stores the value as
+    // sent and records the avatar this save replaces. Once the save (and the
+    // featured community pins) committed, the replaced avatar is retired:
+    // deleted only when it was one of our bucket objects and the orphan
+    // sweep's reference check finds no other row showing it (ENG-752: a
+    // legacy `avatars/<userId>/` key can also sit on a forum post photo,
+    // event cover or community cover). Retiring an owner-free avatar key
+    // also forgets its registry row and crop, so `GET /files/*` answers it
+    // with a 404 at once. Best effort and post-commit: a storage hiccup never
+    // fails the profile update.
+    const avatarWrite = this.imageSlots.begin(userId);
+    await avatarWrite.accept(
+      profile.avatarUrl,
+      [previousAvatarUrl],
+      IMAGE_SLOT_POLICIES['profile-avatar'],
+    );
+    await avatarWrite.commit(async () => {
       try {
-        const deletableAvatarUrls =
-          await this.slotPhotoKeys.replacedPhotosSafeToDelete([
-            previousAvatarUrl,
-          ]);
-        const deletedAvatarUrls: string[] = [];
-        for (const deletableAvatarUrl of deletableAvatarUrls) {
-          await this.storage.deleteObjectByReference(deletableAvatarUrl);
-          deletedAvatarUrls.push(deletableAvatarUrl);
+        // A changed avatar always saves inside a transaction, so the explicit
+        // framing reset below commits atomically with the new avatar. Setting
+        // `photoFraming = null` on the entity is not enough on its own: when
+        // save's internal re-read already sees NULL, TypeORM leaves the column
+        // out of its UPDATE, and a framing for the OLD photo committed between
+        // that re-read and the UPDATE would survive onto the new one. The
+        // explicit UPDATE runs after the save's UPDATE, inside the same
+        // transaction: a framing write that committed earlier is cleared here,
+        // and one that arrives later blocks on this row lock, then matches zero
+        // rows against the new `avatar_url` and answers 409.
+        if (archivedStatus || hasAvatarChanged) {
+          await this.dataSource.transaction(async (manager) => {
+            await manager.save(profile);
+            if (archivedStatus) {
+              await manager.save(archivedStatus);
+            }
+            if (hasAvatarChanged) {
+              await manager.update(Profile, { userId }, { photoFraming: null });
+            }
+          });
+        } else {
+          await this.profiles.save(profile);
         }
-        // An owner-free avatar key's registry row (and any crop on it) goes
-        // with the object, so `GET /files/*` answers it with a 404 at once.
-        // A no-op for a legacy key. Only keys actually deleted: a kept key
-        // keeps its owner.
-        if (deletedAvatarUrls.length > 0) {
-          await this.memberStorageKeys.forgetDeletedKeys(deletedAvatarUrls);
+      } finally {
+        if (shouldLeavePhotoFramingOut) {
+          profile.photoFraming = loadedPhotoFraming;
         }
-      } catch (error) {
-        this.logger.warn(
-          `Failed to delete replaced avatar object for member ${userId}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
       }
-    }
+      if (featuredCommunityIds !== undefined) {
+        await this.writeFeaturedCommunities(userId, featuredCommunityIds);
+      }
+    });
     await this.discardOutdatedPublicProfileCopies(profile, {
       previousAvatarUrl,
       wasPhotoVisible,

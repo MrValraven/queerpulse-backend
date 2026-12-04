@@ -144,7 +144,7 @@ describe('MemberSuggestionsService', () => {
   };
   let blockFilter: { excludeHidden: jest.Mock };
   let hiddenFrom: { excludeHiddenFrom: jest.Mock };
-  let contentModeration: { statesForAnyType: jest.Mock };
+  let contentModeration: { statesFor: jest.Mock };
   let vouchService: { getVouchCounts: jest.Mock };
   let insertBuilder: InsertBuilderStub;
 
@@ -173,7 +173,7 @@ describe('MemberSuggestionsService', () => {
     blockFilter = { excludeHidden: jest.fn() };
     hiddenFrom = { excludeHiddenFrom: jest.fn() };
     contentModeration = {
-      statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+      statesFor: jest.fn().mockResolvedValue(new Map()),
     };
     // The card's vouch number now comes from here, block-severed, rather than
     // from the block-blind `profile.vouch_count` column. An empty map is the
@@ -371,7 +371,7 @@ describe('MemberSuggestionsService', () => {
         profileBuilders.push(builder);
         return builder;
       });
-      contentModeration.statesForAnyType.mockResolvedValue(
+      contentModeration.statesFor.mockResolvedValue(
         new Map([['ana-costa', { hidden: true, removed: false }]]),
       );
 
@@ -390,11 +390,32 @@ describe('MemberSuggestionsService', () => {
         profileBuilders.push(builder);
         return builder;
       });
-      contentModeration.statesForAnyType.mockResolvedValue(
+      contentModeration.statesFor.mockResolvedValue(
         new Map([['candidate-1', { hidden: false, removed: true }]]),
       );
 
       await expect(service.suggest(VIEWER_ID)).resolves.toEqual([]);
+    });
+
+    // F37n: one member subject read over both keys of every candidate.
+    it('reads the takedown under each candidate slug and user id in one lookup', async () => {
+      seedSharedCommunity(['candidate-1']);
+      profiles.createQueryBuilder.mockImplementation(() => {
+        const builder = new QueryBuilderStub();
+        builder.rows = [
+          profileFixture({ userId: 'candidate-1', slug: 'ana-costa' }),
+        ];
+        profileBuilders.push(builder);
+        return builder;
+      });
+
+      await service.suggest(VIEWER_ID);
+
+      expect(contentModeration.statesFor).toHaveBeenCalledTimes(1);
+      expect(contentModeration.statesFor).toHaveBeenCalledWith('member', [
+        'ana-costa',
+        'candidate-1',
+      ]);
     });
   });
 

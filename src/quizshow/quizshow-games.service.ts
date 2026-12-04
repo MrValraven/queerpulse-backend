@@ -2,7 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { isUUID } from 'class-validator';
 import { DataSource, EntityManager } from 'typeorm';
 import { ModAuditService } from '../moderation/mod-audit.service';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { QuizshowQuizRecord } from './entities/quizshow-quiz.entity';
 import { QuizshowAccessService } from './quizshow-access.service';
 import {
@@ -256,10 +257,11 @@ export class QuizshowGamesService {
     );
     for (const round of inputShape.rounds) {
       for (const question of round.questions) {
-        assertNoForeignUploadIntroduced(
+        checkImageSlot(
           userId,
           question.mediaRef,
           storedMediaRefs,
+          IMAGE_SLOT_POLICIES['shared-image'],
         );
       }
     }

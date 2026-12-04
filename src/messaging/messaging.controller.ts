@@ -79,6 +79,7 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * `join/:token` param guard (messaging scan section 8, item 12):
@@ -953,6 +954,7 @@ export class ConversationsController {
    * posts a `group_renamed`/`group_photo_changed`/`group_description_changed`
    * pill per changed field.
    */
+  @AcceptsStorageKeys('shared-upload')
   @Throttle({ default: { limit: 30, ttl: seconds(60) } })
   @Patch(':id')
   @ApiOperation({

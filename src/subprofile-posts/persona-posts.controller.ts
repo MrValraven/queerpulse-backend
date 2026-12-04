@@ -33,6 +33,7 @@ import { CreatePersonaPostDto } from './dto/create-persona-post.dto';
 import { ListPersonaPostsQuery } from './dto/list-persona-posts.query';
 import { PersonaPost, PersonaPostPage } from './persona-post-response';
 import { SubprofilePostsService } from './subprofile-posts.service';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 // Studio v3 persona posts on a persona. `ActiveMemberGuard` is bound at the
 // class level; the list carries `@Public()` (which that guard steps aside
@@ -62,6 +63,7 @@ export class PersonaPostsController {
 
   // Named `create` on purpose: `PERSONA_SCOPED_KEY_HANDLERS` lists
   // `PersonaPostsController.create`, so a persona photo key may ride here.
+  @AcceptsStorageKeys('persona')
   @Post(':id/posts')
   @UseGuards(NotRestrictedGuard)
   @HttpCode(HttpStatus.CREATED)

@@ -47,6 +47,7 @@ import type {
   QuizshowImportSource,
   QuizshowResultsResponse,
 } from './quizshow.contract';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Pulse Live games that belong to a member and need no event: the member's
@@ -110,6 +111,7 @@ export class QuizshowGamesController {
     return this.gamesService.getGame(gameId, user.userId);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Put(':gameId')
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({

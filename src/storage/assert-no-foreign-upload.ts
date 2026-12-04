@@ -1,15 +1,8 @@
 import { ForbiddenException } from '@nestjs/common';
 import { codedErrorBody, PLATFORM_ERROR_CODE } from '../common/coded-error';
+import { KEY_SCOPES, keyScopeOf } from './key-scopes';
 import { getMemberKeyOwner } from './member-storage-key-owners';
-import {
-  isHomepageLandingScopedKey,
-  isMemberAvatarKey,
-  isPersonaScopedKey,
-  isPublicCopyKey,
-  isStudioLandingScopedKey,
-  isStudioSceneScopedKey,
-  storageKeyOwnerId,
-} from './storage-key';
+import { isPersonaScopedKey, storageKeyOwnerId } from './storage-key';
 
 // SEC-136: the refusal for an owner-free member avatar key, the code and
 // sentence `StorageKeyOwnershipInterceptor` sends for the same case.
@@ -17,6 +10,20 @@ const MEMBER_AVATAR_NOT_YOURS_BODY = codedErrorBody(
   PLATFORM_ERROR_CODE.UPLOAD_NOT_YOURS,
   'Referenced upload does not belong to you',
 );
+
+// The plain refusal: the interceptor's wording, deliberately free of the
+// owner's id so a 403 cannot confirm who uploaded a key.
+const FOREIGN_UPLOAD_SENTENCE = 'Referenced upload does not belong to you';
+
+export interface ForeignUploadCheckOptions {
+  /**
+   * Reads the owner of an owner-free member avatar key. Defaults to the
+   * in-process owner memo (`getMemberKeyOwner`); a caller that loaded the
+   * registry itself passes its own lookup so the answer does not depend on
+   * the memo.
+   */
+  ownerOfMemberKey?: (storageKey: string) => string | null | undefined;
+}
 
 /**
  * Shared service-side backstop for the multi-editor image surfaces listed in
@@ -44,40 +51,52 @@ const MEMBER_AVATAR_NOT_YOURS_BODY = codedErrorBody(
  * the memo names the requester; a foreign, ownerless or unknown key is
  * refused with the `UPLOAD_NOT_YOURS` code. This stays synchronous: an
  * unknown key is refused, never looked up, so the check fails closed.
+ * `options.ownerOfMemberKey` replaces the memo with the caller's own owner
+ * lookup (the image slot service loads the registry rows itself).
+ *
+ * Every key scope (`key-scopes.ts`) answers through its `serviceRule`: the
+ * persona, studio scene, studio landing, homepage landing and public copy
+ * scopes name no uploader, so a key of theirs is allowed only where it is
+ * already stored; the VJ scopes are unchecked; member avatars follow the
+ * registry rule above. A scope's `isServiceRefusalCoded` picks the coded
+ * refusal body over the plain sentence.
  */
 export function assertNoForeignUploadIntroduced(
   requesterUserId: string,
   incoming: string | null | undefined,
   alreadyStored: readonly (string | null | undefined)[],
+  options: ForeignUploadCheckOptions = {},
 ): void {
   if (!incoming) {
     return;
   }
-  // T17: a persona-scoped key names no uploader (`storageKeyOwnerId` is null
-  // for it), so it is allowed only where it is already stored. Studio
-  // discovery: so is a scene-scoped key, and so is a landing-scoped key.
-  // Homepage landing: so is a homepage-landing-scoped key. Members-only
-  // images: so is a public copy key, which only the server mints.
-  if (
-    isPersonaScopedKey(incoming) ||
-    isStudioSceneScopedKey(incoming) ||
-    isStudioLandingScopedKey(incoming) ||
-    isHomepageLandingScopedKey(incoming) ||
-    isPublicCopyKey(incoming)
-  ) {
-    if (alreadyStored.includes(incoming)) {
-      return;
+  const scope = keyScopeOf(incoming);
+  if (scope !== null) {
+    const scopeSpec = KEY_SCOPES[scope];
+    switch (scopeSpec.serviceRule) {
+      case 'unchecked':
+        return;
+      case 'already-stored':
+        if (alreadyStored.includes(incoming)) {
+          return;
+        }
+        break;
+      case 'already-stored-or-registry-owner': {
+        if (alreadyStored.includes(incoming)) {
+          return;
+        }
+        const ownerOfMemberKey = options.ownerOfMemberKey ?? getMemberKeyOwner;
+        if (ownerOfMemberKey(incoming) === requesterUserId) {
+          return;
+        }
+        break;
+      }
     }
-    throw new ForbiddenException('Referenced upload does not belong to you');
-  }
-  if (isMemberAvatarKey(incoming)) {
-    if (alreadyStored.includes(incoming)) {
-      return;
-    }
-    if (getMemberKeyOwner(incoming) === requesterUserId) {
-      return;
-    }
-    throw new ForbiddenException(MEMBER_AVATAR_NOT_YOURS_BODY);
+    throw new ForbiddenException(
+      scopeSpec.isServiceRefusalCoded
+        ? MEMBER_AVATAR_NOT_YOURS_BODY
+        : FOREIGN_UPLOAD_SENTENCE,
+    );
   }
   const ownerUserId = storageKeyOwnerId(incoming);
   if (ownerUserId === null || ownerUserId === requesterUserId) {
@@ -86,9 +105,7 @@ export function assertNoForeignUploadIntroduced(
   if (alreadyStored.includes(incoming)) {
     return;
   }
-  // Same wording as the interceptor's, and deliberately free of the owner's id
-  // so a 403 cannot confirm who uploaded a key.
-  throw new ForbiddenException('Referenced upload does not belong to you');
+  throw new ForbiddenException(FOREIGN_UPLOAD_SENTENCE);
 }
 
 /**
@@ -99,7 +116,7 @@ export function assertNoForeignUploadIntroduced(
  * requester belongs to the persona the key is registered to. The caller
  * then copies it to a key of its own (`PersonaImageKeysService`), so one key
  * is never shown by two personas. Every other value follows
- * `assertNoForeignUploadIntroduced` exactly.
+ * `assertNoForeignUploadIntroduced` exactly, `options` included.
  */
 export async function assertNoForeignUploadIntroducedForPersona(
   requesterUserId: string,
@@ -109,6 +126,7 @@ export async function assertNoForeignUploadIntroducedForPersona(
     storageKey: string,
     userId: string,
   ) => Promise<boolean>,
+  options: ForeignUploadCheckOptions = {},
 ): Promise<void> {
   if (
     incoming &&
@@ -118,5 +136,10 @@ export async function assertNoForeignUploadIntroducedForPersona(
   ) {
     return;
   }
-  assertNoForeignUploadIntroduced(requesterUserId, incoming, alreadyStored);
+  assertNoForeignUploadIntroduced(
+    requesterUserId,
+    incoming,
+    alreadyStored,
+    options,
+  );
 }

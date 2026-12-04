@@ -1,4 +1,5 @@
 import { photoVisibleSql } from '../common/member-ref';
+import { EVENT_MODERATION_SUBJECT_TYPE } from '../events/event-read-surfaces';
 import { isHomepageLandingScopedKey } from './storage-key';
 
 /**
@@ -84,7 +85,7 @@ export const SERVABLE_HOMEPAGE_LANDING_KEY_SQL = `SELECT 1 AS "found"
        AND COALESCE(e."end_at", e."start_at") > now()
        AND NOT EXISTS (
          SELECT 1 FROM "content_moderation" moderation
-          WHERE moderation."subject_type" = 'event'
+          WHERE moderation."subject_type" = '${EVENT_MODERATION_SUBJECT_TYPE}'
             AND moderation."subject_id" = e."id"::text
             AND (moderation."hidden_at" IS NOT NULL
               OR moderation."removed_at" IS NOT NULL)

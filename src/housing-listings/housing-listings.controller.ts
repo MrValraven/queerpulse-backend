@@ -37,6 +37,7 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Member-facing housing listings. `GET/PATCH/DELETE /housing-listings/:ref`
@@ -102,6 +103,7 @@ export class HousingListingsController {
     return this.service.getByRef(ref, user.userId);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':ref')
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({ summary: "Update one of the member's own housing listings" })

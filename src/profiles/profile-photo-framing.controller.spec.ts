@@ -2,7 +2,6 @@ import { RequestMethod } from '@nestjs/common';
 import type { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { ConnectionsService } from '../connections/connections.service';
 import { EventsService } from '../events/events.service';
-import { allowsSharedUploads } from '../storage/shared-upload-handlers';
 import type { UpdateMemberPhotoFramingDto } from './dto/update-member-photo-framing.dto';
 import { LastActiveService } from './last-active.service';
 import { NowInsightsService } from './now-insights.service';
@@ -61,11 +60,5 @@ describe('ProfilesController.updatePhotoFraming', () => {
   it('is mounted at PATCH me/photo-framing', () => {
     expect(Reflect.getMetadata('path', handler)).toBe('me/photo-framing');
     expect(Reflect.getMetadata('method', handler)).toBe(RequestMethod.PATCH);
-  });
-
-  it('keeps the strict upload-ownership rule (own avatar only)', () => {
-    expect(
-      allowsSharedUploads('ProfilesController', 'updatePhotoFraming'),
-    ).toBe(false);
   });
 });

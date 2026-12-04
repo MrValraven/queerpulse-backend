@@ -36,6 +36,7 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 // ActiveMemberGuard runs first (a suspended moderator is locked out), then
 // StaffRolesGuard requires the `magazine_editor` staff role (admins are a
@@ -91,6 +92,7 @@ export class AdminMagazineDecksController {
     return this.magazine.getDeckIssueLink(id);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Post()
   @ApiOperation({ summary: 'Create a draft magazine deck.' })
   @ApiCreatedResponse({ description: 'The created draft deck.' })
@@ -100,6 +102,7 @@ export class AdminMagazineDecksController {
     return this.magazine.createDeck(dto, user.userId);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':id')
   @ApiOperation({
     summary: 'Update a draft magazine deck, or take a published deck down.',

@@ -2,7 +2,6 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Between, In, IsNull, Repository } from 'typeorm';
-import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { gatheringPath } from './event-paths';
 import { NotificationDeliveryService } from '../notifications/notification-delivery.service';
@@ -19,17 +18,13 @@ import {
 } from './entities/member-event-reminder-preferences.entity';
 import { EventRsvp, RsvpStatus } from './entities/event-rsvp.entity';
 import { Event, EventStatus } from './entities/event.entity';
+import { EventAudienceGateService } from './event-audience-gate.service';
+import { EventReadScopeService } from './event-read-scope.service';
 
 // The widest lead a member can choose (1 week). Only events starting within
 // this horizon can have a reminder due, so the sweep never scans further out.
 const MAX_REMINDER_LEAD_MS = 10080 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
-
-// The taxonomy code a moderator takedown is recorded under for a gathering,
-// the same value `EventsService.SUBJECT_TYPE` uses for the public
-// browse/search/detail gate. Kept as its own constant here because that one
-// is private to `EventsService`.
-const EVENT_MODERATION_SUBJECT_TYPE = 'event';
 
 // Raw row shape from the batched claim UPDATE's RETURNING clause. Column
 // names are the actual (snake_case) DB columns; the entity's camelCase names
@@ -55,9 +50,11 @@ export class EventRemindersService {
     private readonly notificationDelivery: NotificationDeliveryService,
     private readonly notificationPreferences: NotificationPreferencesService,
     // ENG-482: a moderator takedown must stop this sweep from reminding
-    // anyone about the gathering. `EventsModule` already imports
-    // `ContentModerationModule`.
-    private readonly contentModeration: ContentModerationService,
+    // anyone about the gathering (`reminderFanOut`).
+    private readonly readScope: EventReadScopeService,
+    // F46: the space rule per recipient (`reminderFanOut` places it at this
+    // site), so a member who left a space stops hearing about its events.
+    private readonly audienceGate: EventAudienceGateService,
   ) {}
 
   // Every 5 minutes, not every 30. The sweep fires a reminder once `now` has
@@ -96,20 +93,14 @@ export class EventRemindersService {
       return;
     }
 
-    // ENG-482: a hidden or removed gathering must stop sending reminders. This
-    // reads the moderation state for the whole batch in one query and drops
-    // matches BEFORE the RSVP claim below runs, so a taken-down event's
-    // `reminder_sent_at` is never claimed for it. If it did get claimed here,
-    // a gathering staff later restores would stay silently un-reminded, since
-    // the claim guard never fires twice for the same RSVP.
-    const moderationStates = await this.contentModeration.statesFor(
-      EVENT_MODERATION_SUBJECT_TYPE,
-      upcomingCandidates.map((event) => event.id),
-    );
-    const upcoming = upcomingCandidates.filter((event) => {
-      const moderation = moderationStates.get(event.id);
-      return !moderation?.hidden && !moderation?.removed;
-    });
+    // ENG-482: a hidden or removed gathering must stop sending reminders. The
+    // `reminderFanOut` surface reads the moderation state for the whole batch
+    // in one query and drops matches BEFORE the RSVP claim below runs, so a
+    // taken-down event's `reminder_sent_at` is never claimed for it. If it did
+    // get claimed here, a gathering staff later restores would stay silently
+    // un-reminded, since the claim guard never fires twice for the same RSVP.
+    const readScope = await this.readScope.open('reminderFanOut', null);
+    const upcoming = (await readScope.keep(upcomingCandidates)).events;
     if (upcoming.length === 0) {
       return;
     }
@@ -119,13 +110,17 @@ export class EventRemindersService {
     // who are going/maybe and have not yet been reminded (the same predicate
     // the per-event fetch used), then group by event in memory so each event
     // still sees exactly its own pending RSVPs below.
-    const pendingRsvps = await this.rsvps.find({
+    const pendingRsvpCandidates = await this.rsvps.find({
       where: {
         eventId: In(upcoming.map((event) => event.id)),
         status: In([RsvpStatus.Going, RsvpStatus.Maybe]),
         reminderSentAt: IsNull(),
       },
     });
+    const pendingRsvps = await this.insideHostingSpaces(
+      upcoming,
+      pendingRsvpCandidates,
+    );
     const pendingRsvpsByEventId = new Map<string, EventRsvp[]>();
     for (const rsvp of pendingRsvps) {
       const bucket = pendingRsvpsByEventId.get(rsvp.eventId);
@@ -151,6 +146,50 @@ export class EventRemindersService {
         );
       }
     }
+  }
+
+  /**
+   * `rsvps` without the ones whose holder no longer stands in the space that
+   * leads their event (F46, the space rule by effective role, the
+   * `reminderFanOut` row's `site`). The host and co-hosts pass. A refused
+   * RSVP is left unclaimed, so a member who rejoins the space before the
+   * doors open still gets their reminder. Batched in
+   * `EventAudienceGateService.candidatesInsideHostingSpaces`; no read at all
+   * when no due event names a lead community.
+   */
+  private async insideHostingSpaces(
+    events: readonly Event[],
+    rsvps: EventRsvp[],
+  ): Promise<EventRsvp[]> {
+    const communityLedEvents = events.filter(
+      (event) => event.communityId !== null && event.communityId !== undefined,
+    );
+    if (!communityLedEvents.length || !rsvps.length) {
+      return rsvps;
+    }
+    const communityLedEventIds = new Set(
+      communityLedEvents.map((event) => event.id),
+    );
+    const candidateUserIdsByEventId = new Map<string, string[]>();
+    for (const rsvp of rsvps) {
+      if (!communityLedEventIds.has(rsvp.eventId)) continue;
+      const bucket = candidateUserIdsByEventId.get(rsvp.eventId);
+      if (bucket) {
+        bucket.push(rsvp.userId);
+      } else {
+        candidateUserIdsByEventId.set(rsvp.eventId, [rsvp.userId]);
+      }
+    }
+    const admittedByEventId =
+      await this.audienceGate.candidatesInsideHostingSpaces(
+        communityLedEvents,
+        candidateUserIdsByEventId,
+      );
+    return rsvps.filter(
+      (rsvp) =>
+        !communityLedEventIds.has(rsvp.eventId) ||
+        (admittedByEventId.get(rsvp.eventId)?.has(rsvp.userId) ?? false),
+    );
   }
 
   private async remindForEvent(

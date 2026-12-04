@@ -8,7 +8,8 @@ import { isUniqueViolation } from '../common/db-errors';
 import { Repository } from 'typeorm';
 import { DEFAULT_LIST_LIMIT } from '../common/pagination';
 import { allocateUniqueSlug, slugify } from '../common/slug.util';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { Changemaker, ChangemakerStatus } from './entities/changemaker.entity';
 import {
   CHANGEMAKER_SETTINGS_ID,
@@ -98,10 +99,15 @@ export class ChangemakersService {
     dto: CreateChangemakerDto,
   ): Promise<ChangemakerDTO> {
     // No stored baseline on create, so any foreign image key is refused (see
-    // `assertNoForeignUploadIntroduced`). The admin create form presigns its
+    // `checkImageSlot`). The admin create form presigns its
     // own upload in the acting admin's session, so `owner === requester` and a
     // legitimate create passes; only a copied foreign key is blocked.
-    assertNoForeignUploadIntroduced(requesterUserId, dto.imageUrl, []);
+    checkImageSlot(
+      requesterUserId,
+      dto.imageUrl,
+      [],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     const saved = await this.createWithUniqueSlug(dto);
     return toChangemakerDTO(saved);
   }
@@ -114,9 +120,12 @@ export class ChangemakersService {
     const profile = await this.requireById(id);
     // Runs BEFORE mutating: any admin may re-save the image another admin
     // sourced, but may not point it at a NEW foreign key.
-    assertNoForeignUploadIntroduced(requesterUserId, dto.imageUrl, [
-      profile.imageUrl,
-    ]);
+    checkImageSlot(
+      requesterUserId,
+      dto.imageUrl,
+      [profile.imageUrl],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     Object.assign(profile, dto);
     const saved = await this.changemakers.save(profile);
     return toChangemakerDTO(saved);

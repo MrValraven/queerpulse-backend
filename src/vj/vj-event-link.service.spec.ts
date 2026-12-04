@@ -552,7 +552,7 @@ describe('VjEventLinkService', () => {
 
       expect(manager.query).toHaveBeenCalledWith(VJ_UPCOMING_EVENTS_SQL);
       expect(VJ_UPCOMING_EVENTS_SQL).toContain(
-        `WHERE "event"."status" = 'published' AND "event"."visibility" IN ('public', 'members') AND "event"."start_at" >= now() - interval '12 hours' AND COALESCE("event"."end_at", "event"."start_at" + interval '6 hours') >= now()`,
+        `WHERE ("event"."status" = 'published' AND "event"."visibility" IN ('public', 'members')) AND "event"."start_at" >= now() - interval '12 hours' AND COALESCE("event"."end_at", "event"."start_at" + interval '6 hours') >= now()`,
       );
       expect(VJ_UPCOMING_EVENTS_SQL).toContain(
         'ORDER BY "event"."start_at" ASC, "event"."id" ASC\nLIMIT 50',
@@ -804,7 +804,7 @@ describe('VjEventLinkService', () => {
         '"content_moderation"',
       );
       expect(VJ_MEMBER_WITHHELD_EVENT_IDS_SQL).toContain(
-        '"host_community"."parent_id" IS NOT NULL',
+        '"event_space"."parent_id" IS NOT NULL',
       );
       expect(VJ_MEMBER_WITHHELD_EVENT_IDS_SQL).not.toMatch(
         /rsvp|cohost|persona|attendee|host_id|address/i,

@@ -1,13 +1,11 @@
-import {
-  SubprofileStatus,
-  SubprofileVisibility,
-} from '../subprofiles/entities/subprofile.entity';
-import { personaCreatorActiveSql } from '../subprofiles/persona-creator-gates';
-import { SUBPROFILE_MODERATION_SUBJECT_TYPE } from '../subprofiles/subprofile-takedown';
+import { personaPublicVisibilitySql } from '../subprofiles/persona-public-visibility';
 import {
   StudioRelease,
   StudioReleaseStatus,
 } from './entities/studio-release.entity';
+
+/** The inner alias of the listenable rule's takedown subquery. */
+const STUDIO_PERSONA_MODERATION_ALIAS = 'studio_persona_moderation';
 
 /**
  * Studio v1: the one spelling of "this persona's releases can be heard".
@@ -28,16 +26,19 @@ import {
  * co-owner can neither upload to nor credit a playlist to a persona whose
  * creator's account is inactive until that account is active again.
  *
- * The takedown arm mirrors `SubprofilePublicReadService
- * .excludeModeratedSubprofiles`: hidden and removed both count, keyed by the
+ * The `listenable` variant of `PERSONA_PUBLIC_VISIBILITY`
+ * (`subprofiles/persona-public-visibility.ts`), whose row form is
+ * `isPersonaPubliclyVisible('listenable', ...)`. The takedown arm is
+ * `PERSONA_MODERATION_SUBJECT`: hidden and removed both count, keyed by the
  * persona's uuid as text. `personaAlias` is a literal alias from this
  * module's own query builders; member input never reaches it. Blocks are applied
  * separately with `BlockFilterService.excludeBlocked` on `"<alias>"."user_id"`,
  * since that one binds a parameter.
  */
 export function listenablePersonaSql(personaAlias: string): string {
-  return `(${listenablePersonaStateSql(personaAlias)}
-    AND ${personaCreatorActiveSql(personaAlias)})`;
+  return personaPublicVisibilitySql('listenable', personaAlias, {
+    moderationAlias: STUDIO_PERSONA_MODERATION_ALIAS,
+  });
 }
 
 /**
@@ -48,23 +49,13 @@ export function listenablePersonaSql(personaAlias: string): string {
  * the Notify me reminder discard): a creator's account pause, suspension or
  * erasure grace can end, so those statements wait for the persona itself to
  * change, and every reader still hides the persona through
- * `listenablePersonaSql` meanwhile.
+ * `listenablePersonaSql` meanwhile. The `listenableState` variant of
+ * `PERSONA_PUBLIC_VISIBILITY`.
  */
 export function listenablePersonaStateSql(personaAlias: string): string {
-  const persona = `"${personaAlias}"`;
-  return `(${persona}."status" = '${SubprofileStatus.Published}'
-    AND ${persona}."removed_at" IS NULL
-    AND ${persona}."handle" IS NOT NULL
-    AND ${persona}."visibility" = '${SubprofileVisibility.Open}'
-    AND NOT EXISTS (
-      SELECT 1 FROM "content_moderation" "studio_persona_moderation"
-       WHERE "studio_persona_moderation"."subject_type" = '${SUBPROFILE_MODERATION_SUBJECT_TYPE}'
-         AND "studio_persona_moderation"."subject_id" = ${persona}."id"::text
-         AND (
-           "studio_persona_moderation"."hidden_at" IS NOT NULL
-           OR "studio_persona_moderation"."removed_at" IS NOT NULL
-         )
-    ))`;
+  return personaPublicVisibilitySql('listenableState', personaAlias, {
+    moderationAlias: STUDIO_PERSONA_MODERATION_ALIAS,
+  });
 }
 
 /**
@@ -83,13 +74,19 @@ export function withdrawnReleaseSql(
   releaseAlias: string,
   personaAlias: string,
 ): string {
-  const release = `"${releaseAlias}"`;
-  return `(${release}."status" = '${StudioReleaseStatus.TakenDown}'
-    AND ${release}."published_at" IS NOT NULL
+  return `(${releaseWithdrawnWhileLiveSql(releaseAlias)}
     AND ${listenablePersonaSql(personaAlias)})`;
 }
 
-/** The release-row half of `withdrawnReleaseSql`, for a release already
+/** The release-row half of `withdrawnReleaseSql`. Its row form is
+ *  `isReleaseWithdrawnForListeners`, right below. */
+function releaseWithdrawnWhileLiveSql(releaseAlias: string): string {
+  const release = `"${releaseAlias}"`;
+  return `${release}."status" = '${StudioReleaseStatus.TakenDown}'
+    AND ${release}."published_at" IS NOT NULL`;
+}
+
+/** The row form of `releaseWithdrawnWhileLiveSql`, for a release already
  *  loaded; the persona half is a query (`isPersonaListenable`). */
 export function isReleaseWithdrawnForListeners(
   release: Pick<StudioRelease, 'status' | 'publishedAt'>,
@@ -105,18 +102,11 @@ export function isReleaseWithdrawnForListeners(
  * release has not come out, so the persona may still be a draft or set to
  * network or private; a link stops working once its owners remove the
  * persona or a moderator takes it down (the same hidden and removed rule
- * as `listenablePersonaSql`). Blocks are applied separately.
+ * as `listenablePersonaSql`). Blocks are applied separately. The
+ * `previewable` variant of `PERSONA_PUBLIC_VISIBILITY`.
  */
 export function previewablePersonaSql(personaAlias: string): string {
-  const persona = `"${personaAlias}"`;
-  return `(${persona}."removed_at" IS NULL
-    AND NOT EXISTS (
-      SELECT 1 FROM "content_moderation" "preview_persona_moderation"
-       WHERE "preview_persona_moderation"."subject_type" = '${SUBPROFILE_MODERATION_SUBJECT_TYPE}'
-         AND "preview_persona_moderation"."subject_id" = ${persona}."id"::text
-         AND (
-           "preview_persona_moderation"."hidden_at" IS NOT NULL
-           OR "preview_persona_moderation"."removed_at" IS NOT NULL
-         )
-    ))`;
+  return personaPublicVisibilitySql('previewable', personaAlias, {
+    moderationAlias: 'preview_persona_moderation',
+  });
 }

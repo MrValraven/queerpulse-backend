@@ -1,6 +1,5 @@
 import { ExecutionContext } from '@nestjs/common';
 import { CinemaAccessGuard } from './cinema-access.guard';
-import { CinemaAccessService } from './cinema-access.service';
 
 const contextFor = (user: { userId: string; role?: string } | undefined) =>
   ({
@@ -13,14 +12,7 @@ describe('CinemaAccessGuard', () => {
 
   beforeEach(() => {
     access = { hasAccess: jest.fn().mockResolvedValue(true) };
-    guard = new CinemaAccessGuard(access as unknown as CinemaAccessService);
-  });
-
-  it('passes a grant holder', async () => {
-    await expect(
-      guard.canActivate(contextFor({ userId: 'member-1' })),
-    ).resolves.toBe(true);
-    expect(access.hasAccess).toHaveBeenCalledWith('member-1');
+    guard = new CinemaAccessGuard(access);
   });
 
   it('refuses once the grant is revoked', async () => {

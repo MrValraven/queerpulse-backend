@@ -23,23 +23,13 @@ import {
 import { findPublicMediaReferenceValues } from './public-media-reference-route';
 import { findMemberKeyOwners } from './member-storage-keys.service';
 import { rememberMemberKeyOwners } from './member-storage-key-owners';
+import { runWithRequestMemberKeyOwners } from './request-member-key-owners';
 import { UPLOAD_ERROR_CODE } from './upload-error-codes';
+import { storageKeyGrantsOf } from './accepts-storage-keys.decorator';
+import { KEY_SCOPES, KeyGrant, keyScopeOf } from './key-scopes';
 import {
-  allowsPersonaScopedKeys,
-  allowsSharedUploads,
-  allowsStudioLandingScopedKeys,
-  allowsStudioSceneScopedKeys,
-  allowsVjKeys,
-} from './shared-upload-handlers';
-import {
-  isHomepageLandingScopedKey,
   isMemberAvatarKey,
   isMemberScopedKey,
-  isPersonaScopedKey,
-  isPublicCopyKey,
-  isStudioLandingScopedKey,
-  isStudioSceneScopedKey,
-  isVjKey,
   storageKeyOwnerId,
 } from './storage-key';
 
@@ -84,10 +74,16 @@ const UPLOAD_NOT_YOURS_BODY = codedErrorBody(
 // whichever form it arrived in.
 //
 // The multi-editor case that exemption was protecting (a moderator re-saving a
-// community whose cover another moderator uploaded) survives as an ENUMERATED
-// per-handler allowance — see `shared-upload-handlers.ts`, which also records
-// the intended end state: the service compares against the entity's currently
-// stored value and allows a foreign key only when it is unchanged.
+// community whose cover another moderator uploaded) survives as a DECLARED
+// per-handler allowance. Every allowance this interceptor honours comes from
+// `@AcceptsStorageKeys(...)` on the handler method (see
+// `accepts-storage-keys.decorator.ts`), read off the handler function Nest is
+// about to run. A renamed controller or method keeps its declaration, and no
+// name can borrow another handler's. The golden list of declarations, with
+// the service check each one pairs with, is
+// `key-scopes.coverage.spec.ts`. The intended end state for 'shared-upload':
+// the service compares against the entity's currently stored value and allows
+// a foreign key only when it is unchanged.
 //
 // 3. RESOLVE public media references (SEC-01 / SEC-04). A public read renders a
 //    forum, listing or review photo by an opaque reference
@@ -110,7 +106,9 @@ const UPLOAD_NOT_YOURS_BODY = codedErrorBody(
 //    on every request that carries one, so a cold owner memo after a restart
 //    never refuses a member's own avatar. The owners found are remembered
 //    (`rememberMemberKeyOwners`) for the synchronous service backstop
-//    `assertNoForeignUploadIntroduced`, and the walk then holds each key to
+//    `assertNoForeignUploadIntroduced`, the handler runs inside a request
+//    scope holding the same owners (`request-member-key-owners.ts`, which
+//    `checkImageSlot` reads), and the walk then holds each key to
 //    the same rule as a legacy key with the owner the registry named. A key
 //    no row registers is refused on every route. A body that carries no such
 //    key costs no query and is checked synchronously, exactly as before.
@@ -141,18 +139,15 @@ const TOO_MANY_REFERENCES_BODY = codedErrorBody(
   'Request body references too many photos to verify',
 );
 
-// The only routes where a public media reference is rewritten to its
-// resolved `/files/<key>` URL, which the walk then treats with the route's
-// shared-upload allowance: the two listing photo framing saves, whose service
-// accepts a photo only when it is already in that listing's gallery
-// (`ListingsService.savePhotoFraming`) and echoes the gallery on the owner
-// wire. Every other route, shared or not, gets the bare key under the strict
-// owner rule, so a reference can never hand back somebody else's key.
-const REFERENCE_URL_REWRITE_HANDLERS: ReadonlySet<string> = new Set([
-  'ListingsController.updatePhotoFraming',
-  'AdminListingsController.updatePhotoFraming',
-]);
-
+// A public media reference is rewritten to its resolved `/files/<key>` URL,
+// which the walk then treats with the route's shared-upload allowance, only
+// on a handler granted 'listing-framing-reference-urls': the two listing
+// photo framing saves, whose service accepts a photo only when it is already
+// in that listing's gallery (`ListingsService.savePhotoFraming`) and echoes
+// the gallery on the owner wire. Every other route, shared or not, gets the
+// bare key under the strict owner rule, so a reference can never hand back
+// somebody else's key.
+//
 // The reference kinds a framing save addresses: a listing's gallery photos
 // and its own cover.
 const REFERENCE_URL_REWRITE_KINDS: ReadonlySet<PublicMediaReference['kind']> =
@@ -167,22 +162,10 @@ const MAX_TRAVERSAL_DEPTH = 15;
 
 type BodyContainer = Record<string, unknown> | unknown[];
 
-// What the handling route may reference beyond the requester's own uploads.
-// Resolved once per request (the handler is fixed for the whole body walk).
-interface UploadAllowances {
-  /** The `SHARED_UPLOAD_HANDLERS` exemption, see `shared-upload-handlers.ts`. */
-  sharedUploads: boolean;
-  /** T17: a persona-scoped key, see `PERSONA_SCOPED_KEY_HANDLERS`. */
-  personaScopedKeys: boolean;
-  /** Studio discovery: a scene-scoped key, see
-   *  `STUDIO_SCENE_SCOPED_KEY_HANDLERS`. */
-  studioSceneScopedKeys: boolean;
-  /** Studio landing v2: a landing-scoped key, see
-   *  `STUDIO_LANDING_SCOPED_KEY_HANDLERS`. */
-  studioLandingScopedKeys: boolean;
-  /** VJ: a clip or thumbnail key, see `VJ_KEY_HANDLERS`. */
-  vjKeys: boolean;
-}
+// What the handling route may reference beyond the requester's own uploads:
+// the grants its handler method declared with `@AcceptsStorageKeys(...)`.
+// Read once per request (the handler is fixed for the whole body walk).
+type HandlerGrants = ReadonlySet<KeyGrant>;
 
 @Injectable()
 export class StorageKeyOwnershipInterceptor implements NestInterceptor {
@@ -208,32 +191,17 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
     const requesterUserId = (request as { user?: { userId?: string } }).user
       ?.userId;
 
-    // Resolved per REQUEST, not per string: the handler is fixed for the whole
-    // body walk. Unknown handlers are not exempt (fail-closed).
-    // Read defensively: a hand-rolled `ExecutionContext` (unit tests, a
-    // future non-controller caller) may not implement these, and a missing
-    // name must fail CLOSED into the strict rule while the request carries on.
-    const controllerName =
-      typeof context.getClass === 'function'
-        ? context.getClass()?.name
-        : undefined;
-    const handlerName =
+    // Read once per REQUEST: the handler is fixed for the whole body walk.
+    // Only the handler function is read, never its class and never a name,
+    // so an undecorated handler gets the strict rule (fail-closed). Read
+    // defensively: a hand-rolled `ExecutionContext` (unit tests, a future
+    // non-controller caller) may not implement `getHandler`, and then the
+    // request carries on under the strict rule.
+    const grants: HandlerGrants = storageKeyGrantsOf(
       typeof context.getHandler === 'function'
-        ? context.getHandler()?.name
-        : undefined;
-    const allowances: UploadAllowances = {
-      sharedUploads: allowsSharedUploads(controllerName, handlerName),
-      personaScopedKeys: allowsPersonaScopedKeys(controllerName, handlerName),
-      studioSceneScopedKeys: allowsStudioSceneScopedKeys(
-        controllerName,
-        handlerName,
-      ),
-      studioLandingScopedKeys: allowsStudioLandingScopedKeys(
-        controllerName,
-        handlerName,
-      ),
-      vjKeys: allowsVjKeys(controllerName, handlerName),
-    };
+        ? context.getHandler()
+        : undefined,
+    );
 
     const walkBody = (memberKeyOwners: MemberKeyOwners): void => {
       if (typeof body === 'string') {
@@ -241,12 +209,12 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
         // the reference), but it is still ownership-checked.
         // `inspectString`'s normalized result is discarded here: a foreign
         // key throws in either form.
-        this.inspectString(body, requesterUserId, allowances, memberKeyOwners);
+        this.inspectString(body, requesterUserId, grants, memberKeyOwners);
       } else if (typeof body === 'object') {
         this.normalizeAndAssert(
           body as BodyContainer,
           requesterUserId,
-          allowances,
+          grants,
           memberKeyOwners,
           new Set(),
         );
@@ -277,7 +245,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
     if (memberAvatarKeys.size > 0) {
       // A signed-out caller owns no avatar, and outside a shared-upload route
       // the walk would refuse the key whatever its owner, so no lookup runs.
-      if (!requesterUserId && !allowances.sharedUploads) {
+      if (!requesterUserId && !grants.has('shared-upload')) {
         throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
       }
       if (memberAvatarKeys.size > MAX_MEMBER_AVATAR_KEYS_PER_BODY) {
@@ -292,16 +260,16 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
       this.resolveBodyKeys(
         body,
         references,
-        controllerName !== undefined &&
-          handlerName !== undefined &&
-          REFERENCE_URL_REWRITE_HANDLERS.has(
-            `${controllerName}.${handlerName}`,
-          ),
+        grants.has('listing-framing-reference-urls'),
       ),
     ).pipe(
       mergeMap((memberKeyOwners) => {
         walkBody(memberKeyOwners);
-        return next.handle();
+        // F9: the handler runs inside this request's owner scope, so the
+        // synchronous image slot check reads the owners read just above.
+        return runWithRequestMemberKeyOwners(memberKeyOwners, () =>
+          next.handle(),
+        );
       }),
     );
   }
@@ -416,7 +384,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
   // storage key (a missing row, an empty slot, an external URL) is refused
   // with the ownership code, as a foreign key is.
   //
-  // On a `REFERENCE_URL_REWRITE_HANDLERS` route, a listing gallery or cover
+  // On a 'listing-framing-reference-urls' route, a listing gallery or cover
   // reference is rewritten to the resolved `/files/<key>` URL, the form a
   // read rendered before references existed, so the walk gives it that
   // route's shared-upload allowance: a co-manager or an admin repositioning a
@@ -511,72 +479,47 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
   private inspectString(
     value: string,
     requesterUserId: string | undefined,
-    allowances: UploadAllowances,
+    grants: HandlerGrants,
     memberKeyOwners: MemberKeyOwners,
   ): string {
     const normalized = storageKeyFromImageUrl(value);
     const arrivedAsResolvedUrl = normalized !== value;
 
-    // T17: a persona-scoped key names no uploader, so the ownership rule
-    // below cannot see it (`storageKeyOwnerId` is null for it, which would
-    // read as "not one of our keys" and wave it through). It is refused on
-    // every route except `PERSONA_SCOPED_KEY_HANDLERS`, each of which checks
-    // the requester against the key's persona itself. Bare and URL forms
-    // alike: those checks are exact, so the form does not matter there.
-    if (isPersonaScopedKey(normalized)) {
-      if (requesterUserId && allowances.personaScopedKeys) {
-        return normalized;
+    // A key scope (`<prefix>/<uuid>/<uuid><ext>`, see `key-scopes.ts`) names
+    // no uploader, so the ownership rule below cannot see it
+    // (`storageKeyOwnerId` is null for it, which would read as "not one of
+    // our keys" and wave it through). Its row's `bodyRule` decides, in bare
+    // and URL forms alike:
+    // - 'granted-handlers' (persona, studio-scene, studio-landing, the three
+    //   VJ scopes): refused on every route except a handler declaring the
+    //   row's grant, whose service checks the key itself (the persona
+    //   editor writes and the crop and My uploads routes check the key's
+    //   persona or uploader; a scene or landing save keeps it only as the
+    //   stored value; a VJ handler checks shape, existence and magic bytes,
+    //   and the upload confirm checks VJ access).
+    // - 'refused-everywhere' (homepage-landing, public-copies): the server
+    //   mints and stores these itself (`LandingService`,
+    //   `PublicCopiesService`) and no client ever sends one back, so no
+    //   handler allowance applies.
+    // - 'registry-owner' (SEC-136 member avatars): see below.
+    const scope = keyScopeOf(normalized);
+    if (scope !== null) {
+      const bodyRule = KEY_SCOPES[scope].bodyRule;
+      if (bodyRule.kind === 'granted-handlers') {
+        if (requesterUserId && grants.has(bodyRule.grant)) {
+          return normalized;
+        }
+        throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
       }
-      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
-    }
-    // Studio discovery: a scene-scoped key names no uploader either. It is
-    // refused on every route except `STUDIO_SCENE_SCOPED_KEY_HANDLERS`,
-    // whose service keeps it only as the scene's stored cover.
-    if (isStudioSceneScopedKey(normalized)) {
-      if (requesterUserId && allowances.studioSceneScopedKeys) {
-        return normalized;
+      if (bodyRule.kind === 'refused-everywhere') {
+        throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
       }
-      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
-    }
-    // Studio landing v2: a landing-scoped key names no uploader either. It is
-    // refused on every route except `STUDIO_LANDING_SCOPED_KEY_HANDLERS`,
-    // whose service keeps it only as the slot's stored photo.
-    if (isStudioLandingScopedKey(normalized)) {
-      if (requesterUserId && allowances.studioLandingScopedKeys) {
-        return normalized;
-      }
-      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
-    }
-    // Homepage landing: a homepage-landing-scoped key names no uploader
-    // either. The server mints and stores it itself (`LandingService` copies
-    // the staff upload), and no client ever sends one back, so it is refused
-    // on every route with no handler allowance. Bare and URL forms alike.
-    if (isHomepageLandingScopedKey(normalized)) {
-      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
-    }
-    // Members-only images: a public copy key (`public-copies/...`) names no
-    // uploader either. `PublicCopiesService` mints it and records it in
-    // `public_copies` itself, and no client ever sends one back, so it is
-    // refused on every route with no handler allowance, exactly like the
-    // homepage rule above. Bare and URL forms alike.
-    if (isPublicCopyKey(normalized)) {
-      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
-    }
-    // VJ: a clip or thumbnail key names no uploader either. It is refused on
-    // every route except `VJ_KEY_HANDLERS`, whose service checks the key's
-    // shape, existence and magic bytes itself.
-    if (isVjKey(normalized)) {
-      if (requesterUserId && allowances.vjKeys) {
-        return normalized;
-      }
-      throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
-    }
-    // SEC-136: an owner-free member avatar key names nobody either. Its owner
-    // is the one `resolveBodyKeys` read from the registry for this request,
-    // and it then meets the member rule below exactly as a legacy key does,
-    // shared-upload allowance included. A key no row registers was never
-    // issued to anyone, so it is refused on every route, in both forms.
-    if (isMemberAvatarKey(normalized)) {
+      // SEC-136: an owner-free member avatar key names nobody either. Its
+      // owner is the one `resolveBodyKeys` read from the registry for this
+      // request, and it then meets the member rule exactly as a legacy key
+      // does, shared-upload allowance included. A key no row registers was
+      // never issued to anyone, so it is refused on every route, in both
+      // forms.
       if (!memberKeyOwners.has(normalized)) {
         throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
       }
@@ -584,7 +527,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
       if (requesterUserId && registeredOwnerId === requesterUserId) {
         return normalized;
       }
-      if (arrivedAsResolvedUrl && allowances.sharedUploads) {
+      if (arrivedAsResolvedUrl && grants.has('shared-upload')) {
         return normalized;
       }
       throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
@@ -598,12 +541,11 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
     // A storage key: enforce ownership. No authenticated user but the body
     // references a key is illegitimate too — there is no way to own one.
     if (!requesterUserId || ownerUserId !== requesterUserId) {
-      // The only exemption: an ENUMERATED multi-editor handler re-saving an
-      // image that was rendered to the requester (so it arrived as the
-      // resolved URL, not a bare key an attacker guessed). See
-      // `shared-upload-handlers.ts` — the service owns the unchanged-value
-      // check for these.
-      if (arrivedAsResolvedUrl && allowances.sharedUploads) {
+      // The only exemption: a multi-editor handler declaring 'shared-upload'
+      // re-saving an image that was rendered to the requester (so it arrived
+      // as the resolved URL, a form an attacker cannot get by guessing a bare
+      // key). The service owns the unchanged-value check for these.
+      if (arrivedAsResolvedUrl && grants.has('shared-upload')) {
         return normalized;
       }
       throw new ForbiddenException(UPLOAD_NOT_YOURS_BODY);
@@ -618,7 +560,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
   private normalizeAndAssert(
     container: BodyContainer,
     requesterUserId: string | undefined,
-    allowances: UploadAllowances,
+    grants: HandlerGrants,
     memberKeyOwners: MemberKeyOwners,
     visited: Set<object>,
     depth = 0,
@@ -646,7 +588,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
         container[index] = this.processEntry(
           container[index],
           requesterUserId,
-          allowances,
+          grants,
           memberKeyOwners,
           visited,
           depth,
@@ -658,7 +600,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
       container[key] = this.processEntry(
         container[key],
         requesterUserId,
-        allowances,
+        grants,
         memberKeyOwners,
         visited,
         depth,
@@ -671,7 +613,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
   private processEntry(
     value: unknown,
     requesterUserId: string | undefined,
-    allowances: UploadAllowances,
+    grants: HandlerGrants,
     memberKeyOwners: MemberKeyOwners,
     visited: Set<object>,
     depth: number,
@@ -680,7 +622,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
       return this.inspectString(
         value,
         requesterUserId,
-        allowances,
+        grants,
         memberKeyOwners,
       );
     }
@@ -688,7 +630,7 @@ export class StorageKeyOwnershipInterceptor implements NestInterceptor {
       this.normalizeAndAssert(
         value as BodyContainer,
         requesterUserId,
-        allowances,
+        grants,
         memberKeyOwners,
         visited,
         depth + 1,

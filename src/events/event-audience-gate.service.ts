@@ -18,7 +18,6 @@ import {
 } from './entities/event-invite.entity';
 import { EventRsvp, RsvpStatus } from './entities/event-rsvp.entity';
 import { Event, EventVisibility } from './entities/event.entity';
-import { acceptedGuestExistsSql } from './event-community-hosting';
 
 /**
  * The per-event facts `isViewable` needs to decide one event's tier —
@@ -35,6 +34,13 @@ interface ViewabilityContext {
   isConnectedToHost: boolean;
   hasMutualConnectionWithHost: boolean;
   isCommunityMember: boolean;
+  /**
+   * The event's lead community is a space (a community with a parent) and
+   * the viewer holds no effective role in it. Refuses every tier: a space's
+   * event reaches only the people who stand in the space (the space rule,
+   * the same one browse applies).
+   */
+  isOutsideHostingSpace: boolean;
 }
 
 const NO_SIGNAL: Omit<ViewabilityContext, 'isOrganizer'> = {
@@ -43,6 +49,7 @@ const NO_SIGNAL: Omit<ViewabilityContext, 'isOrganizer'> = {
   isConnectedToHost: false,
   hasMutualConnectionWithHost: false,
   isCommunityMember: false,
+  isOutsideHostingSpace: false,
 };
 
 /** The event fields `audienceAmong` reads. */
@@ -88,8 +95,16 @@ export interface EventAudienceAmong {
  * unifying on one shared method means unifying on one exception shape too.
  *
  * Since 2026-10-08 the `community` tier admits the lead's roster and the
- * roster of every ACCEPTED guest community (`event_communities`); the space
- * rule in `scopedVisibilityWhere` stays on the lead.
+ * roster of every ACCEPTED guest community (`event_communities`); the browse
+ * space rule (the `discoverable` audience in `event-read-surfaces.ts`) stays
+ * on the lead.
+ *
+ * Since 2026-12-03 every entry point also applies that space rule (user
+ * decision, "effective role everywhere"): when the lead is a space, a
+ * non-organizer without an effective role in it (`resolveEffectiveRole`: a
+ * space roster row under a parent roster row, or parent staff) is refused
+ * whatever the tier, with the same 404. Guest rosters do not open a space's
+ * event, as in browse. The role is read only for events a space leads.
  */
 @Injectable()
 export class EventAudienceGateService {
@@ -150,8 +165,8 @@ export class EventAudienceGateService {
    * to a whole page at once. Backs `EventBookmarksService.listSaved` (fix
    * round 3): a saved list must reflect full per-event viewability
    * (organizer bypass, invite_only, extended_network — everything
-   * `assertViewable` checks), NOT the cheaper `scopedVisibilityWhere`
-   * browse-discovery predicate, which has no invite_only branch, no
+   * `assertViewable` checks), NOT the cheaper `discoverable` browse
+   * predicate (`event-read-surfaces.ts`), which has no invite_only branch, no
    * extended_network branch, and no organizer bypass, and so wrongly hid an
    * invited member's own bookmarked invite_only event, a 2nd-degree
    * viewer's bookmarked extended_network event, and every organizer's OWN
@@ -178,11 +193,14 @@ export class EventAudienceGateService {
    *    role in, fetched once (`effectiveCommunityIdsForUser`: their own
    *    roster rows, a space row only under a parent row, plus every space
    *    under a parent where they are owner, co-owner or mod), the same set
-   *    `isMember` admits one community at a time.
+   *    `isMember` admits one community at a time,
+   *  - the space rule: one read naming which lead communities on the page are
+   *    spaces, then that same effective-community set, read once and only
+   *    when a space leads one of the page's non-organizer events.
    *
-   * Any of the five preload queries is skipped entirely if nothing in the
-   * page needs it (e.g. a saved list with no `community` events never calls
-   * `effectiveCommunityIdsForUser`).
+   * Any of these preload queries is skipped entirely if nothing in the
+   * page needs it (e.g. a saved list with no `community` events and no
+   * space's events never calls `effectiveCommunityIdsForUser`).
    *
    * Post-fetch filtering means a page can come back SHORTER than the
    * requested `take` when some bookmarks are no longer viewable — accepted
@@ -292,6 +310,25 @@ export class EventAudienceGateService {
         viewerCommunityIds,
       );
 
+    // The space rule: one read naming which lead communities are spaces,
+    // then the viewer's effective communities only when a space leads one of
+    // the non-organizer events (reusing the community tier's read above).
+    const spaceIds = await this.spaceIdsAmong(
+      events
+        .filter((event) => needsTierCheck(event))
+        .map((event) => event.communityId),
+    );
+    let viewerSpaceStandingIds = new Set<string>();
+    if (spaceIds.size > 0) {
+      viewerSpaceStandingIds = communityTierEventIds.length
+        ? viewerCommunityIds
+        : new Set(await this.membership.effectiveCommunityIdsForUser(viewerId));
+    }
+    const isOutsideHostingSpace = (event: Event): boolean =>
+      event.communityId !== null &&
+      spaceIds.has(event.communityId) &&
+      !viewerSpaceStandingIds.has(event.communityId);
+
     return events.filter((event) => {
       const isOrganizer = isOrganizerFor(event);
       const context: ViewabilityContext = isOrganizer
@@ -308,6 +345,7 @@ export class EventAudienceGateService {
               (event.communityId !== null &&
                 viewerCommunityIds.has(event.communityId)) ||
               eventIdsReachedThroughGuest.has(event.id),
+            isOutsideHostingSpace: isOutsideHostingSpace(event),
           };
       return this.isViewable(event, context);
     });
@@ -354,8 +392,14 @@ export class EventAudienceGateService {
     if (event.hostId !== null && candidates.includes(event.hostId)) {
       organizerUserIds.add(event.hostId);
     }
-    const tierCandidates = candidates.filter(
+    const nonOrganizerCandidates = candidates.filter(
       (userId) => !organizerUserIds.has(userId),
+    );
+    // The space rule first: when a space leads the event, only candidates
+    // holding an effective role in it go on to the tier check.
+    const tierCandidates = await this.candidatesInsideHostingSpace(
+      event,
+      nonOrganizerCandidates,
     );
     const contextByUserId = await this.buildContextsForCandidates(
       event,
@@ -370,6 +414,112 @@ export class EventAudienceGateService {
       if (this.isViewable(event, context)) viewerUserIds.add(userId);
     }
     return { organizerUserIds, viewerUserIds };
+  }
+
+  /**
+   * The space rule for many events at once, each with its own candidates
+   * (F46, the reminder fan-out): per event id, the candidates who still stand
+   * on the right side of it. An event no space leads keeps every candidate.
+   * For an event a space leads, its host and co-hosts pass, and anyone else
+   * needs an effective role in the space (`resolveEffectiveRole`: a space
+   * roster row under a parent roster row, or parent staff). Tiers are left to
+   * the caller. At most three reads for the whole batch, none when no event
+   * names a lead community: the lead communities, then one roster read and
+   * one co-host read covering every space event and its candidates.
+   */
+  async candidatesInsideHostingSpaces(
+    events: readonly Pick<Event, 'id' | 'hostId' | 'communityId'>[],
+    candidateUserIdsByEventId: ReadonlyMap<string, readonly string[]>,
+  ): Promise<Map<string, Set<string>>> {
+    const admittedByEventId = new Map<string, Set<string>>();
+    for (const event of events) {
+      admittedByEventId.set(
+        event.id,
+        new Set(candidateUserIdsByEventId.get(event.id) ?? []),
+      );
+    }
+    const communityLedEvents = events.filter(
+      (event) =>
+        event.communityId !== null &&
+        event.communityId !== undefined &&
+        (admittedByEventId.get(event.id)?.size ?? 0) > 0,
+    );
+    if (!communityLedEvents.length) return admittedByEventId;
+    const leadCommunities = await this.communities.find({
+      where: {
+        id: In([
+          ...new Set(
+            communityLedEvents.map((event) => event.communityId as string),
+          ),
+        ]),
+      },
+      select: { id: true, parentId: true },
+    });
+    const parentIdBySpaceId = new Map<string, string>();
+    for (const community of leadCommunities) {
+      if (community.parentId) {
+        parentIdBySpaceId.set(community.id, community.parentId);
+      }
+    }
+    const spaceEvents = communityLedEvents.filter((event) =>
+      parentIdBySpaceId.has(event.communityId as string),
+    );
+    if (!spaceEvents.length) return admittedByEventId;
+    const spaceCandidateIds = [
+      ...new Set(
+        spaceEvents.flatMap((event) => [
+          ...(admittedByEventId.get(event.id) ?? []),
+        ]),
+      ),
+    ];
+    const rosterCommunityIds = [
+      ...new Set(
+        spaceEvents.flatMap((event) => {
+          const spaceId = event.communityId as string;
+          return [spaceId, parentIdBySpaceId.get(spaceId) as string];
+        }),
+      ),
+    ];
+    const [rosterRows, cohostRows] = await Promise.all([
+      this.communityMembers.find({
+        where: {
+          communityId: In(rosterCommunityIds),
+          userId: In(spaceCandidateIds),
+        },
+        select: { userId: true, communityId: true, role: true },
+      }),
+      this.cohosts.find({
+        where: {
+          eventId: In(spaceEvents.map((event) => event.id)),
+          userId: In(spaceCandidateIds),
+        },
+        select: { eventId: true, userId: true },
+      }),
+    ]);
+    const roleByRosterKey = new Map(
+      rosterRows.map((row) => [`${row.communityId}:${row.userId}`, row.role]),
+    );
+    const cohostKeys = new Set(
+      cohostRows.map((row) => `${row.eventId}:${row.userId}`),
+    );
+    for (const event of spaceEvents) {
+      const spaceId = event.communityId as string;
+      const parentId = parentIdBySpaceId.get(spaceId) as string;
+      const keptUserIds = new Set<string>();
+      for (const userId of admittedByEventId.get(event.id) ?? []) {
+        const isOrganizer =
+          event.hostId === userId || cohostKeys.has(`${event.id}:${userId}`);
+        const hasEffectiveRole =
+          resolveEffectiveRole({
+            isSpace: true,
+            ownRole: roleByRosterKey.get(`${spaceId}:${userId}`) ?? null,
+            parentRole: roleByRosterKey.get(`${parentId}:${userId}`) ?? null,
+          }) !== null;
+        if (isOrganizer || hasEffectiveRole) keptUserIds.add(userId);
+      }
+      admittedByEventId.set(event.id, keptUserIds);
+    }
+    return admittedByEventId;
   }
 
   // --- internals ---
@@ -494,6 +644,86 @@ export class EventAudienceGateService {
       select: { id: true, parentId: true },
     });
     if (!community) return [];
+    return this.roleHoldersAmong(community, candidateUserIds);
+  }
+
+  /**
+   * The space rule for many candidates and one event: every candidate when
+   * the lead is not a space (or there is no lead), else the ones holding an
+   * effective role in that space. One community read, plus one roster read
+   * only for a space.
+   */
+  private async candidatesInsideHostingSpace(
+    event: EventAudienceSubject,
+    candidateUserIds: string[],
+  ): Promise<string[]> {
+    if (event.communityId === null || !candidateUserIds.length) {
+      return candidateUserIds;
+    }
+    const community = await this.communities.findOne({
+      where: { id: event.communityId },
+      select: { id: true, parentId: true },
+    });
+    if (!community || (community.parentId ?? null) === null) {
+      return candidateUserIds;
+    }
+    return this.roleHoldersAmong(community, candidateUserIds);
+  }
+
+  /**
+   * The space rule for one viewer and one event: true when the lead is a
+   * space the viewer holds no effective role in. Reads the lead's parent
+   * link, then the viewer's roster rows only for a space.
+   */
+  private async isOutsideHostingSpace(
+    communityId: string | null,
+    viewerId: string,
+  ): Promise<boolean> {
+    if (communityId === null) return false;
+    const community = await this.communities.findOne({
+      where: { id: communityId },
+      select: { id: true, parentId: true },
+    });
+    if (!community || (community.parentId ?? null) === null) return false;
+    const roleHolders = await this.roleHoldersAmong(community, [viewerId]);
+    return roleHolders.length === 0;
+  }
+
+  /**
+   * Of `communityIds` (lead communities, nulls allowed), the ones that are
+   * spaces. One read, none when no id is given.
+   */
+  private async spaceIdsAmong(
+    communityIds: readonly (string | null)[],
+  ): Promise<Set<string>> {
+    const presentIds = [
+      ...new Set(
+        communityIds.filter(
+          (communityId): communityId is string => communityId !== null,
+        ),
+      ),
+    ];
+    if (!presentIds.length) return new Set();
+    const leadCommunities = await this.communities.find({
+      where: { id: In(presentIds) },
+      select: { id: true, parentId: true },
+    });
+    return new Set(
+      leadCommunities
+        .filter((community) => (community.parentId ?? null) !== null)
+        .map((community) => community.id),
+    );
+  }
+
+  /**
+   * The subset of `candidateUserIds` holding an effective role in the loaded
+   * `community` (`resolveEffectiveRole`), one roster read covering the parent
+   * too when it is a space.
+   */
+  private async roleHoldersAmong(
+    community: Pick<Community, 'id' | 'parentId'>,
+    candidateUserIds: string[],
+  ): Promise<string[]> {
     const parentId = community.parentId ?? null;
     const rosterRows = await this.communityMembers.find({
       where: {
@@ -591,6 +821,8 @@ export class EventAudienceGateService {
     context: ViewabilityContext,
   ): boolean {
     if (context.isOrganizer) return true;
+    // The space rule refuses before any tier admits.
+    if (context.isOutsideHostingSpace) return false;
 
     switch (event.visibility) {
       case EventVisibility.InviteOnly:
@@ -617,7 +849,8 @@ export class EventAudienceGateService {
         // already folds in the null-check where it's computed.
         // Since 2026-10-08 the `community` tier admits the lead's roster and
         // the roster of every ACCEPTED guest community (`event_communities`);
-        // the space rule in `scopedVisibilityWhere` stays on the lead.
+        // the browse space rule (the `discoverable` audience in
+        // `event-read-surfaces.ts`) stays on the lead.
         return context.isCommunityMember;
       default:
         // `public` / `members` — no tier predicate, everyone admitted.
@@ -642,6 +875,10 @@ export class EventAudienceGateService {
   ): Promise<ViewabilityContext> {
     if (isOrganizer) {
       return { isOrganizer: true, ...NO_SIGNAL };
+    }
+    // The space rule first, so a viewer outside the space costs no tier read.
+    if (await this.isOutsideHostingSpace(event.communityId, viewerId)) {
+      return { isOrganizer: false, ...NO_SIGNAL, isOutsideHostingSpace: true };
     }
 
     switch (event.visibility) {
@@ -719,101 +956,5 @@ export class EventAudienceGateService {
         // context, so nothing needs to be queried.
         return { isOrganizer: false, ...NO_SIGNAL };
     }
-  }
-
-  /**
-   * The visibility predicate shared by every gathering BROWSE-DISCOVERY
-   * surface: `EventsService.list`'s 'upcoming' branch and
-   * `EventsService.searchByText`. NOT used for "saved"/bookmarks anymore
-   * (fix round 3) — see `filterViewable` above for why a saved list needs
-   * full per-event viewability, not this cheaper discovery predicate.
-   *
-   * `public`/`members` always qualify. `network`/`community` gatherings
-   * additionally qualify when the viewer's OWN id-sets admit them: a host
-   * the viewer is connected to, or a community the viewer holds an effective
-   * role in (`effectiveCommunityIdsForUser`, the same set `assertViewable`
-   * admits for the `community` tier). Both sets are computed ONCE per call.
-   *
-   * `invite_only` stays excluded (it surfaces only through
-   * going/hosting/invited contexts, never an open list).
-   *
-   * `extended_network` (2nd-degree) ALSO stays excluded here on purpose — see
-   * the 2026-08-13 gathering-audience-scope design doc, decision 2b:
-   * expanding "connections of my connections" into an id-set on every
-   * list request is unbounded, hot-path cost for a tier whose mental model is
-   * "someone passed this to me", not "I stumbled on it". It is link-only,
-   * reachable through `getBySlug` -> `assertViewable`'s mutual-connection
-   * check, exactly like `invite_only`.
-   *
-   * Guards against empty id-sets: `IN (:...ids)` with a zero-length array is
-   * invalid SQL, so each OR branch is only appended when its id-set is
-   * non-empty.
-   *
-   * Uses `allAcceptedConnectionUserIds` (UNCAPPED), not the 200-capped
-   * `getAcceptedConnectionUserIds` — this is an internal SQL predicate, not a
-   * rendered list, and truncating it would silently hide a `network`-only
-   * gathering from a viewer's own 201st+ connection.
-   *
-   * ALIAS CONTRACT: the returned clause hardcodes the events query-builder
-   * alias `e` (`e.visibility`, `e.host_id`, `e.community_id`) — every current
-   * caller already aliases its `Event` query builder `'e'`
-   * (`.createQueryBuilder('e')`), so this isn't a new constraint, just worth
-   * stating: a future caller with a different alias would need its own
-   * variant, not a call to this one.
-   */
-  async scopedVisibilityWhere(
-    viewerId: string,
-  ): Promise<{ clause: string; params: Record<string, unknown> }> {
-    const [viewerConnectionIds, viewerCommunityIds] = await Promise.all([
-      this.connectionsService.allAcceptedConnectionUserIds(viewerId),
-      this.membership.effectiveCommunityIdsForUser(viewerId),
-    ]);
-
-    const clauses = ['e.visibility IN (:...vis)'];
-    const params: Record<string, unknown> = {
-      vis: [EventVisibility.Public, EventVisibility.Members],
-    };
-    if (viewerConnectionIds.length > 0) {
-      clauses.push(
-        '(e.visibility = :networkVisibility AND e.host_id IN (:...viewerConnectionIds))',
-      );
-      params.networkVisibility = EventVisibility.Network;
-      params.viewerConnectionIds = viewerConnectionIds;
-    }
-    if (viewerCommunityIds.length > 0) {
-      clauses.push(
-        `(e.visibility = :communityVisibility AND (e.community_id IN (:...viewerCommunityIds) OR ${acceptedGuestExistsSql(
-          '"e"."id"',
-          'scope_guest',
-          '"scope_guest"."community_id" IN (:...viewerCommunityIds)',
-        )}))`,
-      );
-      params.communityVisibility = EventVisibility.Community;
-      params.viewerCommunityIds = viewerCommunityIds;
-    }
-    // Spaces never appear in Discover. The visibility arms above admit a
-    // space's `public`/`members`/`network` gathering to everyone, so every
-    // gathering hosted by a space is ANDed down to viewers who stand in that
-    // space. `effectiveCommunityIdsForUser` applies the space rules through
-    // `resolveEffectiveRole`: a space row counts only with the parent row, and
-    // a parent owner, co-owner or mod reaches every space under that parent
-    // with no space row of their own. That makes it the right set to admit
-    // by. Mirrors the feed's gathering arm.
-    const spaceScope =
-      viewerCommunityIds.length > 0
-        ? ' OR e.community_id IN (:...viewerCommunityIds)'
-        : '';
-    const spaceClause = `(
-      e.community_id IS NULL
-      OR NOT EXISTS (
-        SELECT 1 FROM "communities" "evc"
-        WHERE "evc"."id" = e.community_id
-          AND "evc"."parent_id" IS NOT NULL
-      )${spaceScope}
-    )`;
-    return {
-      clause: `((${clauses.join(' OR ')}) AND ${spaceClause})`,
-      params,
-    };
   }
 }

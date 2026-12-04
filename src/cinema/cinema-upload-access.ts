@@ -2,6 +2,7 @@ import { Repository } from 'typeorm';
 import { parseStorageKey } from '../storage/storage-key';
 import { UPLOAD_KIND_SPECS } from '../storage/upload-kinds';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
+import { CINEMA_ACCESS } from './cinema-access.feature';
 import { cinemaError } from './cinema.constants';
 import { canMaintainCinema, isCinemaModerator } from './cinema-staff';
 
@@ -9,7 +10,7 @@ import { canMaintainCinema, isCinemaModerator } from './cinema-staff';
 export type CinemaUploadKind = 'cinema-poster' | 'cinema-captions';
 
 /** One indexed read: whether the member holds a Cinema access grant. */
-export const CINEMA_GRANT_EXISTS_SQL = `SELECT 1 FROM "cinema_access_grants" WHERE "user_id" = $1 LIMIT 1`;
+export const CINEMA_GRANT_EXISTS_SQL = CINEMA_ACCESS.sql.grantExists;
 
 /**
  * Who may mint a write credential for a Cinema upload kind.

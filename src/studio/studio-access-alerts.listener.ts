@@ -1,26 +1,21 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
-import { reportBackgroundError } from '../common/report-background-error';
-import { NotificationType } from '../notifications/entities/notification.entity';
+import { notifyGrantedMember } from '../feature-access-grants/feature-granted-alert';
 import { NotificationsService } from '../notifications/notifications.service';
-import { UserStatus } from '../users/entities/user.entity';
+import { STUDIO_ACCESS } from './studio-access.feature';
 import {
   STUDIO_ACCESS_GRANTED,
   StudioAccessGrantedEvent,
 } from './studio.events';
 
 /** `$1` the member. One row while the grant stands and the account is active. */
-export const ACCESS_GRANTED_ALERT_SQL = `SELECT "member_account"."id" AS "user_id"
-  FROM "studio_access_grants" "access_grant"
- INNER JOIN "users" "member_account" ON "member_account"."id" = "access_grant"."user_id"
- WHERE "access_grant"."user_id" = $1
-   AND "member_account"."status" = '${UserStatus.Active}'`;
+export const ACCESS_GRANTED_ALERT_SQL = STUDIO_ACCESS.sql.grantedAlert;
 
 /**
- * Studio landing page: tells a member their Studio access was granted.
- * Best effort and post-commit. The staff member who granted it is never
- * read, and the payload is empty.
+ * Studio landing page: tells a member their Studio access was granted,
+ * through `notifyGrantedMember`. Best effort and post-commit, with an empty
+ * payload.
  */
 @Injectable()
 export class StudioAccessAlertsListener {
@@ -33,21 +28,14 @@ export class StudioAccessAlertsListener {
 
   @OnEvent(STUDIO_ACCESS_GRANTED)
   async onAccessGranted(event: StudioAccessGrantedEvent): Promise<void> {
-    try {
-      const rows: { user_id: string }[] = await this.dataSource.query(
-        ACCESS_GRANTED_ALERT_SQL,
-        [event.userId],
-      );
-      if (!rows.length) {
-        return;
-      }
-      await this.notifications.createForRecipients(
-        [event.userId],
-        NotificationType.StudioAccessGranted,
-        {},
-      );
-    } catch (error) {
-      reportBackgroundError(this.logger, 'studio-access-granted-alert', error);
-    }
+    await notifyGrantedMember(
+      STUDIO_ACCESS,
+      {
+        dataSource: this.dataSource,
+        notifications: this.notifications,
+        logger: this.logger,
+      },
+      event.userId,
+    );
   }
 }

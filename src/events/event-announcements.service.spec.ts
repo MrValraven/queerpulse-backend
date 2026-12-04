@@ -9,6 +9,7 @@ import { EventInvite } from './entities/event-invite.entity';
 import { EventRsvp } from './entities/event-rsvp.entity';
 import { Event } from './entities/event.entity';
 import { EventAnnouncementsService } from './event-announcements.service';
+import { EventAudienceGateService } from './event-audience-gate.service';
 
 const gathering = {
   id: 'event-1',
@@ -26,8 +27,18 @@ describe('EventAnnouncementsService', () => {
   let announcements: { create: jest.Mock; save: jest.Mock; find: jest.Mock };
   let profiles: { findOne: jest.Mock; find: jest.Mock };
   let notifications: { createForRecipients: jest.Mock };
+  // F46 neighbour: read only when a community leads the event.
+  let audienceGate: jest.Mocked<
+    Pick<EventAudienceGateService, 'candidatesInsideHostingSpaces'>
+  >;
 
   beforeEach(async () => {
+    audienceGate = {
+      candidatesInsideHostingSpaces: jest.fn<
+        ReturnType<EventAudienceGateService['candidatesInsideHostingSpaces']>,
+        Parameters<EventAudienceGateService['candidatesInsideHostingSpaces']>
+      >(),
+    };
     events = { findOne: jest.fn().mockResolvedValue(gathering) };
     cohosts = { exists: jest.fn().mockResolvedValue(false) };
     rsvps = {
@@ -70,6 +81,7 @@ describe('EventAnnouncementsService', () => {
         },
         { provide: getRepositoryToken(Profile), useValue: profiles },
         { provide: NotificationsService, useValue: notifications },
+        { provide: EventAudienceGateService, useValue: audienceGate },
       ],
     }).compile();
     service = module.get(EventAnnouncementsService);
@@ -90,6 +102,34 @@ describe('EventAnnouncementsService', () => {
           actorId: 'host-1',
         }),
         'host-1',
+      );
+    });
+
+    // F46 neighbour: someone who left the space that leads the event hears
+    // nothing more about it, and the count records who was actually sent to.
+    it('sends only to the stakeholders the space rule keeps', async () => {
+      events.findOne.mockResolvedValue({
+        ...gathering,
+        communityId: 'space-1',
+      });
+      audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+        new Map([['event-1', new Set(['guest-2'])]]),
+      );
+
+      await service.create('queer-book-club', 'host-1', 'We moved upstairs.');
+
+      expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledWith(
+        [expect.objectContaining({ id: 'event-1', communityId: 'space-1' })],
+        new Map([['event-1', ['guest-1', 'guest-2']]]),
+      );
+      expect(notifications.createForRecipients).toHaveBeenCalledWith(
+        ['guest-2'],
+        NotificationType.EventAnnouncement,
+        expect.any(Object),
+        'host-1',
+      );
+      expect(announcements.create).toHaveBeenCalledWith(
+        expect.objectContaining({ recipientCount: 1 }),
       );
     });
 

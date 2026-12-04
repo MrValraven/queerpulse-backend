@@ -6,6 +6,8 @@ import {
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, EntityManager, Repository } from 'typeorm';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
 import { StudioAudioUploadsService } from '../storage/studio-audio-uploads.service';
 import {
@@ -89,8 +91,8 @@ describe('StudioReleasesService', () => {
   let catalog: { getRelease: jest.Mock };
   let personaImageKeys: {
     rehomeKeys: jest.Mock;
-    isMemberOfKeyPersona: jest.Mock;
   };
+  let imageSlotStore: InMemoryImageSlotStore;
   let studioAudioUploads: { deleteObjectsAndForget: jest.Mock };
   let dataSourceQuery: jest.Mock;
   let releases: { create: jest.Mock; save: jest.Mock };
@@ -136,8 +138,10 @@ describe('StudioReleasesService', () => {
     catalog = { getRelease: jest.fn().mockResolvedValue({ id: RELEASE_ID }) };
     personaImageKeys = {
       rehomeKeys: jest.fn().mockResolvedValue(new Map()),
-      isMemberOfKeyPersona: jest.fn().mockResolvedValue(false),
     };
+    // No persona memberships seeded: a persona key from another persona is
+    // refused, as the old `isMemberOfKeyPersona` mock answering false did.
+    imageSlotStore = new InMemoryImageSlotStore();
     studioAudioUploads = {
       deleteObjectsAndForget: jest.fn().mockResolvedValue(undefined),
     };
@@ -165,6 +169,7 @@ describe('StudioReleasesService', () => {
       personaImageKeys as unknown as PersonaImageKeysService,
       studioAudioUploads as unknown as StudioAudioUploadsService,
       eventEmitter as unknown as EventEmitter2,
+      new ImageSlots(imageSlotStore),
     );
   });
 

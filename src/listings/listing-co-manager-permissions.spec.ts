@@ -9,6 +9,8 @@ import {
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { SafeSpaceVisitsService } from '../safe-space-vouches/safe-space-visits.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { MessagingService } from '../messaging/messaging.service';
@@ -361,19 +363,20 @@ describe('listing co-manager permission boundary', () => {
           provide: SafeSpaceVisitsService,
           useValue: { countIndependentVisits: jest.fn() },
         },
-        // SEC-160: copy on write hands every photo back as it is here.
+        // ENG-743: nothing else references a replaced photo here.
         {
           provide: SlotPhotoKeysService,
           useValue: {
-            adoptPhotoKeyForSlot: jest.fn((value: string) =>
-              Promise.resolve(value),
-            ),
-            // ENG-743: nothing else references a replaced photo here.
             replacedPhotosSafeToDelete: jest.fn((values: string[]) =>
               Promise.resolve(values),
             ),
-            discardSlotPhotoCopies: jest.fn().mockResolvedValue(undefined),
           },
+        },
+        // SEC-160: the listing photo slots run through the real
+        // `ImageSlots`; listing-kind photos pass as they are.
+        {
+          provide: ImageSlots,
+          useValue: new ImageSlots(new InMemoryImageSlotStore()),
         },
         {
           provide: ContentModerationService,

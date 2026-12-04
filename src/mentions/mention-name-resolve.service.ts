@@ -24,6 +24,7 @@ import {
 } from '../messaging/message-response';
 import { resolveMatchedChatMemberKeys } from '../messaging/matched-member-key';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { MEMBER_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -426,21 +427,11 @@ export class MentionNameResolveService {
       gatedQuery.getMany(),
       this.profiles.find({ where: { userId: viewerId, slug: In(slugs) } }),
     ]);
-    const takedownStates = otherProfiles.length
-      ? await this.contentModeration.statesForAnyType(
-          [MEMBER_SUBJECT_TYPE],
-          otherProfiles.flatMap((profile) => [profile.slug, profile.userId]),
-        )
-      : new Map<string, { hidden: boolean; removed: boolean }>();
-    const isTakenDown = (profile: Profile): boolean =>
-      [profile.slug, profile.userId].some((subjectId) => {
-        const state = takedownStates.get(subjectId);
-        return !!state && (state.hidden || state.removed);
-      });
-    return [
-      ...otherProfiles.filter((profile) => !isTakenDown(profile)),
-      ...ownProfiles,
-    ];
+    const shownProfiles = await MEMBER_MODERATION_SUBJECT.dropTakenDown(
+      this.contentModeration,
+      otherProfiles,
+    );
+    return [...shownProfiles, ...ownProfiles];
   }
 
   /**
@@ -590,10 +581,6 @@ export class MentionNameResolveService {
     );
   }
 }
-
-/** The `content_moderation` subject type a member takedown is filed under
- *  (`ProfilesService.MEMBER_SUBJECT_TYPE`). */
-const MEMBER_SUBJECT_TYPE = 'member';
 
 /** `["member:ana", "member:bo", "event:pride"]` -> `{member: [ana, bo], …}`,
  *  de-duplicated. The query DTO has already rejected any ref that isn't a known

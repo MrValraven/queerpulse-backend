@@ -18,6 +18,7 @@ import {
   StudioPlaylistEditorStatus,
 } from './entities/studio-playlist-editor.entity';
 import { StudioPlaylist } from './entities/studio-playlist.entity';
+import { STUDIO_ACCESS } from './studio-access.feature';
 import { endEditorsOnPlaylist } from './studio-playlist-editor-endings';
 import { StudioPlaylistReadsService } from './studio-playlist-reads.service';
 import {
@@ -87,10 +88,7 @@ export const EDITOR_FACTS_SQL = `SELECT "target"."user_id" AS "user_id",
              OR ("owner_block"."blocker_id" = "target"."user_id"
                  AND "owner_block"."blocked_id" = $2)
        ) AS "is_blocked",
-       EXISTS (
-         SELECT 1 FROM "studio_access_grants" "target_grant"
-          WHERE "target_grant"."user_id" = "target"."user_id"
-       ) AS "has_studio_access",
+       ${STUDIO_ACCESS.holdsGrantSql('target_grant', '"target"."user_id"')} AS "has_studio_access",
        EXISTS (
          SELECT 1 FROM "subprofile_members" "credit_member"
           WHERE "credit_member"."subprofile_id" = $3::uuid
@@ -161,10 +159,7 @@ export const EDITOR_CANDIDATES_SQL = `SELECT "member"."user_id" AS "user_id",
     ON "candidate_profile"."user_id" = "member"."user_id"
  WHERE "member"."subprofile_id" = $1
    AND "member"."user_id" <> $2
-   AND EXISTS (
-     SELECT 1 FROM "studio_access_grants" "candidate_grant"
-      WHERE "candidate_grant"."user_id" = "member"."user_id"
-   )
+   AND ${STUDIO_ACCESS.holdsGrantSql('candidate_grant', '"member"."user_id"')}
    AND NOT EXISTS (
      SELECT 1 FROM "blocks" "candidate_block"
       WHERE ("candidate_block"."blocker_id" = $2

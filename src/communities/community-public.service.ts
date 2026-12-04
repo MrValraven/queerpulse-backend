@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, MoreThanOrEqual, Repository } from 'typeorm';
+import { In, IsNull, Repository } from 'typeorm';
 import { visibleMemberUserId } from './community-visible-member';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { EventCohost } from '../events/entities/event-cohost.entity';
@@ -12,11 +12,11 @@ import {
   toCommunityHostingFields,
 } from '../events/event-community-hosting';
 import { EventRsvp, RsvpStatus } from '../events/entities/event-rsvp.entity';
+import { Event } from '../events/entities/event.entity';
 import {
-  Event,
-  EventStatus,
-  EventVisibility,
-} from '../events/entities/event.entity';
+  effectiveRoleSpaceSql,
+  eventReadSql,
+} from '../events/event-read-surfaces';
 import { toImageUrl, toImageUrlByReference } from '../common/image-url';
 import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
 import { PublicCopiesService } from '../public-copies/public-copies.service';
@@ -73,38 +73,14 @@ const COMMUNITY_STAFF_ROLES: readonly RosterRole[] = [
 ];
 
 /**
- * The gathering visibility tiers a member who is NOT on this community's
- * roster may be shown (PRD-145).
- *
- * `public` and `members` are the two tiers that already appear on that
- * member's own `GET /events` browse feed
- * (`EventAudienceGateService.scopedVisibilityWhere`), so listing them under
- * the community that hosts them discloses nothing new: it re-files gatherings
- * the caller could already find.
- *
- * Every other tier is excluded, and excluded as an ALLOW-LIST rather than a
- * "not members-only" exclusion so a future tier is invisible here until
- * somebody deliberately adds it:
- *   - `community`  — members of this roster only. A prospective member is by
- *                    definition not one of them.
- *   - `invite_only`— reachable only through an invitation, never an open list.
- *   - `network` / `extended_network` — scoped to the HOST's connection graph,
- *                    which has nothing to do with this community's roster.
- */
-const GATHERING_TIERS_VISIBLE_TO_NON_MEMBERS: readonly EventVisibility[] = [
-  EventVisibility.Public,
-  EventVisibility.Members,
-];
-
-/**
- * The `content_moderation.subject_type` values a takedown is recorded under
- * for a community and for a gathering. Both mirror the private
- * `SUBJECT_TYPE` constants on `CommunitiesService` and `EventsService`, which
- * are the writers; neither is exported, and neither of those services is a
- * dependency this file should take on for a string. Keep them in step.
+ * The `content_moderation.subject_type` a community takedown is recorded
+ * under. It mirrors the private `SUBJECT_TYPE` constant on
+ * `CommunitiesService`, the writer; that one is not exported, and that
+ * service is not a dependency this file should take on for a string. Keep
+ * them in step. Gathering takedowns are read through the `communityPublicList`
+ * row in `EVENT_READ_SURFACES` (`src/events/event-read-surfaces.ts`).
  */
 const COMMUNITY_SUBJECT_TYPE = 'community';
-const EVENT_SUBJECT_TYPE = 'event';
 
 /**
  * The image URLs a community card emits. The anonymous teaser hands in public
@@ -406,10 +382,11 @@ export class CommunityPublicService {
    * 2. IS THIS CALLER A NON-MEMBER OF A GATED TIER. A non-member of anything
    *    but `public` gets the gate card instead of this tab; see below.
    * 3. WHICH OF ITS GATHERINGS MAY THEY SEE. Published, still upcoming, not
-   *    under a takedown, and in one of
-   *    `GATHERING_TIERS_VISIBLE_TO_NON_MEMBERS` — the same two tiers the
-   *    caller's own `GET /events` browse already shows them. A members-only
-   *    (`community`) gathering never appears here.
+   *    under a takedown, and in one of the tiers `public` and `members` (the
+   *    `communityPublicList` row in `EVENT_READ_SURFACES`): the same two tiers
+   *    the caller's own `GET /events` browse already shows them, so listing
+   *    them here re-files gatherings the caller could already find. A
+   *    members-only (`community`) gathering never appears here.
    *
    * Cost is three queries flat regardless of page size: the community, the
    * page of gatherings, and ONE grouped RSVP tally across that whole page.
@@ -462,9 +439,17 @@ export class CommunityPublicService {
         )})`,
         { communityId: community.id },
       )
-      .andWhere('gathering.status = :publishedStatus', {
-        publishedStatus: EventStatus.Published,
-      })
+      // The `communityPublicList` row: published, `public` or `members`, and
+      // clear of any moderator takedown.
+      .andWhere(eventReadSql('communityPublicList', 'gathering'))
+      // The row's space rule, at this site because it binds the viewer: a
+      // gathering a space leads lists only for a viewer holding an effective
+      // role in that space, the rule browse applies. Discovery, so no
+      // organizer pass.
+      .andWhere(
+        effectiveRoleSpaceSql('gathering', 'spaceRuleViewerId', 'nobody'),
+        { spaceRuleViewerId: viewerId },
+      )
       // A gathering that is UNDERWAY is still upcoming, matching browse's
       // 'upcoming' predicate in `EventsService.list`, the member lane in
       // `EventsService.listUpcomingByCommunity`, and `nextGathering` above.
@@ -479,18 +464,6 @@ export class CommunityPublicService {
       .andWhere(
         '(gathering.start_at >= :now OR (gathering.end_at IS NOT NULL AND gathering.end_at >= :now))',
         { now },
-      )
-      .andWhere('gathering.visibility IN (:...visibleTiers)', {
-        visibleTiers: [...GATHERING_TIERS_VISIBLE_TO_NON_MEMBERS],
-      })
-      .andWhere(
-        `NOT EXISTS (
-          SELECT 1 FROM "content_moderation" "cm"
-          WHERE "cm"."subject_type" = :eventSubjectType
-            AND "cm"."subject_id" = gathering.id::text
-            AND ("cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL)
-        )`,
-        { eventSubjectType: EVENT_SUBJECT_TYPE },
       )
       .orderBy('gathering.startAt', 'ASC')
       // The tiebreak. Two gatherings starting at the same minute is ordinary
@@ -653,51 +626,53 @@ export class CommunityPublicService {
    * as an exclusion list, so a future visibility tier cannot quietly widen
    * what a card discloses. A `members`, `community`, `network` or
    * `invite_only` gathering is not something an outsider may learn exists.
+   * Neither is a gathering a moderator took down, nor one a space leads: the
+   * `communityCardNext` row in `EVENT_READ_SURFACES`.
    */
   private async loadCardFacts(community: Community): Promise<{
     memberCount: number;
     nextGathering: Event | null;
   }> {
     const now = new Date();
-    const nextGatheringScope = {
-      communityId: community.id,
-      status: EventStatus.Published,
-      visibility: EventVisibility.Public,
-    };
     const [memberCount, nextGathering] = await Promise.all([
       // Active, unhidden members only, the same rule as the roster
       // (`visibleMemberUserId`).
       this.members.count({
         where: { communityId: community.id, userId: visibleMemberUserId() },
       }),
-      this.events.findOne({
-        // A gathering that is UNDERWAY is still the next one, matching
-        // browse's 'upcoming' predicate in `EventsService.list`. Find-options
-        // cannot write that disjunct inline, so it is two arms of an OR that
-        // BOTH carry the whole scope above: the arms differ only in which
-        // timestamp they test, so neither can admit anything the other would
-        // refuse. `endAt: MoreThanOrEqual(now)` carries the
-        // `end_at IS NOT NULL` half for free, since SQL never matches NULL
-        // against `>=`. `ORDER BY start_at ASC` then puts a gathering that is
-        // already running ahead of one that has yet to begin, which is the
-        // order a visitor wants.
-        where: [
-          { ...nextGatheringScope, startAt: MoreThanOrEqual(now) },
-          { ...nextGatheringScope, endAt: MoreThanOrEqual(now) },
-        ],
-        order: { startAt: 'ASC' },
-        select: {
-          id: true,
-          slug: true,
-          title: true,
-          startAt: true,
+      this.events
+        .createQueryBuilder('gathering')
+        .select([
+          'gathering.id',
+          'gathering.slug',
+          'gathering.title',
+          'gathering.startAt',
           // Carried because a gathering that is UNDERWAY can win this query,
           // so a start instant in the past is a correct answer and the end is
           // what makes it legible. See `PublicCommunityGathering.endAt`.
-          endAt: true,
-          isOnline: true,
-        },
-      }),
+          'gathering.endAt',
+          'gathering.isOnline',
+        ])
+        .where('"gathering"."community_id" = :communityId', {
+          communityId: community.id,
+        })
+        // The `communityCardNext` row: published, `public` only, clear of any
+        // moderator takedown, and outside every space.
+        .andWhere(eventReadSql('communityCardNext', 'gathering'))
+        // A gathering that is UNDERWAY is still the next one, matching
+        // browse's 'upcoming' predicate in `EventsService.list` and the
+        // upcoming page above. One parenthesised conjunct, so its `OR` cannot
+        // widen the row's filters beside it. `ORDER BY start_at ASC` then puts
+        // a gathering that is already running ahead of one that has yet to
+        // begin, which is the order a visitor wants.
+        .andWhere(
+          '(gathering.start_at >= :now OR (gathering.end_at IS NOT NULL AND gathering.end_at >= :now))',
+          { now },
+        )
+        .orderBy('gathering.startAt', 'ASC')
+        // No join, so a plain LIMIT is exact.
+        .limit(1)
+        .getOne(),
     ]);
     return { memberCount, nextGathering };
   }

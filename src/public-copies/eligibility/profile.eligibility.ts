@@ -1,4 +1,5 @@
 import { photoVisibleSql } from '../../common/member-ref';
+import { MEMBER_MODERATION_SUBJECT } from '../../content-moderation/moderation-subject';
 import { PublicCopySurface } from '../entities/public-copy.entity';
 import type { PublicCopyCandidateSource } from './public-copy-candidate-source';
 
@@ -11,8 +12,9 @@ import type { PublicCopyCandidateSource } from './public-copy-candidate-source';
  *   `public_profile_enabled`, an inner join, so a missing row fails closed);
  * - `profiles.visibility` is `open`;
  * - no live "Hide me for 24 hours" (`profiles.hidden_until`);
- * - no moderator takedown (`content_moderation`, subject type `member`,
- *   keyed by the slug or the user id, hidden or removed).
+ * - no moderator takedown (`MEMBER_MODERATION_SUBJECT` under the `withheld`
+ *   rule: subject type `member`, keyed by the slug or the user id, hidden or
+ *   removed).
  */
 const PUBLISHED_PROFILE_FROM_SQL = `"profiles" "p"
       INNER JOIN "users" "u" ON "u"."id" = "p"."user_id" AND "u"."status" = 'active'
@@ -20,13 +22,9 @@ const PUBLISHED_PROFILE_FROM_SQL = `"profiles" "p"
 
 const PUBLISHED_PROFILE_WHERE_SQL = `"p"."visibility" = 'open'
       AND ("p"."hidden_until" IS NULL OR "p"."hidden_until" <= now())
-      AND NOT EXISTS (
-        SELECT 1 FROM "content_moderation" "member_moderation"
-        WHERE "member_moderation"."subject_type" = 'member'
-          AND "member_moderation"."subject_id" IN ("p"."slug", "p"."user_id"::text)
-          AND ("member_moderation"."hidden_at" IS NOT NULL
-            OR "member_moderation"."removed_at" IS NOT NULL)
-      )`;
+      AND ${MEMBER_MODERATION_SUBJECT.notTakenDownSql('p', {
+        innerAlias: 'member_moderation',
+      })}`;
 
 /**
  * Profile avatar: served while the profile is published, the member shows

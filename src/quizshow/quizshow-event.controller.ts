@@ -41,6 +41,7 @@ import type {
   QuizshowQuizResponse,
   QuizshowResultsResponse,
 } from './quizshow.contract';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Pulse Live routes of one event: the organisers' quiz (read, save, import,
@@ -80,6 +81,7 @@ export class QuizshowEventController {
     return this.quizService.getQuiz(slug, user.userId);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Put()
   @UseGuards(NotRestrictedGuard)
   @ApiOperation({

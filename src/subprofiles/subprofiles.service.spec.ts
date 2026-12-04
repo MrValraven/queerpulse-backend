@@ -12,7 +12,7 @@ import {
 } from '../common/image-url';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { DataSource, In, IsNull, Not } from 'typeorm';
+import { DataSource, FindOperator, In, IsNull, Not } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import {
   AccessTier,
@@ -26,6 +26,8 @@ import {
 import { Handle, HandleOwnerKind } from '../handles/entities/handle.entity';
 import { HandlesService } from '../handles/handles.service';
 import { MediaCropService } from '../media-crops/media-crops.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { PersonaImageKeysService } from '../storage/persona-image-keys.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -743,10 +745,16 @@ describe('SubprofilesService', () => {
     rehomeForPersona: jest.Mock;
     rehomeForPersonaWrite: jest.Mock;
     rehomeUnlinkedPersona: jest.Mock;
-    isMemberOfKeyPersona: jest.Mock;
     listKeysOf: jest.Mock;
     deleteObjects: jest.Mock;
   };
+  // The persona image ownership check goes through `ImageSlots` over this
+  // store. No persona membership is seeded by default, so a persona key from
+  // another persona is refused unless a case adds one.
+  let imageSlotStore: InMemoryImageSlotStore;
+  let isMemberOfKeyPersonaSpy: jest.SpiedFunction<
+    InMemoryImageSlotStore['isMemberOfKeyPersona']
+  >;
   let subprofiles: {
     // Every fixture fed to `find`/`findOne` in this file is either a
     // complete `makeSubprofile(...)` row or `null`/`[]`, so these carry the
@@ -895,6 +903,7 @@ describe('SubprofilesService', () => {
     listFlashDayEventOptions: jest.Mock;
     eligibleFlashDayEventSlugs: jest.Mock;
     resolveFlashDayEvents: jest.Mock;
+    takenDownEventIds: jest.Mock;
   };
   // The `HandlesService` stub, read back from the testing module so specs can
   // order its calls against the persona row lock.
@@ -1479,16 +1488,22 @@ describe('SubprofilesService', () => {
         .fn()
         .mockResolvedValue(new Set<string>()),
       resolveFlashDayEvents: jest.fn().mockResolvedValue(new Map()),
+      // F62: no event is taken down by default.
+      takenDownEventIds: jest.fn().mockResolvedValue(new Set<string>()),
     };
 
     personaImageKeys = {
       rehomeForPersona: jest.fn().mockResolvedValue(new Map()),
       rehomeForPersonaWrite: jest.fn().mockResolvedValue(new Map()),
       rehomeUnlinkedPersona: jest.fn().mockResolvedValue(new Map()),
-      isMemberOfKeyPersona: jest.fn().mockResolvedValue(false),
       listKeysOf: jest.fn().mockResolvedValue([]),
       deleteObjects: jest.fn().mockResolvedValue(undefined),
     };
+    imageSlotStore = new InMemoryImageSlotStore();
+    isMemberOfKeyPersonaSpy = jest.spyOn(
+      imageSlotStore,
+      'isMemberOfKeyPersona',
+    );
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         SubprofilesService,
@@ -1557,6 +1572,7 @@ describe('SubprofilesService', () => {
           useValue: { getMany: jest.fn().mockResolvedValue(new Map()) },
         },
         { provide: PersonaImageKeysService, useValue: personaImageKeys },
+        { provide: ImageSlots, useValue: new ImageSlots(imageSlotStore) },
       ],
     }).compile();
     service = module.get(SubprofilesService);
@@ -2536,7 +2552,7 @@ describe('SubprofilesService', () => {
   // the interceptor rejects a body that references a foreign key — EXCEPT for an
   // enumerated shared handler (a co-owned persona is editable by more than one
   // member), where the resolved-URL form is passed through and the real decision
-  // is delegated here. The rule enforced by `assertNoForeignUploadIntroduced`: a
+  // is delegated here. The rule enforced by `acceptPersonaImage`: a
   // foreign upload is allowed ONLY when it is the value ALREADY stored on the
   // persona (a genuine no-op re-save by a collaborator); pointing a field at a
   // NEW foreign upload is refused, exactly as the interceptor would for a
@@ -2734,12 +2750,13 @@ describe('SubprofilesService', () => {
       subprofiles.findOne.mockResolvedValue(
         makeSubprofile({ userId: REQUESTER_ID, avatarUrl: PERSONA_KEY }),
       );
-      personaImageKeys.isMemberOfKeyPersona.mockResolvedValue(false);
+      // No membership seeded: the requester does not belong to the persona
+      // OTHER_PERSONA_KEY is registered to.
 
       await expect(
         service.update(REQUESTER_ID, 'sp-1', { coverUrl: OTHER_PERSONA_KEY }),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(personaImageKeys.isMemberOfKeyPersona).toHaveBeenCalledWith(
+      expect(isMemberOfKeyPersonaSpy).toHaveBeenCalledWith(
         OTHER_PERSONA_KEY,
         REQUESTER_ID,
       );
@@ -2751,7 +2768,7 @@ describe('SubprofilesService', () => {
       subprofiles.findOne.mockResolvedValue(
         makeSubprofile({ userId: REQUESTER_ID }),
       );
-      personaImageKeys.isMemberOfKeyPersona.mockResolvedValue(true);
+      imageSlotStore.addPersonaMember(OTHER_PERSONA_KEY, REQUESTER_ID);
       personaImageKeys.rehomeForPersona.mockResolvedValue(
         new Map([[OTHER_PERSONA_KEY, FRESH_KEY]]),
       );
@@ -2772,7 +2789,7 @@ describe('SubprofilesService', () => {
       await expect(
         service.update(REQUESTER_ID, 'sp-1', { avatarUrl: PERSONA_KEY }),
       ).resolves.toBeDefined();
-      expect(personaImageKeys.isMemberOfKeyPersona).not.toHaveBeenCalled();
+      expect(isMemberOfKeyPersonaSpy).not.toHaveBeenCalled();
     });
 
     it("remove deletes the persona's own images only after the delete commits", async () => {
@@ -3907,7 +3924,7 @@ describe('SubprofilesService', () => {
         ).rejects.toMatchObject({
           response: { code: 'CLIENT_CONSENT_REQUIRED', itemIndex: 0 },
         });
-        expect(personaImageKeys.isMemberOfKeyPersona).not.toHaveBeenCalled();
+        expect(isMemberOfKeyPersonaSpy).not.toHaveBeenCalled();
       });
 
       it('refuses a foreign upload in a session photo', async () => {
@@ -7837,6 +7854,65 @@ describe('SubprofilesService', () => {
           'Affiliation target not found or not visible: community:book-club',
         ),
       );
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    // F49n: the events read keeps only events outside every space, so a
+    // space's event comes back missing and reads as not visible.
+    it('rejects an event a space hosts as not visible, and writes nothing', async () => {
+      eventsRepository.find.mockResolvedValue([]);
+
+      await expect(
+        service.replaceAffiliations('user-1', 'sp-1', [
+          {
+            targetType: 'event',
+            targetSlug: 'pride-picnic',
+            role: 'attending',
+          },
+        ]),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Affiliation target not found or not visible: event:pride-picnic',
+        ),
+      );
+      const [findOptions] = eventsRepository.find.mock.calls[0] as [
+        { where: { slug: unknown; id: unknown } },
+      ];
+      expect(findOptions.where.slug).toEqual(In(['pride-picnic']));
+      const idOperator = findOptions.where.id as FindOperator<string>;
+      expect(idOperator).toBeInstanceOf(FindOperator);
+      expect(idOperator.getSql?.('"Event"."id"')).toContain(
+        '"flash_day_event_space"."parent_id" IS NOT NULL',
+      );
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    // F62: a taken-down event reads as not visible, even for an owner who
+    // is going to it.
+    it('rejects an event a moderator took down as not visible, and writes nothing', async () => {
+      affiliationEligibility.eligibleTargetKeys.mockResolvedValue(
+        new Set([eligibilityKey('event', 'event-1', 'user-1')]),
+      );
+      affiliationEligibility.takenDownEventIds.mockResolvedValue(
+        new Set(['event-1']),
+      );
+
+      await expect(
+        service.replaceAffiliations('user-1', 'sp-1', [
+          {
+            targetType: 'event',
+            targetSlug: 'pride-picnic',
+            role: 'attending',
+          },
+        ]),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Affiliation target not found or not visible: event:pride-picnic',
+        ),
+      );
+      expect(affiliationEligibility.takenDownEventIds).toHaveBeenCalledWith([
+        'event-1',
+      ]);
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 

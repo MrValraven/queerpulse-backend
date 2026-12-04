@@ -8,6 +8,41 @@ import {
   withdrawnReleaseSql,
 } from './studio-visibility';
 
+/** Whether `sql` is one parenthesised group from its first character to its
+ *  last, so the outer pair can be dropped. */
+function isWrappedInOneGroup(sql: string): boolean {
+  if (!sql.startsWith('(') || !sql.endsWith(')')) return false;
+  let depth = 0;
+  for (let index = 0; index < sql.length; index += 1) {
+    if (sql[index] === '(') depth += 1;
+    if (sql[index] === ')') depth -= 1;
+    if (depth === 0 && index < sql.length - 1) return false;
+  }
+  return true;
+}
+
+/** The ANDed clauses of `sql`, whitespace collapsed, with every grouping
+ *  parenthesis around a conjunction flattened away, so `((a AND b) AND c)`
+ *  and `(a AND b AND c)` give the same clauses. Subqueries stay whole. */
+function topLevelConjuncts(sql: string): string[] {
+  let text = sql.replace(/\s+/g, ' ').trim();
+  while (isWrappedInOneGroup(text)) text = text.slice(1, -1).trim();
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === '(') depth += 1;
+    if (text[index] === ')') depth -= 1;
+    if (depth === 0 && text.startsWith(' AND ', index)) {
+      parts.push(text.slice(start, index));
+      start = index + ' AND '.length;
+    }
+  }
+  parts.push(text.slice(start));
+  if (parts.length === 1) return parts;
+  return parts.flatMap((part) => topLevelConjuncts(part));
+}
+
 describe('listenablePersonaSql', () => {
   const predicate = listenablePersonaSql('persona');
 
@@ -24,13 +59,6 @@ describe('listenablePersonaSql', () => {
     expect(predicate).not.toContain(`"visibility" <>`);
   });
 
-  it('drops a persona under a hidden or removed moderator takedown, keyed by its uuid as text', () => {
-    expect(predicate).toContain(`"subject_type" = 'subprofile'`);
-    expect(predicate).toContain(`= "persona"."id"::text`);
-    expect(predicate).toContain(`"hidden_at" IS NOT NULL`);
-    expect(predicate).toContain(`"removed_at" IS NOT NULL`);
-  });
-
   it('quotes the alias it is given', () => {
     expect(listenablePersonaSql('artist')).toContain(`"artist"."status"`);
   });
@@ -44,7 +72,17 @@ describe('listenablePersonaSql', () => {
   });
 
   it('is the persona state rule plus the creator account rule', () => {
-    expect(predicate).toContain(listenablePersonaStateSql('persona'));
+    const stateClauses = topLevelConjuncts(
+      listenablePersonaStateSql('persona'),
+    );
+    const creatorClauses = topLevelConjuncts(
+      personaCreatorActiveSql('persona'),
+    );
+    expect(stateClauses).toHaveLength(5);
+    expect(creatorClauses).toHaveLength(1);
+    expect([...topLevelConjuncts(predicate)].sort()).toEqual(
+      [...stateClauses, ...creatorClauses].sort(),
+    );
   });
 });
 
@@ -123,12 +161,6 @@ describe('isReleaseWithdrawnForListeners', () => {
 
 describe('previewablePersonaSql', () => {
   const predicate = previewablePersonaSql('persona');
-
-  it('needs a persona its owners have not removed and staff have not taken down', () => {
-    expect(predicate).toContain(`"persona"."removed_at" IS NULL`);
-    expect(predicate).toContain(`"subject_type" = 'subprofile'`);
-    expect(predicate).toContain(`= "persona"."id"::text`);
-  });
 
   it('lets a draft or private persona preview a release', () => {
     expect(predicate).not.toContain(`"status" = 'published'`);

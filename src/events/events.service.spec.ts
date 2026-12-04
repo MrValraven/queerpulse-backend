@@ -14,12 +14,16 @@ import { EntityManager, In, LessThanOrEqual, Repository } from 'typeorm';
 import { CommunityMembershipService } from '../communities/community-membership.service';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import { AccessTier } from '../communities/entities/community.entity';
+import { ConnectionsService } from '../connections/connections.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import {
   resetImageUrlBaseForTesting,
   setImageUrlBase,
 } from '../common/image-url';
-import { ListingLookupService } from '../listings/listing-lookup.service';
+import {
+  AttachableListingRef,
+  ListingLookupService,
+} from '../listings/listing-lookup.service';
 import { ListingRunByService } from '../listings/listing-run-by.service';
 import { MentionNotificationService } from '../mentions/mention-notification.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
@@ -30,6 +34,12 @@ import { Profile } from '../users/entities/profile.entity';
 import { UsersService } from '../users/users.service';
 import { EventAudienceGateService } from './event-audience-gate.service';
 import { EventBookmarksService } from './event-bookmarks.service';
+import { EventReadScopeService } from './event-read-scope.service';
+import {
+  compileEventReadPredicate,
+  effectiveRoleSpaceSql,
+  renderEventReadClauses,
+} from './event-read-surfaces';
 import { EventCohost } from './entities/event-cohost.entity';
 import {
   EventCommunity,
@@ -113,7 +123,8 @@ describe('EventsService', () => {
   // `findById` answers undefined by default, which keeps every event on the
   // member-hosted path. The house-hosted tests answer a system account.
   let usersService: { findById: jest.Mock };
-  let notifications: { createForRecipients: jest.Mock };
+  // `create` is the venue owner's bell (`notifyVenueOwnerBestEffort`).
+  let notifications: { createForRecipients: jest.Mock; create: jest.Mock };
   let blockFilter: { excludeBlocked: jest.Mock; isBlockedEitherWay: jest.Mock };
   let profiles: { find: jest.Mock };
   let contentModeration: { stateFor: jest.Mock };
@@ -143,20 +154,22 @@ describe('EventsService', () => {
     listSaved: jest.Mock;
   };
   // `EventsService` no longer injects `ConnectionsService` directly (fix
-  // round 2) — both the per-viewer tier decision (`assertViewable`) and the
-  // browse/search list predicate (`scopedVisibilityWhere`) now live on this
+  // round 2): the per-viewer tier decision (`assertViewable`) lives on this
   // one shared, separately-injected gate service. `assertViewable` defaults
   // to "always admit" (the invite_only tests below override it to exercise
   // `EventsService`'s OWN responsibility — propagating whatever the gate
   // decides — not re-derive the gate's own tier logic).
-  // `scopedVisibilityWhere` defaults to the unscoped "public/members only"
-  // clause; no test here exercises `list`/`searchByText`'s scoped branches
-  // (that's this file's pre-existing gap, unchanged by this round).
   let audienceGate: {
     assertViewable: jest.Mock;
-    scopedVisibilityWhere: jest.Mock;
     filterViewable: jest.Mock;
+    candidatesInsideHostingSpaces: jest.Mock;
   };
+  // The service reads every list and the detail gate through a REAL
+  // `EventReadScopeService` built over the mocks in this file, so the cases
+  // below still read the block filter, moderation state and audience gate it
+  // drives. Its browse audience (`discoverable`) reads the viewer's
+  // connections here; nobody is connected by default.
+  let connections: { allAcceptedConnectionUserIds: jest.Mock };
   // `remove()` announces a hard delete through `emitAsync` and waits for it.
   let eventEmitter: { emitAsync: jest.Mock; emit: jest.Mock };
   let mentions: {
@@ -257,9 +270,17 @@ describe('EventsService', () => {
         return queryBuilder;
       });
     }
-    for (const method of ['innerJoin', 'orderBy', 'skip', 'take']) {
+    for (const method of [
+      'innerJoin',
+      'orderBy',
+      'skip',
+      'take',
+      'setParameter',
+    ]) {
       queryBuilder[method] = jest.fn().mockReturnValue(queryBuilder);
     }
+    // The read scope's once-per-builder marker reads the bound parameters.
+    queryBuilder.getParameters = jest.fn().mockReturnValue({});
     queryBuilder.getMany = jest.fn().mockResolvedValue([]);
     return { queryBuilder, recordedWhereCalls };
   };
@@ -395,6 +416,7 @@ describe('EventsService', () => {
     // does. Nobody, by default.
     notifications = {
       createForRecipients: jest.fn().mockResolvedValue([]),
+      create: jest.fn().mockResolvedValue(undefined),
     };
     blockFilter = {
       excludeBlocked: jest.fn((qb: unknown) => qb),
@@ -423,11 +445,26 @@ describe('EventsService', () => {
     };
     audienceGate = {
       assertViewable: jest.fn().mockResolvedValue(undefined),
-      scopedVisibilityWhere: jest.fn().mockResolvedValue({
-        clause: 'e.visibility IN (:...vis)',
-        params: { vis: [EventVisibility.Public, EventVisibility.Members] },
-      }),
       filterViewable: jest.fn((rows: Event[]) => Promise.resolve(rows)),
+      // The space rule per recipient (F46n): admits every candidate unless a
+      // case below narrows it.
+      candidatesInsideHostingSpaces: jest.fn(
+        (
+          gateEvents: Pick<Event, 'id'>[],
+          candidateUserIdsByEventId: ReadonlyMap<string, readonly string[]>,
+        ) =>
+          Promise.resolve(
+            new Map(
+              gateEvents.map((gateEvent) => [
+                gateEvent.id,
+                new Set(candidateUserIdsByEventId.get(gateEvent.id) ?? []),
+              ]),
+            ),
+          ),
+      ),
+    };
+    connections = {
+      allAcceptedConnectionUserIds: jest.fn().mockResolvedValue([]),
     };
     eventEmitter = {
       emitAsync: jest.fn().mockResolvedValue([]),
@@ -492,6 +529,8 @@ describe('EventsService', () => {
         { provide: CommunityMembershipService, useValue: membership },
         { provide: EventBookmarksService, useValue: bookmarks },
         { provide: EventAudienceGateService, useValue: audienceGate },
+        EventReadScopeService,
+        { provide: ConnectionsService, useValue: connections },
         {
           provide: MediaCropService,
           useValue: { getMany: jest.fn().mockResolvedValue(new Map()) },
@@ -2009,6 +2048,45 @@ describe('EventsService', () => {
 
       expect(detail.notifiedCount).toBe(1);
     });
+
+    // F46n: the update bell follows the space rule the reminders apply.
+    it('leaves out an RSVP holder who left the space that leads the event', async () => {
+      events.findOne.mockResolvedValue({
+        ...editableEvent(),
+        communityId: 'space-1',
+      });
+      answerRsvpsByEventId({ e1: ['member-a', 'member-left'] });
+      invites.find.mockResolvedValue([
+        { eventId: 'e1', inviteeId: 'invitee-left' },
+      ]);
+      audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+        new Map([['e1', new Set(['member-a'])]]),
+      );
+
+      const detail = await service.update('x', 'u1', {
+        venue: 'The back room',
+      });
+
+      expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledWith(
+        [expect.objectContaining({ id: 'e1', communityId: 'space-1' })],
+        new Map([['e1', ['member-a', 'member-left', 'invitee-left']]]),
+      );
+      expect(notifications.createForRecipients).toHaveBeenCalledWith(
+        ['member-a'],
+        NotificationType.EventUpdated,
+        expect.objectContaining({ eventId: 'e1' }),
+      );
+      expect(detail.notifiedCount).toBe(1);
+    });
+
+    it('reads no space rule for an event no community leads', async () => {
+      events.findOne.mockResolvedValue(editableEvent());
+      answerRsvpsByEventId({ e1: ['member-a'] });
+
+      await service.update('x', 'u1', { venue: 'The back room' });
+
+      expect(audienceGate.candidatesInsideHostingSpaces).not.toHaveBeenCalled();
+    });
   });
 
   // M1 (storage-key impersonation): the event cover is a shared-upload surface
@@ -2650,6 +2728,172 @@ describe('EventsService', () => {
     });
   });
 
+  // F60: the venue owner's bell opens their venue inbox, so it follows the
+  // inbox's status, tier, takedown and space rules through the
+  // `venueOwnerBell` row, and keeps the warning across a block (user
+  // decision 2026-12-04). The row's SQL decides; the stub answers the exists
+  // query the way Postgres would for each fixture.
+  describe('venue owner bell follows the venue owner inbox', () => {
+    const venueOwnerId = 'owner-1';
+    const venueListing: AttachableListingRef = {
+      id: 'listing-venue',
+      slug: 'casa-t',
+      name: 'Casa T',
+      ownerId: venueOwnerId,
+    };
+    const venueEvent = (overrides: Partial<Event> = {}): Event => {
+      const fields: Partial<Event> = {
+        id: 'e1',
+        slug: 'friday-dance',
+        title: 'Friday dance',
+        hostId: 'u1',
+        status: EventStatus.Published,
+        visibility: EventVisibility.Public,
+        communityId: null,
+        listingId: venueListing.id,
+        venueConfirmation: EventVenueConfirmation.Pending,
+        venueOwnerNotifiedAt: null,
+        ...overrides,
+      };
+      return fields as Event;
+    };
+    const bellSql = renderEventReadClauses(
+      compileEventReadPredicate('venueOwnerBell', 'event', null, venueOwnerId)
+        .clauses,
+    );
+    // The exists query the bell runs, answering `isKeptByBell`.
+    const installBellRead = (isKeptByBell: boolean) => {
+      const { queryBuilder, recordedWhereCalls } = recordingListQueryBuilder();
+      queryBuilder.getExists = jest.fn().mockResolvedValue(isKeptByBell);
+      events.createQueryBuilder.mockReturnValue(queryBuilder);
+      return { queryBuilder, recordedWhereCalls };
+    };
+
+    it("reads the inbox's status, tier, takedown and space clauses", () => {
+      expect(bellSql).toBe(
+        renderEventReadClauses(
+          compileEventReadPredicate(
+            'venueOwnerInbox',
+            'event',
+            null,
+            venueOwnerId,
+          ).clauses,
+        ),
+      );
+    });
+
+    it("skips the bell for a space's event the owner holds no role in", async () => {
+      const { recordedWhereCalls } = installBellRead(false);
+      // Created published: the create path stamped the row ahead of the ask.
+      const preStampedAt = new Date('2026-12-04T10:00:00Z');
+      const spaceEvent = venueEvent({
+        communityId: 'space-1',
+        venueOwnerNotifiedAt: preStampedAt,
+      });
+
+      await service.notifyVenueOwnerBestEffort(spaceEvent, venueListing);
+
+      expect(recordedWhereCalls).toContainEqual({
+        clause: '"event"."id" = :eventId',
+        parameters: { eventId: 'e1' },
+      });
+      const bellCall = recordedWhereCalls.find(
+        (call) => call.clause === bellSql,
+      );
+      expect(bellCall?.parameters).toEqual({
+        eventRead_event_viewerId: venueOwnerId,
+      });
+      expect(bellSql).toContain(
+        effectiveRoleSpaceSql(
+          'event',
+          'eventRead_event_viewerId',
+          'hostOrCohost',
+        ),
+      );
+      expect(notifications.create).not.toHaveBeenCalled();
+      // Nobody was asked, so the stamp comes off and a later edit asks.
+      expect(events.update).toHaveBeenCalledTimes(1);
+      expect(events.update).toHaveBeenCalledWith(
+        { id: 'e1' },
+        { venueOwnerNotifiedAt: null },
+      );
+      expect(spaceEvent.venueOwnerNotifiedAt).toBeNull();
+    });
+
+    it('skips the bell for a taken-down event', async () => {
+      const { recordedWhereCalls } = installBellRead(false);
+      // An edit raising the ask: the row was never stamped.
+      const takenDownEvent = venueEvent();
+
+      await service.notifyVenueOwnerBestEffort(takenDownEvent, venueListing);
+
+      const bellCall = recordedWhereCalls.find(
+        (call) => call.clause === bellSql,
+      );
+      expect(bellCall).toBeDefined();
+      expect(bellSql).toContain(
+        'NOT EXISTS (SELECT 1 FROM "content_moderation" "event_moderation"',
+      );
+      expect(notifications.create).not.toHaveBeenCalled();
+      expect(events.update).not.toHaveBeenCalled();
+      expect(takenDownEvent.venueOwnerNotifiedAt).toBeNull();
+    });
+
+    it('still rings the owner for an ordinary event their inbox shows', async () => {
+      installBellRead(true);
+      const ordinaryEvent = venueEvent();
+
+      await service.notifyVenueOwnerBestEffort(ordinaryEvent, venueListing);
+
+      expect(notifications.create).toHaveBeenCalledWith(
+        venueOwnerId,
+        NotificationType.VenueEventAttachment,
+        {
+          source: 'listing',
+          listingSlug: 'casa-t',
+          listingName: 'Casa T',
+          eventSlug: 'friday-dance',
+          eventTitle: 'Friday dance',
+        },
+      );
+      expect(events.update).toHaveBeenCalledWith(
+        { id: 'e1' },
+        { venueOwnerNotifiedAt: expect.any(Date) as Date },
+      );
+      expect(ordinaryEvent.venueOwnerNotifiedAt).toBeInstanceOf(Date);
+    });
+
+    it('still rings the owner about a host the owner blocked', async () => {
+      // The inbox hides this host; the bell keeps the warning (user
+      // decision 2026-12-04), so no block filter joins its read.
+      blockFilter.isBlockedEitherWay.mockResolvedValue(true);
+      installBellRead(true);
+
+      await service.notifyVenueOwnerBestEffort(venueEvent(), venueListing);
+
+      expect(blockFilter.excludeBlocked).not.toHaveBeenCalled();
+      expect(blockFilter.isBlockedEitherWay).not.toHaveBeenCalled();
+      expect(notifications.create).toHaveBeenCalledTimes(1);
+      expect(notifications.create).toHaveBeenCalledWith(
+        venueOwnerId,
+        NotificationType.VenueEventAttachment,
+        expect.objectContaining({ eventSlug: 'friday-dance' }),
+      );
+    });
+
+    it('sends nothing and throws nothing when the bell read fails', async () => {
+      const { queryBuilder } = installBellRead(true);
+      queryBuilder.getExists = jest
+        .fn()
+        .mockRejectedValue(new Error('connection reset'));
+
+      await expect(
+        service.notifyVenueOwnerBestEffort(venueEvent(), venueListing),
+      ).resolves.toBeUndefined();
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+  });
+
   // `EventDetail.community`: the community a gathering is hosted with, shown
   // on its page whatever its visibility, except a `private` community to a
   // viewer outside it.
@@ -3059,6 +3303,44 @@ describe('EventsService', () => {
     await service.cancel('party', 'host');
     expect(notifications.createForRecipients).toHaveBeenCalledWith(
       ['a', 'b'],
+      NotificationType.EventCancelled,
+      expect.objectContaining({ eventId: 'e1' }),
+    );
+  });
+
+  // F46n: the cancel bell follows the space rule the reminders apply.
+  it('cancel leaves out RSVP holders and invitees who left the space that leads the event', async () => {
+    events.findOne.mockResolvedValue({
+      id: 'e1',
+      slug: 'party',
+      hostId: 'host',
+      status: EventStatus.Published,
+      cost: null,
+      communityId: 'space-1',
+      startAt: new Date('2030-01-01T00:00:00.000Z'),
+      title: 'Party',
+      address: null,
+    });
+    rsvps.find.mockResolvedValue([
+      { eventId: 'e1', userId: 'a' },
+      { eventId: 'e1', userId: 'left' },
+      { eventId: 'e1', userId: 'host' }, // the organizer, excluded first
+    ]);
+    invites.find.mockResolvedValue([
+      { eventId: 'e1', inviteeId: 'invitee-left' },
+    ]);
+    audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+      new Map([['e1', new Set(['a'])]]),
+    );
+
+    await service.cancel('party', 'host');
+
+    expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledWith(
+      [expect.objectContaining({ id: 'e1', communityId: 'space-1' })],
+      new Map([['e1', ['a', 'left', 'invitee-left']]]),
+    );
+    expect(notifications.createForRecipients).toHaveBeenCalledWith(
+      ['a'],
       NotificationType.EventCancelled,
       expect.objectContaining({ eventId: 'e1' }),
     );
@@ -4538,7 +4820,7 @@ describe('EventsService', () => {
 
     const hiddenPredicateCalls = (recordedWhereCalls: RecordedWhereCall[]) =>
       recordedWhereCalls.filter((call) =>
-        call.clause.includes(':...hiddenCommunityIds'),
+        call.clause.includes(':...eventRead_e_hiddenCommunityIds'),
       );
 
     const runUpcoming = async (options?: { includeHidden?: boolean }) => {
@@ -4562,7 +4844,7 @@ describe('EventsService', () => {
       expect(hiddenCalls[0]!.clause).toContain('"hidden_guest"');
       expect(hiddenCalls[0]!.clause).toContain('"hidden_any_guest"');
       expect(hiddenCalls[0]!.parameters).toEqual({
-        hiddenCommunityIds: ['c-1'],
+        eventRead_e_hiddenCommunityIds: ['c-1'],
       });
     });
 
@@ -5090,6 +5372,8 @@ describe('EventsService', () => {
   describe('listForMemberProfile', () => {
     const MEMBER_ID = 'member-1';
     const VISITOR_ID = 'visitor-1';
+    // The owner's tier list as the `profileOwner` surface renders it.
+    const OWNER_TIERS_SQL = `"e"."visibility" IN ('${EventVisibility.Public}', '${EventVisibility.Members}', '${EventVisibility.Network}', '${EventVisibility.Community}')`;
 
     interface RecordedProfileQuery {
       alias: string;
@@ -5106,14 +5390,18 @@ describe('EventsService', () => {
     // upcoming outer query and `rowsByOuter[1]` the past one. An inner
     // (cloned) builder's `getQuery` answers `INNER_QUERY_<n>`, numbered in
     // clone order, and its `getParameters` merges every parameter its
-    // clauses bound.
+    // clauses bound plus every `setParameter` (the read scope's marker).
     const profileEventsQueryBuilders = (rowsByOuter: Event[][] = [[], []]) => {
       const clones: RecordedProfileQuery[] = [];
       const outers: RecordedProfileQuery[] = [];
       const build = (
         alias: string,
         inheritedWhereCalls: RecordedWhereCall[],
+        inheritedSetParameters: Record<string, unknown> = {},
       ) => {
+        const setParameters: Record<string, unknown> = {
+          ...inheritedSetParameters,
+        };
         const recorded: RecordedProfileQuery = {
           alias,
           whereCalls: [...inheritedWhereCalls],
@@ -5168,8 +5456,16 @@ describe('EventsService', () => {
             return queryBuilder;
           },
         );
+        queryBuilder.setParameter = jest.fn((name: string, value: unknown) => {
+          setParameters[name] = value;
+          return queryBuilder;
+        });
         queryBuilder.clone = jest.fn(() => {
-          const child = build(recorded.alias, recorded.whereCalls);
+          const child = build(
+            recorded.alias,
+            recorded.whereCalls,
+            setParameters,
+          );
           clones.push(child.recorded);
           return child.queryBuilder;
         });
@@ -5180,6 +5476,7 @@ describe('EventsService', () => {
           () =>
             Object.assign(
               {},
+              setParameters,
               ...recorded.whereCalls.map((call) => call.parameters),
             ) as Record<string, unknown>,
         );
@@ -5267,10 +5564,11 @@ describe('EventsService', () => {
     it('keeps published events only', async () => {
       const { base } = await runFor(VISITOR_ID);
 
-      expect(base.whereCalls).toContainEqual({
-        clause: 'e.status = :status',
-        parameters: { status: EventStatus.Published },
-      });
+      expect(
+        base.whereCalls.some((call) =>
+          call.clause.includes(`"e"."status" = '${EventStatus.Published}'`),
+        ),
+      ).toBe(true);
     });
 
     it('drops events whose host and the viewer blocked each other', async () => {
@@ -5291,9 +5589,9 @@ describe('EventsService', () => {
         call.clause.includes('"content_moderation"'),
       );
       expect(moderationCalls).toHaveLength(1);
-      expect(moderationCalls[0]!.parameters).toEqual({
-        eventSubjectType: 'event',
-      });
+      expect(moderationCalls[0]!.clause).toContain(
+        `"e_moderation"."subject_type" = 'event'`,
+      );
     });
 
     it('keeps events from communities the viewer hid', async () => {
@@ -5312,95 +5610,90 @@ describe('EventsService', () => {
     });
 
     it("applies the visitor's audience gate exactly as the browse does", async () => {
-      const gateClause =
-        '(e.visibility IN (:...vis) OR (e.visibility = :networkVisibility AND e.host_id IN (:...viewerConnectionIds)))';
-      const gateParams = {
-        vis: [EventVisibility.Public, EventVisibility.Members],
-        networkVisibility: EventVisibility.Network,
-        viewerConnectionIds: ['connection-1'],
-      };
-      audienceGate.scopedVisibilityWhere.mockResolvedValue({
-        clause: gateClause,
-        params: gateParams,
-      });
+      connections.allAcceptedConnectionUserIds.mockResolvedValue([
+        'connection-1',
+      ]);
 
       const { base } = await runFor(VISITOR_ID);
 
-      expect(audienceGate.scopedVisibilityWhere).toHaveBeenCalledTimes(1);
-      expect(audienceGate.scopedVisibilityWhere).toHaveBeenCalledWith(
+      expect(connections.allAcceptedConnectionUserIds).toHaveBeenCalledTimes(1);
+      expect(connections.allAcceptedConnectionUserIds).toHaveBeenCalledWith(
         VISITOR_ID,
       );
-      expect(base.whereCalls).toContainEqual({
-        clause: gateClause,
-        parameters: gateParams,
+      const gateCalls = base.whereCalls.filter((call) =>
+        call.clause.includes(
+          '("e"."visibility" = :eventRead_e_networkTier AND "e"."host_id" IN (:...eventRead_e_connectionIds))',
+        ),
+      );
+      expect(gateCalls).toHaveLength(1);
+      expect(gateCalls[0]!.clause).toContain(
+        `"e"."visibility" IN ('${EventVisibility.Public}', '${EventVisibility.Members}')`,
+      );
+      expect(gateCalls[0]!.parameters).toEqual({
+        eventRead_e_networkTier: EventVisibility.Network,
+        eventRead_e_connectionIds: ['connection-1'],
       });
       expect(
-        base.whereCalls.filter((call) =>
-          call.clause.includes(':...ownProfileVisibilities'),
-        ),
+        base.whereCalls.filter((call) => call.clause.includes(OWNER_TIERS_SQL)),
       ).toHaveLength(0);
     });
 
-    it.each([
-      ['an empty clause', { clause: '', params: {} }],
-      ['no answer at all', undefined],
+    it.each<[string, string[]]>([
+      ['no connections and no communities', []],
+      ['connections and no communities', ['connection-1']],
     ])(
-      'fails closed for a visitor when the gate returns %s',
-      async (_label, gateAnswer) => {
-        audienceGate.scopedVisibilityWhere.mockResolvedValue(gateAnswer);
-        const summarizeSpy = spyOnSummarize();
+      'leaves the empty arms out for a visitor with %s',
+      async (_label, connectionIds) => {
+        connections.allAcceptedConnectionUserIds.mockResolvedValue(
+          connectionIds,
+        );
 
-        const { response } = await runFor(VISITOR_ID, [
-          [listedRow('hosted-upcoming', MEMBER_ID)],
-          [listedRow('hosted-past', MEMBER_ID)],
-        ]);
+        const { base } = await runFor(VISITOR_ID);
 
-        expect(response).toEqual({ upcoming: [], past: [] });
-        expect(events.createQueryBuilder).not.toHaveBeenCalled();
-        expect(summarizeSpy).not.toHaveBeenCalled();
+        const gateCalls = base.whereCalls.filter((call) =>
+          call.clause.includes(
+            `"e"."visibility" IN ('${EventVisibility.Public}', '${EventVisibility.Members}')`,
+          ),
+        );
+        expect(gateCalls).toHaveLength(1);
+        expect(gateCalls[0]!.clause.includes(':eventRead_e_networkTier')).toBe(
+          connectionIds.length > 0,
+        );
+        expect(gateCalls[0]!.clause).not.toContain(
+          ':eventRead_e_communityTier',
+        );
       },
     );
 
     it('picks the owner branch from the ids alone, whatever the gate would say', async () => {
-      audienceGate.scopedVisibilityWhere.mockResolvedValue({
-        clause: '',
-        params: {},
-      });
+      connections.allAcceptedConnectionUserIds.mockResolvedValue([
+        'connection-1',
+      ]);
 
       const { base } = await runFor(MEMBER_ID);
 
-      expect(audienceGate.scopedVisibilityWhere).not.toHaveBeenCalled();
+      expect(connections.allAcceptedConnectionUserIds).not.toHaveBeenCalled();
       expect(
-        base.whereCalls.some((call) =>
-          call.clause.includes(':...ownProfileVisibilities'),
-        ),
+        base.whereCalls.some((call) => call.clause.includes(OWNER_TIERS_SQL)),
       ).toBe(true);
     });
 
     it('skips the gate on the owner profile and lists every tier a profile shows', async () => {
       const { base } = await runFor(MEMBER_ID);
 
-      expect(audienceGate.scopedVisibilityWhere).not.toHaveBeenCalled();
+      expect(connections.allAcceptedConnectionUserIds).not.toHaveBeenCalled();
       const ownVisibilityCalls = base.whereCalls.filter((call) =>
-        call.clause.includes(':...ownProfileVisibilities'),
+        call.clause.includes(OWNER_TIERS_SQL),
       );
-      expect(ownVisibilityCalls).toEqual([
-        {
-          clause: 'e.visibility IN (:...ownProfileVisibilities)',
-          parameters: {
-            ownProfileVisibilities: [
-              EventVisibility.Public,
-              EventVisibility.Members,
-              EventVisibility.Network,
-              EventVisibility.Community,
-            ],
-          },
-        },
-      ]);
-      const listedVisibilities = ownVisibilityCalls[0]!.parameters
-        .ownProfileVisibilities as EventVisibility[];
-      expect(listedVisibilities).not.toContain(EventVisibility.InviteOnly);
-      expect(listedVisibilities).not.toContain(EventVisibility.ExtendedNetwork);
+      expect(ownVisibilityCalls).toHaveLength(1);
+      expect(ownVisibilityCalls[0]!.parameters).toEqual({});
+      const ownVisibilityClause = ownVisibilityCalls[0]!.clause;
+      expect(ownVisibilityClause).not.toContain(
+        `'${EventVisibility.InviteOnly}'`,
+      );
+      expect(ownVisibilityClause).not.toContain(
+        `'${EventVisibility.ExtendedNetwork}'`,
+      );
     });
 
     it('still drops blocks and takedowns on the owner profile', async () => {
@@ -5497,13 +5790,9 @@ describe('EventsService', () => {
     });
 
     it('binds every inner parameter on the outer query', async () => {
-      const gateParams = {
-        vis: [EventVisibility.Public, EventVisibility.Members],
-      };
-      audienceGate.scopedVisibilityWhere.mockResolvedValue({
-        clause: 'e.visibility IN (:...vis)',
-        params: gateParams,
-      });
+      connections.allAcceptedConnectionUserIds.mockResolvedValue([
+        'connection-1',
+      ]);
 
       const stub = await runFor(VISITOR_ID);
 
@@ -5514,9 +5803,9 @@ describe('EventsService', () => {
         expect(boundParameters).toEqual(
           expect.objectContaining({
             memberId: MEMBER_ID,
-            status: EventStatus.Published,
-            eventSubjectType: 'event',
-            vis: gateParams.vis,
+            eventRead_e_scoped: true,
+            eventRead_e_networkTier: EventVisibility.Network,
+            eventRead_e_connectionIds: ['connection-1'],
           }),
         );
         expect(boundParameters.now).toBeInstanceOf(Date);
@@ -5942,7 +6231,7 @@ describe('EventsService.addCohostByUserId', () => {
       {} as unknown as ContentModerationService,
       {} as unknown as CommunityMembershipService,
       {} as unknown as EventBookmarksService,
-      {} as unknown as EventAudienceGateService,
+      {} as unknown as EventReadScopeService,
       {} as unknown as MediaCropService,
       {} as unknown as ListingLookupService,
       {} as unknown as EventEmitter2,
@@ -5955,6 +6244,7 @@ describe('EventsService.addCohostByUserId', () => {
       {
         findOne: jest.fn().mockResolvedValue(null),
       } as unknown as Repository<EventSlugHistory>,
+      {} as unknown as EventAudienceGateService,
     );
   });
 

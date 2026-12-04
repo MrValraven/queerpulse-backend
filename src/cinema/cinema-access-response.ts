@@ -1,4 +1,5 @@
 import { MemberRef } from '../common/member-ref';
+import type { FeatureAccessGrantResponse } from '../feature-access-grants/feature-grant-ledger';
 
 /** `GET /cinema/me` (contract 3.1). `hasPendingRequest` reads false whenever `hasAccess`. */
 export interface CinemaMe {
@@ -14,11 +15,7 @@ export interface CinemaAccessRequestState {
 }
 
 /** A member's Cinema grant on the wire. */
-export interface CinemaAccessGrantResponse {
-  userId: string;
-  grantedAt: string;
-  grantedBy: { id: string; displayName: string } | null;
-}
+export type CinemaAccessGrantResponse = FeatureAccessGrantResponse;
 
 /** One member waiting for Cinema access, for staff. */
 export interface AdminCinemaAccessRequest {

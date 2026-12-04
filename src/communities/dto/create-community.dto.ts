@@ -74,9 +74,9 @@ export class CreateCommunityDto {
   // storage key (from the `community-avatar` upload kind), an absolute
   // `https://` URL, or `''`/`null` to clear it, validated by
   // `@IsImageReference` so `javascript:`/`data:`/`http:` are refused, with the
-  // global StorageKeyOwnershipInterceptor plus
-  // `assertNoForeignUploadIntroduced` in the service enforcing the key was the
-  // caller's own upload.
+  // global StorageKeyOwnershipInterceptor plus `checkImageSlot` with the
+  // `public-photo` policy in the service enforcing the key was the caller's
+  // own upload.
   @IsOptional() @IsImageReference() avatarImageUrl?: string | null;
 
   // Owner-authored greeting a new member sees ONCE after joining (see

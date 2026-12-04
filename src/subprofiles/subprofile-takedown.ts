@@ -1,4 +1,8 @@
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import {
+  PERSONA_MODERATION_SUBJECT,
+  PERSONA_MODERATION_SUBJECT_TYPE,
+} from '../content-moderation/moderation-subject';
 
 /**
  * The `content_moderation.subject_type` a persona takedown is recorded under.
@@ -10,11 +14,12 @@ import { ContentModerationService } from '../content-moderation/content-moderati
  * persona that happens to share it. Migration
  * `1824700000000-RekeyPersonaTakedownsToId` moved the older slug-keyed rows.
  *
- * This is the ONE spelling of the persona takedown subject type. Anything that
- * needs to know "is this persona under a moderator takedown?" should read it
- * from here rather than re-deriving the string or the hidden/removed rule.
+ * The persona subject itself, with its SQL fragment and its row check, is
+ * `PERSONA_MODERATION_SUBJECT` (`content-moderation/moderation-subject.ts`);
+ * this name stays for the callers that read the bare type.
  */
-export const SUBPROFILE_MODERATION_SUBJECT_TYPE = 'subprofile';
+export const SUBPROFILE_MODERATION_SUBJECT_TYPE =
+  PERSONA_MODERATION_SUBJECT_TYPE;
 
 /**
  * Canonical "is this persona under a moderator takedown?" check for the single
@@ -38,9 +43,7 @@ export async function isSubprofileUnderTakedown(
   contentModeration: ContentModerationService,
   subprofileId: string,
 ): Promise<boolean> {
-  const state = await contentModeration.stateFor(
-    SUBPROFILE_MODERATION_SUBJECT_TYPE,
-    subprofileId,
-  );
-  return state.hidden || state.removed;
+  return PERSONA_MODERATION_SUBJECT.isTakenDown(contentModeration, {
+    id: subprofileId,
+  });
 }

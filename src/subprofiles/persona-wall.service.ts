@@ -2,6 +2,7 @@ import { HttpStatus, Injectable } from '@nestjs/common';
 import { isUUID } from 'class-validator';
 import { DataSource, In } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { isTakenDownState } from '../content-moderation/moderation-subject';
 import { listsEveryIdOnce } from '../listings/directory-partners.rules';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { PersonaWallPick } from './entities/persona-wall-pick.entity';
@@ -154,10 +155,7 @@ export class PersonaWallService {
     return {
       fillOrder: setup.fillOrder,
       picks: pickedPersonas.map(({ pick, persona }, index) => {
-        const takedownState = takedownStates.get(persona.id);
-        const isTakenDown = Boolean(
-          takedownState?.hidden || takedownState?.removed,
-        );
+        const isTakenDown = isTakenDownState(takedownStates.get(persona.id));
         return toPersonaWallPick(
           pick.id,
           index + 1,

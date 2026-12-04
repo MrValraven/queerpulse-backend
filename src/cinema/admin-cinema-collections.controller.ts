@@ -44,13 +44,14 @@ import {
   ReplaceCinemaCollectionTitlesDto,
   UpdateCinemaCollectionDto,
 } from './dto/admin-cinema-collection.dto';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Cinema collections for the staff who maintain Cinema: Moderator, Admin and
  * the `editorial` grant. `collection-order` is its own path, so no `:id` route
- * can swallow it. `create` and `update` are listed in
- * `SHARED_UPLOAD_HANDLERS` (staff re-save each other's covers), paired with
- * `assertNoForeignUploadIntroduced` in the service.
+ * can swallow it. `create` and `update` are marked
+ * `@AcceptsStorageKeys('shared-upload')` (staff re-save each other's covers),
+ * paired with `checkImageSlot` in the service.
  */
 @Feature('cinema')
 @ApiTags('Admin: Cinema')
@@ -73,6 +74,7 @@ export class AdminCinemaCollectionsController {
     return this.collections.list();
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Post('collections')
   @ApiOperation({ summary: 'Create a draft collection at the last position.' })
   @ApiCreatedResponse({ description: '`AdminCinemaCollection`.' })
@@ -87,6 +89,7 @@ export class AdminCinemaCollectionsController {
     return this.collections.create(user, body);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Patch('collections/:id')
   @ApiOperation({ summary: 'Edit a collection; a field left out stays.' })
   @ApiOkResponse({ description: '`AdminCinemaCollection`.' })

@@ -26,7 +26,8 @@ import { VerificationService } from '../verification/verification.service';
 import { AffirmingPledgeService } from '../affirming-pledge/affirming-pledge.service';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { CreateHousingEnquiryDto } from './dto/create-housing-enquiry.dto';
 import { CreateHousingListingDto } from './dto/create-housing-listing.dto';
 import { UpdateHousingListingDto } from './dto/update-housing-listing.dto';
@@ -394,19 +395,21 @@ export class HousingListingsService {
     // address actually moved. `addressLine` is NOT in the moderated set (see
     // `MODERATED_HOUSING_FIELDS`), so it needs its own before/after.
     const addressBefore = listing.addressLine;
-    // Runs BEFORE any mutation (`HousingListingsController.update` is on
-    // `SHARED_UPLOAD_HANDLERS`, so the interceptor's foreign-upload check is
-    // exempted for this handler): a co-lister may re-save the gallery whoever
+    // Runs BEFORE any mutation (`HousingListingsController.update` is marked
+    // `@AcceptsStorageKeys('shared-upload')`, so the interceptor's
+    // foreign-upload check is exempted for this handler, and `checkImageSlot`
+    // below is the backstop): a co-lister may re-save the gallery whoever
     // uploaded its images, but may not add a NEW gallery image that is not
     // theirs. Each incoming image is compared against the full set of currently
     // stored gallery keys, so a re-sent stored key passes while a brand-new
     // foreign key is refused.
     if (dto.gallery !== undefined) {
       for (const incomingGalleryKey of dto.gallery) {
-        assertNoForeignUploadIntroduced(
+        checkImageSlot(
           userId,
           incomingGalleryKey,
           listing.gallery,
+          IMAGE_SLOT_POLICIES['shared-image'],
         );
       }
     }

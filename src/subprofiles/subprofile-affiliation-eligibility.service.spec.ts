@@ -1,6 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { In } from 'typeorm';
+import { FindOperator, In } from 'typeorm';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import {
   Community,
@@ -13,6 +13,14 @@ import {
 } from '../events/entities/event-lineup-entry.entity';
 import { EventRsvp, RsvpStatus } from '../events/entities/event-rsvp.entity';
 import {
+  ContentModerationService,
+  type ContentModerationState,
+} from '../content-moderation/content-moderation.service';
+import {
+  EVENT_MODERATION_SUBJECT_TYPE,
+  outsideEverySpaceSql,
+} from '../events/event-read-surfaces';
+import {
   Event,
   EventStatus,
   EventVisibility,
@@ -24,10 +32,12 @@ import {
 } from './entities/subprofile.entity';
 import { SubprofileSection } from './entities/subprofile-item.entity';
 import { SubprofileMember } from './entities/subprofile-member.entity';
+import { flashDayOutsideEverySpaceSql } from './flash-day-event-links';
 import {
   eligibilityKey,
   hasQualifyingOwner,
   MAX_AFFILIATION_OPTIONS_PER_TYPE,
+  PICKER_EVENT_NOT_TAKEN_DOWN_SQL,
   SubprofileAffiliationEligibilityService,
 } from './subprofile-affiliation-eligibility.service';
 
@@ -53,6 +63,21 @@ function makeQueryBuilderStub(rows: unknown[]) {
   return queryBuilder;
 }
 
+// The SQL of the `id` option a flash day read passes to `events.find` (F49):
+// the space rule as a `Raw` find operator.
+function flashDayEventIdSqlOf(findCall: unknown[]): string {
+  const [findOptions] = findCall as [{ where: { id: unknown } }];
+  const idOperator = findOptions.where.id;
+  if (!(idOperator instanceof FindOperator)) {
+    throw new Error('Expected the events read to filter id by a find operator');
+  }
+  const getSql = (idOperator as FindOperator<string>).getSql;
+  if (!getSql) {
+    throw new Error('Expected the id find operator to carry raw SQL');
+  }
+  return getSql('"Event"."id"');
+}
+
 describe('SubprofileAffiliationEligibilityService', () => {
   let service: SubprofileAffiliationEligibilityService;
   let subprofiles: { find: jest.Mock };
@@ -64,8 +89,15 @@ describe('SubprofileAffiliationEligibilityService', () => {
   let events: { find: jest.Mock; createQueryBuilder: jest.Mock };
   let communities: { createQueryBuilder: jest.Mock };
   let blockFilter: { excludeBlocked: jest.Mock; blockedUserIds: jest.Mock };
+  // F62: event takedown states. Nothing is taken down by default.
+  let contentModeration: { statesFor: jest.Mock };
 
   beforeEach(async () => {
+    contentModeration = {
+      statesFor: jest
+        .fn()
+        .mockResolvedValue(new Map<string, ContentModerationState>()),
+    };
     subprofiles = { find: jest.fn().mockResolvedValue([]) };
     members = { find: jest.fn().mockResolvedValue([]) };
     communityMembers = { find: jest.fn().mockResolvedValue([]) };
@@ -100,6 +132,7 @@ describe('SubprofileAffiliationEligibilityService', () => {
         { provide: getRepositoryToken(Event), useValue: events },
         { provide: getRepositoryToken(Community), useValue: communities },
         { provide: BlockFilterService, useValue: blockFilter },
+        { provide: ContentModerationService, useValue: contentModeration },
       ],
     }).compile();
 
@@ -533,6 +566,10 @@ describe('SubprofileAffiliationEligibilityService', () => {
         'event.visibility != :inviteOnly',
         expect.anything(),
       );
+      // F49: no event a space hosts, for anyone.
+      expect(eventQuery.andWhere).toHaveBeenCalledWith(
+        flashDayOutsideEverySpaceSql('event'),
+      );
       expect(blockFilter.excludeBlocked).toHaveBeenCalledWith(
         eventQuery,
         'creator-1',
@@ -564,6 +601,71 @@ describe('SubprofileAffiliationEligibilityService', () => {
         expect.anything(),
       );
     });
+
+    it('keeps an event a space hosts out of the flash day picker', async () => {
+      const eventQuery = makeQueryBuilderStub([]);
+      events.createQueryBuilder.mockReturnValue(eventQuery);
+      events.find.mockResolvedValue([{ id: 'event-1' }]);
+
+      await service.listFlashDayEventOptions('creator-1', {
+        userId: 'creator-1',
+        linkVisibility: SubprofileLinkVisibility.Linked,
+      });
+
+      const spaceRule = flashDayOutsideEverySpaceSql('event');
+      expect(spaceRule).toContain('"event_space"."parent_id" IS NOT NULL');
+      expect(eventQuery.andWhere).toHaveBeenCalledWith(spaceRule);
+    });
+
+    // F49n: a "Part of" link shows on the persona page too, so its picker
+    // keeps the same space fact.
+    it('keeps an event a space hosts out of the "Part of" picker', async () => {
+      communities.createQueryBuilder.mockReturnValue(makeQueryBuilderStub([]));
+      const eventQuery = makeQueryBuilderStub([]);
+      events.createQueryBuilder.mockReturnValue(eventQuery);
+      eventRsvps.find.mockResolvedValue([{ eventId: 'event-1' }]);
+
+      await service.listOptions('creator-1', 'creator-1');
+
+      expect(eventQuery.andWhere).toHaveBeenCalledWith(
+        outsideEverySpaceSql('event'),
+      );
+    });
+
+    // F62: both pickers leave out an event a moderator took down, inside
+    // the query.
+    it('keeps a taken-down event out of the "Part of" picker', async () => {
+      communities.createQueryBuilder.mockReturnValue(makeQueryBuilderStub([]));
+      const eventQuery = makeQueryBuilderStub([]);
+      events.createQueryBuilder.mockReturnValue(eventQuery);
+      eventRsvps.find.mockResolvedValue([{ eventId: 'event-1' }]);
+
+      await service.listOptions('creator-1', 'creator-1');
+
+      expect(PICKER_EVENT_NOT_TAKEN_DOWN_SQL).toContain(
+        '"event_takedown"."hidden_at" IS NOT NULL',
+      );
+      expect(eventQuery.andWhere).toHaveBeenCalledWith(
+        PICKER_EVENT_NOT_TAKEN_DOWN_SQL,
+        { eventTakedownSubjectType: EVENT_MODERATION_SUBJECT_TYPE },
+      );
+    });
+
+    it('keeps a taken-down event out of the flash day picker', async () => {
+      const eventQuery = makeQueryBuilderStub([]);
+      events.createQueryBuilder.mockReturnValue(eventQuery);
+      events.find.mockResolvedValue([{ id: 'event-1' }]);
+
+      await service.listFlashDayEventOptions('creator-1', {
+        userId: 'creator-1',
+        linkVisibility: SubprofileLinkVisibility.Linked,
+      });
+
+      expect(eventQuery.andWhere).toHaveBeenCalledWith(
+        PICKER_EVENT_NOT_TAKEN_DOWN_SQL,
+        { eventTakedownSubjectType: EVENT_MODERATION_SUBJECT_TYPE },
+      );
+    });
   });
 
   describe('eligibleFlashDayEventSlugs', () => {
@@ -588,7 +690,7 @@ describe('SubprofileAffiliationEligibilityService', () => {
       expect(events.find).toHaveBeenCalledTimes(1);
       expect(events.find).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { slug: In(['flash-day-arroios']) },
+          where: expect.objectContaining({ slug: In(['flash-day-arroios']) }),
         }),
       );
       expect(blockFilter.blockedUserIds).toHaveBeenCalledWith('creator-1', [
@@ -669,11 +771,44 @@ describe('SubprofileAffiliationEligibilityService', () => {
       ]);
     });
 
+    // F62: a taken-down event is not linkable at save.
+    it('refuses an event a moderator took down', async () => {
+      events.find.mockResolvedValue([makeFlashDayEventRow()]);
+      contentModeration.statesFor.mockResolvedValue(
+        new Map<string, ContentModerationState>([
+          ['event-1', { hidden: true, removed: false }],
+        ]),
+      );
+
+      await expect(
+        service.eligibleFlashDayEventSlugs(persona, ['flash-day-arroios']),
+      ).resolves.toEqual(new Set());
+      expect(contentModeration.statesFor).toHaveBeenCalledWith(
+        EVENT_MODERATION_SUBJECT_TYPE,
+        ['event-1'],
+      );
+    });
+
     it('runs no query for blank slugs', async () => {
       await expect(
         service.eligibleFlashDayEventSlugs(persona, ['', '   ']),
       ).resolves.toEqual(new Set());
       expect(events.find).not.toHaveBeenCalled();
+    });
+
+    it('reads only events outside every space at save', async () => {
+      events.find.mockResolvedValue([]);
+
+      await service.eligibleFlashDayEventSlugs(persona, ['flash-day-arroios']);
+
+      const idSql = flashDayEventIdSqlOf(
+        events.find.mock.calls[0] as unknown[],
+      );
+      expect(idSql).toContain('"flash_day_event"."id" = "Event"."id"');
+      expect(idSql).toContain('"flash_day_event_space"');
+      expect(idSql).toContain(
+        '"flash_day_event_space"."parent_id" IS NOT NULL',
+      );
     });
   });
 
@@ -780,6 +915,29 @@ describe('SubprofileAffiliationEligibilityService', () => {
       expect(linkedEventByItemId.size).toBe(0);
     });
 
+    // F62: a taken-down event drops from every view of the flash day.
+    it('drops a link to an event a moderator took down', async () => {
+      events.find.mockResolvedValue([makeFlashDayEventRow()]);
+      contentModeration.statesFor.mockResolvedValue(
+        new Map<string, ContentModerationState>([
+          ['event-1', { hidden: false, removed: true }],
+        ]),
+      );
+
+      const linkedEventByItemId = await service.resolveFlashDayEvents(
+        'viewer-1',
+        [linkedPersona],
+        [flashDayItem],
+      );
+
+      expect(linkedEventByItemId.size).toBe(0);
+      expect(contentModeration.statesFor).toHaveBeenCalledTimes(1);
+      expect(contentModeration.statesFor).toHaveBeenCalledWith(
+        EVENT_MODERATION_SUBJECT_TYPE,
+        ['event-1'],
+      );
+    });
+
     it('drops a link no owner hosts, co-hosts or plays', async () => {
       events.find.mockResolvedValue([
         makeFlashDayEventRow({ hostId: 'someone-else' }),
@@ -840,9 +998,14 @@ describe('SubprofileAffiliationEligibilityService', () => {
       expect(events.find).toHaveBeenCalledTimes(1);
       expect(events.find).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { slug: In(['flash-day-arroios', 'flash-day-porto']) },
+          where: expect.objectContaining({
+            slug: In(['flash-day-arroios', 'flash-day-porto']),
+          }),
         }),
       );
+      expect(
+        flashDayEventIdSqlOf(events.find.mock.calls[0] as unknown[]),
+      ).toContain('"flash_day_event_space"');
       expect([...linkedEventByItemId.keys()]).toEqual(['item-1', 'item-2']);
       expect(linkedEventByItemId.get('item-2')).toEqual(
         expect.objectContaining({

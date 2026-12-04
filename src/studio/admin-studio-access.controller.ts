@@ -51,7 +51,7 @@ export class AdminStudioAccessController {
   @Get(':id/studio-access')
   @ApiOperation({ summary: "A member's Studio access grant, or nothing." })
   @ApiOkResponse({ description: 'The grant, or an empty body for none.' })
-  @ApiNotFoundResponse({ description: 'Member not found.' })
+  @ApiNotFoundResponse({ description: '`studio_member_not_found`.' })
   getAccess(
     @Param('id', ParseUUIDPipe) memberId: string,
   ): Promise<StudioAccessGrantResponse | null> {
@@ -62,7 +62,7 @@ export class AdminStudioAccessController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Grant a member Studio access (idempotent).' })
   @ApiOkResponse({ description: 'The grant.' })
-  @ApiNotFoundResponse({ description: 'Member not found.' })
+  @ApiNotFoundResponse({ description: '`studio_member_not_found`.' })
   grantAccess(
     @CurrentUser() user: CurrentUserData,
     @Param('id', ParseUUIDPipe) memberId: string,
@@ -74,7 +74,7 @@ export class AdminStudioAccessController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: "Revoke a member's Studio access (idempotent)." })
   @ApiNoContentResponse({ description: 'Access revoked.' })
-  @ApiNotFoundResponse({ description: 'Member not found.' })
+  @ApiNotFoundResponse({ description: '`studio_member_not_found`.' })
   revokeAccess(
     @CurrentUser() user: CurrentUserData,
     @Param('id', ParseUUIDPipe) memberId: string,

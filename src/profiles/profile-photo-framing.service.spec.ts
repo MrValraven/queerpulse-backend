@@ -15,6 +15,8 @@ import { HandlesService } from '../handles/handles.service';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { BlockFilterService } from '../social/block-filter.service';
 import { HiddenFromService } from '../social/hidden-from.service';
+import { ImageSlots } from '../storage/image-slot/image-slots.service';
+import { InMemoryImageSlotStore } from '../storage/image-slot/in-memory-image-slot-store';
 import { StorageService } from '../storage/storage.service';
 import { MemberStorageKeysService } from '../storage/member-storage-keys.service';
 import { SlotPhotoKeysService } from '../storage/slot-photo-keys.service';
@@ -237,8 +239,12 @@ describe('ProfilesService photo framing', () => {
         {
           provide: ContentModerationService,
           useValue: {
-            statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+            statesFor: jest.fn().mockResolvedValue(new Map()),
           },
+        },
+        {
+          provide: ImageSlots,
+          useValue: new ImageSlots(new InMemoryImageSlotStore()),
         },
         {
           provide: MediaCropService,

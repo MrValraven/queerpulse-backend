@@ -36,6 +36,7 @@ import {
   ApiUnauthorizedResponse,
   ApiUnprocessableEntityResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Admin-only surface for editing platform system ("bot") accounts. Reuses the
@@ -60,6 +61,7 @@ export class AdminBotsController {
     return this.adminBots.listBots();
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @ApiOperation({ summary: "Update a system account's profile fields." })
   @ApiOkResponse({ description: 'The updated profile.' })
   @ApiBadRequestResponse({ description: 'Malformed request body.' })
@@ -101,6 +103,7 @@ export class AdminBotsController {
     return this.adminBots.replaceBotSocials(userId, dto);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @ApiOperation({ summary: "Replace a system account's work history." })
   @ApiOkResponse({ description: 'The updated work history.' })
   @ApiBadRequestResponse({ description: 'Malformed request body.' })

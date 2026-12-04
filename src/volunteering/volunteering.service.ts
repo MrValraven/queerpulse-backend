@@ -1540,10 +1540,10 @@ export class VolunteeringService {
    * newest-first. "Open" alone isn't enough: a filled-but-not-yet-closed
    * opportunity (the poster hasn't called `close()`) shouldn't read as
    * something a member can still sign up for, so the capacity check is
-   * folded into the query itself (a correlated subquery over
-   * `volunteer_signups`, mirroring `EventsService.excludeModeratedEvents`'s
-   * `NOT EXISTS`-style in-query filtering), so every row that comes back is
-   * already one a member can join. The predicates live in
+   * folded into the query itself (a correlated `COUNT(*)` of accepted
+   * `volunteer_signups` held under `spots_total`, filtered in-query beside
+   * the `excludeModeratedOpportunities` takedown gate), so every row that
+   * comes back is already one a member can join. The predicates live in
    * `openByCommunityQuery`, shared with `pageOpenByCommunity`, and card
    * shaping goes through `toCards`, the same batched lookups `list()` uses.
    */

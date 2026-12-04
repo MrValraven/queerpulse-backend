@@ -11,7 +11,8 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In, IsNull, Repository } from 'typeorm';
 import { toImageUrl } from '../common/image-url';
 import { toStoredPlainTextOrNull } from '../communities/community-plain-text';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { cropFor } from '../media-crops/crop-response';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -1179,15 +1180,18 @@ export class GroupsService {
       actorUserId,
       ConversationRole.Admin,
     );
-    // Shared-upload backstop (see `assertNoForeignUploadIntroduced`): a group is
+    // Shared-upload backstop (see `checkImageSlot`): a group is
     // edited by any of its owners/admins, so the interceptor exempts it and lets
     // an admin re-save the currently stored photo whoever uploaded it. Runs
     // BEFORE any mutation and draws the line the interceptor cannot: a foreign
     // photo is allowed only when it is already the stored value, so an admin
     // cannot point the field at a new foreign upload.
-    assertNoForeignUploadIntroduced(actorUserId, changes.avatarUrl, [
-      convo.avatarUrl,
-    ]);
+    checkImageSlot(
+      actorUserId,
+      changes.avatarUrl,
+      [convo.avatarUrl],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
     let renamed = false;
     if (changes.title !== undefined) {
       const trimmed = changes.title.trim();

@@ -211,7 +211,9 @@ export class EventPhotosService {
    * Everywhere else in this codebase that drops an image reference the DB write
    * commits first and the object delete is a best-effort afterthought:
    * `ListingsService.deleteOrphanedObjects`, `CommunityPostsService`'s
-   * delete-on-replace, `DirectoryService.deleteOrphanedReviewPhoto`. That order
+   * delete-on-replace, the review photo slot write in
+   * `DirectoryService.updateReview` (`ImageSlots`, policy
+   * `listing-review-photo`). That order
    * is right for those callers because the write is a REPLACE that has already
    * been acknowledged to the member and cannot be rolled back, so the object is
    * orphaned whatever happens next.

@@ -3825,6 +3825,36 @@ describe('CommunitiesService', () => {
       expect(members.delete).not.toHaveBeenCalled();
     });
 
+    it('answers COMMUNITY_MEMBER_NOT_ON_ROSTER for an unknown slug and for a member off this roster', async () => {
+      communities.findOne.mockResolvedValue({
+        id: 'c1',
+        slug: 'x',
+        accessTier: AccessTier.Public,
+        ownerId: 'owner-1',
+      });
+      profiles.createQueryBuilder.mockReturnValue(qbStub());
+      await expect(
+        service.removeMember('x', 'owner-1', 'ghost'),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_NOT_ON_ROSTER' },
+      });
+
+      const knownMemberQueryBuilder = qbStub();
+      knownMemberQueryBuilder.getMany!.mockResolvedValue([
+        { slug: 'elsewhere-slug', userId: 'elsewhere-1' },
+      ]);
+      profiles.createQueryBuilder.mockReturnValue(knownMemberQueryBuilder);
+      members.findOne.mockResolvedValue(null);
+      await expect(
+        service.removeMember('x', 'owner-1', 'elsewhere-slug'),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_NOT_ON_ROSTER' },
+      });
+      expect(members.delete).not.toHaveBeenCalled();
+    });
+
     // Existence-oracle fix: the actor's own roster status is now checked
     // right after the community loads, before the target member is even
     // resolved, so a stranger cannot learn a private slug exists by pairing
@@ -4640,9 +4670,14 @@ describe('CommunitiesService', () => {
         role: RosterRole.Owner,
         userId: 'owner-1',
       });
+      // Both causes carry one code, so the answer never reveals whether an
+      // account exists behind the slug.
       await expect(
         service.setMemberRole('x', 'owner-1', 'ghost', RosterRole.Mod),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_NOT_ON_ROSTER' },
+      });
 
       // Known member, but no roster row in *this* community.
       resolveSlug('elsewhere-slug', 'elsewhere-1');
@@ -4651,7 +4686,10 @@ describe('CommunitiesService', () => {
         .mockResolvedValueOnce(null);
       await expect(
         service.setMemberRole('x', 'owner-1', 'elsewhere-slug', RosterRole.Mod),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_MEMBER_NOT_ON_ROSTER' },
+      });
 
       expect(members.save).not.toHaveBeenCalled();
     });

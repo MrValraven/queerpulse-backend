@@ -38,6 +38,7 @@ import type {
   QuizshowTemplateDetail,
   QuizshowTemplateRow,
 } from './quizshow.contract';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Staff routes for Pulse Live templates: the drafts and published quizzes
@@ -100,6 +101,7 @@ export class AdminQuizshowTemplatesController {
     return this.templatesService.getTemplate(templateId);
   }
 
+  @AcceptsStorageKeys('shared-upload')
   @Put(':templateId')
   @ApiOperation({
     summary:

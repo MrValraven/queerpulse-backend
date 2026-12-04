@@ -20,7 +20,6 @@ import { IS_PUBLIC_KEY } from '../auth/decorators/public.decorator';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
 import { FEATURE_KEY } from '../common/feature.decorator';
-import { allowsSharedUploads } from '../storage/shared-upload-handlers';
 import { ROLES_KEY } from '../auth/decorators/roles.decorator';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { UserRole } from '../users/entities/user.entity';
@@ -253,15 +252,6 @@ describe('Pulse Live controllers', () => {
         handlerOf(QuizshowController, 'listTemplates'),
       ),
     ).toBeUndefined();
-  });
-
-  it("lets co-hosts re-save each other's question images", () => {
-    expect(allowsSharedUploads('QuizshowEventController', 'replaceQuiz')).toBe(
-      true,
-    );
-    expect(allowsSharedUploads('QuizshowEventController', 'importQuiz')).toBe(
-      false,
-    );
   });
 
   it('passes the caller and the body to the services', async () => {
@@ -671,15 +661,6 @@ describe('Pulse Live controllers', () => {
     );
   });
 
-  it('lets game owners re-save imported question images', () => {
-    expect(allowsSharedUploads('QuizshowGamesController', 'replaceGame')).toBe(
-      true,
-    );
-    expect(
-      allowsSharedUploads('QuizshowGamesController', 'importIntoGame'),
-    ).toBe(false);
-  });
-
   it('mounts the staff template routes at admin/quizshow/templates for staff with Pulse Live access', () => {
     expect(
       Reflect.getMetadata(PATH_METADATA, AdminQuizshowTemplatesController),
@@ -779,21 +760,6 @@ describe('Pulse Live controllers', () => {
       TEMPLATE_ID,
       USER.userId,
     );
-  });
-
-  it("lets staff re-save each other's template images", () => {
-    expect(
-      allowsSharedUploads(
-        'AdminQuizshowTemplatesController',
-        'replaceTemplate',
-      ),
-    ).toBe(true);
-    expect(
-      allowsSharedUploads(
-        'AdminQuizshowTemplatesController',
-        'publishTemplate',
-      ),
-    ).toBe(false);
   });
 
   it('registers the templates service, the template entity and the staff templates controller in the module', () => {

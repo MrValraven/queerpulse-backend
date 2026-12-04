@@ -4,6 +4,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { CommunityMembershipService } from '../communities/community-membership.service';
+import { ConnectionsService } from '../connections/connections.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import {
   resetImageUrlBaseForTesting,
@@ -20,6 +21,7 @@ import { Profile } from '../users/entities/profile.entity';
 import { UsersService } from '../users/users.service';
 import { EventAudienceGateService } from './event-audience-gate.service';
 import { EventBookmarksService } from './event-bookmarks.service';
+import { EventReadScopeService } from './event-read-scope.service';
 import { EventAnnouncement } from './entities/event-announcement.entity';
 import { EventCohost } from './entities/event-cohost.entity';
 import { EventCommunity } from './entities/event-community.entity';
@@ -60,6 +62,8 @@ describe('EventsService venue confirmation (LOC-16)', () => {
     find: jest.Mock;
     update: jest.Mock;
     count: jest.Mock;
+    // The bell's `venueOwnerBell` exists read (F60).
+    createQueryBuilder: jest.Mock;
     manager: { transaction: jest.Mock; query: jest.Mock };
   };
   let notifications: { create: jest.Mock; createForRecipients: jest.Mock };
@@ -149,6 +153,19 @@ describe('EventsService venue confirmation (LOC-16)', () => {
       find: jest.fn().mockResolvedValue([]),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
       count: jest.fn().mockResolvedValue(0),
+      // The bell reads the `venueOwnerBell` row before it asks (F60). Every
+      // gathering here passes it, so the ask goes out.
+      createQueryBuilder: jest.fn(() => {
+        const bellQueryBuilder: Record<string, jest.Mock> = {};
+        for (const method of ['where', 'andWhere', 'setParameter']) {
+          bellQueryBuilder[method] = jest
+            .fn()
+            .mockReturnValue(bellQueryBuilder);
+        }
+        bellQueryBuilder.getParameters = jest.fn().mockReturnValue({});
+        bellQueryBuilder.getExists = jest.fn().mockResolvedValue(true);
+        return bellQueryBuilder;
+      }),
       manager: {
         transaction: jest.fn(
           async (runInTransaction: (manager: unknown) => Promise<unknown>) =>
@@ -293,12 +310,36 @@ describe('EventsService venue confirmation (LOC-16)', () => {
           provide: EventAudienceGateService,
           useValue: {
             assertViewable: jest.fn().mockResolvedValue(undefined),
-            scopedVisibilityWhere: jest.fn().mockResolvedValue({
-              clause: 'e.visibility IN (:...vis)',
-              params: {
-                vis: [EventVisibility.Public, EventVisibility.Members],
-              },
-            }),
+            // The update and cancel bells' space rule (F46n): admits every
+            // candidate.
+            candidatesInsideHostingSpaces: jest.fn(
+              (
+                gateEvents: { id: string }[],
+                candidateUserIdsByEventId: ReadonlyMap<
+                  string,
+                  readonly string[]
+                >,
+              ) =>
+                Promise.resolve(
+                  new Map(
+                    gateEvents.map((gateEvent) => [
+                      gateEvent.id,
+                      new Set(
+                        candidateUserIdsByEventId.get(gateEvent.id) ?? [],
+                      ),
+                    ]),
+                  ),
+                ),
+            ),
+          },
+        },
+        // The real read scope over the stubs above. Its browse audience reads
+        // the viewer's connections; nobody is connected here.
+        EventReadScopeService,
+        {
+          provide: ConnectionsService,
+          useValue: {
+            allAcceptedConnectionUserIds: jest.fn().mockResolvedValue([]),
           },
         },
         {

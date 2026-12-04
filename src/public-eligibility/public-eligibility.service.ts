@@ -26,6 +26,7 @@ import { CommunityMember } from '../communities/entities/community-member.entity
 import { ConnectionsService } from '../connections/connections.service';
 import { SubprofileEndorsementsService } from '../subprofiles/subprofile-endorsements.service';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { MEMBER_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { UserStatus } from '../users/entities/user.entity';
 import {
@@ -61,7 +62,6 @@ const RESULT_CAP = 50;
  */
 const COMMUNITY_AUDIENCE_FLOOR = 2;
 const MS_PER_DAY = 1000 * 60 * 60 * 24;
-const MEMBER_SUBJECT_TYPE = 'member';
 
 @Injectable()
 export class PublicEligibilityService {
@@ -184,7 +184,7 @@ export class PublicEligibilityService {
       forumPostCount,
       communityPostCount,
       communityReplyCount,
-      moderationStates,
+      isTakenDown,
     ] = await Promise.all([
       this.publishedPieceTimestamps(userId),
       this.hostedOpenEventTimestamps(userId),
@@ -225,21 +225,20 @@ export class PublicEligibilityService {
       this.communityReplies.count({
         where: { authorId: userId, deletedAt: IsNull() },
       }),
-      this.contentModeration.statesForAnyType(
-        [MEMBER_SUBJECT_TYPE],
-        profile ? [profile.slug, userId] : [userId],
-      ),
+      // A member with no profile row has no slug, so the user id stands in
+      // for both keys and the takedown is read under the user id alone.
+      MEMBER_MODERATION_SUBJECT.isTakenDown(this.contentModeration, {
+        slug: profile?.slug ?? userId,
+        userId,
+      }),
     ]);
 
     const endorsementCount = await this.endorsementTotal(subprofileIds);
 
-    const blocked = [...moderationStates.values()].some(
-      (state) => state.hidden || state.removed,
-    );
     // `user.status` is a JWT claim, typed `string` on `CurrentUserData`; the
     // widening keeps the comparison honest about that.
     const standingOk =
-      user.status === (UserStatus.Active as string) && !blocked;
+      user.status === (UserStatus.Active as string) && !isTakenDown;
 
     return {
       verified: profile?.verified === true,

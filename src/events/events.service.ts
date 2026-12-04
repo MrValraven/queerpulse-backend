@@ -26,8 +26,8 @@ import {
   foldedSearchTerm,
   PROFILE_NAME_SEARCH_COLUMNS,
 } from '../search/search-text';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
-import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { actorFromLookup, presentActorIds } from '../common/nullable-actor';
 import { normalizePage, paginate } from '../common/pagination';
 import { randomBytes } from 'node:crypto';
@@ -119,6 +119,14 @@ import {
 } from './gathering-extras';
 import { EventAudienceGateService } from './event-audience-gate.service';
 import { EventBookmarksService } from './event-bookmarks.service';
+import {
+  EventReadScope,
+  EventReadScopeService,
+} from './event-read-scope.service';
+import {
+  EVENT_MODERATION_SUBJECT_TYPE,
+  eventReadFindWhere,
+} from './event-read-surfaces';
 import { EventAnnouncement } from './entities/event-announcement.entity';
 import { EventCohost } from './entities/event-cohost.entity';
 import {
@@ -130,10 +138,6 @@ import {
   isPrivateCommunityWithheld,
   toCommunityHostingFields,
 } from './event-community-hosting';
-import {
-  hiddenCommunityIdsFor,
-  keepUnlessEveryHostHiddenSql,
-} from './hidden-event-communities.sql';
 import { ENDED_SQL, UPCOMING_OR_UNDERWAY_SQL } from './event-schedule-sql';
 import {
   countCostFacets,
@@ -406,14 +410,12 @@ interface LeadCommunityVisibility {
 
 /** What `buildUpcomingBrowseQuery` is scoped by besides the filters, read
  *  once per request by `resolveUpcomingBrowseScope`. `hostId` is set only
- *  for a `hostSlug` request. `viewerId` drives the host block filter. */
+ *  for a `hostSlug` request. `readScope` is the opened `browseUpcoming` (or
+ *  `browseUpcomingShowingHidden`) surface. */
 interface UpcomingBrowseScope {
-  viewerId: string;
   now: Date;
-  visibilityClause: string;
-  visibilityParams: Record<string, unknown>;
+  readScope: EventReadScope;
   hostId?: string;
-  hiddenCommunityIds: string[];
 }
 
 /** `GET /events?facets=true`: one upcoming browse page with its honest
@@ -492,13 +494,10 @@ export class EventsService {
     private readonly contentModeration: ContentModerationService,
     private readonly membership: CommunityMembershipService,
     private readonly bookmarks: EventBookmarksService,
-    // Note: `ConnectionsService` itself is NOT injected here — every call
-    // this service used to make into it (`allAcceptedConnectionUserIds` for
-    // the browse/search predicate, `areConnected`/`mutualCountsByUserIds` for
-    // the per-event gate) now goes through `audienceGate` below, which owns
-    // both (fix round 2 moved `scopedVisibilityWhere` there so
-    // `EventBookmarksService` could reuse it too — see its class doc).
-    private readonly audienceGate: EventAudienceGateService,
+    // Which events each list and the detail gate show a viewer: the surfaces
+    // in `EVENT_READ_SURFACES`. `ConnectionsService` and the audience gate's
+    // read checks are reached through it.
+    private readonly readScope: EventReadScopeService,
     // Batched crop lookup (`MediaCropService.getMany`) for `coverImageUrl`'s
     // sibling `coverCrop`.
     private readonly mediaCropService: MediaCropService,
@@ -521,30 +520,14 @@ export class EventsService {
     // back to it, and `generateUniqueSlug` never hands one of them out again.
     @InjectRepository(EventSlugHistory)
     private readonly slugHistory: Repository<EventSlugHistory>,
+    // The space rule per recipient for the update and cancel bells
+    // (`stakeholdersInsideHostingSpaces`), as the reminders and announcements
+    // apply it. The gate reads repositories, `ConnectionsService` and
+    // `CommunityMembershipService` only, so no cycle runs back here.
+    private readonly audienceGate: EventAudienceGateService,
   ) {}
 
   private readonly logger = new Logger(EventsService.name);
-
-  // Events are reported (and taken down) under the `event` taxonomy code, keyed
-  // by the event's uuid.
-  private static readonly SUBJECT_TYPE = 'event';
-
-  // Excludes moderator-taken-down events from a browse/search query, in-query so
-  // pagination and any `take` limit stay consistent. Applied to the PUBLIC
-  // discovery surfaces only (`upcoming` browse + global search); an organizer
-  // still reaches a taken-down event through their hosting context and the
-  // detail gate (`assertCanView`) admits them.
-  private excludeModeratedEvents(qb: SelectQueryBuilder<Event>): void {
-    qb.andWhere(
-      `NOT EXISTS (
-        SELECT 1 FROM "content_moderation" "cm"
-        WHERE "cm"."subject_type" = :eventSubjectType
-          AND "cm"."subject_id" = e.id::text
-          AND ("cm"."hidden_at" IS NOT NULL OR "cm"."removed_at" IS NOT NULL)
-      )`,
-      { eventSubjectType: EventsService.SUBJECT_TYPE },
-    );
-  }
 
   async create(
     hostId: string,
@@ -556,7 +539,12 @@ export class EventsService {
     // The cover is served by public photo reference, which 404s any key
     // outside `isPublicPhotoKey`. Nothing is stored yet, so such a key is
     // refused with its reason code before anything is written.
-    assertPublicPhotoKey(dto.coverImageUrl, []);
+    checkImageSlot(
+      hostId,
+      dto.coverImageUrl,
+      [],
+      IMAGE_SLOT_POLICIES['public-photo-unchecked-owner'],
+    );
 
     // Hosting a gathering with a community puts the community's name on it
     // ("with Queer Runners Lisboa"), whatever its `visibility`, so it takes
@@ -1089,21 +1077,25 @@ export class EventsService {
       throw new ConflictException('A cancelled event cannot be reopened');
     }
 
-    // Shared-upload backstop (see `assertNoForeignUploadIntroduced`): an event
-    // is edited by its cohosts, so the interceptor exempts it and lets a cohost
+    // Shared-upload backstop (`checkImageSlot` with the `public-photo`
+    // policy; `update` carries `@AcceptsStorageKeys('shared-upload')`): an
+    // event is edited by its cohosts, so the interceptor exempts it and lets a cohost
     // re-save the currently stored cover whoever uploaded it. Runs BEFORE any
     // mutation, once per occurrence (a `scope: 'future'` series edit calls this
     // for each sibling against ITS own stored cover): a foreign cover is allowed
     // only when it is already this occurrence's stored value, so a cohost cannot
     // point the field at a new foreign upload.
-    assertNoForeignUploadIntroduced(uploaderUserId, dto.coverImageUrl, [
-      event.coverImageUrl,
-    ]);
-    // The cover is served by public photo reference, which 404s any key
-    // outside `isPublicPhotoKey`, so a new value of another kind is refused
-    // here with its reason code. This occurrence's stored cover passes as it
-    // is, so an event already holding such a cover can still save.
-    assertPublicPhotoKey(dto.coverImageUrl, [event.coverImageUrl]);
+    // The same check then refuses a new cover outside `isPublicPhotoKey`
+    // with its reason code, since the cover is served by public photo
+    // reference, which 404s any other key. This occurrence's stored cover
+    // passes as it is, so an event already holding such a cover can still
+    // save. No retire step: a replaced cover is never deleted here.
+    checkImageSlot(
+      uploaderUserId,
+      dto.coverImageUrl,
+      [event.coverImageUrl],
+      IMAGE_SLOT_POLICIES['public-photo'],
+    );
 
     // Resolve the EFFECTIVE community for this patch. `communitySlug`
     // (fix round 2 — was create()-only before) mirrors `create()`'s handling
@@ -1514,8 +1506,9 @@ export class EventsService {
     // public page.
     //
     // `venueOwnerNotifiedAt` is the idempotency key. It is stamped by
-    // `notifyVenueOwnerBestEffort` after the send and cleared only when the
-    // venue itself changes, so no sequence of edits can ask the same owner
+    // `notifyVenueOwnerBestEffort` after the send and cleared when the venue
+    // itself changes, or when the bell's row hides the gathering and so
+    // nobody was asked (F60), so no sequence of edits can ask the same owner
     // about the same attachment twice.
     const venueOwnerToNotify = await this.resolveVenueOwnerToNotify(
       saved,
@@ -1704,6 +1697,10 @@ export class EventsService {
    *    audience would be a disclosure this feature has no right to make;
    *  - the listing has nobody to ask (unclaimed, or its owner's account was
    *    erased). The attachment simply stays pending, which is the safe state.
+   *
+   * The inbox's takedown and space rules are read at send time by
+   * `notifyVenueOwnerBestEffort` (the `venueOwnerBell` row), so the create
+   * and batch paths share them (F60).
    */
   private async resolveVenueOwnerToNotify(
     event: Event,
@@ -1741,6 +1738,19 @@ export class EventsService {
    * is a missed message; a missing stamp is the same owner asked again on
    * every subsequent edit of the gathering.
    *
+   * THE BELL FOLLOWS THE INBOX'S SPACE AND TAKEDOWN RULES (F60). The bell
+   * opens the owner's venue inbox, so it is sent only for a gathering the
+   * `venueOwnerBell` row in `EVENT_READ_SURFACES` keeps for the owner, read
+   * through the same scope engine as the inbox: published, `public` or
+   * `members`, clear of a moderator takedown, and a space's gathering only
+   * for an owner with an effective role there or who organizes it. The row
+   * has blocks off, so the warning still reaches an owner who blocked the
+   * host, or whom the host blocked (user decision 2026-12-04); the inbox
+   * itself keeps hiding a blocked host. When the row hides the gathering
+   * nobody is asked, so the stamp this call's create path wrote ahead of
+   * time is cleared: a later edit asks once the row keeps it. A failed read
+   * sends nothing and fails nothing.
+   *
    * Public for `EventBatchService`, which raises one ask per batch.
    */
   async notifyVenueOwnerBestEffort(
@@ -1749,6 +1759,19 @@ export class EventsService {
   ): Promise<void> {
     const notifiedAt = new Date();
     try {
+      if (
+        listing.ownerId !== null &&
+        !(await this.isKeptByVenueOwnerBell(event.id, listing.ownerId))
+      ) {
+        if (event.venueOwnerNotifiedAt !== null) {
+          await this.events.update(
+            { id: event.id },
+            { venueOwnerNotifiedAt: null },
+          );
+          event.venueOwnerNotifiedAt = null;
+        }
+        return;
+      }
       await this.events.update(
         { id: event.id },
         { venueOwnerNotifiedAt: notifiedAt },
@@ -1770,6 +1793,25 @@ export class EventsService {
       // Intentionally ignored: the gathering itself is already saved, and a
       // failed bell must not fail the host's create or edit.
     }
+  }
+
+  /** Whether the venue owner's bell may name this gathering: the
+   *  `venueOwnerBell` row opened for the owner, one exists query by id. That
+   *  row is the `venueOwnerInbox` row with blocks off, so the bell and the
+   *  inbox share the status, tier, takedown and space rules (F60). */
+  private async isKeptByVenueOwnerBell(
+    eventId: string,
+    ownerId: string,
+  ): Promise<boolean> {
+    const bellScope = await this.readScope.open('venueOwnerBell', ownerId);
+    return bellScope
+      .applyTo(
+        this.events
+          .createQueryBuilder('event')
+          .where('"event"."id" = :eventId', { eventId }),
+        'event',
+      )
+      .getExists();
   }
 
   /**
@@ -1804,12 +1846,19 @@ export class EventsService {
         where: { eventId: event.id, status: In(ADMITTING_INVITE_STATUSES) },
       }),
     ]);
-    const recipientIds = [
-      ...new Set([
-        ...rsvps.map((rsvp) => rsvp.userId),
-        ...invites.map((invite) => invite.inviteeId),
-      ]),
-    ].filter((recipientId) => recipientId !== editorId);
+    const recipientIds = await this.stakeholdersInsideHostingSpaces(
+      [event],
+      [
+        ...rsvps.map((rsvp) => ({
+          eventId: rsvp.eventId,
+          userId: rsvp.userId,
+        })),
+        ...invites.map((invite) => ({
+          eventId: invite.eventId,
+          userId: invite.inviteeId,
+        })),
+      ].filter((stake) => stake.userId !== editorId),
+    );
     if (recipientIds.length === 0) return [];
     return this.notifications.createForRecipients(
       recipientIds,
@@ -1823,6 +1872,48 @@ export class EventsService {
         startAt: event.startAt.toISOString(),
         changes,
       },
+    );
+  }
+
+  /**
+   * The distinct stakeholders of `stakes`, in first-seen order, without the
+   * ones who no longer stand in the space that leads the event they hold a
+   * stake in (F46n, the space rule by effective role the reminders and
+   * announcements apply): an update or cancel bell names an event whose
+   * page they can no longer open. The host and co-hosts pass. A member with
+   * a stake in several occurrences stays when any of those occurrences
+   * admits them. No read when no community leads any of `events`.
+   */
+  private async stakeholdersInsideHostingSpaces(
+    events: readonly Event[],
+    stakes: readonly { eventId: string; userId: string }[],
+  ): Promise<string[]> {
+    const stakeholderIds = [...new Set(stakes.map((stake) => stake.userId))];
+    const hasCommunityLedEvent = events.some(
+      (event) => event.communityId !== null && event.communityId !== undefined,
+    );
+    if (!stakeholderIds.length || !hasCommunityLedEvent) {
+      return stakeholderIds;
+    }
+    const candidateUserIdsByEventId = new Map<string, string[]>();
+    for (const stake of stakes) {
+      const bucket = candidateUserIdsByEventId.get(stake.eventId);
+      if (bucket) {
+        bucket.push(stake.userId);
+      } else {
+        candidateUserIdsByEventId.set(stake.eventId, [stake.userId]);
+      }
+    }
+    const admittedByEventId =
+      await this.audienceGate.candidatesInsideHostingSpaces(
+        events,
+        candidateUserIdsByEventId,
+      );
+    const admittedUserIds = new Set(
+      [...admittedByEventId.values()].flatMap((admitted) => [...admitted]),
+    );
+    return stakeholderIds.filter((stakeholderId) =>
+      admittedUserIds.has(stakeholderId),
     );
   }
 
@@ -2040,12 +2131,19 @@ export class EventsService {
         },
       }),
     ]);
-    const recipientIds = [
-      ...new Set([
-        ...rsvps.map((rsvp) => rsvp.userId),
-        ...invites.map((invite) => invite.inviteeId),
-      ]),
-    ].filter((recipientId) => recipientId !== userId);
+    const recipientIds = await this.stakeholdersInsideHostingSpaces(
+      occurrences,
+      [
+        ...rsvps.map((rsvp) => ({
+          eventId: rsvp.eventId,
+          userId: rsvp.userId,
+        })),
+        ...invites.map((invite) => ({
+          eventId: invite.eventId,
+          userId: invite.inviteeId,
+        })),
+      ].filter((stake) => stake.userId !== userId),
+    );
     if (recipientIds.length === 0) return;
     await this.notifications.createForRecipients(
       recipientIds,
@@ -2115,10 +2213,14 @@ export class EventsService {
         hostingTo && !Number.isNaN(hostingTo.getTime())
           ? { startAt: LessThanOrEqual(hostingTo) }
           : {};
+      // `hostingList` adds no status or tier: a host sees every date they run.
+      const hostingWhere = eventReadFindWhere('hostingList');
       events = await this.events.find({
         where: [
-          { hostId: userId, ...startAtBound },
-          ...(ids.length ? [{ id: In(ids), ...startAtBound }] : []),
+          { ...hostingWhere, hostId: userId, ...startAtBound },
+          ...(ids.length
+            ? [{ ...hostingWhere, id: In(ids), ...startAtBound }]
+            : []),
         ],
         order: { startAt: 'DESC' },
         take: PAGE_SIZE,
@@ -2141,8 +2243,14 @@ export class EventsService {
         // their account (NULL `host_id`) on its attendees' lists.
         .andWhere('e.host_id IS DISTINCT FROM :userId', { userId });
       // SEC-111: an RSVP held from before a block stays off the list, since
-      // the event it points at now reads as missing to this member.
-      this.blockFilter.excludeBlocked(attendingQb, userId, '"e"."host_id"');
+      // the event it points at now reads as missing to this member
+      // (`attendingList`). So does one to an event a moderator took down, or
+      // to a space's event once the member no longer stands in that space
+      // (organizers keep theirs): the row's takedown and space rule, in SQL.
+      (await this.readScope.open('attendingList', userId)).applyTo(
+        attendingQb,
+        'e',
+      );
       events = await attendingQb
         // Property path (`startAt`), not the DB column: with the join + skip/take
         // this goes through TypeORM's distinct-id pagination pass, which resolves
@@ -2175,8 +2283,9 @@ export class EventsService {
         // The null-end arm matches `hasEnded`'s strict reading in
         // `event-timing.ts`.
         .andWhere(ENDED_SQL, { now });
-      // SEC-111: the same host block filter as the 'going' branch.
-      this.blockFilter.excludeBlocked(pastQb, userId, '"e"."host_id"');
+      // SEC-111: the same host block, takedown and space rules as the
+      // 'going' branch (`pastList`).
+      (await this.readScope.open('pastList', userId)).applyTo(pastQb, 'e');
       this.applyDiscoveryFilters(pastQb, {
         from: options?.from,
         to: options?.to,
@@ -2197,10 +2306,10 @@ export class EventsService {
     } else {
       // 'upcoming' — published, future, public/members, plus network/community
       // gatherings the viewer's own gate admits (invite_only still surfaces
-      // only via going/hosting/invited contexts, not the general browse; see
-      // `EventAudienceGateService.scopedVisibilityWhere` for why
-      // extended_network stays excluded too). Built by
-      // `buildUpcomingBrowseQuery`, which the browse facet counts share.
+      // only via going/hosting/invited contexts and stays off the general
+      // browse; the `browseUpcoming` surface's `discoverable` audience leaves
+      // extended_network out too). Built by `buildUpcomingBrowseQuery`, which
+      // the browse facet counts share.
       const scope = await this.resolveUpcomingBrowseScope(userId, now, options);
       events = await this.buildUpcomingBrowseQuery(scope, options ?? {}, null)
         // Sorting on the start alone puts a gathering that is ALREADY UNDER
@@ -2279,16 +2388,21 @@ export class EventsService {
   /**
    * What scopes the upcoming browse besides its filters, read once per
    * request so the list and each facet count build from one answer: the
-   * viewer's audience gate, the "more from this host" host, and the hidden
-   * communities (none read under `includeHidden`).
+   * opened read surface and the "more from this host" host.
+   *
+   * The events whose every hosting community this viewer hid leave the
+   * browse (`browseUpcoming`); `includeHidden` opens
+   * `browseUpcomingShowingHidden`, which reads no hidden list.
    */
   private async resolveUpcomingBrowseScope(
     userId: string,
     now: Date,
     options: EventListOptions | undefined,
   ): Promise<UpcomingBrowseScope> {
-    const { clause: visibilityClause, params: visibilityParams } =
-      await this.audienceGate.scopedVisibilityWhere(userId);
+    const readScope = await this.readScope.open(
+      options?.includeHidden ? 'browseUpcomingShowingHidden' : 'browseUpcoming',
+      userId,
+    );
     let hostId: string | undefined;
     if (options?.hostSlug) {
       const hostProfile = await this.profiles.findOne({
@@ -2299,39 +2413,25 @@ export class EventsService {
       // unfiltered upcoming feed.
       hostId = hostProfile?.userId ?? '00000000-0000-0000-0000-000000000000';
     }
-    // The events whose every hosting community this viewer hid
-    // (`keepUnlessEveryHostHiddenSql`) leave the browse. One read of the
-    // viewer's hidden ids per request, and no predicate at all when they hid
-    // nothing.
-    const hiddenCommunityIds = options?.includeHidden
-      ? []
-      : await hiddenCommunityIdsFor(this.events.manager, userId);
-    return {
-      viewerId: userId,
-      now,
-      visibilityClause,
-      visibilityParams,
-      hostId,
-      hiddenCommunityIds,
-    };
+    return { now, readScope, hostId };
   }
 
   /**
    * The upcoming browse query, unsorted and unpaginated: `list` sorts and
    * pages it, and the facet counts aggregate over it with one group's
    * discovery predicate lifted (`lift`). Everything else, the schedule, the
-   * audience gate, moderation, the host scope and the hidden communities, is
-   * never lifted. No joins, so a `COUNT(*)` over it counts each event once.
+   * read surface (status, audience, moderation, blocks, hidden communities)
+   * and the host scope, is never lifted. No joins, so a `COUNT(*)` over it
+   * counts each event once.
    */
   private buildUpcomingBrowseQuery(
     scope: UpcomingBrowseScope,
     options: EventListOptions,
     lift: EventBrowseFacetGroup | null,
   ): SelectQueryBuilder<Event> {
-    const { now, visibilityClause, visibilityParams } = scope;
+    const { now } = scope;
     const upcomingQb = this.events
       .createQueryBuilder('e')
-      .where('e.status = :status', { status: EventStatus.Published })
       // A gathering that is UNDERWAY is still upcoming: an overnight 23:00
       // to 04:00 night out used to vanish from browse at midnight, and a
       // three-day festival at the end of its first evening.
@@ -2349,18 +2449,13 @@ export class EventsService {
       // close that door on BOTH arms at once, which is the reason to write
       // it this way rather than that way. The 'past' branch above carries
       // the exact logical inverse of this predicate.
-      .andWhere(UPCOMING_OR_UNDERWAY_SQL, { now })
-      .andWhere(visibilityClause, visibilityParams);
-    this.excludeModeratedEvents(upcomingQb);
+      .where(UPCOMING_OR_UNDERWAY_SQL, { now });
     // SEC-111: an event whose host and the viewer blocked each other either
     // way leaves the browse, its total and every facet count, the same rule
-    // the detail gate (`assertCanView`) applies. One `NOT EXISTS` over
-    // `blocks` in the query itself, so pages stay full.
-    this.blockFilter.excludeBlocked(
-      upcomingQb,
-      scope.viewerId,
-      '"e"."host_id"',
-    );
+    // the detail gate (`assertCanView`) applies. The surface puts it, with
+    // status, audience, moderation and hidden communities, in the query
+    // itself, so pages stay full.
+    scope.readScope.applyTo(upcomingQb, 'e');
     if (scope.hostId) {
       upcomingQb.andWhere('e.host_id = :hostId', { hostId: scope.hostId });
     }
@@ -2370,11 +2465,6 @@ export class EventsService {
       });
     }
     this.applyDiscoveryFilters(upcomingQb, options, lift);
-    if (scope.hiddenCommunityIds.length) {
-      upcomingQb.andWhere(keepUnlessEveryHostHiddenSql(), {
-        hiddenCommunityIds: scope.hiddenCommunityIds,
-      });
-    }
     return upcomingQb;
   }
 
@@ -2535,19 +2625,16 @@ export class EventsService {
     limit: number,
   ): Promise<EventSummary[]> {
     const pattern = `%${escapeLikeTerm(term)}%`;
-    const { clause: visibilityClause, params: visibilityParams } =
-      await this.audienceGate.scopedVisibilityWhere(userId);
+    const readScope = await this.readScope.open('globalSearch', userId);
     const searchQb = this.events
       .createQueryBuilder('e')
-      .where('e.status = :status', { status: EventStatus.Published })
-      .andWhere(visibilityClause, visibilityParams)
-      .andWhere(
+      .where(
         `${EVENT_SEARCH_HAYSTACK} LIKE ${foldedSearchTerm('pattern')} ESCAPE '\\'`,
         { pattern },
       );
-    this.excludeModeratedEvents(searchQb);
-    // SEC-111: the browse's host block filter, applied to search too.
-    this.blockFilter.excludeBlocked(searchQb, userId, '"e"."host_id"');
+    // SEC-111: the browse's host block rule applies to search too
+    // (`globalSearch`), with its status, audience and moderation.
+    readScope.applyTo(searchQb, 'e');
     const events = await searchQb
       .orderBy('e.start_at', 'DESC')
       .take(limit)
@@ -3087,15 +3174,16 @@ export class EventsService {
    * and that is wrong for the three narrowing tiers. `invite_only`, `network`
    * and `extended_network` exist precisely to make an audience SMALLER than
    * the room a gathering is filed in, so a plain roster member was reading
-   * gatherings that were never addressed to them — a house party invited to
+   * gatherings that were never addressed to them: a house party invited to
    * eleven people, listed to four hundred. `community` visibility is the one
    * tier this lane can admit freely, and `filterViewable` admits it for a
    * member of that community anyway, so nothing legitimate is lost.
    *
-   * `filterViewable` (not the cheaper `scopedVisibilityWhere` browse
-   * predicate) because this is a fetched SET, not a paginated browse, and it
-   * is the method that knows about invited members, second-degree viewers and
-   * the organizer bypass. It batches every lookup it needs for the whole page.
+   * The cheaper `discoverable` predicate suits a paginated browse. This lane
+   * reads a fetched set, so `filterViewable` gates it: it is the method that
+   * knows about invited members, second-degree viewers and the organizer
+   * bypass. It batches every lookup it needs for the whole page.
+   * The `communityLane` surface records it as its `fullGate` audience.
    *
    * OVER-FETCH THEN SLICE. Filtering happens after the fetch, so asking for
    * exactly `limit` rows would hand back a short lane whenever any of them
@@ -3106,7 +3194,9 @@ export class EventsService {
    *
    * Moderator takedowns are excluded here too — the pulse had no such filter,
    * so a gathering a moderator had removed still surfaced on the community's
-   * own page.
+   * own page. A gathering a space leads stays only for a viewer holding an
+   * effective role in that space (the space rule inside `filterViewable`),
+   * which matters for a guest row whose lead is a space.
    *
    * Card shaping (`toEventSummary`) is reused as-is, now with the viewer, so
    * `myRsvpStatus` and `isBookmarked` are real rather than always
@@ -3124,6 +3214,7 @@ export class EventsService {
     limit = 5,
   ): Promise<CommunityUpcomingEventSummary[]> {
     const now = new Date();
+    const readScope = await this.readScope.open('communityLane', viewerId);
     const qb = this.events
       .createQueryBuilder('e')
       // The community's own gatherings and the ones it joined as an
@@ -3137,25 +3228,22 @@ export class EventsService {
         )})`,
         { communityId },
       )
-      .andWhere('e.status = :status', { status: EventStatus.Published })
       // Underway counts as upcoming here too, so a community's own pulse
       // keeps showing tonight's party while it is happening. See `list`'s
       // 'upcoming' branch for what this disjunct costs today and what it
       // keeps open.
       .andWhere(UPCOMING_OR_UNDERWAY_SQL, { now });
-    this.excludeModeratedEvents(qb);
-    // SEC-111: in-query, ahead of the over-fetch, so a blocked host's events
-    // never take a place in the lane.
-    this.blockFilter.excludeBlocked(qb, viewerId, '"e"."host_id"');
+    // SEC-111: status, takedowns and blocks in-query (`communityLane`), ahead
+    // of the over-fetch, so a blocked host's events never take a place in the
+    // lane.
+    readScope.applyTo(qb, 'e');
     const candidates = await qb
       .orderBy('e.start_at', 'ASC')
       .take(limit * EventsService.PULSE_OVER_FETCH_FACTOR)
       .getMany();
     if (!candidates.length) return [];
 
-    const events = (
-      await this.audienceGate.filterViewable(candidates, viewerId)
-    ).slice(0, limit);
+    const events = (await readScope.keep(candidates)).events.slice(0, limit);
     if (!events.length) return [];
 
     // `summarize`, not a hand-rolled copy of it. This lane used to inline its
@@ -3199,16 +3287,15 @@ export class EventsService {
    * look at one member, and hiding a community's events from Discover was
    * never meant to edit what other people's profiles say about them.
    *
-   * A VISITOR gets the browse predicate (`scopedVisibilityWhere`), applied
-   * exactly as `list`'s `hostSlug` lane applies it: public/members, network
-   * to the host's connections, community to that community's members, and
-   * invite_only and extended_network never. A gate answer with no clause
-   * fails closed to two empty lists. The OWNER skips the gate, which only
-   * checks the viewer's connections and so would drop their own network
-   * events, and reads every tier that shows to someone on a profile:
-   * public, members, network and community. invite_only and
-   * extended_network stay off for the owner too, so the section shows what a
-   * visitor could find there.
+   * A VISITOR gets the browse audience (`profileVisitor`, the same
+   * `discoverable` audience `list`'s `hostSlug` lane applies): public/members,
+   * network to the host's connections, community to that community's
+   * members, and invite_only and extended_network never. The OWNER
+   * (`profileOwner`) skips that audience, which only checks the viewer's
+   * connections and so would drop their own network events, and reads every
+   * tier that shows to someone on a profile: public, members, network and
+   * community. invite_only and extended_network stay off for the owner too,
+   * so the section shows what a visitor could find there.
    *
    * SERIES. A recurring series lists once: its next date in `upcoming`, its
    * latest in `past`. The fold runs in SQL: an inner `DISTINCT ON
@@ -3232,32 +3319,15 @@ export class EventsService {
   ): Promise<ProfileEventsResponse> {
     const now = new Date();
     const isOwnProfile = viewerId === memberUserId;
-    const visitorVisibility = isOwnProfile
-      ? null
-      : await this.audienceGate.scopedVisibilityWhere(viewerId);
-    if (!isOwnProfile && !visitorVisibility?.clause) {
-      return { upcoming: [], past: [] };
-    }
+    const readScope = await this.readScope.open(
+      isOwnProfile ? 'profileOwner' : 'profileVisitor',
+      viewerId,
+    );
 
-    // Alias `e` is `scopedVisibilityWhere`'s alias contract.
     const baseQb = this.events
       .createQueryBuilder('e')
-      .where(HOSTED_OR_COHOSTED_BY_MEMBER_SQL, { memberId: memberUserId })
-      .andWhere('e.status = :status', { status: EventStatus.Published });
-    this.excludeModeratedEvents(baseQb);
-    this.blockFilter.excludeBlocked(baseQb, viewerId, '"e"."host_id"');
-    if (isOwnProfile) {
-      baseQb.andWhere('e.visibility IN (:...ownProfileVisibilities)', {
-        ownProfileVisibilities: [
-          EventVisibility.Public,
-          EventVisibility.Members,
-          EventVisibility.Network,
-          EventVisibility.Community,
-        ],
-      });
-    } else if (visitorVisibility) {
-      baseQb.andWhere(visitorVisibility.clause, visitorVisibility.params);
-    }
+      .where(HOSTED_OR_COHOSTED_BY_MEMBER_SQL, { memberId: memberUserId });
+    readScope.applyTo(baseQb, 'e');
 
     // One occurrence per series, `direction` deciding which: ASC keeps a
     // series' earliest qualifying date, DESC its latest. The inner query is a
@@ -3320,7 +3390,7 @@ export class EventsService {
    */
   async isTakenDown(eventId: string): Promise<boolean> {
     const moderation = await this.contentModeration.stateFor(
-      EventsService.SUBJECT_TYPE,
+      EVENT_MODERATION_SUBJECT_TYPE,
       eventId,
     );
     return moderation.hidden || moderation.removed;
@@ -3336,45 +3406,12 @@ export class EventsService {
   // Public for EventLineupService.getLineup.
   // Enforces read visibility and returns whether the viewer is an organizer (so
   // callers can reuse the fact without a second lookup). Non-viewable events are
-  // reported as 404 rather than 403 so their existence isn't leaked.
+  // reported as 404 so their existence isn't leaked: a takedown, a block either
+  // way with the host (SEC-111, the same exception an unknown slug gets in
+  // `loadEventOr404`) and a draft read as missing to everyone but an
+  // organizer. The rule is the `eventDetail` surface.
   async assertCanView(event: Event, viewerId: string): Promise<boolean> {
-    const isOrganizer = await this.isOrganizer(event.id, viewerId);
-    // A moderator takedown 404s the detail for everyone but an organizer — same
-    // "don't leak existence" posture as the draft/invite-only gates below.
-    if (!isOrganizer) {
-      const moderation = await this.contentModeration.stateFor(
-        EventsService.SUBJECT_TYPE,
-        event.id,
-      );
-      if (moderation.hidden || moderation.removed) {
-        throw new NotFoundException('Event not found');
-      }
-      // SEC-111: a block in either direction between the viewer and the host
-      // makes the event read as missing, with the very exception an unknown
-      // slug gets (`loadEventOr404`), so the answer never tells the viewer a
-      // block exists. Organisers are exempt above, so a host or co-host
-      // always reaches their own event. An erased host (NULL `hostId`) has
-      // no block to honour.
-      if (
-        event.hostId !== null &&
-        (await this.blockFilter.isBlockedEitherWay(viewerId, event.hostId))
-      ) {
-        throw new NotFoundException('Event not found');
-      }
-    }
-    // Drafts are the organizers' private workspace — invisible to everyone else.
-    if (event.status === EventStatus.Draft) {
-      if (!isOrganizer) {
-        throw new NotFoundException('Event not found');
-      }
-      return isOrganizer;
-    }
-    // Every scoped-visibility tier (invite_only, network, extended_network,
-    // community) shares ONE gate with the RSVP write path — see
-    // `EventAudienceGateService`'s class doc for why this used to be (and
-    // must not again become) two places that can drift.
-    await this.audienceGate.assertViewable(event, viewerId, isOrganizer);
-    return isOrganizer;
+    return (await this.readScope.assertViewable(event, viewerId)).isOrganizer;
   }
 
   // --- internals ---

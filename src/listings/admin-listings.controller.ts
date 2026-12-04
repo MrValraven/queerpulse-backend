@@ -65,6 +65,7 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { AcceptsStorageKeys } from '../storage/accepts-storage-keys.decorator';
 
 /**
  * Every moderator/admin route over business listings, in ONE class with ONE
@@ -610,6 +611,7 @@ export class AdminListingsController {
 
   /** Staff edit a listing the platform holds. 409 `LISTING_HAS_OWNER` once
    *  somebody owns it. Admin only, like authoring one. */
+  @AcceptsStorageKeys('shared-upload')
   @Patch(':ref')
   @StaffRoles()
   @Roles(UserRole.Admin)
@@ -639,6 +641,7 @@ export class AdminListingsController {
    *  and every other field alone. Admin only, like `update`, and on
    *  `SHARED_UPLOAD_HANDLERS` paired with the service check that every named
    *  image is already in the listing's gallery. */
+  @AcceptsStorageKeys('shared-upload', 'listing-framing-reference-urls')
   @Patch(':ref/photo-framing')
   @StaffRoles()
   @Roles(UserRole.Admin)

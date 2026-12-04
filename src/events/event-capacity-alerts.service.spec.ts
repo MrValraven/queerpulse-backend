@@ -1,6 +1,7 @@
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { RsvpStatus } from './entities/event-rsvp.entity';
 import { EventStatus } from './entities/event.entity';
+import { EventAudienceGateService } from './event-audience-gate.service';
 import {
   EventCapacityAlertsService,
   NEARLY_FULL_MIN_CAPACITY,
@@ -70,13 +71,24 @@ function build({
   const notifications = {
     createForRecipients: jest.fn().mockResolvedValue([]),
   };
+  // F46 neighbour: read only when a community leads the event. No base event
+  // names one, so the existing cases never reach it.
+  const audienceGate: jest.Mocked<
+    Pick<EventAudienceGateService, 'candidatesInsideHostingSpaces'>
+  > = {
+    candidatesInsideHostingSpaces: jest.fn<
+      ReturnType<EventAudienceGateService['candidatesInsideHostingSpaces']>,
+      Parameters<EventAudienceGateService['candidatesInsideHostingSpaces']>
+    >(),
+  };
   const service = new EventCapacityAlertsService(
     events as never,
     rsvps as never,
     bookmarks as never,
     notifications as never,
+    audienceGate as unknown as EventAudienceGateService,
   );
-  return { service, events, rsvps, bookmarks, notifications };
+  return { service, events, rsvps, bookmarks, notifications, audienceGate };
 }
 
 describe('EventCapacityAlertsService', () => {
@@ -233,6 +245,26 @@ describe('EventCapacityAlertsService', () => {
       await service.onSeatsChanged('event-1');
       expect(notifications.createForRecipients).not.toHaveBeenCalled();
     });
+  });
+
+  // F46 neighbour: a saver or maybe who left the space that leads the event
+  // hears nothing about its last seats.
+  it('alerts only the savers and maybes the space rule keeps', async () => {
+    const { service, notifications, audienceGate } = build({
+      event: baseEvent({ hostId: 'host-1', communityId: 'space-1' }),
+      seats: 18,
+    });
+    audienceGate.candidatesInsideHostingSpaces.mockResolvedValue(
+      new Map([['event-1', new Set(['maybe-1'])]]),
+    );
+
+    await service.onSeatsChanged('event-1');
+
+    expect(audienceGate.candidatesInsideHostingSpaces).toHaveBeenCalledTimes(1);
+    const [recipients] = notifications.createForRecipients.mock.calls[0] as [
+      string[],
+    ];
+    expect(recipients).toEqual(['maybe-1']);
   });
 
   it('hands the claim back when the send fails, so the next RSVP retries', async () => {

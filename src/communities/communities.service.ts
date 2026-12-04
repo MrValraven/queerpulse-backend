@@ -27,8 +27,8 @@ import {
   foldedSearchTerm,
   PROFILE_NAME_SEARCH_COLUMNS,
 } from '../search/search-text';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
-import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { reportBackgroundError } from '../common/report-background-error';
 import { PublicCopySurface } from '../public-copies/entities/public-copy.entity';
 import { PublicCopiesService } from '../public-copies/public-copies.service';
@@ -189,6 +189,7 @@ import {
   effectiveOfferStatus,
   toCommunityOwnershipOfferDTO,
 } from './community-ownership-offer-response';
+import { communityMemberNotOnRosterError } from './community-roster-errors';
 
 // Comma-separated query param -> trimmed, non-empty values. Mirrors
 // `ProfilesService`'s file-local helper of the same name/shape.
@@ -613,9 +614,21 @@ export class CommunitiesService {
     }
     // The cover and avatar are served by public photo reference, which 404s
     // any key outside `isPublicPhotoKey`. Nothing is stored yet, so every
-    // such key is refused with its reason code before anything is written.
-    assertPublicPhotoKey(dto.coverImageUrl, []);
-    assertPublicPhotoKey(dto.avatarImageUrl, []);
+    // such key is refused with its reason code before anything is written
+    // (`public-photo-unchecked-owner`: the interceptor already ran the strict
+    // ownership rule on this request).
+    checkImageSlot(
+      ownerId,
+      dto.coverImageUrl,
+      [],
+      IMAGE_SLOT_POLICIES['public-photo-unchecked-owner'],
+    );
+    checkImageSlot(
+      ownerId,
+      dto.avatarImageUrl,
+      [],
+      IMAGE_SLOT_POLICIES['public-photo-unchecked-owner'],
+    );
 
     // A book club exists for its book, so one saved with no book (or only
     // markup) is refused with its reason code before anything is written.
@@ -1457,25 +1470,43 @@ export class CommunitiesService {
       throw bookClubNowReadingRequiredError();
     }
 
-    // Shared-upload backstop (see `assertNoForeignUploadIntroduced`): this
-    // community is edited by every owner/moderator, so the interceptor exempts
-    // it and lets a co-editor re-save the currently stored cover whoever
-    // uploaded it. Runs BEFORE any mutation and draws the line the interceptor
-    // cannot: a foreign cover is allowed only when it is already the stored
-    // value, so a co-editor cannot point the field at a new foreign upload.
-    assertNoForeignUploadIntroduced(userId, dto.coverImageUrl, [
-      community.coverImageUrl,
-    ]);
-    // Same backstop for the avatar, which rides the same exempted handler.
-    assertNoForeignUploadIntroduced(userId, dto.avatarImageUrl, [
-      community.avatarImageUrl,
-    ]);
-    // Both slots are served by public photo reference, which 404s any key
-    // outside `isPublicPhotoKey`, so a new value of another kind is refused
-    // here with its reason code. The stored value passes as it is, so a
-    // community already holding such a photo can still save its other fields.
-    assertPublicPhotoKey(dto.coverImageUrl, [community.coverImageUrl]);
-    assertPublicPhotoKey(dto.avatarImageUrl, [community.avatarImageUrl]);
+    // The `public-photo` slot policy, run BEFORE any mutation for the cover
+    // and then for the avatar. Its ownership step is the shared-upload
+    // backstop: this community is edited by every owner/moderator, so the
+    // interceptor exempts it and lets a co-editor re-save the currently
+    // stored cover whoever uploaded it. The backstop draws the line the
+    // interceptor cannot: a foreign value is allowed only when it is already
+    // the stored one, so a co-editor cannot point either field at a new
+    // foreign upload. The public photo step follows for both fields: both
+    // slots are served by public photo reference, which 404s any key outside
+    // `isPublicPhotoKey`, so a new value of another kind is refused with its
+    // reason code. The stored value passes as it is, so a community already
+    // holding such a photo can still save its other fields. Both ownership
+    // checks run before either public photo check, as they always have.
+    checkImageSlot(
+      userId,
+      dto.coverImageUrl,
+      [community.coverImageUrl],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
+    checkImageSlot(
+      userId,
+      dto.avatarImageUrl,
+      [community.avatarImageUrl],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
+    checkImageSlot(
+      userId,
+      dto.coverImageUrl,
+      [community.coverImageUrl],
+      IMAGE_SLOT_POLICIES['public-photo-unchecked-owner'],
+    );
+    checkImageSlot(
+      userId,
+      dto.avatarImageUrl,
+      [community.avatarImageUrl],
+      IMAGE_SLOT_POLICIES['public-photo-unchecked-owner'],
+    );
 
     // Tier 2 of the permission model (see `isStaffRole`): `accessTier` and
     // `rosterVisible` are the community's privacy promise, so a plain mod
@@ -4051,13 +4082,13 @@ export class CommunitiesService {
       memberSlug,
     );
     if (!targetUserId) {
-      throw new NotFoundException('Member not found');
+      throw communityMemberNotOnRosterError();
     }
     const targetMembership = await this.members.findOne({
       where: { communityId: community.id, userId: targetUserId },
     });
     if (!targetMembership) {
-      throw new NotFoundException('Member not found');
+      throw communityMemberNotOnRosterError();
     }
 
     const isSelfLeave = actorId === targetUserId;
@@ -4542,13 +4573,13 @@ export class CommunitiesService {
       memberSlug,
     );
     if (!targetUserId) {
-      throw new NotFoundException('Member not found');
+      throw communityMemberNotOnRosterError();
     }
     const targetMembership = await this.members.findOne({
       where: { communityId: community.id, userId: targetUserId },
     });
     if (!targetMembership) {
-      throw new NotFoundException('Member not found');
+      throw communityMemberNotOnRosterError();
     }
 
     // 3. the owner's role can never change

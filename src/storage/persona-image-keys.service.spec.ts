@@ -290,6 +290,24 @@ describe('PersonaImageKeysService (T17)', () => {
       expect(manager.insert).not.toHaveBeenCalled();
     });
 
+    // F7: a persona-scoped key is read by every signed-in active member, so
+    // a session-gated source is never copied into it.
+    it.each([
+      ['a DM image', `message-images/${OWNER_ID}/${FILE_A}.jpg`],
+      ['an event photo', `gathering-photos/${OWNER_ID}/${FILE_B}.jpg`],
+    ])(
+      'drops %s without copying it, so the write still saves',
+      async (_label, sessionGatedKey) => {
+        const rehomed = await service.rehomeKeys(asManager(), PERSONA_ID, [
+          sessionGatedKey,
+        ]);
+
+        expect(rehomed.get(sessionGatedKey)).toBeNull();
+        expect(storage.copyObjectToPersonaScope).not.toHaveBeenCalled();
+        expect(manager.insert).not.toHaveBeenCalled();
+      },
+    );
+
     it('fails on any other bucket error, so the write is retried', async () => {
       storage.copyObjectToPersonaScope.mockRejectedValueOnce(
         new Error('network down'),

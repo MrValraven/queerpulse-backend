@@ -12,8 +12,8 @@ import { DataSource, IsNull, Repository } from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
 import { allocateUniqueSlug, slugify } from '../common/slug.util';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
-import { assertNoForeignUploadIntroduced } from '../storage/assert-no-foreign-upload';
-import { assertPublicPhotoKey } from '../storage/assert-public-photo-key';
+import { checkImageSlot } from '../storage/image-slot/check-image-slot';
+import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { CommunitiesService } from './communities.service';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
 import { bookClubNoSpacesError, isBookClub } from './community-kind';
@@ -137,14 +137,35 @@ export class SubcommunitiesService {
         code: SUBCOMMUNITY_TIER_TOO_OPEN_CODE,
       });
     }
-    // Nothing is stored yet, so any upload that is not the caller's own is a
-    // new foreign reference.
-    assertNoForeignUploadIntroduced(actorId, dto.coverImageUrl, []);
-    assertNoForeignUploadIntroduced(actorId, dto.avatarImageUrl, []);
-    // A space's cover and avatar are served by public photo reference like
-    // any community's, so a key outside `isPublicPhotoKey` is refused too.
-    assertPublicPhotoKey(dto.coverImageUrl, []);
-    assertPublicPhotoKey(dto.avatarImageUrl, []);
+    // Ownership for the cover and the avatar, then the public photo rule for
+    // both, in that order. Nothing is stored yet, so any upload that is not
+    // the caller's own is a new foreign reference. A space's cover and avatar
+    // are served by public photo reference like any community's, so a key
+    // outside `isPublicPhotoKey` is refused too.
+    checkImageSlot(
+      actorId,
+      dto.coverImageUrl,
+      [],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
+    checkImageSlot(
+      actorId,
+      dto.avatarImageUrl,
+      [],
+      IMAGE_SLOT_POLICIES['shared-image'],
+    );
+    checkImageSlot(
+      actorId,
+      dto.coverImageUrl,
+      [],
+      IMAGE_SLOT_POLICIES['public-photo-unchecked-owner'],
+    );
+    checkImageSlot(
+      actorId,
+      dto.avatarImageUrl,
+      [],
+      IMAGE_SLOT_POLICIES['public-photo-unchecked-owner'],
+    );
 
     const space = await this.insertWithUniqueSlug(parent, actorId, dto);
 

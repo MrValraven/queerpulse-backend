@@ -4,17 +4,23 @@ import {
   ExecutionContext,
   ForbiddenException,
 } from '@nestjs/common';
-import { firstValueFrom, of } from 'rxjs';
+import { defer, firstValueFrom, of } from 'rxjs';
 import { DataSource } from 'typeorm';
 import {
   resetImageUrlBaseForTesting,
   setImageUrlBase,
 } from '../common/image-url';
+import {
+  ACCEPTS_STORAGE_KEYS_METADATA,
+  AcceptsStorageKeys,
+} from './accepts-storage-keys.decorator';
 import { assertNoForeignUploadIntroduced } from './assert-no-foreign-upload';
+import { KeyGrant } from './key-scopes';
 import {
   clearMemberKeyOwners,
   getMemberKeyOwner,
 } from './member-storage-key-owners';
+import { requestMemberKeyOwner } from './request-member-key-owners';
 import {
   MAX_MEMBER_AVATAR_KEYS_PER_BODY,
   MAX_PUBLIC_MEDIA_REFERENCES_PER_BODY,
@@ -28,23 +34,96 @@ const FILE_SEGMENT = '66666666-7777-8888-9999-000000000000';
 const OWN_KEY = `avatars/${OWN_USER_ID}/${FILE_SEGMENT}.jpg`;
 const OTHER_USER_KEY = `avatars/${OTHER_USER_ID}/${FILE_SEGMENT}.jpg`;
 
+// The grants each route this spec names declared before the grants moved
+// onto the handler methods, copied from the name lists that held them
+// (`SHARED_UPLOAD_HANDLERS` and its sibling scope lists, and the framing
+// rewrite list). A route listed with no grants keeps the strict rule.
+const LEGACY_HANDLER_GRANTS: Record<string, readonly KeyGrant[]> = {
+  'ProfilesController.update': [],
+  'AdminLandingController.updateFeature': [],
+  'AdminVjController.updateClip': [],
+  'ConversationsController.updateDraft': [],
+  'CommunitiesController.update': ['shared-upload'],
+  'ListingsController.update': ['shared-upload'],
+  'ListingsController.updatePhotoFraming': [
+    'shared-upload',
+    'listing-framing-reference-urls',
+  ],
+  'SubprofilesController.update': ['shared-upload', 'persona'],
+  'SubprofilesController.replaceSection': ['shared-upload', 'persona'],
+  'UploadsController.saveCrop': ['persona'],
+  'UploadsController.confirm': ['vj'],
+  'MyMediaController.remove': ['persona'],
+  'AdminStudioScenesController.update': ['shared-upload', 'studio-scene'],
+  'AdminStudioLandingController.putPhoto': ['studio-landing'],
+  'AdminVjController.createClip': ['vj'],
+  'AdminVjController.setClipPreview': ['vj'],
+};
+
+interface SpecHandler {
+  handlerClass: new () => object;
+  handlerFunction: (...parameters: unknown[]) => unknown;
+}
+
+// A throwaway class whose one method `methodName` carries `grants` the way a
+// real controller method does (no decorator when the list is empty).
+function decoratedHandler(
+  methodName: string,
+  grants: readonly KeyGrant[],
+): SpecHandler {
+  class SpecController {}
+  const handlerFunction = function (): unknown {
+    return undefined;
+  };
+  Object.defineProperty(handlerFunction, 'name', { value: methodName });
+  const descriptor: PropertyDescriptor = {
+    value: handlerFunction,
+    writable: true,
+    configurable: true,
+  };
+  Object.defineProperty(SpecController.prototype, methodName, descriptor);
+  const [firstGrant, ...otherGrants] = grants;
+  if (firstGrant !== undefined) {
+    AcceptsStorageKeys(firstGrant, ...otherGrants)(
+      SpecController.prototype,
+      methodName,
+      descriptor,
+    );
+  }
+  return { handlerClass: SpecController, handlerFunction };
+}
+
+function contextFor(
+  method: string,
+  body: unknown,
+  user: { userId: string } | undefined,
+  handler: SpecHandler,
+): ExecutionContext {
+  return {
+    getType: () => 'http',
+    getClass: () => handler.handlerClass,
+    getHandler: () => handler.handlerFunction,
+    switchToHttp: () => ({ getRequest: () => ({ method, body, user }) }),
+  } as unknown as ExecutionContext;
+}
+
 function httpContext(
   method: string,
   body: unknown,
   user: { userId: string } | undefined,
-  // Defaults to a handler that is NOT on `SHARED_UPLOAD_HANDLERS`, so every
-  // existing case exercises the STRICT rule.
-  handler: { controller: string; method: string } = {
+  // Defaults to a handler with no grants, so every existing case exercises
+  // the STRICT rule.
+  route: { controller: string; method: string } = {
     controller: 'ProfilesController',
     method: 'update',
   },
 ): ExecutionContext {
-  return {
-    getType: () => 'http',
-    getClass: () => ({ name: handler.controller }),
-    getHandler: () => ({ name: handler.method }),
-    switchToHttp: () => ({ getRequest: () => ({ method, body, user }) }),
-  } as unknown as ExecutionContext;
+  const routeName = `${route.controller}.${route.method}`;
+  const grants = LEGACY_HANDLER_GRANTS[routeName];
+  if (grants === undefined) {
+    throw new Error(`Add ${routeName} to LEGACY_HANDLER_GRANTS`);
+  }
+  return contextFor(method, body, user, decoratedHandler(route.method, grants));
 }
 
 const RESULT = { ok: true };
@@ -1117,6 +1196,43 @@ describe('StorageKeyOwnershipInterceptor', () => {
       ).not.toThrow();
     });
 
+    // F9: `checkImageSlot` reads owners from this scope, across every await
+    // the handler makes, and nothing outside the request sees them.
+    it("runs the handler inside the request's owner scope, across its awaits", async () => {
+      // A shared editing handler re-saving another member's avatar it was
+      // shown, beside the requester's own.
+      const ctx = httpContext(
+        'PATCH',
+        {
+          avatarUrl: MEMBER_AVATAR_KEY,
+          coverUrl: `${BASE}/files/${OTHER_MEMBER_AVATAR_KEY}`,
+        },
+        { userId: OWN_USER_ID },
+        SHARED_HANDLER,
+      );
+      const ownersSeenByHandler = await firstValueFrom(
+        interceptor.intercept(ctx, {
+          handle: () =>
+            defer(async () => {
+              const ownerBeforeAwait = requestMemberKeyOwner(MEMBER_AVATAR_KEY);
+              await Promise.resolve();
+              return [
+                ownerBeforeAwait,
+                requestMemberKeyOwner(MEMBER_AVATAR_KEY),
+                requestMemberKeyOwner(OTHER_MEMBER_AVATAR_KEY),
+              ];
+            }),
+        }),
+      );
+
+      expect(ownersSeenByHandler).toEqual([
+        OWN_USER_ID,
+        OWN_USER_ID,
+        OTHER_USER_ID,
+      ]);
+      expect(requestMemberKeyOwner(MEMBER_AVATAR_KEY)).toBeUndefined();
+    });
+
     it("refuses somebody else's bare key with the UPLOAD_NOT_YOURS code", async () => {
       const ctx = httpContext(
         'PATCH',
@@ -1331,6 +1447,202 @@ describe('StorageKeyOwnershipInterceptor', () => {
       await expect(
         firstValueFrom(interceptor.intercept(ctx, nextHandler())),
       ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  // The grants come off the handler function Nest is about to run, and only
+  // off it: never the class, never a name.
+  describe('handler grants', () => {
+    const BASE = 'https://api.test';
+    const FOREIGN_URL_BODY = (): { coverImageUrl: string } => ({
+      coverImageUrl: `${BASE}/files/${OTHER_USER_KEY}`,
+    });
+    const PERSONA_KEY = `persona/${FILE_SEGMENT}/${FILE_SEGMENT}.jpg`;
+
+    beforeEach(() => setImageUrlBase(BASE));
+    afterEach(() => resetImageUrlBaseForTesting());
+
+    it('keeps the strict rule when the grants sit on the class only', () => {
+      const handler = decoratedHandler('update', []);
+      Reflect.defineMetadata(
+        ACCEPTS_STORAGE_KEYS_METADATA,
+        ['shared-upload', 'persona'],
+        handler.handlerClass,
+      );
+
+      expect(() =>
+        interceptor.intercept(
+          contextFor(
+            'PATCH',
+            FOREIGN_URL_BODY(),
+            { userId: OWN_USER_ID },
+            handler,
+          ),
+          nextHandler(),
+        ),
+      ).toThrow(ForbiddenException);
+      expect(() =>
+        interceptor.intercept(
+          contextFor(
+            'PATCH',
+            { avatarUrl: PERSONA_KEY },
+            { userId: OWN_USER_ID },
+            handler,
+          ),
+          nextHandler(),
+        ),
+      ).toThrow(ForbiddenException);
+    });
+
+    it('keeps the strict rule for an undecorated handler named like a shared one', () => {
+      const undecoratedUpdate = decoratedHandler('update', []);
+      const context = {
+        getType: () => 'http',
+        getClass: () => ({ name: 'CommunitiesController' }),
+        getHandler: () => undecoratedUpdate.handlerFunction,
+        switchToHttp: () => ({
+          getRequest: () => ({
+            method: 'PATCH',
+            body: FOREIGN_URL_BODY(),
+            user: { userId: OWN_USER_ID },
+          }),
+        }),
+      } as unknown as ExecutionContext;
+
+      expect(undecoratedUpdate.handlerFunction.name).toBe('update');
+      expect(() => interceptor.intercept(context, nextHandler())).toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('gives a decorated handler its grant under any method name', (done) => {
+      const body = FOREIGN_URL_BODY();
+      const renamedHandler = decoratedHandler('saveRenamedCommunity', [
+        'shared-upload',
+      ]);
+
+      interceptor
+        .intercept(
+          contextFor('PATCH', body, { userId: OWN_USER_ID }, renamedHandler),
+          nextHandler(),
+        )
+        .subscribe((value) => {
+          expect(value).toBe(RESULT);
+          expect(body.coverImageUrl).toBe(OTHER_USER_KEY);
+          done();
+        });
+    });
+
+    it('passes a persona-scoped key only to a handler declaring the persona grant', () => {
+      const personaBody = { avatarUrl: PERSONA_KEY };
+      interceptor.intercept(
+        contextFor(
+          'PATCH',
+          personaBody,
+          { userId: OWN_USER_ID },
+          decoratedHandler('editPersonaElsewhere', ['persona']),
+        ),
+        nextHandler(),
+      );
+      expect(personaBody.avatarUrl).toBe(PERSONA_KEY);
+
+      expect(() =>
+        interceptor.intercept(
+          contextFor(
+            'PATCH',
+            { avatarUrl: PERSONA_KEY },
+            { userId: OWN_USER_ID },
+            decoratedHandler('editPersonaElsewhere', ['shared-upload']),
+          ),
+          nextHandler(),
+        ),
+      ).toThrow(ForbiddenException);
+    });
+
+    it('keeps the strict rule for a context with no getHandler', (done) => {
+      const contextWithoutHandler = (body: unknown): ExecutionContext =>
+        ({
+          getType: () => 'http',
+          switchToHttp: () => ({
+            getRequest: () => ({
+              method: 'PATCH',
+              body,
+              user: { userId: OWN_USER_ID },
+            }),
+          }),
+        }) as unknown as ExecutionContext;
+
+      expect(() =>
+        interceptor.intercept(
+          contextWithoutHandler(FOREIGN_URL_BODY()),
+          nextHandler(),
+        ),
+      ).toThrow(ForbiddenException);
+
+      const ownBody = { avatarUrl: `${BASE}/files/${OWN_KEY}` };
+      interceptor
+        .intercept(contextWithoutHandler(ownBody), nextHandler())
+        .subscribe((value) => {
+          expect(value).toBe(RESULT);
+          expect(ownBody.avatarUrl).toBe(OWN_KEY);
+          done();
+        });
+    });
+
+    describe('listing framing reference rewrite', () => {
+      const LISTING_ID = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
+      const OTHER_LISTING_KEY = `listing-photos/${OTHER_USER_ID}/${FILE_SEGMENT}.jpg`;
+      let query: jest.Mock;
+
+      beforeEach(() => {
+        query = jest.fn().mockResolvedValue([
+          {
+            id: LISTING_ID,
+            photoGallery: [{ image: OTHER_LISTING_KEY }],
+            coverPhoto: null,
+          },
+        ]);
+        interceptor = new StorageKeyOwnershipInterceptor({
+          query,
+        } as unknown as DataSource);
+      });
+
+      const framingBody = (): { photos: { image: string }[] } => ({
+        photos: [{ image: `${BASE}/files/listings/${LISTING_ID}/photos/0` }],
+      });
+
+      // The rewrite hands back the `/files/<key>` URL form, which the walk
+      // then lets through on the shared-upload grant and stores bare.
+      it('rewrites a gallery reference to the files URL form under the framing grant, under any method name', async () => {
+        const body = framingBody();
+        const ctx = contextFor(
+          'PATCH',
+          body,
+          { userId: OWN_USER_ID },
+          decoratedHandler('repositionListingPhotos', [
+            'shared-upload',
+            'listing-framing-reference-urls',
+          ]),
+        );
+
+        await expect(
+          firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+        ).resolves.toBe(RESULT);
+        expect(body.photos[0]?.image).toBe(OTHER_LISTING_KEY);
+      });
+
+      it('resolves the reference to the bare key without the framing grant, so a foreign photo is refused', async () => {
+        const ctx = contextFor(
+          'PATCH',
+          framingBody(),
+          { userId: OWN_USER_ID },
+          decoratedHandler('updatePhotoFraming', ['shared-upload']),
+        );
+
+        await expect(
+          firstValueFrom(interceptor.intercept(ctx, nextHandler())),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+      });
     });
   });
 });

@@ -79,7 +79,10 @@ export class AdminStudioAccessRequestsController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Dismiss a request quietly (idempotent).' })
   @ApiNoContentResponse({ description: 'Dismissed; the member hears nothing.' })
-  dismissRequest(@Param('requestId') requestId: string): Promise<void> {
-    return this.requests.dismissRequest(requestId);
+  dismissRequest(
+    @CurrentUser() user: CurrentUserData,
+    @Param('requestId') requestId: string,
+  ): Promise<void> {
+    return this.requests.dismissRequest(user.userId, requestId);
   }
 }

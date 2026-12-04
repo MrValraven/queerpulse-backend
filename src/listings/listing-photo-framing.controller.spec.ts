@@ -4,7 +4,6 @@ import { CurrentUserData } from '../auth/decorators/current-user.decorator';
 import { ROLES_KEY } from '../auth/decorators/roles.decorator';
 import { STAFF_ROLES_KEY } from '../auth/decorators/staff-roles.decorator';
 import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
-import { allowsSharedUploads } from '../storage/shared-upload-handlers';
 import { UserRole } from '../users/entities/user.entity';
 import { AdminListingsController } from './admin-listings.controller';
 import { UpdateListingPhotoFramingDto } from './dto/update-listing-photo-framing.dto';
@@ -113,14 +112,5 @@ describe('Listing photo framing routes', () => {
         unknown[] | undefined) ?? [];
 
     expect(guards).toContain(NotRestrictedGuard);
-  });
-
-  it('lets both routes name photos another member uploaded', () => {
-    expect(
-      allowsSharedUploads('ListingsController', 'updatePhotoFraming'),
-    ).toBe(true);
-    expect(
-      allowsSharedUploads('AdminListingsController', 'updatePhotoFraming'),
-    ).toBe(true);
   });
 });

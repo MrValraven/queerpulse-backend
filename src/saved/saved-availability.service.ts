@@ -1,9 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ObjectLiteral, Repository, SelectQueryBuilder } from 'typeorm';
+import { CINEMA_ACCESS } from '../cinema/cinema-access.feature';
 import { titleVisibleThroughBlocksSql } from '../cinema/cinema-block-sql';
 import { visibleCinemaTitleSql } from '../cinema/cinema-visibility';
 import { CinemaTitle } from '../cinema/entities/cinema-title.entity';
+import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { GATED_ACCESS_TIERS } from '../communities/community-gate';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import {
@@ -19,6 +21,10 @@ import {
   EventStatus,
   EventVisibility,
 } from '../events/entities/event.entity';
+import {
+  EVENT_MODERATION_SUBJECT_TYPE,
+  effectiveRoleSpaceSql,
+} from '../events/event-read-surfaces';
 import { FlatmateProfile } from '../flatmate-profiles/entities/flatmate-profile.entity';
 import { UserStatus } from '../users/entities/user.entity';
 import { ForumThread } from '../forum/entities/forum-thread.entity';
@@ -43,6 +49,7 @@ import {
 } from '../studio/entities/studio-release.entity';
 import { StudioPlaylist } from '../studio/entities/studio-playlist.entity';
 import { StudioTrack } from '../studio/entities/studio-track.entity';
+import { STUDIO_ACCESS } from '../studio/studio-access.feature';
 import { episodeReleasedSql } from '../studio/studio-episode-rule';
 import {
   creditPersonaCreatorIdSql,
@@ -312,10 +319,10 @@ export class SavedAvailabilityService {
       .andWhere(visibleCinemaTitleSql('title'))
       .andWhere('title.publishedAt <= now()')
       .andWhere(
-        `EXISTS (
-          SELECT 1 FROM "cinema_access_grants" "saved_cinema_grant"
-           WHERE "saved_cinema_grant"."user_id" = :savedCinemaViewerId
-        )`,
+        CINEMA_ACCESS.holdsGrantSql(
+          'saved_cinema_grant',
+          ':savedCinemaViewerId',
+        ),
         { savedCinemaViewerId: viewerId },
       )
       .andWhere(titleVisibleThroughBlocksSql('title', ':savedCinemaViewerId'));
@@ -501,6 +508,10 @@ export class SavedAvailabilityService {
    * the other way would publish a gathering's existence to somebody its host
    * scoped away from them.
    *
+   * A gathering a space hosts stays available only to a viewer with an
+   * effective role in that space, or to its host and co-hosts (the F5 space
+   * rule, `effectiveRoleSpaceSql`), as its page answers.
+   *
    * A CANCELLED gathering stays available: its page renders the cancellation,
    * and answering "no longer available" for something whose page still
    * explains what happened would hide the very notice the member needs.
@@ -533,10 +544,16 @@ export class SavedAvailabilityService {
         savedViewerId: viewerId,
       },
     );
-    this.excludeModerated(queryBuilder, ['event'], '"event"."id"::text', {
-      exemptWhen: isOrganizer,
-      viewerId,
-    });
+    queryBuilder.andWhere(
+      effectiveRoleSpaceSql('event', 'savedViewerId', 'hostOrCohost'),
+      { savedViewerId: viewerId },
+    );
+    this.excludeModerated(
+      queryBuilder,
+      [EVENT_MODERATION_SUBJECT_TYPE],
+      '"event"."id"::text',
+      { exemptWhen: isOrganizer, viewerId },
+    );
     return this.subjectKeys(queryBuilder, 'event.slug');
   }
 
@@ -708,7 +725,7 @@ export class SavedAvailabilityService {
       .andWhere('listing.isHiddenByOwner = false');
     this.excludeModerated(
       queryBuilder,
-      ['business', 'listing'],
+      [...LISTING_MODERATION_SUBJECT.subjectTypes],
       '"listing"."slug"',
       { exemptWhen: null, viewerId: null },
     );
@@ -778,10 +795,10 @@ export class SavedAvailabilityService {
         savedPlaylistViewerId: viewerId,
       })
       .andWhere(
-        `EXISTS (
-          SELECT 1 FROM "studio_access_grants" "saved_playlist_grant"
-           WHERE "saved_playlist_grant"."user_id" = :savedPlaylistViewerId
-        )`,
+        STUDIO_ACCESS.holdsGrantSql(
+          'saved_playlist_grant',
+          ':savedPlaylistViewerId',
+        ),
         { savedPlaylistViewerId: viewerId },
       );
     // SEC-02: a playlist credited to an unlinked persona is exempt from the
@@ -860,10 +877,7 @@ export class SavedAvailabilityService {
     viewerId: string,
   ): void {
     queryBuilder.andWhere(
-      `EXISTS (
-        SELECT 1 FROM "studio_access_grants" "saved_studio_grant"
-         WHERE "saved_studio_grant"."user_id" = :savedStudioViewerId
-      )`,
+      STUDIO_ACCESS.holdsGrantSql('saved_studio_grant', ':savedStudioViewerId'),
       { savedStudioViewerId: viewerId },
     );
     this.blockFilter.excludeBlocked(
