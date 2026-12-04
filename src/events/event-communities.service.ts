@@ -9,8 +9,11 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { FindOptionsWhere, In, IsNull, Repository } from 'typeorm';
 import { CommunityMembershipService } from '../communities/community-membership.service';
+import { enforceCommunityAct } from '../communities/community-act-gate';
+import { communityRefusal } from '../communities/community-refusals';
 import {
   COMMUNITY_STAFF_ROLES,
+  communityTakedownProbe,
   isCommunityStaffRole,
 } from '../communities/community-staff-access';
 import { CommunityMember } from '../communities/entities/community-member.entity';
@@ -20,6 +23,7 @@ import {
 } from '../communities/entities/community.entity';
 import { resolveEffectiveRole } from '../communities/subcommunity-rules';
 import { ConnectionsService } from '../connections/connections.service';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Profile } from '../users/entities/profile.entity';
 import { toCohostInviteInviterView } from './cohost-invite-response';
 import { EventCohost } from './entities/event-cohost.entity';
@@ -73,7 +77,9 @@ interface InviteContext {
  *
  * Organiser means `EventsService.isOrganizer` (host or co-host). Answering
  * for a guest community takes standing there: owner, co-owner or mod by
- * effective role, so parent staff answer for a space. Removal by an
+ * effective role, so parent staff answer for a space. Nobody invites or
+ * answers in a taken-down community's name (D3), and an archived community
+ * cannot answer (D1). Removal by an
  * organiser and leaving by a guest notify nobody.
  */
 @Injectable()
@@ -96,6 +102,7 @@ export class EventCommunitiesService {
     private readonly membership: CommunityMembershipService,
     private readonly connectionsService: ConnectionsService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   async listForOrganizer(
@@ -118,6 +125,15 @@ export class EventCommunitiesService {
     });
   }
 
+  /**
+   * Invite a live community onto the gathering. The guest community loads
+   * with `archivedAt: IsNull()`, so an archived community answers 404
+   * `COMMUNITY_NOT_FOUND`. A taken-down community answers before the
+   * private-outsider check (R3-09 order, D3): 403 `COMMUNITY_TAKEN_DOWN` to
+   * an inviter on its staff tier, whose invite would auto-accept in the
+   * community's name, and 404 `COMMUNITY_NOT_FOUND` to anyone else, with
+   * nothing inserted.
+   */
   async invite(
     slug: string,
     inviterId: string,
@@ -148,7 +164,7 @@ export class EventCommunitiesService {
       where: { slug: communitySlug, archivedAt: IsNull() },
     });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // Every public community, plus private ones the inviter belongs to. A
     // private community they are off answers the same 404 as an unknown
@@ -157,8 +173,23 @@ export class EventCommunitiesService {
       community,
       inviterId,
     );
+    // D3: nobody invites in a taken-down community's name. Its own staff
+    // hear 403 `COMMUNITY_TAKEN_DOWN` (their invite would auto-accept for
+    // the community); everyone else hears the unknown-slug 404. The read
+    // comes before the private-outsider 404 (R3-09 order).
+    const isGuestTakenDown = await communityTakedownProbe(
+      this.contentModeration,
+      community,
+    )();
+    if (isGuestTakenDown) {
+      throw communityRefusal(
+        inviterRole !== null && isCommunityStaffRole(inviterRole)
+          ? 'COMMUNITY_TAKEN_DOWN'
+          : 'COMMUNITY_NOT_FOUND',
+      );
+    }
     if (community.accessTier === AccessTier.Private && inviterRole === null) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     if (community.id === event.communityId) {
       throw new ConflictException('This community already leads the event');
@@ -298,13 +329,23 @@ export class EventCommunitiesService {
     );
   }
 
+  /**
+   * Accept or decline an invite for the guest community (the
+   * `speakForCommunity` act). The guest community loads by id with archived
+   * rows included: an archived one answers 409 `COMMUNITY_ARCHIVED`, a
+   * taken-down one 403 `COMMUNITY_TAKEN_DOWN` to its staff and 404
+   * `COMMUNITY_NOT_FOUND` to anyone else, a caller off the roster of a
+   * private one 404 `COMMUNITY_NOT_FOUND`, and a plain member or a caller off
+   * the roster of a public one 403 `COMMUNITY_STAFF_ROLE_REQUIRED`. The
+   * answered, cancelled, ended and frozen checks run after that.
+   */
   async respond(
     id: string,
     responderId: string,
     decision: 'accept' | 'decline',
   ): Promise<EventCommunityInviteDetailView> {
     const { invite, event, community } = await this.loadInviteContext(id);
-    await this.assertGuestStaff(community, responderId);
+    await this.assertGuestStaff(community, responderId, 'speakForCommunity');
     if (invite.status !== EventCommunityStatus.Pending) {
       throw new ConflictException('This invite has already been answered');
     }
@@ -354,10 +395,16 @@ export class EventCommunitiesService {
     );
   }
 
+  /**
+   * Take the guest community off an accepted collab. Leaving retracts the
+   * community's name from the event, so it stays open when the community is
+   * archived or taken down and the takedown is not read. A caller below the
+   * staff tier hears 403 `COMMUNITY_STAFF_ROLE_REQUIRED` (D4).
+   */
   async leave(id: string, userId: string): Promise<void> {
     const invite = await this.loadInviteOr404(id);
     const community = await this.loadGuestCommunityOr404(invite.communityId);
-    await this.assertGuestStaff(community, userId);
+    await this.assertGuestStaff(community, userId, 'retract');
     if (invite.status !== EventCommunityStatus.Accepted) {
       throw new ConflictException('Only an accepted collab can be left');
     }
@@ -600,15 +647,36 @@ export class EventCommunitiesService {
     }
   }
 
+  /**
+   * Standing of the caller on the guest community, by what they do there.
+   *  - `speakForCommunity` (accepting or declining an invite) runs the act
+   *    gate: 409 `COMMUNITY_ARCHIVED` for an archived community (D1), 403
+   *    `COMMUNITY_TAKEN_DOWN` for the staff of a taken-down one and 404
+   *    `COMMUNITY_NOT_FOUND` for anyone else (D3), 403
+   *    `COMMUNITY_STAFF_ROLE_REQUIRED` for a plain member or a caller off
+   *    the roster of a public community (D4); a caller off the roster of a
+   *    private one hears 404 `COMMUNITY_NOT_FOUND`.
+   *  - `retract` (leaving an accepted collab) takes the community's name off
+   *    the event, so it stays open when the community is archived or taken
+   *    down. The takedown is not read. A caller below the staff tier hears
+   *    403 `COMMUNITY_STAFF_ROLE_REQUIRED` (D4).
+   */
   private async assertGuestStaff(
     community: Community,
     userId: string,
+    action: 'speakForCommunity' | 'retract',
   ): Promise<void> {
     const role = await this.membership.effectiveRole(community, userId);
+    if (action === 'speakForCommunity') {
+      await enforceCommunityAct('speakForCommunity', {
+        community,
+        role,
+        isTakenDown: communityTakedownProbe(this.contentModeration, community),
+      });
+      return;
+    }
     if (role === null || !isCommunityStaffRole(role)) {
-      throw new ForbiddenException(
-        'Only the owner, a co-owner or a moderator of this community can do that',
-      );
+      throw communityRefusal('COMMUNITY_STAFF_ROLE_REQUIRED');
     }
   }
 
@@ -635,7 +703,7 @@ export class EventCommunitiesService {
       where: { id: communityId },
     });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     return community;
   }

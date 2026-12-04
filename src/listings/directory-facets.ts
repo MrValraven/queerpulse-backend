@@ -46,7 +46,8 @@ export type DirectoryFacetLift = 'cat' | 'owned' | 'entry' | 'lang';
  * every value of each vocabulary, so a 0 is a real answer.
  *
  * Open now is not here: it is worked out in the browser on each place's own
- * clock (see `isPlaceOpenNow` in the frontend), and this read is CDN-cached.
+ * clock (see `isPlaceOpenNow` in the frontend), and a count taken on the
+ * server would be stale the minute any place opens or closes.
  */
 export interface DirectoryFacetCounts {
   /** Per category chip of the request's vocabulary (the place types, or the

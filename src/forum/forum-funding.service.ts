@@ -1,8 +1,4 @@
-import {
-  ForbiddenException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, In, IsNull, Repository } from 'typeorm';
@@ -32,6 +28,7 @@ import {
   isFundingKind,
   validateFundingInput,
 } from './forum-funding';
+import { forumRefusal } from './forum-refusals';
 import { hostOfStoredLink } from './forum-response';
 
 /** What `ForumThreadsService.create` hands over before its insert. */
@@ -431,8 +428,8 @@ export class ForumFundingService {
    * first ending, so a double tap cannot rewrite the reason.
    *
    * Stays open in an archived community (ENG-764): ending an ask is one of
-   * the exits `FORUM_COMMUNITY_ARCHIVED_CODE` lists, so an archived community
-   * stops asking for money once its author says so.
+   * the exits listed above `forumCommunityArchivedException`, so an archived
+   * community stops asking for money once its author says so.
    *
    * The write is conditional (`ended_at IS NULL`) and the row is read back
    * after it, so two ends racing past the first read still settle on one
@@ -446,15 +443,15 @@ export class ForumFundingService {
     now: Date = new Date(),
   ): Promise<ForumThreadFunding> {
     if (thread.kind !== 'ask') {
-      throw new NotFoundException('Fundraiser not found');
+      throw forumRefusal('FORUM_FUNDRAISER_NOT_FOUND');
     }
     if (thread.authorId !== userId) {
-      throw new ForbiddenException('Only the author can end this fundraiser');
+      throw forumRefusal('FORUM_FUNDRAISER_END_AUTHOR_ONLY');
     }
     const row = await this.fundingRows.findOne({
       where: { threadId: thread.id },
     });
-    if (!row) throw new NotFoundException('Fundraiser not found');
+    if (!row) throw forumRefusal('FORUM_FUNDRAISER_NOT_FOUND');
     if (row.endedAt !== null) return row;
     await this.fundingRows.update(
       { threadId: thread.id, endedAt: IsNull() },
@@ -463,7 +460,7 @@ export class ForumFundingService {
     const storedRow = await this.fundingRows.findOne({
       where: { threadId: thread.id },
     });
-    if (!storedRow) throw new NotFoundException('Fundraiser not found');
+    if (!storedRow) throw forumRefusal('FORUM_FUNDRAISER_NOT_FOUND');
     return storedRow;
   }
 

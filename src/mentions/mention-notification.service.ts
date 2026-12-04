@@ -13,12 +13,17 @@ import {
   CommunityMember,
   RosterRole,
 } from '../communities/entities/community-member.entity';
+import { ROSTER_TIER_ROLES } from '../communities/community-act-gate';
 import { isGatedTier } from '../communities/community-gate';
 import { COMMUNITY_MODERATION_SUBJECT_TYPE } from '../communities/community-read-gate';
 import { isCommunityStaffRole } from '../communities/community-staff-access';
 import { resolveEffectiveRole } from '../communities/subcommunity-rules';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Listing } from '../listings/entities/listing.entity';
+import {
+  keepListingReadRows,
+  listingReadFindWhere,
+} from '../listings/listing-read-surfaces';
 import { Event, EventStatus } from '../events/entities/event.entity';
 import { EventAudienceGateService } from '../events/event-audience-gate.service';
 import { EVENT_MODERATION_SUBJECT_TYPE } from '../events/event-read-surfaces';
@@ -262,7 +267,7 @@ export class MentionNotificationService {
           ? await this.members.find({
               where: {
                 communityId: In(communityRows.map((community) => community.id)),
-                role: In([RosterRole.Owner, RosterRole.Mod]),
+                role: In([...ROSTER_TIER_ROLES.staff]),
               },
             })
           : [];
@@ -292,9 +297,20 @@ export class MentionNotificationService {
         }
       }
       if (mentions.businesses.length) {
-        const listingRows = await this.listings.find({
-          where: { slug: In(mentions.businesses) },
-        });
+        // The facts `MentionNameResolveService` applies to a business
+        // mention: a listing that is live and shown, with no takedown. The
+        // owner of a hidden listing hears nothing about a mention that
+        // renders as an unresolved slug.
+        const listingRows = await keepListingReadRows(
+          this.contentModeration,
+          'mention',
+          await this.listings.find({
+            where: {
+              ...listingReadFindWhere('mention'),
+              slug: In(mentions.businesses),
+            },
+          }),
+        );
         const ownerBySlug = new Map(
           listingRows.map((listing) => [listing.slug, listing.ownerId]),
         );

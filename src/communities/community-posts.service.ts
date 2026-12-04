@@ -1,9 +1,4 @@
-import {
-  ForbiddenException,
-  Injectable,
-  Logger,
-  NotFoundException,
-} from '@nestjs/common';
+import { HttpException, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Not, Repository } from 'typeorm';
@@ -52,18 +47,23 @@ import {
 } from '../reports/entities/report.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { resolveRuleSnapshot } from './community-bans-response';
+import {
+  type CommunityAct,
+  communityActRefusal,
+  enforceCommunityAct,
+  isRoleInTier,
+} from './community-act-gate';
 import { isGatedTier, membersOnlyException } from './community-gate';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
 import { CommunityMembershipService } from './community-membership.service';
 import { toStoredPlainTextOrNull } from './community-plain-text';
-import {
-  assertCommunityInteriorReadable,
-  COMMUNITY_MODERATION_SUBJECT_TYPE,
-} from './community-read-gate';
+import { assertCommunityInteriorReadable } from './community-read-gate';
+import { communityTakedownProbe } from './community-staff-access';
 import {
   CommunityReportDTO,
   toCommunityReportDTO,
 } from './community-report-response';
+import { communityRefusal } from './community-refusals';
 import { RemoveCommunityPostDto } from './dto/remove-community-post.dto';
 import { GovernanceLogAction } from './entities/community-governance-log.entity';
 import {
@@ -134,6 +134,15 @@ const LEVELS_WANTING_ANNOUNCEMENTS: readonly CommunityNotificationLevel[] = [
  * just this pair.
  */
 type ActingMember = Pick<CommunityMember, 'userId' | 'role'>;
+
+/**
+ * The caller of a nested delete (D5): an `ActingMember`, or an author off
+ * the roster (`role: null`), who passes `assertAuthorOrOwnerMod` as the
+ * author alone.
+ */
+type DeletingCaller = Pick<ActingMember, 'userId'> & {
+  role: RosterRole | null;
+};
 
 /** Input for the flat `POST /community-posts` alias (see `createFlatPost`). */
 export interface CreateFlatPostInput {
@@ -264,11 +273,7 @@ export class CommunityPostsService {
   // `RosterRole.CoOwner`), so every staff check in this file treats it exactly
   // as it treats `owner`.
   private static isStaffRole(viewerRole: RosterRole | null): boolean {
-    return (
-      viewerRole === RosterRole.Owner ||
-      viewerRole === RosterRole.CoOwner ||
-      viewerRole === RosterRole.Mod
-    );
+    return isRoleInTier(viewerRole, 'staff');
   }
 
   private static readonly VISIBLE: ContentModerationState = {
@@ -386,7 +391,7 @@ export class CommunityPostsService {
     if (!dto) {
       // `toPostDTOs` withheld it: moderator-hidden, and this viewer is not
       // staff. Same answer as a post that never existed.
-      throw new NotFoundException('Post not found');
+      throw communityRefusal('COMMUNITY_POST_NOT_FOUND');
     }
     return dto;
   }
@@ -397,9 +402,11 @@ export class CommunityPostsService {
     dto: CreatePostInput,
   ): Promise<CommunityPostDTO> {
     const community = await this.loadCommunityOr404(slug);
-    const membership = await this.assertMemberForWrite(community, authorId);
-    this.assertNotArchived(community);
-    this.assertNotFrozen(community, membership);
+    const membership = await this.enforceBoardAct(
+      'contributeToBoard',
+      community,
+      authorId,
+    );
     CommunityPostsService.assertKindAllowed(dto.kind, membership.role);
 
     const kind = dto.kind ?? PostKind.Post;
@@ -465,6 +472,9 @@ export class CommunityPostsService {
     return this.buildPostDTO(saved, authorId, membership.role);
   }
 
+  // PATCH /communities/:slug/posts/:id. The gate runs before the post is
+  // read (R3-05), so a caller off the roster of a private community hears
+  // the unknown-slug 404 whether or not the post id is real.
   async updatePost(
     slug: string,
     postId: string,
@@ -472,13 +482,16 @@ export class CommunityPostsService {
     dto: UpdatePostInput,
   ): Promise<CommunityPostDTO> {
     const community = await this.loadCommunityOr404(slug);
+    const membership = await this.enforceBoardAct(
+      'editOnBoard',
+      community,
+      actorId,
+    );
     const post = await this.loadPostOr404(community.id, postId);
-    const membership = await this.assertMemberForWrite(community, actorId);
-    this.assertNotArchived(community);
 
     if (dto.pinned !== undefined) {
       if (!CommunityPostsService.isStaffRole(membership.role)) {
-        throw new ForbiddenException('Only a moderator can pin a post');
+        throw communityRefusal('COMMUNITY_PIN_STAFF_ONLY');
       }
       post.pinned = dto.pinned;
     }
@@ -496,9 +509,9 @@ export class CommunityPostsService {
    * `pinned` isn't part of this shape). Shares `applyPostFieldEdit` with the
    * nested route above, and `assertPostCommunityOpenForEdit` runs the same
    * takedown, roster and archive checks the nested route gets through
-   * `assertMemberForWrite`, so an author a moderator removed or banned from
-   * the community cannot rewrite the post here (SEC-39). There is no pin
-   * authorization step on this route. `applyPostFieldEdit` itself still
+   * `enforceBoardAct('editOnBoard')`, so an author a moderator removed or
+   * banned from the community cannot rewrite the post here (SEC-39). There
+   * is no pin authorization step on this route. `applyPostFieldEdit` itself still
    * enforces the author-only check on any actual field change.
    */
   async updateFlatPost(
@@ -547,6 +560,13 @@ export class CommunityPostsService {
    * by the time the branch below runs. Nothing is inferred from the body: a
    * member cannot turn their own delete into a takedown by sending a reason,
    * and a moderator who sends none still leaves the record.
+   *
+   * D5: an author a moderator removed or banned may still delete their own
+   * post here, as the flat route already lets them. The gate runs first
+   * (`enforceBoardDelete`); a caller with no role is then admitted only as
+   * the post's author, and the archive check still applies to them. Anyone
+   * else off the roster hears the refusal the gate gives a caller with no
+   * role, for an unknown post id and a real one alike (R3-05).
    */
   async deletePost(
     slug: string,
@@ -555,16 +575,18 @@ export class CommunityPostsService {
     takedown?: RemoveCommunityPostDto,
   ): Promise<CommunityPostDTO> {
     const community = await this.loadCommunityOr404(slug);
-    const post = await this.loadPostOr404(community.id, postId);
-    const membership = await this.assertMember(community, actorId);
-    this.assertNotArchived(community);
-    this.assertAuthorOrOwnerMod(post.authorId, membership);
+    const deleter = await this.enforceBoardDelete(community, actorId);
+    const post =
+      deleter.role === null
+        ? await this.loadOwnPostOffRoster(community, postId, actorId)
+        : await this.loadPostOr404(community.id, postId);
+    this.assertAuthorOrOwnerMod(post.authorId, deleter);
 
     // Read BEFORE `tombstonePost`, which sets it: re-deleting a post that is
     // already tombstoned is an idempotent no-op, and one decision must not
     // write two log entries and two notifications because a client retried.
     const wasAlreadyTombstoned = post.deletedAt != null;
-    const dto = await this.tombstonePost(post, actorId, membership.role);
+    const dto = await this.tombstonePost(post, actorId, deleter.role);
     if (
       !wasAlreadyTombstoned &&
       post.authorId !== null &&
@@ -591,26 +613,31 @@ export class CommunityPostsService {
     actorId: string,
   ): Promise<CommunityPostDTO> {
     const post = await this.loadPostByIdOr404(postId);
-    await this.assertPostCommunityNotArchived(post.communityId);
-    this.assertAuthorOnly(post.authorId, actorId);
-    return this.tombstonePost(
-      post,
+    const echoRole = await this.assertFlatDeleteAllowed(
+      post.communityId,
       actorId,
-      CommunityPostsService.FLAT_VIEWER_ROLE,
     );
+    this.assertAuthorOnly(post.authorId, actorId);
+    return this.tombstonePost(post, actorId, echoRole);
   }
 
   // POST /communities/:slug/posts/:id/restore — clear the tombstone. Only the
   // actor who set it, or a community owner/mod (see `assertCanRestore`).
+  // Restoring needs a role (SEC-39): an author off the roster may delete
+  // their own post (D5) and may not bring it back. The gate runs before the
+  // post is read (R3-05).
   async restorePost(
     slug: string,
     postId: string,
     actorId: string,
   ): Promise<CommunityPostDTO> {
     const community = await this.loadCommunityOr404(slug);
+    const membership = await this.enforceBoardAct(
+      'retractFromBoard',
+      community,
+      actorId,
+    );
     const post = await this.loadPostOr404(community.id, postId);
-    const membership = await this.assertMember(community, actorId);
-    this.assertNotArchived(community);
     this.assertAuthorOrOwnerMod(post.authorId, membership);
     this.assertCanRestore(post.deletedById, actorId, membership.role);
 
@@ -626,8 +653,8 @@ export class CommunityPostsService {
   // post's community is now resolved so the SAME `assertCanRestore` rule
   // applies on both routes: a moderator tombstone needs a moderator to lift.
   // The actor must also still hold a role there (`assertFlatRestoreAllowed`,
-  // the nested route's `assertMember`), so an author a moderator removed or
-  // banned cannot bring their own deleted post back (SEC-39).
+  // the nested route's `retractFromBoard` act), so an author a moderator
+  // removed or banned cannot bring their own deleted post back (SEC-39).
   // A global post (`communityId: null`) has no roster, so the actor's role is
   // null and only "you set this tombstone" can authorize.
   async restoreFlatPost(
@@ -651,14 +678,16 @@ export class CommunityPostsService {
   }
 
   // GET /communities/:slug/posts/:id/history — revisions, newest-first.
+  // Needs a role in the community (D5: an author off the roster may not read
+  // the edit history), checked before the post is read (R3-05).
   async listPostHistory(
     slug: string,
     postId: string,
     actorId: string,
   ): Promise<CommunityPostHistoryResponse> {
     const community = await this.loadCommunityOr404(slug);
-    const post = await this.loadPostOr404(community.id, postId);
     const membership = await this.assertMember(community, actorId);
+    const post = await this.loadPostOr404(community.id, postId);
     this.assertAuthorOrOwnerMod(post.authorId, membership);
 
     return this.postHistoryCore(post.id);
@@ -667,18 +696,22 @@ export class CommunityPostsService {
   // GET /community-posts/:id/history — the flat alias's own history: a flat
   // post has no owner/mod either, so this is restricted to the author, unlike
   // the nested route's author-or-owner/mod. Shares `postHistoryCore`.
+  // D5: for a post in a community the author must still hold a role there
+  // (`assertFlatHistoryAllowed`), so an author a moderator removed or banned
+  // no longer reads the edit history. A global post keeps author-only.
   async listFlatPostHistory(
     postId: string,
     actorId: string,
   ): Promise<CommunityPostHistoryResponse> {
     const post = await this.loadPostByIdOr404(postId);
+    await this.assertFlatHistoryAllowed(post.communityId, actorId);
     this.assertAuthorOnly(post.authorId, actorId);
     return this.postHistoryCore(post.id);
   }
 
   // PATCH /communities/:slug/posts/:id/replies/:replyId — author-only text
   // edit. Snapshots the pre-edit text to `community_post_reply_edit`, stamps
-  // editedAt.
+  // editedAt. The gate runs before the post and reply are read (R3-05).
   async updateReply(
     slug: string,
     postId: string,
@@ -687,10 +720,13 @@ export class CommunityPostsService {
     text: string,
   ): Promise<CommunityReplyDTO> {
     const community = await this.loadCommunityOr404(slug);
+    const membership = await this.enforceBoardAct(
+      'editOnBoard',
+      community,
+      actorId,
+    );
     const post = await this.loadPostOr404(community.id, postId);
     const reply = await this.loadReplyOr404(post.id, replyId);
-    const membership = await this.assertMemberForWrite(community, actorId);
-    this.assertNotArchived(community);
 
     const saved = await this.applyReplyTextEdit(reply, actorId, text);
     return this.mapReply(saved, actorId, membership.role);
@@ -726,6 +762,12 @@ export class CommunityPostsService {
    * moderator taking down somebody else's leaves a record and an explanation.
    * A reply takedown was exactly as silent as a post takedown, and being
    * silenced mid-conversation with no word about why is the same injury.
+   *
+   * D5, as in `deletePost`: an author a moderator removed or banned may
+   * still delete their own reply. The gate runs first; a caller with no
+   * role passes only as the reply's author, archive check included, and
+   * anyone else off the roster hears the gate's no-role refusal whether or
+   * not the post and reply exist (R3-05).
    */
   async deleteReply(
     slug: string,
@@ -735,15 +777,16 @@ export class CommunityPostsService {
     takedown?: RemoveCommunityPostDto,
   ): Promise<CommunityReplyDTO> {
     const community = await this.loadCommunityOr404(slug);
-    const post = await this.loadPostOr404(community.id, postId);
-    const reply = await this.loadReplyOr404(post.id, replyId);
-    const membership = await this.assertMember(community, actorId);
-    this.assertNotArchived(community);
-    this.assertAuthorOrOwnerMod(reply.authorId, membership);
+    const deleter = await this.enforceBoardDelete(community, actorId);
+    const { post, reply } =
+      deleter.role === null
+        ? await this.loadOwnReplyOffRoster(community, postId, replyId, actorId)
+        : await this.loadPostAndReplyOr404(community.id, postId, replyId);
+    this.assertAuthorOrOwnerMod(reply.authorId, deleter);
 
     // Read before the tombstone is stamped, for the reason `deletePost` gives.
     const wasAlreadyTombstoned = reply.deletedAt != null;
-    const dto = await this.tombstoneReply(reply, actorId, membership.role);
+    const dto = await this.tombstoneReply(reply, actorId, deleter.role);
     if (
       !wasAlreadyTombstoned &&
       reply.authorId !== null &&
@@ -770,18 +813,18 @@ export class CommunityPostsService {
     actorId: string,
   ): Promise<CommunityReplyDTO> {
     const post = await this.loadPostByIdOr404(postId);
-    await this.assertPostCommunityNotArchived(post.communityId);
+    const echoRole = await this.assertFlatDeleteAllowed(
+      post.communityId,
+      actorId,
+    );
     const reply = await this.loadReplyOr404(post.id, replyId);
     this.assertAuthorOnly(reply.authorId, actorId);
-    return this.tombstoneReply(
-      reply,
-      actorId,
-      CommunityPostsService.FLAT_VIEWER_ROLE,
-    );
+    return this.tombstoneReply(reply, actorId, echoRole);
   }
 
   // POST /communities/:slug/posts/:id/replies/:replyId/restore — clear
-  // tombstone.
+  // tombstone. Restoring needs a role (SEC-39), the rule `restorePost`
+  // states. The gate runs before the post and reply are read (R3-05).
   async restoreReply(
     slug: string,
     postId: string,
@@ -789,10 +832,13 @@ export class CommunityPostsService {
     actorId: string,
   ): Promise<CommunityReplyDTO> {
     const community = await this.loadCommunityOr404(slug);
+    const membership = await this.enforceBoardAct(
+      'retractFromBoard',
+      community,
+      actorId,
+    );
     const post = await this.loadPostOr404(community.id, postId);
     const reply = await this.loadReplyOr404(post.id, replyId);
-    const membership = await this.assertMember(community, actorId);
-    this.assertNotArchived(community);
     this.assertAuthorOrOwnerMod(reply.authorId, membership);
     this.assertCanRestore(reply.deletedById, actorId, membership.role);
 
@@ -826,7 +872,8 @@ export class CommunityPostsService {
   }
 
   // GET /communities/:slug/posts/:id/replies/:replyId/history —
-  // newest-first.
+  // newest-first. Needs a role in the community (D5), checked before the
+  // post and reply are read (R3-05).
   async listReplyHistory(
     slug: string,
     postId: string,
@@ -834,9 +881,9 @@ export class CommunityPostsService {
     actorId: string,
   ): Promise<CommunityReplyHistoryResponse> {
     const community = await this.loadCommunityOr404(slug);
+    const membership = await this.assertMember(community, actorId);
     const post = await this.loadPostOr404(community.id, postId);
     const reply = await this.loadReplyOr404(post.id, replyId);
-    const membership = await this.assertMember(community, actorId);
     this.assertAuthorOrOwnerMod(reply.authorId, membership);
 
     return this.replyHistoryCore(replyId);
@@ -844,13 +891,16 @@ export class CommunityPostsService {
 
   // GET /community-posts/:id/replies/:replyId/history — the flat alias's own
   // reply history: author-only (no owner/mod concept without a community).
-  // Shares `replyHistoryCore`.
+  // Shares `replyHistoryCore`. D5, as in `listFlatPostHistory`: for a post in
+  // a community the author must still hold a role there; a global post keeps
+  // author-only.
   async listFlatReplyHistory(
     postId: string,
     replyId: string,
     actorId: string,
   ): Promise<CommunityReplyHistoryResponse> {
     const post = await this.loadPostByIdOr404(postId);
+    await this.assertFlatHistoryAllowed(post.communityId, actorId);
     const reply = await this.loadReplyOr404(post.id, replyId);
     this.assertAuthorOnly(reply.authorId, actorId);
     return this.replyHistoryCore(replyId);
@@ -889,12 +939,11 @@ export class CommunityPostsService {
     actorId: string,
   ): Promise<CommunityReportDTO[]> {
     const community = await this.loadCommunityOr404(slug);
-    const membership = await this.assertMember(community, actorId);
-    if (!CommunityPostsService.isStaffRole(membership.role)) {
-      throw new ForbiddenException(
-        'Only a community owner/mod can view its reports',
-      );
-    }
+    const viewerRole = await this.viewerRoleIn(community, actorId);
+    await enforceCommunityAct('readBoardReports', {
+      community,
+      role: viewerRole,
+    });
 
     // Joined, not an `IN (...)` list. This used to load every post id AND
     // every reply id of the community into Node and bind them as one
@@ -1105,6 +1154,8 @@ export class CommunityPostsService {
     );
   }
 
+  // The gate runs before the post is read (R3-05), then the post-level
+  // interaction check (`assertCanInteract`).
   async addReaction(
     slug: string,
     postId: string,
@@ -1112,11 +1163,13 @@ export class CommunityPostsService {
     key: ReactionKey,
   ): Promise<CommunityPostDTO> {
     const community = await this.loadCommunityOr404(slug);
+    const membership = await this.enforceBoardAct(
+      'contributeToBoard',
+      community,
+      userId,
+    );
     const post = await this.loadPostOr404(community.id, postId);
     await this.assertCanInteract(post, userId);
-    const membership = await this.assertMemberForWrite(community, userId);
-    this.assertNotArchived(community);
-    this.assertNotFrozen(community, membership);
 
     // Idempotent per (post,user,key): `ON CONFLICT DO NOTHING` absorbs a
     // re-react (or a race between two concurrent ones) without a pre-check +
@@ -1139,25 +1192,30 @@ export class CommunityPostsService {
     key: ReactionKey,
   ): Promise<CommunityPostDTO> {
     const community = await this.loadCommunityOr404(slug);
-    const post = await this.loadPostOr404(community.id, postId);
-    // The echo below is the whole post DTO, so a member who may not interact
-    // with the post (block either way, takedown, tombstone) gets the same 404
-    // here that `addReaction` gives, and reads nothing through the echo.
-    await this.assertCanInteract(post, userId);
-    const membership = await this.assertMember(community, userId);
     // Archived, but NOT frozen. The two gates say different things. A freeze
     // halts new activity while moderators read reports, and taking your own
     // reaction back is not new activity, so this path has never been
     // freeze-gated. An archive closes the community's write side outright, and
     // a row written into an archived community is a row written into a room
-    // that is over.
-    this.assertNotArchived(community);
+    // that is over. The gate runs before the post is read (R3-05).
+    const membership = await this.enforceBoardAct(
+      'retractFromBoard',
+      community,
+      userId,
+    );
+    const post = await this.loadPostOr404(community.id, postId);
+    // The echo below is the whole post DTO, so a member who may not interact
+    // with the post (block either way, takedown, tombstone) gets the same 404
+    // here that `addReaction` gives, and reads nothing through the echo.
+    await this.assertCanInteract(post, userId);
 
     await this.reactions.delete({ postId: post.id, userId, key });
 
     return this.buildPostDTO(post, userId, membership.role);
   }
 
+  // The gate runs before the post is read (R3-05), then the post-level
+  // interaction check (`assertCanInteract`).
   async addReply(
     slug: string,
     postId: string,
@@ -1165,11 +1223,13 @@ export class CommunityPostsService {
     text: string,
   ): Promise<CommunityReplyDTO> {
     const community = await this.loadCommunityOr404(slug);
+    const membership = await this.enforceBoardAct(
+      'contributeToBoard',
+      community,
+      userId,
+    );
     const post = await this.loadPostOr404(community.id, postId);
     await this.assertCanInteract(post, userId);
-    const membership = await this.assertMemberForWrite(community, userId);
-    this.assertNotArchived(community);
-    this.assertNotFrozen(community, membership);
 
     const saved = await this.replies.save(
       this.replies.create({ postId: post.id, authorId: userId, text }),
@@ -1314,12 +1374,9 @@ export class CommunityPostsService {
     let communityId: string | null = null;
     if (dto.communitySlug) {
       const community = await this.loadCommunityOr404(dto.communitySlug);
-      const membership = await this.assertMemberForWrite(community, authorId);
-      // Same archive/freeze gate as `createPost`'s slug-scoped path — see
-      // `assertFlatWriteAllowed` (the community is already resolved here, so
-      // the two checks are applied directly rather than re-resolving it).
-      this.assertNotArchived(community);
-      this.assertNotFrozen(community, membership);
+      // The same board gate as `createPost`'s slug-scoped path and
+      // `assertFlatWriteAllowed`, run on the community resolved here.
+      await this.enforceBoardAct('contributeToBoard', community, authorId);
       communityId = community.id;
     }
 
@@ -1371,8 +1428,7 @@ export class CommunityPostsService {
       // archive half is not optional: an archived community's write side is
       // shut, and `removeReaction` refuses for the same reason.
       const community = await this.loadCommunityByIdOr404(post.communityId);
-      await this.assertMember(community, userId);
-      this.assertNotArchived(community);
+      await this.enforceBoardAct('retractFromBoard', community, userId);
     }
 
     if (liked) {
@@ -1466,7 +1522,7 @@ export class CommunityPostsService {
       this.moderationStatesFor([post.id], []),
     ]);
     if (post.authorId && hiddenAuthorIds.has(post.authorId)) {
-      throw new NotFoundException('Post not found');
+      throw communityRefusal('COMMUNITY_POST_NOT_FOUND');
     }
     const moderation = moderationStates.get(post.id);
     const isWithheld =
@@ -1475,7 +1531,7 @@ export class CommunityPostsService {
       !moderation.removed &&
       !CommunityPostsService.isStaffRole(viewerRole);
     if (isWithheld) {
-      throw new NotFoundException('Post not found');
+      throw communityRefusal('COMMUNITY_POST_NOT_FOUND');
     }
   }
 
@@ -1500,7 +1556,7 @@ export class CommunityPostsService {
     userId: string,
   ): Promise<void> {
     if (post.deletedAt) {
-      throw new NotFoundException('Post not found');
+      throw communityRefusal('COMMUNITY_POST_NOT_FOUND');
     }
     const [isBlocked, moderationStates] = await Promise.all([
       post.authorId
@@ -1509,18 +1565,18 @@ export class CommunityPostsService {
       this.moderationStatesFor([post.id], []),
     ]);
     if (isBlocked) {
-      throw new NotFoundException('Post not found');
+      throw communityRefusal('COMMUNITY_POST_NOT_FOUND');
     }
     const moderation = moderationStates.get(post.id);
     if (moderation?.hidden || moderation?.removed) {
-      throw new NotFoundException('Post not found');
+      throw communityRefusal('COMMUNITY_POST_NOT_FOUND');
     }
   }
 
   private async loadCommunityOr404(slug: string): Promise<Community> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     return community;
   }
@@ -1533,7 +1589,7 @@ export class CommunityPostsService {
       where: { id: postId, communityId },
     });
     if (!post) {
-      throw new NotFoundException('Post not found');
+      throw communityRefusal('COMMUNITY_POST_NOT_FOUND');
     }
     return post;
   }
@@ -1543,7 +1599,7 @@ export class CommunityPostsService {
   private async loadPostByIdOr404(postId: string): Promise<CommunityPost> {
     const post = await this.posts.findOne({ where: { id: postId } });
     if (!post) {
-      throw new NotFoundException('Post not found');
+      throw communityRefusal('COMMUNITY_POST_NOT_FOUND');
     }
     return post;
   }
@@ -1556,7 +1612,7 @@ export class CommunityPostsService {
       where: { id: replyId, postId },
     });
     if (!reply) {
-      throw new NotFoundException('Reply not found');
+      throw communityRefusal('COMMUNITY_REPLY_NOT_FOUND');
     }
     return reply;
   }
@@ -1593,10 +1649,10 @@ export class CommunityPostsService {
       dto.image !== undefined
     ) {
       if (post.deletedAt) {
-        throw new NotFoundException('Post not found');
+        throw communityRefusal('COMMUNITY_POST_NOT_FOUND');
       }
       if (post.authorId !== actorId) {
-        throw new ForbiddenException('Only the author can edit this post');
+        throw communityRefusal('COMMUNITY_POST_EDIT_AUTHOR_ONLY');
       }
       if (dto.body !== undefined && dto.body !== post.body) {
         pendingEdit = this.postEdits.create({
@@ -1722,10 +1778,10 @@ export class CommunityPostsService {
     text: string,
   ): Promise<CommunityPostReply> {
     if (reply.deletedAt) {
-      throw new NotFoundException('Reply not found');
+      throw communityRefusal('COMMUNITY_REPLY_NOT_FOUND');
     }
     if (reply.authorId !== actorId) {
-      throw new ForbiddenException('Only the author can edit this reply');
+      throw communityRefusal('COMMUNITY_REPLY_EDIT_AUTHOR_ONLY');
     }
     if (text !== reply.text) {
       await this.replyEdits.save(
@@ -1808,75 +1864,176 @@ export class CommunityPostsService {
     userId: string,
   ): Promise<ActingMember> {
     const role = await this.viewerRoleIn(community, userId);
-    CommunityPostsService.assertRosterRole(community, role);
-    return { userId, role };
+    const actingRole = await enforceCommunityAct('joinTheBoard', {
+      community,
+      role,
+    });
+    return { userId, role: actingRole };
   }
 
   /**
-   * The roster refusal every write gate shares. An outsider of a `private`
-   * community hears the same 404 an unknown slug answers, matching the read
-   * gate (`assertViewable`), so a write probe learns nothing about whether
-   * the community exists (SEC-41). Every other tier keeps the 403.
-   */
-  private static assertRosterRole(
-    community: Pick<Community, 'accessTier'>,
-    role: RosterRole | null,
-  ): asserts role is RosterRole {
-    if (role !== null) return;
-    if (community.accessTier === AccessTier.Private) {
-      throw new NotFoundException('Community not found');
-    }
-    throw new ForbiddenException('Only roster members can do that');
-  }
-
-  /**
-   * `assertMember` for every write that adds to or edits a community's board:
-   * posts, replies, reactions, likes and edits. A community a moderator has
-   * taken down 404s here first, before the roster refusal, so a non-staff
-   * caller hears exactly what the board's reads answer (`assertViewable`) and
-   * learns nothing about whether the community exists. The community's own
-   * staff are exempt, the same posture the read gate and the freeze take.
+   * The board's write gate: the caller's effective role, then the act gate
+   * (`community-act-gate.ts`) for one board act. An outsider of a `private`
+   * community hears the same 404 an unknown slug answers (SEC-41), matching
+   * the read gate (`assertViewable`).
    *
-   * Deletes, restores and taking back your own reaction keep `assertMember`:
-   * a member may still retract what they said in a community that was taken
-   * down.
+   * Acts that add to or edit the board (`contributeToBoard`, `editOnBoard`)
+   * 404 a community a moderator has taken down, before the
+   * roster refusal, so a non-staff caller hears exactly what the board's
+   * reads answer and learns nothing about whether the community exists. The
+   * community's own staff are exempt, the same posture the read gate and the
+   * freeze take. The takedown read is the takedown half of
+   * `assertCommunityInteriorReadable` on its own, made only when the act
+   * needs it and the caller is not staff.
+   *
+   * Deletes, restores and taking back your own reaction use
+   * `retractFromBoard`, which skips the takedown: a member may still retract
+   * what they said in a community that was taken down. The nested deletes
+   * reach that act through `enforceBoardDelete`, which also admits an author
+   * off the roster (D5).
    */
-  private async assertMemberForWrite(
-    community: Pick<Community, 'id' | 'parentId' | 'slug' | 'accessTier'>,
+  private async enforceBoardAct(
+    act: Extract<
+      CommunityAct,
+      'contributeToBoard' | 'editOnBoard' | 'retractFromBoard'
+    >,
+    community: Pick<Community, 'id' | 'parentId' | 'slug' | 'accessTier'> &
+      Partial<Pick<Community, 'archivedAt' | 'frozenAt'>>,
     userId: string,
   ): Promise<ActingMember> {
     const role = await this.viewerRoleIn(community, userId);
-    await this.assertNotTakenDown(community, role);
-    CommunityPostsService.assertRosterRole(community, role);
-    return { userId, role };
+    const actingRole = await enforceCommunityAct(act, {
+      community,
+      role,
+      isTakenDown: communityTakedownProbe(this.contentModeration, community),
+    });
+    return { userId, role: actingRole };
   }
 
   /**
-   * 404 when a moderator has hidden or removed the community itself, unless
-   * the caller is its staff. This is the takedown half of
-   * `assertCommunityInteriorReadable` on its own: the write side has its own
-   * archive gate (`assertNotArchived`), and the read gate's parent closure is
-   * about who may read a space, which the roster checks already settle here.
+   * The gate for the nested deletes (`deletePost`, `deleteReply`), D5: an
+   * author a moderator removed or banned may still delete what they wrote.
+   *
+   * A caller holding a role runs the `retractFromBoard` act like every other
+   * retract (roster, then archive), so staff and on-roster authors keep
+   * their path. A caller with no role comes back with `role: null`, and the
+   * delete then loads its row through `loadOwnPostOffRoster` or
+   * `loadOwnReplyOffRoster`, which admit them only as its author.
    */
-  private async assertNotTakenDown(
-    community: Pick<Community, 'slug'>,
-    viewerRole: RosterRole | null,
-  ): Promise<void> {
-    if (CommunityPostsService.isStaffRole(viewerRole)) return;
-    const moderation = await this.contentModeration.stateFor(
-      COMMUNITY_MODERATION_SUBJECT_TYPE,
-      community.slug,
+  private async enforceBoardDelete(
+    community: Community,
+    actorId: string,
+  ): Promise<DeletingCaller> {
+    const role = await this.viewerRoleIn(community, actorId);
+    if (role === null) return { userId: actorId, role: null };
+    const actingRole = await enforceCommunityAct('retractFromBoard', {
+      community,
+      role,
+    });
+    return { userId: actorId, role: actingRole };
+  }
+
+  /**
+   * The refusal `retractFromBoard` gives a caller with no role: 404
+   * `COMMUNITY_NOT_FOUND` on a `private` community (SEC-41), 403
+   * `COMMUNITY_ROSTER_MEMBERSHIP_REQUIRED` on every other tier. An off-roster
+   * delete that is not the author's own hears exactly this, for an unknown
+   * id and a real one alike, so the answer never says whether the row exists
+   * (R3-05).
+   */
+  private static offRosterDeleteRefusal(community: Community): HttpException {
+    return communityActRefusal(
+      'retractFromBoard',
+      community.accessTier === AccessTier.Private
+        ? 'privateOutsider'
+        : 'noRole',
     );
-    if (moderation.hidden || moderation.removed) {
-      throw new NotFoundException('Community not found');
+  }
+
+  /**
+   * D5: the post an off-roster caller deletes through the nested route. It
+   * must exist in this community and be theirs, or the gate's no-role
+   * refusal answers. Then the archive check still applies (409
+   * `COMMUNITY_ARCHIVED`), the order the gate itself runs.
+   */
+  private async loadOwnPostOffRoster(
+    community: Community,
+    postId: string,
+    actorId: string,
+  ): Promise<CommunityPost> {
+    const post = await this.posts.findOne({
+      where: { id: postId, communityId: community.id },
+    });
+    if (!post || post.authorId !== actorId) {
+      throw CommunityPostsService.offRosterDeleteRefusal(community);
     }
+    this.assertNotArchived(community);
+    return post;
+  }
+
+  /**
+   * D5: the reply an off-roster caller deletes through the nested route,
+   * with its post. Same rule as `loadOwnPostOffRoster`: the post must be in
+   * this community and the reply under it must be theirs, or the gate's
+   * no-role refusal answers; then the archive check.
+   */
+  private async loadOwnReplyOffRoster(
+    community: Community,
+    postId: string,
+    replyId: string,
+    actorId: string,
+  ): Promise<{ post: CommunityPost; reply: CommunityPostReply }> {
+    const post = await this.posts.findOne({
+      where: { id: postId, communityId: community.id },
+    });
+    const reply = post
+      ? await this.replies.findOne({ where: { id: replyId, postId: post.id } })
+      : null;
+    if (!post || !reply || reply.authorId !== actorId) {
+      throw CommunityPostsService.offRosterDeleteRefusal(community);
+    }
+    this.assertNotArchived(community);
+    return { post, reply };
+  }
+
+  // The post and its reply for a caller the gate already admitted, each a
+  // 404 when missing.
+  private async loadPostAndReplyOr404(
+    communityId: string,
+    postId: string,
+    replyId: string,
+  ): Promise<{ post: CommunityPost; reply: CommunityPostReply }> {
+    const post = await this.loadPostOr404(communityId, postId);
+    const reply = await this.loadReplyOr404(post.id, replyId);
+    return { post, reply };
+  }
+
+  /**
+   * The community check for the flat (`/community-posts*`) history reads,
+   * D5: for a post in a community the caller must hold a role there (the
+   * `joinTheBoard` act through `assertMember`: 404 `COMMUNITY_NOT_FOUND` for
+   * an outsider of a `private` community, 403
+   * `COMMUNITY_ROSTER_MEMBERSHIP_REQUIRED` elsewhere), so an author a
+   * moderator removed or banned no longer reads the edit history. The author
+   * check runs after it, in the caller.
+   *
+   * A GLOBAL post (`communityId: null`) has no roster, so this is a no-op
+   * and the history stays author-only.
+   */
+  private async assertFlatHistoryAllowed(
+    communityId: string | null,
+    actorId: string,
+  ): Promise<void> {
+    if (!communityId) return;
+    const community = await this.loadCommunityByIdOr404(communityId);
+    await this.assertMember(community, actorId);
   }
 
   /**
    * The gate for the flat (`/community-posts*`) post and reply EDITS: the
    * same takedown, roster and archive checks, in the same order, as the
-   * nested `updatePost` / `updateReply` (`assertMemberForWrite`, then
-   * `assertNotArchived`). Returns the author's effective role in the post's
+   * nested `updatePost` / `updateReply` (the `editOnBoard` act). Returns the
+   * author's effective role in the post's
    * community so the caller needs no second lookup.
    *
    * This gate used to skip the roster: the edits are author-scoped, so it
@@ -1885,7 +2042,8 @@ export class CommunityPostsService {
    * their still-visible posts and replies through these aliases, and could
    * rewrite one into harassment of the moderator who banned them (SEC-39).
    * The freeze stays off this path on both routes: a freeze halts new
-   * activity and leaves edits to existing content open (`assertNotFrozen`).
+   * activity and leaves edits to existing content open (`editOnBoard` has no
+   * frozen rule).
    *
    * A GLOBAL post (`communityId: null`) belongs to no community, so this is a
    * no-op returning null for one.
@@ -1896,15 +2054,18 @@ export class CommunityPostsService {
   ): Promise<RosterRole | null> {
     if (!communityId) return null;
     const community = await this.loadCommunityByIdOr404(communityId);
-    const membership = await this.assertMemberForWrite(community, actorId);
-    this.assertNotArchived(community);
+    const membership = await this.enforceBoardAct(
+      'editOnBoard',
+      community,
+      actorId,
+    );
     return membership.role;
   }
 
   /**
    * The gate for the flat (`/community-posts*`) post and reply RESTORES: the
    * same roster and archive checks, in the same order, as the nested
-   * `restorePost` / `restoreReply` (`assertMember`, then `assertNotArchived`).
+   * `restorePost` / `restoreReply` (the `retractFromBoard` act).
    * Returns the actor's effective role so the caller can apply the staff
    * branch and `assertCanRestore` without a second lookup.
    *
@@ -1922,8 +2083,11 @@ export class CommunityPostsService {
   ): Promise<RosterRole | null> {
     if (!communityId) return null;
     const community = await this.loadCommunityByIdOr404(communityId);
-    const membership = await this.assertMember(community, actorId);
-    this.assertNotArchived(community);
+    const membership = await this.enforceBoardAct(
+      'retractFromBoard',
+      community,
+      actorId,
+    );
     return membership.role;
   }
 
@@ -1931,7 +2095,7 @@ export class CommunityPostsService {
    * The community gate every flat (`/community-posts*`) WRITE runs, for a post
    * that belongs to a community: the takedown check, roster membership, the
    * archive check and the freeze check, the same four the slug-scoped routes
-   * apply (`assertMemberForWrite` carries the first two). The flat
+   * apply (the `contributeToBoard` act carries all four). The flat
    * aliases previously ran `assertMember` only, so a frozen community
    * (including one auto-frozen over an outing/doxxing report) still took new
    * posts, replies and reactions through `POST /community-posts*`, which is
@@ -1946,9 +2110,11 @@ export class CommunityPostsService {
   ): Promise<{ community: Community; membership: ActingMember } | null> {
     if (!communityId) return null;
     const community = await this.loadCommunityByIdOr404(communityId);
-    const membership = await this.assertMemberForWrite(community, userId);
-    this.assertNotArchived(community);
-    this.assertNotFrozen(community, membership);
+    const membership = await this.enforceBoardAct(
+      'contributeToBoard',
+      community,
+      userId,
+    );
     return { community, membership };
   }
 
@@ -1959,14 +2125,21 @@ export class CommunityPostsService {
    * `assertFlatRestoreAllowed`, which carry the archive check with the
    * roster one.
    *
-   * A GLOBAL post (`communityId: null`) belongs to no community and can never
-   * be archived, so this is a no-op for one.
+   * Returns the role the delete's echoed DTO is built with, so its
+   * `canViewHistory` and `canRestore` flags tell the truth: the caller's
+   * effective role in the post's community, or null for an author a
+   * moderator removed or banned (the server refuses them both there, D5 and
+   * SEC-39). A GLOBAL post (`communityId: null`) belongs to no community, can
+   * never be archived and has no roster, so it returns `FLAT_VIEWER_ROLE`.
    */
-  private async assertPostCommunityNotArchived(
+  private async assertFlatDeleteAllowed(
     communityId: string | null,
-  ): Promise<void> {
-    if (!communityId) return;
-    this.assertNotArchived(await this.loadCommunityByIdOr404(communityId));
+    actorId: string,
+  ): Promise<RosterRole | null> {
+    if (!communityId) return CommunityPostsService.FLAT_VIEWER_ROLE;
+    const community = await this.loadCommunityByIdOr404(communityId);
+    this.assertNotArchived(community);
+    return this.viewerRoleIn(community, actorId);
   }
 
   // The by-id counterpart of `loadCommunityOr404`, for the flat
@@ -1979,7 +2152,7 @@ export class CommunityPostsService {
       where: { id: communityId },
     });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     return community;
   }
@@ -1999,7 +2172,8 @@ export class CommunityPostsService {
    * with no archived predicate, and the controller hands it the slug directly
    * without going through `getBySlug` at all. So `POST /communities/:slug/
    * posts` and every one of its siblings kept writing into archived
-   * communities. Every nested write path now runs this check.
+   * communities. Every nested write path now runs this check, most of them
+   * through the board acts' archive rule (`enforceBoardAct`).
    *
    * PRD-143 RAISED THE STAKES on that. `getBySlug` now deliberately serves an
    * archived community to its whole roster, so the app's own screens reach
@@ -2024,28 +2198,7 @@ export class CommunityPostsService {
    */
   private assertNotArchived(community: Community): void {
     if (community.archivedAt != null) {
-      throw new ForbiddenException('This community has been archived');
-    }
-  }
-
-  /**
-   * A frozen community (auto-frozen pending report review — see
-   * `Community.frozenAt`) takes no new content from plain members: new posts,
-   * replies and reactions are blocked. Owner/mods are exempt so they can still
-   * post a note and moderate. Reads and edits/deletes of existing content are
-   * unaffected — freezing halts new activity, it doesn't hide the community.
-   */
-  private assertNotFrozen(
-    community: Community,
-    membership: ActingMember,
-  ): void {
-    if (
-      community.frozenAt != null &&
-      !CommunityPostsService.isStaffRole(membership.role)
-    ) {
-      throw new ForbiddenException(
-        'This community is frozen while moderators review recent reports',
-      );
+      throw communityRefusal('COMMUNITY_ARCHIVED');
     }
   }
 
@@ -2069,14 +2222,14 @@ export class CommunityPostsService {
     // to false — an erased-author post/reply is manageable by owner/mod only,
     // never "the author" (there isn't one to match).
     authorId: string | null,
-    membership: ActingMember,
+    // A `DeletingCaller` with `role: null` is an author off the roster on a
+    // nested delete (D5); with no role it passes as the author alone.
+    membership: DeletingCaller,
   ): void {
     const isAuthor = authorId === membership.userId;
     const isOwnerMod = CommunityPostsService.isStaffRole(membership.role);
     if (!isAuthor && !isOwnerMod) {
-      throw new ForbiddenException(
-        'Only the author or a community owner/mod can do that',
-      );
+      throw communityRefusal('COMMUNITY_POST_AUTHOR_OR_STAFF_ONLY');
     }
   }
 
@@ -2098,9 +2251,7 @@ export class CommunityPostsService {
   ): void {
     if (kind !== PostKind.Announcement) return;
     if (!CommunityPostsService.isStaffRole(viewerRole)) {
-      throw new ForbiddenException(
-        'Only a community owner/mod can post an announcement',
-      );
+      throw communityRefusal('COMMUNITY_ANNOUNCEMENT_STAFF_ONLY');
     }
   }
 
@@ -2334,9 +2485,7 @@ export class CommunityPostsService {
     if (CommunityPostsService.isStaffRole(viewerRole)) return;
     if (deletedById === null) return;
     if (deletedById !== actorId) {
-      throw new ForbiddenException(
-        'Only a community owner/mod can restore content a moderator removed',
-      );
+      throw communityRefusal('COMMUNITY_RESTORE_STAFF_ONLY');
     }
   }
 
@@ -2350,7 +2499,7 @@ export class CommunityPostsService {
   // never equal a live `actorId`.
   private assertAuthorOnly(authorId: string | null, actorId: string): void {
     if (authorId !== actorId) {
-      throw new ForbiddenException('Only the author can do that');
+      throw communityRefusal('COMMUNITY_POST_AUTHOR_ONLY');
     }
   }
 
@@ -2405,7 +2554,7 @@ export class CommunityPostsService {
     if (!isGatedTier(community.accessTier)) return viewerRole;
     if (viewerRole !== null) return viewerRole;
     if (community.accessTier === AccessTier.Private) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     throw membersOnlyException();
   }

@@ -177,8 +177,14 @@ export class DirectoryController {
   @ApiOperation({
     summary: 'Get a safe space (verified or removed) by slug (members only)',
   })
-  @ApiOkResponse({ description: 'The safe-space detail.' })
-  @ApiNotFoundResponse({ description: 'No safe space with that slug.' })
+  @ApiOkResponse({
+    description:
+      'The safe-space detail, with `isAdultsOnly` so an 18+ space opens like any listing and stays out of search engines.',
+  })
+  @ApiNotFoundResponse({
+    description:
+      'No safe space with that slug. A paused or taken-down space answers the same 404.',
+  })
   @ApiUnauthorizedResponse({ description: 'Not signed in.' })
   @ApiForbiddenResponse({ description: 'Not an active member.' })
   getSafeSpace(@Param('slug') slug: string) {

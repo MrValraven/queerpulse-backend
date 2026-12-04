@@ -1107,10 +1107,14 @@ export class EventsService {
     //     keeps its community, and a client re-sending the whole form (or a
     //     `scope: 'future'` series edit) doesn't 403 its non-staff co-host.
     //   - any other non-empty slug -> resolve via `assertOwnerOrModBySlug`,
-    //     THE SAME authorization `create()` uses (404 if missing/archived or
-    //     a private community the caller is outside of, 403 unless they own,
-    //     co-own or moderate it). Authorized against `userId`, the acting
-    //     organizer already asserted above (host or co-host).
+    //     THE SAME authorization `create()` uses (the `speakForCommunity`
+    //     act: 404 `COMMUNITY_NOT_FOUND` for a missing community, a private
+    //     community the caller is outside of, and a taken-down community for
+    //     a caller who is not staff; 403 `COMMUNITY_TAKEN_DOWN` for its
+    //     staff; 409 `COMMUNITY_ARCHIVED` for an archived one; 403
+    //     `COMMUNITY_STAFF_ROLE_REQUIRED` unless they own, co-own or
+    //     moderate it). Authorized against `userId`, the acting organizer
+    //     already asserted above (host or co-host).
     let communityId = event.communityId;
     if (dto.communitySlug !== undefined) {
       communityId = await this.resolvePatchedCommunityId(

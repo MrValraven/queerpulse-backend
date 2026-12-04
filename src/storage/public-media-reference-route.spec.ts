@@ -6,6 +6,7 @@ import {
   findForumPhotoByReference,
   findForumPhotoKeyState,
   findRowPhotoKeyState,
+  findRowPhotoState,
   isCommunityPostPhotoReadable,
   isForumThreadCommunityReadable,
 } from './public-media-reference-route';
@@ -597,5 +598,73 @@ describe('findRowPhotoKeyState', () => {
     expect(sql).toContain('FROM "listing_reviews" "review"');
     expect(sql).toContain('"listing_co_managers"');
     expect(parameters).toEqual([STORAGE_KEY, VIEWER.userId]);
+  });
+});
+
+describe('a listing photo of a paused listing (R3-07)', () => {
+  const LISTING_ID = 'dddddddd-1111-4111-8111-dddddddddddd';
+  const PAUSED_FACT = '"listing"."is_hidden_by_owner" = false';
+
+  it('withdraws a listing gallery photo when the owner paused the listing', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValue([{ value: STORAGE_KEY, isWithdrawn: true }]);
+
+    const state = await findRowPhotoState(
+      { query },
+      { kind: 'listing-gallery-photo', listingId: LISTING_ID, photoIndex: 0 },
+    );
+
+    expect(state).toEqual({ value: STORAGE_KEY, isWithdrawn: true });
+    const [sql] = query.mock.calls[0] as [string];
+    // The withdrawn verdict is the complement of the `publicMedia` row, which
+    // now carries the owner's pause beside `live` and the takedown.
+    expect(sql).toContain('(NOT (');
+    expect(sql).toContain(PAUSED_FACT);
+  });
+
+  it.each([
+    ['cover photo', { kind: 'listing-cover-photo', listingId: LISTING_ID }],
+    [
+      'shop item photo',
+      { kind: 'listing-shop-item-photo', listingId: LISTING_ID, itemIndex: 0 },
+    ],
+    ['menu file', { kind: 'listing-menu-file', listingId: LISTING_ID }],
+  ] as const)(
+    'asks the pause fact for the listing %s too',
+    async (_label, reference) => {
+      const query = jest.fn().mockResolvedValue([]);
+
+      await findRowPhotoState({ query }, reference);
+
+      const [sql] = query.mock.calls[0] as [string];
+      expect(sql).toContain(PAUSED_FACT);
+    },
+  );
+
+  it('asks the pause fact for a review photo of a paused listing', async () => {
+    const query = jest.fn().mockResolvedValue([]);
+
+    await findRowPhotoState(
+      { query },
+      {
+        kind: 'listing-review-photo',
+        reviewId: 'eeeeeeee-1111-4111-8111-eeeeeeeeeeee',
+      },
+    );
+
+    const [sql] = query.mock.calls[0] as [string];
+    expect(sql).toContain(PAUSED_FACT);
+  });
+
+  it('asks the pause fact when a raw key held by a listing slot is served', async () => {
+    const query = jest.fn().mockResolvedValue([]);
+
+    await findRowPhotoKeyState({ query }, STORAGE_KEY, VIEWER.userId, {
+      includesListings: true,
+    });
+
+    const [sql] = query.mock.calls[0] as [string];
+    expect(sql).toContain(PAUSED_FACT);
   });
 });

@@ -4,6 +4,10 @@ import { maskEmailAddress } from './admin-identity-response';
 
 export type BadgeTone = 'plum' | 'coral' | 'jade' | 'violet' | 'amber';
 export type ModerationState = 'under_review' | 'frozen' | 'limited';
+/** A member's seat in one community on the admin member detail. `co_owner`
+ *  is a staff seat of its own (`RosterRole.CoOwner`), so it gets its own
+ *  label. */
+export type AdminMemberCommunityRole = 'owner' | 'co_owner' | 'mod' | 'member';
 
 const BADGE_TONES: BadgeTone[] = ['plum', 'coral', 'jade', 'violet', 'amber'];
 
@@ -139,7 +143,7 @@ export interface AdminMemberDetailDTO {
   outboundVouchCount: number;
   joinedAt: string;
   openReportCount: number;
-  communities: { name: string; role: 'owner' | 'mod' | 'member' }[];
+  communities: { name: string; role: AdminMemberCommunityRole }[];
   contributions: { kind: string; detail: string | null; at: string }[];
   moderationTimeline: AdminMemberModerationEntryDTO[];
   graph: { center: VouchAvatarDTO; nodes: VouchGraphNodeDTO[] };
@@ -258,7 +262,7 @@ export function toAdminMemberDetail(input: {
   openReportCount: number;
   vouchCount: number;
   outboundVouchCount: number;
-  communities: { name: string; role: 'owner' | 'mod' | 'member' }[];
+  communities: { name: string; role: AdminMemberCommunityRole }[];
   contributions: { kind: string; detail: string | null; at: Date }[];
   moderationTimeline: {
     tone: 'good' | 'neutral' | 'bad';

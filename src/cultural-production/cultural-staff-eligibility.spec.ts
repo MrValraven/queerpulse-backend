@@ -1,5 +1,4 @@
 import type { EntityManager } from 'typeorm';
-import { CULTURAL_ACCESS_STAFF_ROLES } from './cultural-production.constants';
 import {
   CULTURAL_STAFF_ELIGIBLE_SQL,
   CULTURAL_STAFF_GRANT_SQL,
@@ -58,29 +57,12 @@ function managerHoldingGrant(heldRole: string): AnsweringManager {
 
 describe('culturalStaffEligibility', () => {
   it('holds the contract SQL', () => {
-    expect(CULTURAL_STAFF_HAS_ACCESS_SQL).toBe(
-      `("staff"."role" IN ('moderator', 'admin') OR EXISTS (SELECT 1 FROM "user_staff_roles" "staff_grant" WHERE "staff_grant"."user_id" = "staff"."id" AND "staff_grant"."role" IN ('cultural_producer', 'music_manager_producer')))`,
-    );
     expect(CULTURAL_STAFF_ELIGIBLE_SQL).toBe(
       `("staff"."status" = 'active' AND "staff"."is_system" = false AND ${CULTURAL_STAFF_HAS_ACCESS_SQL})`,
     );
     expect(CULTURAL_STAFF_ROW_SQL).toBe(
       `SELECT "staff"."status", "staff"."role", "staff"."is_system" FROM "users" "staff" INNER JOIN "profiles" "profile" ON "profile"."user_id" = "staff"."id" WHERE "staff"."id" = $1 FOR SHARE OF "staff"`,
     );
-    expect(CULTURAL_STAFF_GRANT_SQL).toBe(
-      `SELECT 1 FROM "user_staff_roles" WHERE "user_id" = $1 AND "role" IN ('cultural_producer', 'music_manager_producer') FOR SHARE`,
-    );
-  });
-
-  it('builds the grant list from CULTURAL_ACCESS_STAFF_ROLES', () => {
-    expect(CULTURAL_ACCESS_STAFF_ROLES).toEqual([
-      'cultural_producer',
-      'music_manager_producer',
-    ]);
-    for (const staffRole of CULTURAL_ACCESS_STAFF_ROLES) {
-      expect(CULTURAL_STAFF_HAS_ACCESS_SQL).toContain(`'${staffRole}'`);
-      expect(CULTURAL_STAFF_GRANT_SQL).toContain(`'${staffRole}'`);
-    }
   });
 
   it('answers not_found with no profile row', async () => {

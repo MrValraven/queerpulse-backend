@@ -1,17 +1,14 @@
-import {
-  BadRequestException,
-  ForbiddenException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
+import { enforceCommunityAct } from './community-act-gate';
 import { CommunityPreferencesResponse } from './community-preferences-response';
+import { communityRefusal } from './community-refusals';
 import {
   CommunityMember,
   CommunityNotificationLevel,
 } from './entities/community-member.entity';
-import { AccessTier, Community } from './entities/community.entity';
+import { Community } from './entities/community.entity';
 
 /**
  * Backs `GET`/`PATCH /communities/:slug/preferences` and
@@ -161,7 +158,9 @@ export class CommunityPreferencesService {
    * `CommunitiesService.assert404IfPrivateOutsider` and
    * `CommunityMembershipService`'s own copy; only `private` is gated this way,
    * because a `request`- or `invite`-tier community is listed in discover and
-   * carries its tier on its card, so 403 is the correct answer there.
+   * carries its tier on its card, so 403 is the correct answer there. Both
+   * answers come from the `actAsMember` row of the community act gate
+   * (`community-act-gate.ts`).
    */
   private async loadOwnMembership(
     slug: string,
@@ -171,16 +170,19 @@ export class CommunityPreferencesService {
       where: { slug, archivedAt: IsNull() },
     });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     const membership = await this.members.findOne({
       where: { communityId: community.id, userId },
     });
+    await enforceCommunityAct('actAsMember', {
+      community,
+      role: membership?.role ?? null,
+    });
     if (!membership) {
-      if (community.accessTier === AccessTier.Private) {
-        throw new NotFoundException('Community not found');
-      }
-      throw new ForbiddenException('Only roster members can do that');
+      // Never reached: the gate above refuses a caller with no roster row.
+      // The check narrows the type for the return below.
+      throw communityRefusal('COMMUNITY_ROSTER_MEMBERSHIP_REQUIRED');
     }
     return { community, membership };
   }

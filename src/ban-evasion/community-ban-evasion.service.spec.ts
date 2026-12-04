@@ -1,4 +1,9 @@
-import { ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
+import {
+  ForbiddenException,
+  HttpException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
@@ -9,6 +14,7 @@ import {
   RosterRole,
 } from '../communities/entities/community-member.entity';
 import { Community } from '../communities/entities/community.entity';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { BAN_EVASION_ESCALATION_RAISED } from './ban-evasion.events';
 import { BanEvasionService } from './ban-evasion.service';
 import { CommunityBanEvasionService } from './community-ban-evasion.service';
@@ -64,6 +70,7 @@ describe('CommunityBanEvasionService', () => {
   };
   let banEvasion: { correlationMaterialForUsers: jest.Mock };
   let eventEmitter: { emit: jest.Mock };
+  let contentModeration: { stateFor: jest.Mock };
 
   /**
    * Every signal row in the store, across communities and both removal kinds.
@@ -148,6 +155,9 @@ describe('CommunityBanEvasionService', () => {
     };
 
     eventEmitter = { emit: jest.fn() };
+    contentModeration = {
+      stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
+    };
 
     const moduleRef: TestingModule = await Test.createTestingModule({
       providers: [
@@ -168,6 +178,7 @@ describe('CommunityBanEvasionService', () => {
         { provide: getRepositoryToken(CommunityMember), useValue: members },
         { provide: BanEvasionService, useValue: banEvasion },
         { provide: EventEmitter2, useValue: eventEmitter },
+        { provide: ContentModerationService, useValue: contentModeration },
       ],
     }).compile();
 
@@ -749,6 +760,155 @@ describe('CommunityBanEvasionService', () => {
       ]) {
         expect(serialized).not.toContain(forbidden);
       }
+    });
+  });
+
+  describe('archived and taken-down communities', () => {
+    /** The status and code a rejected call carries. */
+    async function refusalOf(
+      promise: Promise<unknown>,
+    ): Promise<{ status: number; code: unknown }> {
+      try {
+        await promise;
+      } catch (error) {
+        const httpError = error as HttpException;
+        return {
+          status: httpError.getStatus(),
+          code: (httpError.getResponse() as { code?: string }).code,
+        };
+      }
+      throw new Error('Expected the call to reject');
+    }
+
+    /** Resolve the slug as the repository does: a lookup filtered on
+     *  `archivedAt` misses an archived community. */
+    function archiveCommunity(): void {
+      const archived = {
+        id: COMMUNITY_ID,
+        slug: 'lisbon-choir',
+        name: 'Lisbon Choir',
+        archivedAt: new Date('2026-09-01T00:00:00.000Z'),
+      };
+      communities.findOne.mockImplementation(
+        ({ where }: { where: Record<string, unknown> }) =>
+          Promise.resolve('archivedAt' in where ? null : archived),
+      );
+    }
+
+    function takeDown(): void {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+    }
+
+    function callerIsPlainMember(): void {
+      members.findOne.mockResolvedValue({
+        communityId: COMMUNITY_ID,
+        userId: MODERATOR_ID,
+        role: RosterRole.Member,
+      });
+    }
+
+    it('answers escalate on an archived community with 409 COMMUNITY_ARCHIVED for staff', async () => {
+      archiveCommunity();
+
+      expect(
+        await refusalOf(
+          service.escalate(
+            'lisbon-choir',
+            MODERATOR_ID,
+            JOIN_REQUEST_ID,
+            'please look',
+          ),
+        ),
+      ).toEqual({ status: 409, code: 'COMMUNITY_ARCHIVED' });
+      expect(escalations.save).not.toHaveBeenCalled();
+    });
+
+    it('answers escalate on a taken-down community with 403 COMMUNITY_TAKEN_DOWN for staff and 404 for a plain member', async () => {
+      takeDown();
+      expect(
+        await refusalOf(
+          service.escalate(
+            'lisbon-choir',
+            MODERATOR_ID,
+            JOIN_REQUEST_ID,
+            'please look',
+          ),
+        ),
+      ).toEqual({ status: 403, code: 'COMMUNITY_TAKEN_DOWN' });
+
+      callerIsPlainMember();
+      expect(
+        (
+          await refusalOf(
+            service.escalate(
+              'lisbon-choir',
+              MODERATOR_ID,
+              JOIN_REQUEST_ID,
+              'please look',
+            ),
+          )
+        ).status,
+      ).toBe(404);
+      expect(escalations.save).not.toHaveBeenCalled();
+    });
+
+    it('lets staff keep reading listEscalations and flagJoinRequests on a taken-down community', async () => {
+      takeDown();
+
+      await expect(
+        service.listEscalations('lisbon-choir', MODERATOR_ID, undefined),
+      ).resolves.toBeDefined();
+      await expect(
+        service.flagJoinRequests('lisbon-choir', MODERATOR_ID, [
+          JOIN_REQUEST_ID,
+        ]),
+      ).resolves.toBeDefined();
+    });
+
+    it('answers the two reads on a taken-down community with 404 for a plain member (R3-09)', async () => {
+      takeDown();
+      callerIsPlainMember();
+
+      expect(
+        (
+          await refusalOf(
+            service.listEscalations('lisbon-choir', MODERATOR_ID, undefined),
+          )
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await refusalOf(
+            service.flagJoinRequests('lisbon-choir', MODERATOR_ID, [
+              JOIN_REQUEST_ID,
+            ]),
+          )
+        ).status,
+      ).toBe(404);
+    });
+
+    it('keeps the 404 on the two reads for an archived community', async () => {
+      archiveCommunity();
+
+      expect(
+        (
+          await refusalOf(
+            service.listEscalations('lisbon-choir', MODERATOR_ID, undefined),
+          )
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await refusalOf(
+            service.flagJoinRequests('lisbon-choir', MODERATOR_ID, [
+              JOIN_REQUEST_ID,
+            ]),
+          )
+        ).status,
+      ).toBe(404);
     });
   });
 

@@ -95,14 +95,14 @@ export interface AdminQueueMeta {
   route: string;
   /**
    * `Moderator` means both staff tiers hear it; `Admin` means admins only.
-   * Mirrors `MOD_ACCESSIBLE_ADMIN_PATTERNS` in the frontend's `authGate.ts`
-   * and the `isAdminOnly` flag in `adminNav.data.ts`.
+   * Mirrors the `role: "mod"` route rules in the frontend's
+   * `app/accessRules.ts`, which the route gate and the admin rail both read.
    */
   tier: AdminQueueTier;
   /**
-   * Additive staff grants that reach this queue on their own. Mirrors
-   * `CAPABILITY_ELEVATED_PATTERNS` in `authGate.ts` and the `capabilities`
-   * field in `adminNav.data.ts`.
+   * Additive staff grants that reach this queue on their own. Mirrors the
+   * `grantsThatOpen` route rules in the frontend's `app/accessRules.ts` and
+   * the `capabilities` field the admin rail derives from them.
    */
   capabilities: readonly StaffRoleId[];
 }
@@ -110,9 +110,10 @@ export interface AdminQueueMeta {
 /**
  * Who hears about each queue.
  *
- * This is a MIRROR of an access map that already exists on the frontend, split
- * across `adminNav.data.ts` (which decides what a staff member is offered) and
- * `authGate.ts` (which decides what they can open). Keep all three in step.
+ * This is a MIRROR of an access map that already exists on the frontend: the
+ * route rules in `app/accessRules.ts`, which decide what a staff member can
+ * open, and since R3-18 also what the admin rail offers. Keep the two in step;
+ * `features/notifications/api/adminQueueRoutes.test.ts` checks the tier half.
  * A mirror that has drifted pages the wrong people, which is the shape
  * `scripts/publicPaths.mjs` drifted in eleven ways before it was caught.
  */
@@ -183,8 +184,11 @@ export const ADMIN_QUEUE_REGISTRY: Record<AdminQueueKey, AdminQueueMeta> = {
     capabilities: [],
   },
   [AdminQueueKey.CommunityTagRequests]: {
+    // User decisions D8 and D10 (2026-12-04): moderators open this page and are
+    // paged about it. `AdminCommunityTagRequestsController` is
+    // `@Roles(Moderator, Admin)` plus `@StaffRoles('communities')`.
     route: '/admin/community-tag-requests',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['communities'],
   },
   [AdminQueueKey.CommunitySpaceRequests]: {
@@ -193,13 +197,19 @@ export const ADMIN_QUEUE_REGISTRY: Record<AdminQueueKey, AdminQueueMeta> = {
     capabilities: ['communities'],
   },
   [AdminQueueKey.ReadingGroupProposals]: {
+    // User decisions D8 and D10 (2026-12-04): moderators open this page and are
+    // paged about it. `AdminReadingGroupProposalsController` is
+    // `@Roles(Moderator, Admin)` plus `@StaffRoles('communities')`.
     route: '/admin/reading-group-proposals',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['communities'],
   },
   [AdminQueueKey.SafeSpaceNominations]: {
+    // User decisions D8 and D10 (2026-12-04): moderators open this page and are
+    // paged about it. `AdminSafeSpaceNominationsController` is
+    // `@Roles(Moderator, Admin)` plus `@StaffRoles('directory_moderator')`.
     route: '/admin/safe-spaces',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['directory_moderator'],
   },
   [AdminQueueKey.SafeSpaceFlags]: {
@@ -209,23 +219,32 @@ export const ADMIN_QUEUE_REGISTRY: Record<AdminQueueKey, AdminQueueMeta> = {
     // backend: it is the only surface that serves a flagger's identity and
     // their free text. A grant holder hears about a nomination and never
     // about a flag.
+    //
+    // The tier is Moderator since user decisions D8 and D10 (2026-12-04): the
+    // flag controller is `@Roles(Moderator, Admin)` with no grant axis, so a
+    // moderator reads flags today and is now paged about them too.
     route: '/admin/safe-spaces',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: [],
   },
   [AdminQueueKey.ListingSubmissions]: {
+    // The three listing queues share one rule. User decisions D8 and D10
+    // (2026-12-04): moderators open /admin/listings and are paged about it.
+    // `AdminListingsController` is `@Roles(Moderator, Admin)` plus
+    // `@StaffRoles('directory_moderator')`, and the queue, claims and
+    // edit-suggestion handlers carry no narrower override.
     route: '/admin/listings',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['directory_moderator'],
   },
   [AdminQueueKey.ListingClaims]: {
     route: '/admin/listings',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['directory_moderator'],
   },
   [AdminQueueKey.ListingEditSuggestions]: {
     route: '/admin/listings',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['directory_moderator'],
   },
   [AdminQueueKey.ResourceSuggestions]: {
@@ -273,16 +292,14 @@ export const ADMIN_QUEUE_REGISTRY: Record<AdminQueueKey, AdminQueueMeta> = {
     capabilities: ['product_manager'],
   },
   [AdminQueueKey.GuideReviews]: {
-    // Same access shape as `ResourceSuggestions`, and for the same reason.
-    // `AdminResourcesController` is `@Roles(Moderator, Admin)` on the
-    // backend, but `/admin/resource-guides` is absent from the frontend's
-    // `MOD_ACCESSIBLE_ADMIN_PATTERNS` and appears only in
-    // `CAPABILITY_ELEVATED_PATTERNS` under `resource_curator`. A plain
-    // moderator following this deep link would be bounced by the route gate,
-    // so the tier here is narrower than the controller's own guard — the
-    // `RoadmapIdeas` precedent directly above.
+    // User decisions D8 and D10 (2026-12-04): moderators open
+    // /admin/resource-guides and are paged about it. `AdminResourcesController`
+    // is `@Roles(Moderator, Admin)` plus `@StaffRoles('resource_curator')`, and
+    // the route gate admits a plain moderator to this path. Publishing,
+    // unpublishing and deleting a guide stay `@Roles(Admin)` per method, but
+    // an overdue review is a moderator's to open and answer.
     route: '/admin/resource-guides',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['resource_curator'],
   },
   [AdminQueueKey.HousingGroupJoinRequests]: {

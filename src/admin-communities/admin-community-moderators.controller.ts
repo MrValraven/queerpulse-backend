@@ -115,7 +115,9 @@ export class AdminCommunityModeratorsController {
   @ApiOperation({ summary: 'Demote a moderator back to a plain member.' })
   @ApiNoContentResponse({ description: 'The moderator was removed.' })
   @ApiBadRequestResponse({
-    description: 'The founder cannot be removed, or the target is not a mod.',
+    description:
+      'The founder cannot be removed, the target is a co-owner ' +
+      '(COMMUNITY_CO_OWNER_NOT_MODERATOR), or the target is not a mod.',
   })
   @Delete(':memberId')
   @HttpCode(HttpStatus.NO_CONTENT)

@@ -1,10 +1,4 @@
-import {
-  BadRequestException,
-  ConflictException,
-  Injectable,
-  Logger,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { MemberLookup, MemberRef } from '../common/member-ref';
@@ -18,6 +12,7 @@ import {
   MAX_RESOURCES_PER_COMMUNITY,
   toCommunityResourceDTO,
 } from './community-resources-response';
+import { communityRefusal } from './community-refusals';
 import {
   resolveMemberCommunityInterior,
   resolveStaffCommunity,
@@ -127,20 +122,21 @@ export class CommunityResourcesService {
       this.members,
       slug,
       userId,
+      this.contentModeration,
     );
 
     const existingCount = await this.resources.count({
       where: { communityId: community.id },
     });
     if (existingCount >= MAX_RESOURCES_PER_COMMUNITY) {
-      throw new ConflictException(
-        `A community's resource shelf holds at most ${MAX_RESOURCES_PER_COMMUNITY} entries. Remove one before adding another.`,
-      );
+      throw communityRefusal('COMMUNITY_RESOURCE_SHELF_FULL', {
+        maxEntries: MAX_RESOURCES_PER_COMMUNITY,
+      });
     }
 
     const title = toStoredPlainText(dto.title);
     if (!title) {
-      throw new BadRequestException('A resource needs a title');
+      throw communityRefusal('COMMUNITY_RESOURCE_TITLE_REQUIRED');
     }
 
     const saved = await this.resources.save(
@@ -175,13 +171,14 @@ export class CommunityResourcesService {
       this.members,
       slug,
       userId,
+      this.contentModeration,
     );
     const resource = await this.loadResourceOr404(community.id, resourceId);
 
     if (dto.title !== undefined) {
       const title = toStoredPlainText(dto.title);
       if (!title) {
-        throw new BadRequestException('A resource needs a title');
+        throw communityRefusal('COMMUNITY_RESOURCE_TITLE_REQUIRED');
       }
       resource.title = title;
     }
@@ -218,6 +215,7 @@ export class CommunityResourcesService {
       this.members,
       slug,
       userId,
+      this.contentModeration,
     );
     const resource = await this.loadResourceOr404(community.id, resourceId);
     await this.resources.delete({ id: resource.id });
@@ -246,6 +244,7 @@ export class CommunityResourcesService {
       this.members,
       slug,
       userId,
+      this.contentModeration,
     );
 
     const current = await this.resources.find({
@@ -255,17 +254,13 @@ export class CommunityResourcesService {
     const requested = dto.resourceIds;
     const requestedSet = new Set(requested);
     if (requestedSet.size !== requested.length) {
-      throw new BadRequestException(
-        'The same resource was listed more than once',
-      );
+      throw communityRefusal('COMMUNITY_RESOURCE_LISTED_TWICE');
     }
     if (
       requested.length !== current.length ||
       current.some((row) => !requestedSet.has(row.id))
     ) {
-      throw new BadRequestException(
-        "The order must list every resource on this community's shelf exactly once",
-      );
+      throw communityRefusal('COMMUNITY_RESOURCE_ORDER_INCOMPLETE');
     }
 
     const positionById = new Map(
@@ -298,7 +293,7 @@ export class CommunityResourcesService {
       where: { id: resourceId, communityId },
     });
     if (!resource) {
-      throw new NotFoundException('Resource not found');
+      throw communityRefusal('COMMUNITY_RESOURCE_NOT_FOUND');
     }
     return resource;
   }

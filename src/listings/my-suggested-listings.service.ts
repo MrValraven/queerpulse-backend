@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { normalizePage, paginate, Paginated } from '../common/pagination';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { Listing } from './entities/listing.entity';
 import {
   MySuggestedListingDTO,
@@ -28,6 +30,7 @@ export class MySuggestedListingsService {
   constructor(
     @InjectRepository(Listing)
     private readonly listings: Repository<Listing>,
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
@@ -45,8 +48,16 @@ export class MySuggestedListingsService {
       .where('listing.suggestedByUserId = :userId', { userId })
       .orderBy('listing.createdAt', 'DESC');
 
-    return paginate(queryBuilder, page, (rows) =>
-      rows.map((row) => toMySuggestedListingDTO(row, userId)),
-    );
+    return paginate(queryBuilder, page, async (rows) => {
+      // One takedown read for the whole page (the `mySuggestionLink` row of
+      // `LISTING_READ_SURFACES` places the takedown on rows), never one per row.
+      const takenDownRows = await LISTING_MODERATION_SUBJECT.takenDownAmong(
+        this.contentModeration,
+        rows,
+      );
+      return rows.map((row) =>
+        toMySuggestedListingDTO(row, userId, takenDownRows.has(row)),
+      );
+    });
   }
 }

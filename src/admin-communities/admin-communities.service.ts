@@ -1,10 +1,4 @@
-import {
-  BadRequestException,
-  ConflictException,
-  Injectable,
-  Logger,
-  NotFoundException,
-} from '@nestjs/common';
+import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DataSource, EntityManager, In, Not, Repository } from 'typeorm';
@@ -21,6 +15,8 @@ import {
   COMMUNITY_BAN_AUDIT_ACTION,
   CommunityGovernanceLogService,
 } from '../communities/community-governance-log.service';
+import { ROSTER_TIER_ROLES } from '../communities/community-act-gate';
+import { communityRefusal } from '../communities/community-refusals';
 import {
   bookClubCannotBeFeaturedError,
   bookClubNoSpacesError,
@@ -73,6 +69,7 @@ import {
   AdminCommunityQueueItemDTO,
   AdminCommunitySpaceDTO,
   AdminGovernanceLogEntryDTO,
+  adminModeratorRoleFor,
   CommunityAggregates,
   toAdminCommunityCard,
   toAdminCommunityDetail,
@@ -98,8 +95,10 @@ const WEEK_MS = 7 * DAY_MS;
 const SPARKLINE_WEEK_COUNT = 8;
 const SPARKLINE_WINDOW_MS = SPARKLINE_WEEK_COUNT * WEEK_MS;
 
-/** Roster roles that count as moderation staff. Plain members are excluded. */
-const MODERATOR_ROLES = [RosterRole.Owner, RosterRole.Mod];
+/** Roster roles that count as moderation staff: the owner, the co-owners and
+ *  the moderators. Plain members are excluded. Read from the staff tier of the
+ *  community act gate. */
+const MODERATOR_ROLES: RosterRole[] = [...ROSTER_TIER_ROLES.staff];
 
 /** Payload cap for `listCommunities`: `this.communities.find(...)` had no
  *  `take` at all — an unbounded, full-platform scan on every admin dashboard
@@ -319,7 +318,7 @@ export class AdminCommunitiesService {
   ): Promise<AdminCommunityDetailDTO> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const now = new Date();
@@ -438,7 +437,7 @@ export class AdminCommunitiesService {
   ): Promise<Paginated<AdminGovernanceLogEntryDTO>> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const queryBuilder = this.governanceLog.entriesForCommunity(community.id);
@@ -479,7 +478,7 @@ export class AdminCommunitiesService {
   ): Promise<AdminCommunityDetailDTO> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // Field-by-field diff, captured before the assignments below. These three
     // toggles used to change with nothing recorded anywhere (BE-COM-19), even
@@ -634,7 +633,7 @@ export class AdminCommunitiesService {
   ): Promise<AdminCommunityDetailDTO> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const { result, frozenSpaceIds } = await this.dataSource.transaction(
@@ -715,7 +714,7 @@ export class AdminCommunitiesService {
   ): Promise<AdminCommunityDetailDTO> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const { result, unfrozenSpaceIds } = await this.dataSource.transaction(
@@ -801,7 +800,7 @@ export class AdminCommunitiesService {
   ): Promise<AdminCommunityDetailDTO> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     // Computed once in the app and shared with the cascade below, so every
@@ -876,7 +875,7 @@ export class AdminCommunitiesService {
   ): Promise<AdminCommunityDetailDTO> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const { result, unarchivedSpaceIds } = await this.dataSource.transaction(
@@ -950,7 +949,7 @@ export class AdminCommunitiesService {
   ): Promise<AdminCommunityDetailDTO> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const targetUserId = await new MemberLookup(this.profiles).userIdForSlug(
@@ -979,9 +978,7 @@ export class AdminCommunitiesService {
       select: { id: true, isSystem: true },
     });
     if (targetUser?.isSystem) {
-      throw new BadRequestException(
-        'Ownership cannot be transferred to the house account',
-      );
+      throw communityRefusal('COMMUNITY_OWNER_HOUSE_ACCOUNT');
     }
 
     await this.dataSource.transaction(async (manager) => {
@@ -1083,7 +1080,7 @@ export class AdminCommunitiesService {
   ): Promise<void> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const targetUserId = await new MemberLookup(this.profiles).userIdForSlug(
@@ -1100,7 +1097,7 @@ export class AdminCommunitiesService {
     }
 
     if (targetMembership.role === RosterRole.Owner) {
-      throw new BadRequestException('The owner cannot be removed');
+      throw communityRefusal('COMMUNITY_OWNER_NOT_REMOVABLE');
     }
 
     const { removedSpaceIds, reassignedSpaceIds } =
@@ -1708,7 +1705,7 @@ export class AdminCommunitiesService {
         toAdminModerator(
           moderatorMember.userId,
           memberRef,
-          moderatorMember.role === RosterRole.Owner ? 'owner' : 'mod',
+          adminModeratorRoleFor(moderatorMember.role),
           moderatorMember.joinedAt,
         ),
       );

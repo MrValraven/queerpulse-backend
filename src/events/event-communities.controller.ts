@@ -75,9 +75,13 @@ export class EventGuestCommunitiesController {
     description: 'The event has no lead community, or already has 5 guests.',
   })
   @ApiForbiddenResponse({
-    description: 'Only the host or a co-host can do that.',
+    description:
+      'Only the host or a co-host can do that, or the community was taken down and the caller is on its staff (COMMUNITY_TAKEN_DOWN).',
   })
-  @ApiNotFoundResponse({ description: 'No such event or community.' })
+  @ApiNotFoundResponse({
+    description:
+      'No such event or community, the community is archived, a private community the caller is outside of, or a taken-down community and the caller is not on its staff.',
+  })
   @ApiConflictResponse({
     description:
       'The community leads the event, was already invited (a decline included), or is frozen.',
@@ -148,12 +152,15 @@ export class EventCommunityInvitesController {
   @ApiOkResponse({ description: 'The invite detail after the answer.' })
   @ApiForbiddenResponse({
     description:
-      'Only the owner, a co-owner or a moderator of this community can do that.',
+      'The caller is not an owner, co-owner or moderator of this community (COMMUNITY_STAFF_ROLE_REQUIRED; a caller off the roster of a private community hears 404 COMMUNITY_NOT_FOUND), or the community was taken down and the caller is on its staff (COMMUNITY_TAKEN_DOWN).',
   })
-  @ApiNotFoundResponse({ description: 'Invite not found.' })
+  @ApiNotFoundResponse({
+    description:
+      'Invite not found, or the community was taken down and the caller is not on its staff (COMMUNITY_NOT_FOUND).',
+  })
   @ApiConflictResponse({
     description:
-      'Already answered, the event was cancelled or has happened, or the community is frozen.',
+      'Already answered, the event was cancelled or has happened, the community is archived (COMMUNITY_ARCHIVED), or the community is frozen.',
   })
   respond(
     @CurrentUser() user: CurrentUserData,
@@ -166,10 +173,13 @@ export class EventCommunityInvitesController {
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'Take your community off an accepted collab.' })
-  @ApiNoContentResponse({ description: 'The community left the event.' })
+  @ApiNoContentResponse({
+    description:
+      'The community left the event. Leaving stays open when the community is archived or taken down.',
+  })
   @ApiForbiddenResponse({
     description:
-      'Only the owner, a co-owner or a moderator of this community can do that.',
+      'The caller is not an owner, co-owner or moderator of this community (COMMUNITY_STAFF_ROLE_REQUIRED).',
   })
   @ApiNotFoundResponse({ description: 'Invite not found.' })
   @ApiConflictResponse({ description: 'Only an accepted collab can be left.' })

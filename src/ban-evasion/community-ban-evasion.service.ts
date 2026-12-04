@@ -3,8 +3,12 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { toStoredPlainTextOrNull } from '../communities/community-plain-text';
-import { resolveStaffCommunity } from '../communities/community-staff-access';
+import {
+  resolveStaffCommunity,
+  resolveStaffCommunityForRead,
+} from '../communities/community-staff-access';
 import { CommunityJoinRequest } from '../communities/entities/community-join-request.entity';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { Community } from '../communities/entities/community.entity';
@@ -82,6 +86,8 @@ export class CommunityBanEvasionService {
     private readonly members: Repository<CommunityMember>,
     private readonly banEvasion: BanEvasionService,
     private readonly eventEmitter: EventEmitter2,
+    // The staff resolvers ask whether a moderator took the community down.
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
@@ -99,11 +105,12 @@ export class CommunityBanEvasionService {
     callerUserId: string,
     joinRequestIds: string[],
   ): Promise<CommunityBanEvasionFlagDTO[]> {
-    const { community } = await resolveStaffCommunity(
+    const { community } = await resolveStaffCommunityForRead(
       this.communities,
       this.members,
       slug,
       callerUserId,
+      this.contentModeration,
     );
     if (!joinRequestIds.length) return [];
 
@@ -212,11 +219,12 @@ export class CommunityBanEvasionService {
     callerUserId: string,
     status: BanEvasionEscalationStatus | undefined,
   ): Promise<CommunityBanEvasionEscalationDTO[]> {
-    const { community } = await resolveStaffCommunity(
+    const { community } = await resolveStaffCommunityForRead(
       this.communities,
       this.members,
       slug,
       callerUserId,
+      this.contentModeration,
     );
 
     const rows = await this.escalations.find({
@@ -263,6 +271,7 @@ export class CommunityBanEvasionService {
       this.members,
       slug,
       callerUserId,
+      this.contentModeration,
     );
 
     const request = await this.joinRequests.findOne({

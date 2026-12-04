@@ -1,4 +1,5 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { ForbiddenException } from '@nestjs/common';
+import { communityRefusal } from '../communities/community-refusals';
 import { CardProgramsService } from './card-programs.service';
 import { CardSkin, CommunityCard } from './entities/community-card.entity';
 
@@ -91,17 +92,29 @@ describe('CardProgramsService.upsert', () => {
     );
   });
 
-  it('refuses to run a programme for an archived community', async () => {
-    const { service, communities } = makeService();
-    communities.findOne.mockResolvedValue({
-      id: 'com-1',
-      slug: 'azores-queer',
-      name: 'Azores Queer',
-      archivedAt: new Date('2026-08-01T00:00:00Z'),
-    });
-    await expect(service.upsert('azores-queer', 'user-1', dto)).rejects.toThrow(
-      NotFoundException,
+  it('answers an archived community with the 409 COMMUNITY_ARCHIVED of the owner or mod check and saves nothing', async () => {
+    const { service, membership, programs } = makeService();
+    membership.assertOwnerOrModBySlug.mockRejectedValue(
+      communityRefusal('COMMUNITY_ARCHIVED'),
     );
+    await expect(
+      service.upsert('azores-queer', 'user-1', dto),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'COMMUNITY_ARCHIVED' },
+    });
+    expect(programs.save).not.toHaveBeenCalled();
+  });
+
+  it('answers a missing community with the COMMUNITY_NOT_FOUND code', async () => {
+    const { service, communities } = makeService();
+    communities.findOne.mockResolvedValue(null);
+    await expect(
+      service.upsert('azores-queer', 'user-1', dto),
+    ).rejects.toMatchObject({
+      status: 404,
+      response: { code: 'COMMUNITY_NOT_FOUND' },
+    });
   });
 
   it('records a governance log entry for the change', async () => {

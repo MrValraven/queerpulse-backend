@@ -218,8 +218,8 @@ import {
     AdminListingsController,
     DirectoryController,
     // Signed-in "message this business" routes, kept off `DirectoryController`
-    // so that class stays entirely public + CDN-cacheable — see the
-    // controller's own docstring.
+    // so that class stays one set of member-only, slug-keyed reads that send
+    // `private, no-store`; see the controller's own docstring.
     ListingEnquiriesController,
     // The persona side of Meet the team, on the `subprofiles` base path with
     // two or more segments under `:id`.

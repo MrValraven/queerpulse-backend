@@ -1,12 +1,9 @@
-import {
-  BadRequestException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { CommunityGovernanceLogService } from '../communities/community-governance-log.service';
 import { CommunityMembershipService } from '../communities/community-membership.service';
+import { communityRefusal } from '../communities/community-refusals';
 import { Community } from '../communities/entities/community.entity';
 import { GovernanceLogAction } from '../communities/entities/community-governance-log.entity';
 import { SUBCOMMUNITY_FEATURE_UNAVAILABLE_CODE } from '../communities/subcommunity-rules';
@@ -62,10 +59,8 @@ export class CardProgramsService {
     const community = await this.communities.findOne({
       where: { id: communityId },
     });
-    // An archived community 404s everywhere else, and must not be able to
-    // start issuing credentials from behind that takedown.
-    if (!community || community.archivedAt) {
-      throw new NotFoundException('Community not found');
+    if (!community) {
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // Membership cards are out of v1 for spaces: a parent removal cascades
     // space rows away without the per-space events a card listens for, so a

@@ -1,4 +1,5 @@
 import {
+  canonicalVjStageState,
   createVjSetlistPlayback,
   createVjStageState,
   VJ_LIMITS,
@@ -13,6 +14,7 @@ import {
   type VjLookupResults,
 } from './vj-rule-kit';
 import {
+  adoptVjRestore,
   restoredVjStageState,
   vjRestoreLookups,
   vjRestoreSetlistRead,
@@ -780,5 +782,53 @@ describe('restore of the set list playback', () => {
     ).toBeNull();
     expect(vjRestoreSetlistRead(v2Restore(), readsOf(), NOW)).toBeNull();
     expect(vjRestoreSetlistRead('state', reads, NOW)).toBeNull();
+  });
+});
+
+describe('adoptVjRestore', () => {
+  it('answers null once the stage moved past revision 0', () => {
+    const moved: VjStageState = { ...baseState(), revision: 3 };
+    expect(adoptVjRestore(moved, v2Restore(), allFoundReads(), NOW)).toBeNull();
+  });
+
+  it('answers null for a payload that is not an object', () => {
+    expect(
+      adoptVjRestore(baseState(), 'state', allFoundReads(), NOW),
+    ).toBeNull();
+    expect(adoptVjRestore(baseState(), null, allFoundReads(), NOW)).toBeNull();
+  });
+
+  it('adopts the canonical restored state', () => {
+    const reads = allFoundReads();
+    const adoption = adoptVjRestore(baseState(), v2Restore(), reads, NOW);
+    expect(adoption?.state).toEqual(
+      canonicalVjStageState(
+        restoredVjStageState(baseState(), v2Restore(), reads, NOW),
+      ),
+    );
+    expect(adoption?.state.revision).toBe(1);
+  });
+
+  it('answers no set list read without an active set list', () => {
+    const adoption = adoptVjRestore(
+      baseState(),
+      v2Restore({ activeSetlistId: null }),
+      allFoundReads(),
+      NOW,
+    );
+    expect(adoption?.state.activeSetlistId).toBeNull();
+    expect(adoption?.setlistRead).toBeNull();
+  });
+
+  it('hands back the set list read from the reads', () => {
+    const adoption = adoptVjRestore(
+      baseState(),
+      v2Restore(),
+      allFoundReads(),
+      NOW,
+    );
+    expect(adoption?.state.activeSetlistId).toBe(SETLIST_ID);
+    expect(adoption?.setlistRead?.itemIds).toEqual([0, 1, 2, 3].map(itemIdAt));
+    expect(adoption?.setlistRead?.step?.index).toBe(2);
   });
 });

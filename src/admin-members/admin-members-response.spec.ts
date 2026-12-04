@@ -6,6 +6,7 @@ import {
   toAdminMemberCard,
   toFlaggedMember,
   toAdminMemberDetail,
+  type AdminMemberCommunityRole,
   type VouchAvatarDTO,
 } from './admin-members-response';
 import { maskEmailAddress } from './admin-identity-response';
@@ -130,7 +131,7 @@ describe('toAdminMemberDetail', () => {
     openReportCount: 1,
     vouchCount: 4,
     outboundVouchCount: 2,
-    communities: [] as { name: string; role: 'owner' | 'mod' | 'member' }[],
+    communities: [] as { name: string; role: AdminMemberCommunityRole }[],
     contributions: [] as { kind: string; detail: string | null; at: Date }[],
     moderationTimeline: [],
     graph: {

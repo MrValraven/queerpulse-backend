@@ -228,9 +228,11 @@ export function sceneFor(
   return { id: best.communityId, label: best.communityName, role: best.role };
 }
 
-/** owner/mod/member label for the node's `role` field, from its primary scene. */
+/** owner/co-owner/mod/member label for the node's `role` field, from its
+ *  primary scene. The admin graph shows it as written. */
 export function roleLabelFor(role: RosterRole | null): string | null {
   if (role === RosterRole.Owner) return 'owner';
+  if (role === RosterRole.CoOwner) return 'co-owner';
   if (role === RosterRole.Mod) return 'mod';
   if (role === RosterRole.Member) return 'member';
   return null;

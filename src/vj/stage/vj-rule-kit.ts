@@ -1,5 +1,5 @@
 import { isUUID } from 'class-validator';
-import { vjAckFailure } from '../vj.constants';
+import { vjAckFailure } from '../vj-refusals.contract';
 import {
   VJ_LIMITS,
   type VjAckFailure,

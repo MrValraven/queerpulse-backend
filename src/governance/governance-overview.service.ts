@@ -1,8 +1,4 @@
-import {
-  BadRequestException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
 import { toImageUrl } from '../common/image-url';
@@ -29,6 +25,7 @@ import {
   toAdminOverviewChange,
 } from './admin-overview-changes';
 import { UpdateAdminOverviewDto } from './dto/update-admin-overview.dto';
+import { governanceRefusal } from './governance-refusals';
 import {
   GOVERNANCE_OVERVIEW_ID,
   GovernanceOverview,
@@ -75,9 +72,9 @@ function toStoredAuthoredText(
   const en = toStoredPlainText(text.en);
   const pt = toStoredPlainText(text.pt);
   if (!en.length || !pt.length) {
-    throw new BadRequestException(
-      `${fieldName} needs real text in both English and Portuguese.`,
-    );
+    throw governanceRefusal('GOVERNANCE_TEXT_REQUIRED_BOTH_LANGUAGES', {
+      fieldName,
+    });
   }
   return { en, pt };
 }
@@ -199,7 +196,7 @@ export class GovernanceOverviewService {
     });
 
     if (!overview) {
-      throw new NotFoundException('Governance overview not found');
+      throw governanceRefusal('GOVERNANCE_OVERVIEW_NOT_FOUND');
     }
     // PRD-448. The "Community health" tiles are public only once someone on
     // the governance team has saved them on the Policy tab. The seeded tiles
@@ -243,7 +240,7 @@ export class GovernanceOverviewService {
       where: { id: GOVERNANCE_OVERVIEW_ID },
     });
     if (!overview) {
-      throw new NotFoundException('Governance overview not found');
+      throw governanceRefusal('GOVERNANCE_OVERVIEW_NOT_FOUND');
     }
     overview.publishedAt = new Date();
     await this.overview.save(overview);
@@ -259,7 +256,7 @@ export class GovernanceOverviewService {
       where: { id: GOVERNANCE_OVERVIEW_ID },
     });
     if (!overview) {
-      throw new NotFoundException('Governance overview not found');
+      throw governanceRefusal('GOVERNANCE_OVERVIEW_NOT_FOUND');
     }
     overview.health = await this.withLiveActiveMemberCount(overview.health);
 
@@ -402,9 +399,9 @@ export class GovernanceOverviewService {
     const seen = new Set<string>();
     council.forEach((seat, index) => {
       if (seen.has(seat.memberId)) {
-        throw new BadRequestException(
-          `Seat ${index + 1} names someone who already holds a seat. One person, one seat.`,
-        );
+        throw governanceRefusal('GOVERNANCE_SEAT_HELD_TWICE', {
+          seatNumber: index + 1,
+        });
       }
       seen.add(seat.memberId);
     });
@@ -414,9 +411,9 @@ export class GovernanceOverviewService {
       (seat) => !staffUserIds.has(seat.memberId),
     );
     if (offendingIndex !== -1) {
-      throw new BadRequestException(
-        `Seat ${offendingIndex + 1} names someone who is not on the platform staff roster. Advisory-council seats are held by staff.`,
-      );
+      throw governanceRefusal('GOVERNANCE_SEAT_HOLDER_NOT_STAFF', {
+        seatNumber: offendingIndex + 1,
+      });
     }
   }
 
@@ -443,7 +440,7 @@ export class GovernanceOverviewService {
         where: { id: GOVERNANCE_OVERVIEW_ID },
       });
       if (!overview) {
-        throw new NotFoundException('Governance overview not found');
+        throw governanceRefusal('GOVERNANCE_OVERVIEW_NOT_FOUND');
       }
 
       const auditRows: GovernanceOverviewChange[] = [];

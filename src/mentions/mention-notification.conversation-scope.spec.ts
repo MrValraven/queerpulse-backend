@@ -89,6 +89,8 @@ function build(participantUserIds: string[]) {
   // visible, so the community-source cases here keep their own audience.
   const contentModeration = {
     stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
+    // A business fan-out reads the listing takedown; default none.
+    statesForAnyType: jest.fn().mockResolvedValue(new Map()),
   };
 
   const service = new MentionNotificationService(

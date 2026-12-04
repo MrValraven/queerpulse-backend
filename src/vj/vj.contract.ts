@@ -2,8 +2,8 @@
  * VJ wire contract v2: the backend source of truth for the shared constants,
  * the effects, generator and transition catalogs, the live stage state, the
  * beat and clock helpers, the screen status and every `/vj` socket frame.
- * `queerpulse/src/shared/contracts/vj.ts` mirrors this file name for name and
- * value for value. Contract `QUEERPULSE-VJ-V2-CONTRACT-2026-11-06.md`,
+ * `pnpm run contracts:emit` copies this file to
+ * `queerpulse/src/shared/contracts/generated/vj/vj.contract.ts`. Contract `QUEERPULSE-VJ-V2-CONTRACT-2026-11-06.md`,
  * sections 1, 3 and 7, over `QUEERPULSE-VJ-CONTRACT-2026-11-05.md`, plus the
  * sequences addendum `QUEERPULSE-VJ-SEQUENCES-CONTRACT-2026-11-13.md`
  * (sections 3, 5.1 and 5.2: clip steps, step lengths, the playback clock and

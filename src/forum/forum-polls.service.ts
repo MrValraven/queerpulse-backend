@@ -1,9 +1,4 @@
-import {
-  BadRequestException,
-  ForbiddenException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
@@ -11,6 +6,7 @@ import { ForumPollOption } from './entities/forum-poll-option.entity';
 import { ForumPollVote } from './entities/forum-poll-vote.entity';
 import { ForumPoll } from './entities/forum-poll.entity';
 import { isPollClosed, toPollView } from './forum-poll';
+import { forumRefusal } from './forum-refusals';
 import { ForumPollView } from './forum-response';
 import { ForumThreadsService, isModeratorRole } from './forum-threads.service';
 
@@ -46,7 +42,11 @@ export class ForumPollsService {
    *    for the same reason replying uses it: on the `public` tier a
    *    community's thread is readable platform-wide but writable only by
    *    members, and a poll vote is a write into that thread. The same gate
-   *    also 404s a member who is not staff once the community is taken down.
+   *    also 404s a member who is not staff once the community is taken down,
+   *    answers an archived community with 409 `COMMUNITY_ARCHIVED` (D1), and
+   *    refuses a member who is not staff in a frozen community with 403
+   *    `COMMUNITY_UNDER_REVIEW_FROZEN` (D2), so a poll vote inherits the
+   *    freeze a reply meets.
    * 3. THE POLL MUST BE OPEN. `closesAt` is checked at write time, on every
    *    vote. A closed poll still READS: closing stops voting, and viewing
    *    stays open.
@@ -99,10 +99,10 @@ export class ForumPollsService {
 
     const poll = await this.polls.findOne({ where: { threadId: thread.id } });
     if (!poll) {
-      throw new NotFoundException('This thread has no poll');
+      throw forumRefusal('FORUM_THREAD_HAS_NO_POLL');
     }
     if (isPollClosed(poll)) {
-      throw new ForbiddenException('This poll has closed');
+      throw forumRefusal('FORUM_POLL_CLOSED');
     }
 
     // Deduped: a client that names the same option twice has still expressed
@@ -122,14 +122,14 @@ export class ForumPollsService {
         // An option id that is not in this poll returns 404: it is either
         // another poll's option or nothing at all, and a 404 keeps a caller
         // from learning which one they guessed.
-        throw new NotFoundException('That option is not on this poll');
+        throw forumRefusal('FORUM_POLL_OPTION_NOT_FOUND');
       }
     }
     if (!poll.allowMultiple && requested.length !== 1) {
-      throw new BadRequestException('This poll takes exactly one answer');
+      throw forumRefusal('FORUM_POLL_SINGLE_CHOICE');
     }
     if (!requested.length) {
-      throw new BadRequestException('Pick at least one option');
+      throw forumRefusal('FORUM_POLL_CHOICE_REQUIRED');
     }
 
     return this.polls.manager.transaction(async (manager) => {

@@ -12,6 +12,7 @@ import { ContentModerationService } from '../content-moderation/content-moderati
 import { CommunitiesService } from './communities.service';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
 import { CommunityMembershipService } from './community-membership.service';
+import { communityRefusal } from './community-refusals';
 import { visibleMemberSql } from './community-visible-member';
 import { CreateSubcommunityDto } from './dto/create-subcommunity.dto';
 import { GovernanceLogAction } from './entities/community-governance-log.entity';
@@ -119,7 +120,7 @@ describe('SubcommunitiesService', () => {
   };
   let governanceLog: { log: jest.Mock };
   let eventEmitter: { emit: jest.Mock };
-  let contentModeration: { stateFor: jest.Mock; statesFor: jest.Mock };
+  let contentModeration: { statesFor: jest.Mock };
   // What the create transaction writes, by repository.
   let spaceRepository: { create: jest.Mock; save: jest.Mock };
   let memberRepository: { create: jest.Mock; save: jest.Mock };
@@ -142,7 +143,6 @@ describe('SubcommunitiesService', () => {
     governanceLog = { log: jest.fn().mockResolvedValue(undefined) };
     eventEmitter = { emit: jest.fn() };
     contentModeration = {
-      stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
       statesFor: jest.fn().mockResolvedValue(new Map()),
     };
     spaceRepository = {
@@ -307,27 +307,23 @@ describe('SubcommunitiesService', () => {
       expect(spaceRepository.save).not.toHaveBeenCalled();
     });
 
-    it('refuses with 403 under a parent taken down by a moderator', async () => {
-      contentModeration.stateFor.mockResolvedValue({
-        hidden: true,
-        removed: false,
-      });
+    it('lets the takedown refusal of the staff gate through under a parent taken down by a moderator', async () => {
+      membership.assertOwnerOrModBySlug.mockRejectedValue(
+        communityRefusal('COMMUNITY_TAKEN_DOWN'),
+      );
 
       await expect(
         service.create(PARENT.slug, ACTOR_ID, DTO),
-      ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(contentModeration.stateFor).toHaveBeenCalledWith(
-        'community',
-        PARENT.slug,
-      );
+      ).rejects.toMatchObject({
+        status: 403,
+        response: { code: 'COMMUNITY_TAKEN_DOWN' },
+      });
       expect(spaceRepository.save).not.toHaveBeenCalled();
     });
 
     it('refuses with 403 a plain parent member', async () => {
       membership.assertOwnerOrModBySlug.mockRejectedValue(
-        new ForbiddenException(
-          'Only the community owner or a moderator can do that',
-        ),
+        communityRefusal('COMMUNITY_STAFF_ROLE_REQUIRED'),
       );
 
       await expect(

@@ -60,9 +60,9 @@ export class CreateThreadDto {
   image?: string;
 
   // Optional community to attach this thread to. When present, the service
-  // resolves it via `CommunityMembershipService.assertMemberBySlug` — 404 if
-  // missing/archived, 403 if the author isn't on its roster — mirroring
-  // `CreateEventDto.communitySlug`.
+  // resolves it via `CommunityMembershipService.assertForumContributorBySlug`:
+  // 404 if missing or taken down, 403 if the author is off its roster, 409 if
+  // archived, 403 if frozen (its staff exempt).
   @IsOptional()
   @IsString()
   @MaxLength(200)

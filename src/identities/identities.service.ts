@@ -10,7 +10,7 @@ import {
   ListingCoManagerStatus,
 } from '../listings/entities/listing-co-manager.entity';
 import { Listing, ListingStatus } from '../listings/entities/listing.entity';
-import { publiclyVisibleListingSql } from '../listings/listing-team-visibility';
+import { listingReadSql } from '../listings/listing-read-surfaces';
 import {
   listingCoverPhotoReference,
   listingGalleryPhotoReference,
@@ -197,7 +197,8 @@ export class IdentitiesService {
 
   /**
    * The ids among `listingRows` whose listing the public can see (live, shown
-   * by its owner, under no takedown: `publiclyVisibleListingSql`, the rule the
+   * by its owner, under no takedown: the `identityAvatar` row of
+   * `LISTING_READ_SURFACES`, the facts the
    * team reads and `DirectoryService.loadLiveOr404` apply) and that carry a
    * photo to show. One query, and none at all when no row passes the cheap
    * column checks or none has a photo, since a listing with no photo has no
@@ -223,7 +224,7 @@ export class IdentitiesService {
       `SELECT "listing"."id"
          FROM "listings" "listing"
         WHERE "listing"."id" = ANY($1::uuid[])
-          AND ${publiclyVisibleListingSql('listing')}`,
+          AND ${listingReadSql('identityAvatar', 'listing')}`,
       [candidateIds],
     );
     return new Set(visibleRows.map((row) => row.id));

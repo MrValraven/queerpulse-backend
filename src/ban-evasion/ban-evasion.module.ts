@@ -4,6 +4,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { CommunityJoinRequest } from '../communities/entities/community-join-request.entity';
 import { CommunityMember } from '../communities/entities/community-member.entity';
 import { Community } from '../communities/entities/community.entity';
+import { ContentModerationModule } from '../content-moderation/content-moderation.module';
 import { Invite } from '../membership/entities/invite.entity';
 import { PlatformJoinRequest } from '../membership/entities/join-request.entity';
 import { NotificationsModule } from '../notifications/notifications.module';
@@ -56,6 +57,9 @@ import { RemovedAccountSignal } from './entities/removed-account-signal.entity';
     // `moderator`/`admin` roster, `Community` for the slug and name) are
     // already in the read-only `forFeature` list above.
     NotificationsModule,
+    // `ContentModerationService`, so the community staff resolvers can tell a
+    // community a moderator took down. A leaf module, so no cycle.
+    ContentModerationModule,
   ],
   controllers: [BanEvasionController, CommunityBanEvasionController],
   providers: [

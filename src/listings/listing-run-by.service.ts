@@ -4,18 +4,18 @@ import {
   Injectable,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Not, Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
-import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   ListingCoManager,
   ListingCoManagerStatus,
 } from './entities/listing-co-manager.entity';
+import { Listing } from './entities/listing.entity';
 import {
-  Listing,
-  ListingOperatingState,
-  ListingStatus,
-} from './entities/listing.entity';
+  isListingReadable,
+  keepListingReadRows,
+  listingReadFindWhere,
+} from './listing-read-surfaces';
 
 /** A gathering's "Run by" line: the business's ref, public slug and name. */
 export interface RunByListingRef {
@@ -67,8 +67,8 @@ export const RUN_BY_NOT_MANAGER_MESSAGE =
 @Injectable()
 export class ListingRunByService {
   // A directory business is reported (and taken down) under either code,
-  // keyed by its slug: the `LISTING_MODERATION_SUBJECT` that
-  // `ListingLookupService` and `DirectoryService` read.
+  // keyed by its slug: the takedown the `runByAttach` and `runByDisplay` rows
+  // of `LISTING_READ_SURFACES` read on loaded rows.
 
   constructor(
     @InjectRepository(Listing) private readonly listings: Repository<Listing>,
@@ -81,9 +81,12 @@ export class ListingRunByService {
    * A listing a gathering may newly name as "Run by", checked against every
    * member in `managerUserIds` (the gathering's host, and on an edit the
    * organiser making it). 400 `Run by listing not found` unless the listing
-   * is live, shown by its owner, still trading and untouched by a moderator;
+   * is live, shown by its owner, still trading, outside the 18+ category and
+   * untouched by a moderator;
    * then 403 `RUN_BY_NOT_MANAGER` unless each member owns it or holds an
-   * active co-manager seat on it. The message never names the listing.
+   * active co-manager seat on it. The message never names the listing. The
+   * `runByAttach` row of `LISTING_READ_SURFACES` holds the facts: live, shown,
+   * trading and the 18+ category in the query, the takedown on the loaded row.
    */
   async assertCanRunGatherings(
     listingId: string,
@@ -92,14 +95,12 @@ export class ListingRunByService {
     const listing = await this.listings.findOne({
       where: {
         id: listingId,
-        status: ListingStatus.Live,
-        isHiddenByOwner: false,
-        operatingState: Not(ListingOperatingState.PermanentlyClosed),
+        ...listingReadFindWhere('runByAttach'),
       },
     });
     if (
       !listing ||
-      (await this.moderatedSlugs([listing.slug])).has(listing.slug)
+      !(await isListingReadable(this.contentModeration, 'runByAttach', listing))
     ) {
       throw new BadRequestException('Run by listing not found');
     }
@@ -126,7 +127,8 @@ export class ListingRunByService {
    * moderation read for a whole page. A listing that is no longer live, that
    * its owner paused, or that a moderator hid or removed is left out, and the
    * gathering reads `runByListing: null`. A permanently closed business keeps
-   * its line: its page stays up.
+   * its line: its page stays up. The `runByDisplay` row of
+   * `LISTING_READ_SURFACES` holds the facts.
    *
    * With `{ shouldIncludePublicAddress: true }` each line also carries the
    * business's public directory address (`RunByListingWithPublicAddress`),
@@ -154,8 +156,7 @@ export class ListingRunByService {
     const rows = await this.listings.find({
       where: {
         id: In(uniqueListingIds),
-        status: ListingStatus.Live,
-        isHiddenByOwner: false,
+        ...listingReadFindWhere('runByDisplay'),
       },
       select: {
         id: true,
@@ -165,11 +166,12 @@ export class ListingRunByService {
         ...(shouldIncludePublicAddress ? { online: true, address: true } : {}),
       },
     });
-    const moderatedSlugs = await this.moderatedSlugs(
-      rows.map((row) => row.slug),
+    const readableRows = await keepListingReadRows(
+      this.contentModeration,
+      'runByDisplay',
+      rows,
     );
-    for (const row of rows) {
-      if (moderatedSlugs.has(row.slug)) continue;
+    for (const row of readableRows) {
       const displayRef = { ref: row.ref, slug: row.slug, name: row.name };
       refsById.set(
         row.id,
@@ -219,13 +221,5 @@ export class ListingRunByService {
         status: ListingCoManagerStatus.Active,
       },
     });
-  }
-
-  private async moderatedSlugs(slugs: readonly string[]): Promise<Set<string>> {
-    const takenDownRows = await LISTING_MODERATION_SUBJECT.takenDownAmong(
-      this.contentModeration,
-      slugs.map((slug) => ({ slug })),
-    );
-    return new Set([...takenDownRows].map((row) => row.slug));
   }
 }

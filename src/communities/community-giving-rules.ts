@@ -29,11 +29,15 @@ export const MAX_GIVING_LABEL_LENGTH = 60;
 export const MAX_GIVING_NOTE_LENGTH = 160;
 export const MAX_GIVING_VALUE_LENGTH = 500;
 
-export type GivingErrorCode =
-  | 'GIVING_TOO_MANY_METHODS'
-  | 'GIVING_LINK_INVALID'
-  | 'GIVING_MBWAY_INVALID'
-  | 'GIVING_IBAN_INVALID';
+/** Every giving refusal code, for the refusal catalog's emitted union. */
+export const GIVING_ERROR_CODES = [
+  'GIVING_TOO_MANY_METHODS',
+  'GIVING_LINK_INVALID',
+  'GIVING_MBWAY_INVALID',
+  'GIVING_IBAN_INVALID',
+] as const;
+
+export type GivingErrorCode = (typeof GIVING_ERROR_CODES)[number];
 
 export interface GivingMethodShape {
   kind: CommunityGivingKind;

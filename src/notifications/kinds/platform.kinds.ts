@@ -349,7 +349,7 @@ export const PLATFORM_KINDS = {
     // the omission reads as a decision and never as something nobody got to.
   }),
   [NotificationType.AdminQueueItem]: kind({
-    // An item landing in an admin review queue (one value for all twenty-six
+    // An item landing in an admin review queue (one value for all thirty-one
     // queues; see `notification.entity.ts`). It is staff duty mail with no
     // member-facing switch: a member can never receive one, so there is no
     // volume here for a switch to control.

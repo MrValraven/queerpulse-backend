@@ -1,4 +1,8 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
@@ -6,6 +10,7 @@ import {
   resetImageUrlBaseForTesting,
   setImageUrlBase,
 } from '../common/image-url';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Profile } from '../users/entities/profile.entity';
 import { CommunityBanRatificationService } from './community-ban-ratification.service';
@@ -90,9 +95,13 @@ describe('CommunityBanRatificationService', () => {
   let profiles: { findOne: jest.Mock; find: jest.Mock };
   let governanceLog: { log: jest.Mock; logModerationAudit: jest.Mock };
   let notifications: { create: jest.Mock };
+  let contentModeration: { stateFor: jest.Mock };
   let manager: { update: jest.Mock };
 
   beforeEach(async () => {
+    contentModeration = {
+      stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
+    };
     communities = { findOne: jest.fn().mockResolvedValue(COMMUNITY) };
     members = {
       // `resolveStaffCommunity` reads the caller's roster row. Default: the
@@ -153,6 +162,7 @@ describe('CommunityBanRatificationService', () => {
         { provide: DataSource, useValue: dataSource },
         { provide: CommunityGovernanceLogService, useValue: governanceLog },
         { provide: NotificationsService, useValue: notifications },
+        { provide: ContentModerationService, useValue: contentModeration },
       ],
     }).compile();
     service = module.get(CommunityBanRatificationService);
@@ -327,6 +337,105 @@ describe('CommunityBanRatificationService', () => {
           status: CommunityBanRatificationStatus.Withdrawn,
         }),
       );
+    });
+  });
+
+  describe('archived and taken-down communities', () => {
+    /** The status and code a rejected call carries. */
+    async function refusalOf(
+      promise: Promise<unknown>,
+    ): Promise<{ status: number; code: unknown }> {
+      try {
+        await promise;
+      } catch (error) {
+        const httpError = error as HttpException;
+        return {
+          status: httpError.getStatus(),
+          code: (httpError.getResponse() as { code?: string }).code,
+        };
+      }
+      throw new Error('Expected the call to reject');
+    }
+
+    /** Resolve the slug as the repository does: a lookup filtered on
+     *  `archivedAt` misses an archived community. */
+    function stageCommunity(overrides: { archivedAt?: Date | null }): void {
+      const community = { ...COMMUNITY, ...overrides };
+      communities.findOne.mockImplementation(
+        ({ where }: { where: Record<string, unknown> }) =>
+          Promise.resolve(
+            'archivedAt' in where && community.archivedAt != null
+              ? null
+              : community,
+          ),
+      );
+    }
+
+    function takeDown(): void {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+    }
+
+    function stageRole(role: RosterRole): void {
+      members.findOne.mockResolvedValue({ role, userId: 'mod-2' });
+    }
+
+    it('answers decide on an archived community with 409 COMMUNITY_ARCHIVED for staff', async () => {
+      stageCommunity({ archivedAt: new Date() });
+      expect(
+        await refusalOf(
+          service.decide('trans-joy', 'mod-2', 'hold-1', {
+            decision: 'ratify',
+          }),
+        ),
+      ).toEqual({ status: 409, code: 'COMMUNITY_ARCHIVED' });
+      expect(manager.update).not.toHaveBeenCalled();
+    });
+
+    it('answers decide on a taken-down community with 403 COMMUNITY_TAKEN_DOWN for staff and 404 for a plain member', async () => {
+      takeDown();
+      expect(
+        await refusalOf(
+          service.decide('trans-joy', 'mod-2', 'hold-1', {
+            decision: 'ratify',
+          }),
+        ),
+      ).toEqual({ status: 403, code: 'COMMUNITY_TAKEN_DOWN' });
+      stageRole(RosterRole.Member);
+      expect(
+        (
+          await refusalOf(
+            service.decide('trans-joy', 'mod-2', 'hold-1', {
+              decision: 'ratify',
+            }),
+          )
+        ).status,
+      ).toBe(404);
+      expect(manager.update).not.toHaveBeenCalled();
+    });
+
+    it('lets staff keep reading listBySlug on a taken-down community', async () => {
+      takeDown();
+      await expect(
+        service.listBySlug('trans-joy', 'mod-2'),
+      ).resolves.toBeDefined();
+    });
+
+    it('answers listBySlug on a taken-down community with 404 for a plain member (R3-09)', async () => {
+      takeDown();
+      stageRole(RosterRole.Member);
+      expect(
+        (await refusalOf(service.listBySlug('trans-joy', 'mod-2'))).status,
+      ).toBe(404);
+    });
+
+    it('keeps the 404 on listBySlug for an archived community', async () => {
+      stageCommunity({ archivedAt: new Date() });
+      expect(
+        (await refusalOf(service.listBySlug('trans-joy', 'mod-2'))).status,
+      ).toBe(404);
     });
   });
 

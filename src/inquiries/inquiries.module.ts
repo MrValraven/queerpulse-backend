@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AdminQueueNotificationsModule } from '../admin-queue-notifications/admin-queue-notifications.module';
+import { ContentModerationModule } from '../content-moderation/content-moderation.module';
 import { Listing } from '../listings/entities/listing.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { InquiriesController } from './inquiries.controller';
@@ -16,6 +17,7 @@ import { Inquiry } from './entities/inquiry.entity';
 @Module({
   imports: [
     AdminQueueNotificationsModule,
+    ContentModerationModule,
     TypeOrmModule.forFeature([
       Inquiry,
       // Read-only, so the admin triage list can resolve a handler's uuid to a

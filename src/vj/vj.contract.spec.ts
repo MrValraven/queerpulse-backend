@@ -10,6 +10,7 @@ import {
   VJ_LIBRARY_CHANGE_KINDS,
   VJ_LIBRARY_CHANGED,
   VJ_LIMITS,
+  VJ_PRIDE_FLAGS,
   VJ_REMOTE_COMMAND_NAMES,
   VJ_RENDER_MODES,
   VJ_RENDERERS,
@@ -3220,5 +3221,804 @@ describe('vj sequences: restored playback', () => {
         ).toBeNull();
       }
     }
+  });
+});
+
+describe('vj contract: canonical form, effects catalog and scene look', () => {
+  it('orders settings by catalog and keeps an off setting whose amount is not the default', () => {
+    const stage = buildState();
+    stage.effects.settings = {
+      mirror: { isOn: true, amount: 1, variant: 'quad' },
+      glitch: { isOn: true, amount: 0.4, variant: null },
+      tint: { isOn: false, amount: 0.5, variant: 'coral' },
+      saturate: { isOn: false, amount: 0.8, variant: null },
+      monochrome: { isOn: true, amount: 1, variant: null },
+    };
+    const canonical = canonicalVjStageState(stage);
+    expect(Object.keys(canonical.effects.settings)).toEqual([
+      'monochrome',
+      'saturate',
+      'glitch',
+      'mirror',
+    ]);
+    expect(canonical.effects.settings.saturate).toEqual({
+      isOn: false,
+      amount: 0.8,
+      variant: null,
+    });
+    expect(canonical.effects.settings.tint).toBeUndefined();
+  });
+
+  it('drops effect ids the catalog does not know', () => {
+    const stage = buildState();
+    stage.effects.settings = {
+      vhs: { isOn: true, amount: 0.6, variant: null },
+    };
+    // A stored record from a later catalog can carry an id this one lacks.
+    Object.assign(stage.effects.settings, {
+      sparkle: { isOn: true, amount: 0.5, variant: null },
+    });
+    expect(canonicalVjStageState(stage).effects.settings).toEqual({
+      vhs: { isOn: true, amount: 0.6, variant: null },
+    });
+  });
+
+  it('keeps amounts as written', () => {
+    const stage = buildState();
+    stage.effects.settings = {
+      glitch: { isOn: true, amount: 0.333, variant: null },
+    };
+    expect(canonicalVjStageState(stage).effects.settings.glitch?.amount).toBe(
+      0.333,
+    );
+  });
+
+  it('copies every playback field in order and places the playback right after the set list index', () => {
+    const stage = buildState();
+    stage.setlistPlayback = {
+      status: 'paused',
+      itemId: ITEM_B.toUpperCase(),
+      isFlashConfirmed: true,
+      stepStartedAt: null,
+      stepEndsAt: null,
+      stepDurationMs: 8000,
+      pausedRemainingMs: 3000,
+      isLooping: true,
+    };
+    const canonical = canonicalVjStageState(stage);
+    expect(canonical.setlistPlayback).toEqual({
+      status: 'paused',
+      itemId: ITEM_B,
+      isFlashConfirmed: true,
+      stepStartedAt: null,
+      stepEndsAt: null,
+      stepDurationMs: 8000,
+      pausedRemainingMs: 3000,
+      isLooping: true,
+    });
+    expect(Object.keys(canonical).indexOf('setlistPlayback')).toBe(
+      Object.keys(canonical).indexOf('setlistIndex') + 1,
+    );
+  });
+
+  it('keeps a null item id null and builds a fresh playback object', () => {
+    const stage = buildState();
+    const canonical = canonicalVjStageState(stage);
+    expect(canonical.setlistPlayback.itemId).toBeNull();
+    expect(canonical.setlistPlayback).not.toBe(stage.setlistPlayback);
+  });
+
+  it('reads the effects, transition, overlay and mix of a scene look and nothing else live', () => {
+    const stage = buildState();
+    stage.overlay = {
+      ...stage.overlay,
+      text: 'Hello',
+      isVisible: true,
+      hideAt: 5000,
+    };
+    stage.effects.speed = 2;
+    stage.effects.isStrobing = true;
+    stage.effects.settings = {
+      mirror: { isOn: true, amount: 1, variant: 'vertical' },
+      tint: { isOn: false, amount: 0.5, variant: 'coral' },
+    };
+    const look = vjSceneLookOf(stage);
+    expect(look.source).toBeNull();
+    expect(look.effects).toEqual({
+      speed: 2,
+      settings: { mirror: { isOn: true, amount: 1, variant: 'vertical' } },
+    });
+    expect(look.overlay).toEqual({
+      text: 'Hello',
+      style: 'big',
+      isVisible: true,
+      position: 'center',
+      size: 'l',
+      colorToken: 'cream',
+    });
+    expect(look.transition).toEqual(stage.transition);
+    expect(look.mix).toEqual(stage.mix);
+    expect(vjSceneLookOf({ ...stage, liveClipId: CLIP_ID }).source).toEqual({
+      kind: 'clip',
+      clipId: CLIP_ID,
+    });
+    expect(
+      vjSceneLookOf({
+        ...stage,
+        liveGeneratorId: 'prideFlagWave',
+        liveGeneratorVariant: 'bi',
+      }).source,
+    ).toEqual({
+      kind: 'generator',
+      generatorId: 'prideFlagWave',
+      generatorVariant: 'bi',
+    });
+  });
+
+  it('keeps every exclusive group in the catalog inside the playhead group', () => {
+    const otherGroups = VJ_EFFECT_IDS.filter(
+      (effectId) =>
+        VJ_EFFECT_CATALOG[effectId].exclusiveGroup !== null &&
+        VJ_EFFECT_CATALOG[effectId].exclusiveGroup !== 'playhead',
+    );
+    expect(otherGroups).toEqual([]);
+  });
+
+  it('opens each generator on its first variant, or none without variants', () => {
+    for (const generatorId of VJ_GENERATOR_IDS) {
+      const entry = VJ_GENERATOR_CATALOG[generatorId];
+      const expectedDefault =
+        entry.variants.length > 0 ? entry.variants[0] : null;
+      expect(entry.defaultVariant).toBe(expectedDefault);
+    }
+  });
+
+  it('uses the pride flags as the prideFlagWave variants, opening on rainbow', () => {
+    expect(VJ_GENERATOR_CATALOG.prideFlagWave.variants).toEqual([
+      ...VJ_PRIDE_FLAGS,
+    ]);
+    expect(VJ_GENERATOR_CATALOG.prideFlagWave.defaultVariant).toBe('rainbow');
+  });
+});
+
+describe('vj contract: v1 and v2 upgrade passes', () => {
+  it('keeps the three v1 effect flags in catalog order when all were on', () => {
+    const allOn = buildV1State();
+    allOn.effects = {
+      speed: 1,
+      isMirrored: true,
+      isMonochrome: true,
+      isHueCycling: true,
+      isStrobing: false,
+      isBlackout: false,
+      strobeStartedAt: null,
+    };
+    const effects = upgradeVjStageFieldsV1(allOn, NOW).effects as Record<
+      string,
+      unknown
+    >;
+    expect(Object.keys(effects.settings as object)).toEqual([
+      'monochrome',
+      'hueCycle',
+      'mirror',
+    ]);
+  });
+
+  it('keeps the v1 updatedAt and revision while filling the v2 defaults', () => {
+    const upgraded = upgradeVjStageFieldsV1(buildV1State(), NOW);
+    const defaults = createVjStageState('', NOW);
+    expect(upgraded.countdown).toEqual(defaults.countdown);
+    expect(upgraded.logo).toEqual(defaults.logo);
+    expect(upgraded.eventCard).toEqual(defaults.eventCard);
+    expect(upgraded.mix).toEqual(defaults.mix);
+    expect(upgraded.revision).toBe(4);
+    expect(upgraded.updatedAt).toBe(5000);
+  });
+
+  it('keeps a v2 group untouched inside a v1 record', () => {
+    const record = buildV1State();
+    const tempo = { bpm: 140, downbeatAt: 10, quantize: 'bar', source: 'tap' };
+    record.tempo = tempo;
+    record.transition = { mode: 'iris', length: { unit: 'beats', value: 4 } };
+    const upgraded = upgradeVjStageFieldsV1(record, NOW);
+    expect(upgraded.tempo).toBe(tempo);
+    expect(upgraded.transition).toEqual({
+      mode: 'iris',
+      length: { unit: 'beats', value: 4 },
+    });
+    expect(upgraded.shuffle).not.toHaveProperty('bpm');
+  });
+
+  it('hands a v2 record back as the same object', () => {
+    const record = createVjStageState('epoch', 100) as unknown as Record<
+      string,
+      unknown
+    >;
+    expect(upgradeVjStageFieldsV1(record, NOW)).toBe(record);
+  });
+
+  it('hands a v2 restore payload without liveSince back as the same object', () => {
+    const {
+      liveSince: _liveSince,
+      recentClipIds: _recentClipIds,
+      screenOverrides: _screenOverrides,
+      clipSequence: _clipSequence,
+      updatedAt: _updatedAt,
+      ...restore
+    } = createVjStageState('epoch', 100);
+    const record = restore as unknown as Record<string, unknown>;
+    expect(upgradeVjStageFieldsV1(record, NOW)).toBe(record);
+    expect(record).not.toHaveProperty('liveSince');
+  });
+
+  it('leaves the v1 input record as it was', () => {
+    const record = buildV1State();
+    const snapshot = JSON.stringify(record);
+    upgradeVjStageFieldsV1(record, NOW);
+    expect(JSON.stringify(record)).toBe(snapshot);
+  });
+
+  it('fills the default playback on a minimal record in the second pass', () => {
+    const record = { stageEpoch: 'epoch', revision: 1 };
+    expect(upgradeVjStageFieldsV2(record)).toEqual({
+      stageEpoch: 'epoch',
+      revision: 1,
+      setlistPlayback: createVjSetlistPlayback(false),
+    });
+  });
+
+  it('passes a v2 record without a playback through the first pass unchanged, then fills it in the second', () => {
+    const upgradedV1 = upgradeVjStageFieldsV2(
+      upgradeVjStageFieldsV1(buildV1State(), NOW),
+    );
+    expect(upgradedV1.tempo).toBeDefined();
+    const { setlistPlayback: _setlistPlayback, ...savedBeforeSequences } =
+      createVjStageState('epoch', 100);
+    const v2Record = savedBeforeSequences as unknown as Record<string, unknown>;
+    expect(upgradeVjStageFieldsV1(v2Record, NOW)).toBe(v2Record);
+    expect(upgradeVjStageFieldsV2(v2Record).setlistPlayback).toEqual(
+      createVjSetlistPlayback(false),
+    );
+  });
+});
+
+describe('vj contract: tempo helpers at 120 and 124 BPM', () => {
+  it('counts beats, bars and phase after the downbeat', () => {
+    expect(vjBeatPositionAt(buildTempo(), 10_000 + 5 * 500 + 250)).toEqual({
+      beatIndex: 5,
+      barIndex: 1,
+      beatInBar: 1,
+      phase: 0.5,
+    });
+  });
+
+  it('is negative and wraps beatInBar before the downbeat', () => {
+    const position = vjBeatPositionAt(buildTempo(), 10_000 - 500);
+    expect(position.beatIndex).toBe(-1);
+    expect(position.barIndex).toBe(-1);
+    expect(position.beatInBar).toBe(3);
+    expect(position.phase).toBe(0);
+    const earlier = vjBeatPositionAt(buildTempo(), 10_000 - 5 * 500 - 250);
+    expect(earlier.beatIndex).toBe(-6);
+    expect(earlier.barIndex).toBe(-2);
+    expect(earlier.beatInBar).toBe(2);
+    expect(earlier.phase).toBeCloseTo(0.5);
+  });
+
+  it('rounds the next beat and bar boundary to an integer ms at 124 BPM', () => {
+    const tempo = buildTempo({ bpm: 124, downbeatAt: 0 });
+    const nextBeat = vjNextBoundaryAt(tempo, 'beat', 1);
+    const nextBar = vjNextBoundaryAt(tempo, 'bar', 1);
+    expect(Number.isInteger(nextBeat)).toBe(true);
+    expect(Number.isInteger(nextBar)).toBe(true);
+    expect(nextBeat).toBe(484);
+    expect(nextBar).toBe(1935);
+  });
+
+  it('keeps the 150 ms lead on a bar and moves to the following bar when it is missed', () => {
+    const onBar = buildTempo({ downbeatAt: 0, quantize: 'bar' });
+    expect(vjQuantizedApplyAt(onBar, 1000)).toBe(2000);
+    expect(vjQuantizedApplyAt(onBar, 1900)).toBe(4000);
+  });
+
+  it('measures a transition in beats at 124 BPM', () => {
+    const fadeInBeats: VjTransition = {
+      mode: 'fade',
+      length: { unit: 'beats', value: 4 },
+    };
+    expect(vjTransitionLengthMs(fadeInBeats, buildTempo({ bpm: 124 }))).toBe(
+      1935,
+    );
+  });
+
+  it('answers a blackout fade in ms as written and 0 for a cut', () => {
+    const tempo = buildTempo();
+    const fadeInMs: VjTransition = {
+      mode: 'fade',
+      length: { unit: 'ms', value: 800 },
+    };
+    const cutInMs: VjTransition = {
+      mode: 'cut',
+      length: { unit: 'ms', value: 800 },
+    };
+    expect(vjBlackoutFadeMs(fadeInMs, tempo)).toBe(800);
+    expect(vjBlackoutFadeMs(cutInMs, tempo)).toBe(0);
+  });
+});
+
+const BEATS_16: VjStepDuration = { kind: 'beats', value: 16 };
+/** 16 beats at the default 124 BPM. */
+const BEATS_16_MS = 7742;
+const FOLLOW_OLD_IDS = [ITEM_A, ITEM_B, ITEM_C, ITEM_D];
+
+/** Plays from `state` with the given read; the clock moment is `NOW`. */
+function playFrom(
+  state: VjStageState,
+  read: VjSetlistRead | null,
+  isFlashConfirmed = false,
+): VjSetlistTransitionResult {
+  return vjSetlistSetPlayingTransition(state, {
+    isPlaying: true,
+    isFlashConfirmed,
+    read,
+    now: NOW,
+  });
+}
+
+/** The state after an edit of the active set list from `previousItemIds`. */
+function followedFrom(
+  state: VjStageState,
+  nextItemIds: string[],
+  previousItemIds: readonly string[] | null = FOLLOW_OLD_IDS,
+): VjStageState {
+  return vjSetlistFollowState(state, {
+    setlistId: SETLIST_ID,
+    previousItemIds,
+    read: { itemIds: nextItemIds, isLooping: false },
+  });
+}
+
+describe('vj sequences: moved step length, flash, select and Play cases', () => {
+  it('accepts every listed beat count and refuses NaN seconds and a beat count between listed ones', () => {
+    for (const beats of VJ_STEP_BEAT_COUNTS) {
+      expect(isVjStepDuration({ kind: 'beats', value: beats })).toBe(true);
+    }
+    expect(isVjStepDuration({ kind: 'seconds', value: Number.NaN })).toBe(
+      false,
+    );
+    expect(isVjStepDuration({ kind: 'beats', value: 12 })).toBe(false);
+  });
+
+  it('flashes through a flash-capable effect that is on and never through a steady one', () => {
+    const look = buildLook(false);
+    const withSetting = (
+      effectId: VjEffectId,
+      isOn: boolean,
+      amount: number,
+    ): VjSceneLook => ({
+      ...look,
+      effects: {
+        ...look.effects,
+        settings: { [effectId]: { isOn, amount, variant: null } },
+      },
+    });
+    expect(vjSceneLookFlashes(withSetting('glitch', true, 0.5))).toBe(true);
+    expect(vjSceneLookFlashes(withSetting('glitch', false, 0.5))).toBe(false);
+    expect(vjSceneLookFlashes(withSetting('monochrome', true, 1))).toBe(false);
+  });
+
+  it('answers vj_setlist_empty for an empty set list that is asked to play from no index', () => {
+    expect(
+      vjSetlistSelectTransition(buildState(), {
+        setlistId: SETLIST_ID,
+        index: null,
+        isPlaying: true,
+        isFlashConfirmed: false,
+        read: buildRead(null, { itemIds: [] }),
+      }),
+    ).toEqual(refusal('vj_setlist_empty'));
+  });
+
+  it('checks a select against its payload alone in every status of the old run', () => {
+    const read = buildRead(buildSceneStep(0, { look: buildLook(true) }));
+    for (const status of ['playing', 'paused', 'manual', 'finished'] as const) {
+      expect(
+        vjSetlistSelectTransition(
+          buildSequenceState(status, { isFlashConfirmed: true }),
+          {
+            setlistId: SETLIST_ID,
+            index: 0,
+            isPlaying: true,
+            isFlashConfirmed: false,
+            read,
+          },
+        ),
+      ).toEqual(refusal('vj_setlist_flash_unconfirmed'));
+    }
+  });
+
+  it('keeps the stored item id and measures a beats step when playing the manual step in place', () => {
+    const state = buildSequenceState(
+      'manual',
+      { itemId: ITEM_X },
+      { shuffle: buildShuffle({ isOn: true }) },
+    );
+    const transition = acceptedOf(
+      playFrom(
+        state,
+        buildRead(
+          buildSceneStep(1, {
+            look: buildLook(true),
+            duration: BEATS_16,
+          }),
+          { isLooping: true },
+        ),
+      ),
+    );
+    expect(transition.show).toBeNull();
+    expect(transition.nextState.shuffle.isOn).toBe(false);
+    expect(transition.nextState.setlistPlayback.status).toBe('playing');
+    expect(transition.nextState.setlistPlayback.itemId).toBe(ITEM_X);
+    expect(transition.nextState.setlistPlayback.isLooping).toBe(true);
+    expect(transition.nextState.setlistIndex).toBe(1);
+    expect(transition.clock).toEqual({
+      kind: 'start',
+      durationMs: BEATS_16_MS,
+      remainingMs: BEATS_16_MS,
+    });
+  });
+
+  it('pauses on a beats step at the tempo of the moment from every other status', () => {
+    for (const status of [
+      'paused',
+      'takenOver',
+      'finished',
+      'needsFlashConsent',
+    ] as const) {
+      const transition = acceptedOf(
+        vjSetlistStepTransition(
+          buildSequenceState(status, { pausedRemainingMs: null }),
+          {
+            direction: 'previous',
+            isFlashConfirmed: true,
+            read: buildRead(
+              buildSceneStep(0, {
+                look: buildLook(true),
+                duration: BEATS_16,
+              }),
+            ),
+          },
+        ),
+      );
+      expect(transition.show?.kind).toBe('scene');
+      expect(transition.nextState.setlistIndex).toBe(0);
+      expect(transition.nextState.setlistPlayback.status).toBe('paused');
+      expect(transition.nextState.setlistPlayback.pausedRemainingMs).toBe(
+        BEATS_16_MS,
+      );
+      expect(transition.nextState.setlistPlayback.stepDurationMs).toBe(
+        BEATS_16_MS,
+      );
+      expect(transition.clock).toEqual({ kind: 'clear' });
+    }
+  });
+
+  it('shows the last step for Previous from the first step with Loop', () => {
+    const transition = acceptedOf(
+      vjSetlistStepTransition(
+        buildSequenceState('manual', { isLooping: true }, { setlistIndex: 0 }),
+        {
+          direction: 'previous',
+          read: buildRead(buildClipStep(2), { isLooping: true }),
+        },
+      ),
+    );
+    expect(transition.nextState.setlistIndex).toBe(2);
+  });
+
+  it('matches an upper-case read set list id against the stored lower-case one', () => {
+    expect(
+      vjSetlistTimerTransition(
+        buildPlayingState(),
+        buildRead(buildClipStep(2), { setlistId: SETLIST_ID.toUpperCase() }),
+      ),
+    ).not.toBeNull();
+  });
+
+  it('nulls stepStartedAt and stepEndsAt on every accepted transition into playing from a running step', () => {
+    const steppedWhilePlaying = acceptedOf(
+      vjSetlistStepTransition(buildPlayingState(), {
+        direction: 'next',
+        read: buildRead(buildClipStep(2)),
+      }),
+    );
+    const byTimer = vjSetlistTimerTransition(
+      buildPlayingState(),
+      buildRead(buildClipStep(2)),
+    );
+    const bySelect = acceptedOf(
+      vjSetlistSelectTransition(buildPlayingState(), {
+        setlistId: SETLIST_ID,
+        index: 0,
+        isPlaying: true,
+        isFlashConfirmed: false,
+        read: buildRead(buildClipStep(0)),
+      }),
+    );
+    const byResume = acceptedOf(
+      playFrom(
+        buildSequenceState('paused', {
+          stepDurationMs: 8000,
+          pausedRemainingMs: 3000,
+        }),
+        null,
+      ),
+    );
+    expect(byTimer).not.toBeNull();
+    const nextStates = [
+      steppedWhilePlaying.nextState,
+      (byTimer as VjSetlistTransition).nextState,
+      bySelect.nextState,
+      byResume.nextState,
+    ];
+    for (const nextState of nextStates) {
+      expect(nextState.setlistPlayback.status).toBe('playing');
+      expect(nextState.setlistPlayback.stepStartedAt).toBeNull();
+      expect(nextState.setlistPlayback.stepEndsAt).toBeNull();
+    }
+  });
+
+  it('carries the full step length and no time left on every branch into playing', () => {
+    const playing = buildPlayingState();
+    const beatsStep = (index: number): VjSetlistStepRead =>
+      buildClipStep(index, { duration: BEATS_16 });
+    const byTimer = vjSetlistTimerTransition(playing, buildRead(beatsStep(2)));
+    expect(byTimer).not.toBeNull();
+    const nextStates = [
+      acceptedOf(
+        vjSetlistStepTransition(playing, {
+          direction: 'next',
+          read: buildRead(beatsStep(2)),
+        }),
+      ).nextState,
+      (byTimer as VjSetlistTransition).nextState,
+      acceptedOf(
+        vjSetlistSelectTransition(buildState(), {
+          setlistId: SETLIST_ID,
+          index: 0,
+          isPlaying: true,
+          isFlashConfirmed: false,
+          read: buildRead(beatsStep(0)),
+        }),
+      ).nextState,
+      acceptedOf(
+        playFrom(
+          buildSequenceState(
+            'takenOver',
+            { itemId: ITEM_A },
+            { setlistIndex: 0 },
+          ),
+          buildRead(beatsStep(1)),
+        ),
+      ).nextState,
+      acceptedOf(
+        playFrom(buildSequenceState('manual'), buildRead(beatsStep(1))),
+      ).nextState,
+      acceptedOf(
+        playFrom(
+          buildSequenceState('paused', {
+            stepDurationMs: BEATS_16_MS,
+            pausedRemainingMs: 3000,
+          }),
+          null,
+        ),
+      ).nextState,
+    ];
+    for (const nextState of nextStates) {
+      expect(nextState.setlistPlayback.status).toBe('playing');
+      expect(nextState.setlistPlayback.stepStartedAt).toBeNull();
+      expect(nextState.setlistPlayback.stepEndsAt).toBeNull();
+      expect(nextState.setlistPlayback.stepDurationMs).toBe(BEATS_16_MS);
+      expect(nextState.setlistPlayback.pausedRemainingMs).toBeNull();
+    }
+  });
+
+  it('resumes with the time left, else the full length, else 0', () => {
+    const resumeClockOf = (
+      stepDurationMs: number | null,
+      pausedRemainingMs: number | null,
+    ) =>
+      acceptedOf(
+        playFrom(
+          buildSequenceState('paused', { stepDurationMs, pausedRemainingMs }),
+          null,
+        ),
+      ).clock;
+    expect(resumeClockOf(8000, 3000)).toEqual({
+      kind: 'start',
+      durationMs: 8000,
+      remainingMs: 3000,
+    });
+    expect(resumeClockOf(8000, null)).toEqual({
+      kind: 'start',
+      durationMs: 8000,
+      remainingMs: 8000,
+    });
+    expect(resumeClockOf(null, null)).toEqual({
+      kind: 'start',
+      durationMs: 0,
+      remainingMs: 0,
+    });
+  });
+
+  it('keeps every other playback field when Play while playing stores a confirmation', () => {
+    const playing = buildPlayingState();
+    const transition = acceptedOf(playFrom(playing, null, true));
+    expect(transition.nextState.setlistPlayback).toEqual({
+      ...playing.setlistPlayback,
+      isFlashConfirmed: true,
+    });
+    expect(transition.clock).toEqual({ kind: 'keep' });
+  });
+});
+
+describe('vj sequences: moved takeover, follow and landing cases', () => {
+  it('takes over for each live source field and for the pack', () => {
+    const previous = buildPlayingState();
+    const patches: Partial<VjStageState>[] = [
+      { liveClipId: CLIP_ID },
+      { liveGeneratorId: 'plasma' },
+      { activePackId: PACK_ID },
+    ];
+    for (const patch of patches) {
+      expect(
+        vjSetlistTakeoverState(previous, { ...previous, ...patch })
+          .setlistPlayback.status,
+      ).toBe('takenOver');
+    }
+  });
+
+  it('does not take over again when another shuffle field changes while shuffle stays on', () => {
+    const turnedOn = buildPlayingState({
+      shuffle: buildShuffle({ isOn: true }),
+    });
+    const alreadyOn = vjSetlistTakeoverState(turnedOn, {
+      ...turnedOn,
+      shuffle: { ...turnedOn.shuffle, intervalValue: 4 },
+    });
+    expect(alreadyOn.setlistPlayback.status).toBe('playing');
+  });
+
+  it('keeps a running clock when the item id stays through an edit', () => {
+    const state = buildPlayingState({ setlistIndex: 2 }, { itemId: ITEM_C });
+    const result = followedFrom(state, [ITEM_C, ITEM_A, ITEM_B, ITEM_D]);
+    expect(result.setlistPlayback.status).toBe('playing');
+    expect(result.setlistPlayback.stepStartedAt).toBe(NOW);
+    expect(result.setlistPlayback.stepEndsAt).toBe(NOW + 8000);
+  });
+
+  it('follows an anchor that moved on the old list when the item id is null (rules 6 and 7)', () => {
+    const noItemId = (setlistIndex: number) =>
+      buildSequenceState('manual', { itemId: null }, { setlistIndex });
+    expect(
+      followedFrom(noItemId(2), [ITEM_C, ITEM_A, ITEM_B, ITEM_D]).setlistIndex,
+    ).toBe(0);
+    expect(followedFrom(noItemId(2), [ITEM_A, ITEM_D]).setlistIndex).toBe(0);
+    expect(followedFrom(noItemId(0), [ITEM_B, ITEM_D]).setlistIndex).toBeNull();
+  });
+
+  it('clamps with an unknown old list and a missing item id, and with a short old list (rule 8)', () => {
+    const withItemId = (setlistIndex: number | null, itemId: string) =>
+      buildSequenceState('manual', { itemId }, { setlistIndex });
+    expect(
+      followedFrom(
+        withItemId(2, ITEM_C),
+        [ITEM_A, ITEM_B, ITEM_D, ITEM_X],
+        null,
+      ).setlistIndex,
+    ).toBe(1);
+    expect(
+      followedFrom(withItemId(3, ITEM_C), [ITEM_A, ITEM_B], [ITEM_A, ITEM_B])
+        .setlistIndex,
+    ).toBe(1);
+    expect(
+      followedFrom(withItemId(null, ITEM_C), [ITEM_A, ITEM_B], null)
+        .setlistIndex,
+    ).toBeNull();
+  });
+
+  it('clamps with no item id and an old list shorter than the index (rule 9)', () => {
+    const state = buildSequenceState(
+      'manual',
+      { itemId: null },
+      { setlistIndex: 3 },
+    );
+    expect(followedFrom(state, [ITEM_A], [ITEM_A, ITEM_B]).setlistIndex).toBe(
+      0,
+    );
+  });
+
+  it('lands a step end rounded 1 ms late on its beat and one 3 ms late on the next beat', () => {
+    const beatTempo = buildTempo({
+      bpm: 120,
+      downbeatAt: 0,
+      quantize: 'beat',
+    });
+    expect(vjSetlistAdvanceApplyAt(beatTempo, 10_000, 9000)).toBe(10_000);
+    expect(vjSetlistAdvanceApplyAt(beatTempo, 10_001, 9000)).toBe(10_000);
+    expect(vjSetlistAdvanceApplyAt(beatTempo, 10_003, 9000)).toBe(10_500);
+  });
+});
+
+describe('vj sequences: moved restored playback cases', () => {
+  const restoreInput = (): VjSetlistRestoreInput => ({
+    read: buildRead(buildClipStep(1), { isLooping: true }),
+    setlistIndex: 1,
+    now: NOW,
+  });
+
+  it('restores a playing record at the edges of its check as manual with no clock', () => {
+    const failing: Array<Record<string, unknown>> = [
+      { stepStartedAt: 0, stepEndsAt: 600_001, stepDurationMs: 600_001 },
+      {
+        stepStartedAt: NOW + 600_001 - 8000,
+        stepEndsAt: NOW + 600_001,
+        stepDurationMs: 8000,
+      },
+      { stepStartedAt: '90000', stepEndsAt: 98_000, stepDurationMs: 8000 },
+      { stepStartedAt: 90_000, stepEndsAt: null, stepDurationMs: 8000 },
+      { stepStartedAt: 1, stepEndsAt: Number.MAX_VALUE, stepDurationMs: 8000 },
+    ];
+    for (const fields of failing) {
+      expect(
+        restoredVjSetlistPlayback(
+          { ...buildPlayback({ status: 'playing' }), ...fields },
+          restoreInput(),
+        ),
+      ).toEqual(
+        buildPlayback({ status: 'manual', itemId: ITEM_B, isLooping: true }),
+      );
+    }
+  });
+
+  it('keeps a paused record whose time left equals its full length', () => {
+    const paused = buildPlayback({
+      status: 'paused',
+      stepDurationMs: 8000,
+      pausedRemainingMs: 8000,
+    });
+    expect(restoredVjSetlistPlayback(paused, restoreInput()).status).toBe(
+      'paused',
+    );
+  });
+
+  it('restores a paused record with a fractional time left as manual with no clock', () => {
+    expect(
+      restoredVjSetlistPlayback(
+        {
+          ...buildPlayback({ status: 'paused' }),
+          stepDurationMs: 8000,
+          pausedRemainingMs: 1.5,
+        },
+        restoreInput(),
+      ),
+    ).toEqual(
+      buildPlayback({ status: 'manual', itemId: ITEM_B, isLooping: true }),
+    );
+  });
+
+  it('keeps a finished record length at both ends of the valid range', () => {
+    expect(
+      restoredVjSetlistPlayback(
+        { status: 'finished', stepDurationMs: 600_000 },
+        restoreInput(),
+      ).stepDurationMs,
+    ).toBe(600_000);
+    expect(
+      restoredVjSetlistPlayback(
+        { status: 'finished', stepDurationMs: 1 },
+        restoreInput(),
+      ).stepDurationMs,
+    ).toBe(1);
   });
 });

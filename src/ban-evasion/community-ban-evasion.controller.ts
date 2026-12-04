@@ -11,6 +11,7 @@ import {
 import { seconds, Throttle } from '@nestjs/throttler';
 import {
   ApiBadRequestResponse,
+  ApiConflictResponse,
   ApiCookieAuth,
   ApiCreatedResponse,
   ApiForbiddenResponse,
@@ -45,8 +46,10 @@ import { ListCommunityEscalationsQuery } from './dto/list-community-escalations.
  * that constrains it in the same folder as the route that serves them.
  *
  * ALL THREE ROUTES are owner, co-owner or moderator OF THIS COMMUNITY
- * (`resolveStaffCommunity`), never platform staff by role: a platform moderator
- * with no roster row here reads the same case on `/admin/ban-evasion`, in full.
+ * (`resolveStaffCommunityForRead` for the two reads, `resolveStaffCommunity`
+ * for the escalation). Platform staff by role gain no access here: a platform
+ * moderator with no roster row here reads the same case on
+ * `/admin/ban-evasion`, in full.
  *
  * There is no route here that declines, bars or holds anybody. The badge is one
  * bit for a human to weigh, and the escalation is a question.
@@ -156,11 +159,16 @@ export class CommunityBanEvasionController {
   })
   @ApiBadRequestResponse({ description: 'Malformed id or note.' })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
     description:
-      'Unknown slug, an archived community, or no such join request here.',
+      'Unknown slug, a taken-down community the caller is not staff of, or no such join request here.',
+  })
+  @ApiConflictResponse({
+    description:
+      'The community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   escalate(
     @CurrentUser() user: CurrentUserData,

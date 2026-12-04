@@ -2182,9 +2182,14 @@ export interface SafeSpaceDetailDTO extends SafeSpaceCardDTO {
   vouches: SafeSpaceVouchDTO[];
   glance: { label: string; value: string; accent?: boolean }[];
   address: string;
+  /** The 18+ category, as `DirectoryCardDTO.isAdultsOnly` reads it: an 18+
+   * space opens here like any listing, and the flag says which ones are. */
+  isAdultsOnly: boolean;
 }
 
 export interface RemovedSpaceDetailDTO extends RemovedSpaceCardDTO {
+  /** The 18+ category, as on `SafeSpaceDetailDTO`. */
+  isAdultsOnly: boolean;
   reasonLong: string[];
   timeline: { date: string; event: string }[];
   whatNow: string;
@@ -2334,6 +2339,7 @@ export function toSafeSpaceDetail(
     })),
     glance,
     address: listing.address,
+    isAdultsOnly: isAdultListing(listing.cats),
   };
 }
 
@@ -2341,6 +2347,7 @@ export function toRemovedSpaceDetail(listing: Listing): RemovedSpaceDetailDTO {
   const removal = listing.safeSpaceRemoval;
   return {
     ...toRemovedSpaceCard(listing),
+    isAdultsOnly: isAdultListing(listing.cats),
     reasonLong: removal?.reasonLong ?? [],
     timeline: removal?.timeline ?? [],
     whatNow: removal?.whatNow ?? '',

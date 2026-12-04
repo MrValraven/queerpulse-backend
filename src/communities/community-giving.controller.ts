@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, Put, UseGuards } from '@nestjs/common';
 import { Throttle, seconds } from '@nestjs/throttler';
 import {
   ApiBadRequestResponse,
+  ApiConflictResponse,
   ApiCookieAuth,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
@@ -80,11 +81,15 @@ export class CommunityGivingController {
   })
   @ApiForbiddenResponse({
     description:
-      'Owner or co-owner role required, or the account is restricted.',
+      'Owner or co-owner role required, the account is restricted, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
     description:
-      'Unknown slug, an archived community, or a private community the caller is outside of.',
+      'Unknown slug, a taken-down community the caller is not staff of, or a private community the caller is outside of.',
+  })
+  @ApiConflictResponse({
+    description:
+      'The community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   replace(
     @CurrentUser() user: CurrentUserData,

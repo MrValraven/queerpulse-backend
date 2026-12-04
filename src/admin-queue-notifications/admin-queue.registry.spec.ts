@@ -85,37 +85,37 @@ const EXPECTED: Record<
   },
   [AdminQueueKey.CommunityTagRequests]: {
     route: '/admin/community-tag-requests',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['communities'],
   },
   [AdminQueueKey.ReadingGroupProposals]: {
     route: '/admin/reading-group-proposals',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['communities'],
   },
   [AdminQueueKey.SafeSpaceNominations]: {
     route: '/admin/safe-spaces',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['directory_moderator'],
   },
   [AdminQueueKey.SafeSpaceFlags]: {
     route: '/admin/safe-spaces',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: [],
   },
   [AdminQueueKey.ListingSubmissions]: {
     route: '/admin/listings',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['directory_moderator'],
   },
   [AdminQueueKey.ListingClaims]: {
     route: '/admin/listings',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['directory_moderator'],
   },
   [AdminQueueKey.ListingEditSuggestions]: {
     route: '/admin/listings',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['directory_moderator'],
   },
   [AdminQueueKey.ResourceSuggestions]: {
@@ -155,7 +155,7 @@ const EXPECTED: Record<
   },
   [AdminQueueKey.GuideReviews]: {
     route: '/admin/resource-guides',
-    tier: UserRole.Admin,
+    tier: UserRole.Moderator,
     capabilities: ['resource_curator'],
   },
   [AdminQueueKey.CommunitySpaceRequests]: {
@@ -226,6 +226,25 @@ describe('ADMIN_QUEUE_REGISTRY', () => {
     expect(ADMIN_QUEUE_REGISTRY[AdminQueueKey.SafetyInquiries]).toEqual(
       ADMIN_QUEUE_REGISTRY[AdminQueueKey.Intakes],
     );
+  });
+
+  it('pages moderators about the eight queues whose pages they open (D8, D10)', () => {
+    // User decisions D8 and D10 (2026-12-04). The frontend route gate admits a
+    // moderator to these pages and every controller behind them is
+    // `@Roles(Moderator, Admin)`, so the bell pages both staff tiers.
+    const moderatorPagedQueues: readonly AdminQueueKey[] = [
+      AdminQueueKey.CommunityTagRequests,
+      AdminQueueKey.ReadingGroupProposals,
+      AdminQueueKey.SafeSpaceNominations,
+      AdminQueueKey.SafeSpaceFlags,
+      AdminQueueKey.ListingSubmissions,
+      AdminQueueKey.ListingClaims,
+      AdminQueueKey.ListingEditSuggestions,
+      AdminQueueKey.GuideReviews,
+    ];
+    for (const queueKey of moderatorPagedQueues) {
+      expect(ADMIN_QUEUE_REGISTRY[queueKey].tier).toBe(UserRole.Moderator);
+    }
   });
 
   it('keeps the legal register admin-only', () => {

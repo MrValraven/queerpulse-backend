@@ -340,3 +340,31 @@ export function restoredVjStageState(
     updatedAt: now,
   });
 }
+
+/** A restore adopted at revision 0: the canonical restored state and the set list read it follows (null with no active set list or no read). */
+export interface VjRestoreAdoption {
+  state: VjStageState;
+  setlistRead: VjSetlistRead | null;
+}
+
+/** Contract 7.13 adoption at revision 0: the canonical restored state and the
+ *  set list read whose item ids the stage keeps (sequences 5.4). Null when
+ *  the stage already moved past revision 0 or the payload is not an object. */
+export function adoptVjRestore(
+  current: VjStageState,
+  restoreState: unknown,
+  reads: VjLookupResults,
+  now: number,
+): VjRestoreAdoption | null {
+  if (current.revision !== 0 || !isRecord(restoreState)) {
+    return null;
+  }
+  const state = canonicalVjStageState(
+    restoredVjStageState(current, restoreState, reads, now),
+  );
+  const setlistRead =
+    state.activeSetlistId === null
+      ? null
+      : vjRestoreSetlistRead(restoreState, reads, now);
+  return { state, setlistRead };
+}

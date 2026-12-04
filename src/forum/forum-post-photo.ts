@@ -1,9 +1,9 @@
-import { BadRequestException } from '@nestjs/common';
 import { EntityManager, In } from 'typeorm';
 import { checkImageSlot } from '../storage/image-slot/check-image-slot';
 import { IMAGE_SLOT_POLICIES } from '../storage/image-slot/image-slot-policy';
 import { ForumPostPhotoDto, MAX_POST_PHOTOS } from './dto/forum-post-photo.dto';
 import { ForumPostPhoto } from './entities/forum-post-photo.entity';
+import { forumRefusal } from './forum-refusals';
 
 /**
  * A photo as the write paths hand it to the database: a bare storage key and
@@ -38,9 +38,7 @@ export function assertSinglePhotoSpelling(
   photos: ForumPostPhotoDto[] | undefined,
 ): void {
   if (image && photos && photos.length > 0) {
-    throw new BadRequestException(
-      'Send either image or photos, not both — photos replaces it',
-    );
+    throw forumRefusal('FORUM_POST_PHOTO_FIELDS_CONFLICT');
   }
 }
 

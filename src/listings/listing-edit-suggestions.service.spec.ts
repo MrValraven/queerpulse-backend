@@ -10,6 +10,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CreateEditSuggestionDto } from './dto/create-edit-suggestion.dto';
 import { ResolveEditSuggestionDto } from './dto/resolve-edit-suggestion.dto';
@@ -51,6 +52,7 @@ describe('ListingEditSuggestionsService', () => {
   let profiles: { find: jest.Mock };
   let notifications: { create: jest.Mock };
   let adminQueueNotifications: { announce: jest.Mock };
+  let contentModeration: { statesForAnyType: jest.Mock };
 
   beforeEach(async () => {
     listings = {
@@ -87,9 +89,12 @@ describe('ListingEditSuggestionsService', () => {
       announce: jest.fn().mockResolvedValue(undefined),
     };
 
+    contentModeration = { statesForAnyType: jest.fn(() => new Map()) };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ListingEditSuggestionsService,
+        { provide: ContentModerationService, useValue: contentModeration },
         { provide: getRepositoryToken(Listing), useValue: listings },
         {
           provide: getRepositoryToken(ListingEditSuggestion),
@@ -224,6 +229,32 @@ describe('ListingEditSuggestionsService', () => {
       await expect(
         service.submit('unknown-slug', 'member-1', dto),
       ).rejects.toThrow(NotFoundException);
+    });
+
+    it('answers a taken-down listing with the same 404 as a missing one (R3-07)', async () => {
+      listings.findOne.mockResolvedValue({
+        id: 'listing-1',
+        slug: 'galeria-lume',
+        ownerId: 'owner-1',
+      });
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['galeria-lume', { hidden: true, removed: false }]]),
+      );
+
+      const takenDownError: unknown = await service
+        .submit('galeria-lume', 'member-1', dto)
+        .catch((error: unknown) => error);
+      listings.findOne.mockResolvedValue(null);
+      const missingError: unknown = await service
+        .submit('galeria-lume', 'member-1', dto)
+        .catch((error: unknown) => error);
+
+      expect(takenDownError).toBeInstanceOf(NotFoundException);
+      expect((takenDownError as NotFoundException).getResponse()).toEqual(
+        (missingError as NotFoundException).getResponse(),
+      );
+      expect(suggestions.save).not.toHaveBeenCalled();
+      expect(adminQueueNotifications.announce).not.toHaveBeenCalled();
     });
 
     it('refuses an address suggestion for an online-only listing', async () => {

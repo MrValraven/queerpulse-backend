@@ -123,7 +123,7 @@ describe('VolunteeringService', () => {
     isSubcommunity: jest.Mock;
     refsByIds: jest.Mock;
     ownerOrModCommunityIdsForUser: jest.Mock;
-    isOwnerOrMod: jest.Mock;
+    isStaffOfStandingCommunity: jest.Mock;
     tierRefsByIds: jest.Mock;
     isMember: jest.Mock;
   };
@@ -214,7 +214,7 @@ describe('VolunteeringService', () => {
       // poster-scoped and the applicant guards fall through to the poster
       // check. The community-tier tests override these per case.
       ownerOrModCommunityIdsForUser: jest.fn().mockResolvedValue([]),
-      isOwnerOrMod: jest.fn().mockResolvedValue(false),
+      isStaffOfStandingCommunity: jest.fn().mockResolvedValue(false),
       // Default: no attributed community resolves a tier ref, so the private
       // attribution gate passes and the existing tests run unchanged. The
       // private-attribution cases override both per test.
@@ -2090,23 +2090,35 @@ describe('VolunteeringService', () => {
 
     it('lets an owner/mod of the attributed community list signups', async () => {
       opportunities.findOne.mockResolvedValue(communityOpportunity);
-      communityMembership.isOwnerOrMod.mockResolvedValue(true);
+      communityMembership.isStaffOfStandingCommunity.mockResolvedValue(true);
       signups.find.mockResolvedValue([]);
 
       await expect(service.listSignups('x', 'mod-1')).resolves.toEqual([]);
-      expect(communityMembership.isOwnerOrMod).toHaveBeenCalledWith(
-        'community-1',
-        'mod-1',
-      );
+      expect(
+        communityMembership.isStaffOfStandingCommunity,
+      ).toHaveBeenCalledWith('community-1', 'mod-1');
     });
 
     it('still rejects a plain member of the attributed community (403)', async () => {
       opportunities.findOne.mockResolvedValue(communityOpportunity);
-      communityMembership.isOwnerOrMod.mockResolvedValue(false);
+      communityMembership.isStaffOfStandingCommunity.mockResolvedValue(false);
 
       await expect(service.listSignups('x', 'member-1')).rejects.toBeInstanceOf(
         ForbiddenException,
       );
+    });
+
+    it('rejects the staff of a taken-down community (403)', async () => {
+      opportunities.findOne.mockResolvedValue(communityOpportunity);
+      // The helper answers false for staff of a community QueerPulse took down.
+      communityMembership.isStaffOfStandingCommunity.mockResolvedValue(false);
+
+      await expect(service.listSignups('x', 'mod-1')).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect(
+        communityMembership.isStaffOfStandingCommunity,
+      ).toHaveBeenCalledWith('community-1', 'mod-1');
     });
 
     it('never consults the roster for an opportunity with no community', async () => {
@@ -2120,7 +2132,9 @@ describe('VolunteeringService', () => {
       await expect(service.listSignups('x', 'intruder')).rejects.toBeInstanceOf(
         ForbiddenException,
       );
-      expect(communityMembership.isOwnerOrMod).not.toHaveBeenCalled();
+      expect(
+        communityMembership.isStaffOfStandingCommunity,
+      ).not.toHaveBeenCalled();
     });
   });
 
@@ -2410,7 +2424,9 @@ describe('VolunteeringService', () => {
         await expect(
           service.listSignups('mentor-qyc', 'outsider-1'),
         ).rejects.toThrow(NotFoundException);
-        expect(communityMembership.isOwnerOrMod).not.toHaveBeenCalled();
+        expect(
+          communityMembership.isStaffOfStandingCommunity,
+        ).not.toHaveBeenCalled();
         expect(signups.find).not.toHaveBeenCalled();
       });
 
@@ -2438,7 +2454,9 @@ describe('VolunteeringService', () => {
             SignupStatus.Accepted,
           ),
         ).rejects.toThrow(NotFoundException);
-        expect(communityMembership.isOwnerOrMod).not.toHaveBeenCalled();
+        expect(
+          communityMembership.isStaffOfStandingCommunity,
+        ).not.toHaveBeenCalled();
         expect(signups.findOne).not.toHaveBeenCalled();
       });
 
@@ -2469,7 +2487,9 @@ describe('VolunteeringService', () => {
             hours: 2,
           }),
         ).rejects.toThrow(NotFoundException);
-        expect(communityMembership.isOwnerOrMod).not.toHaveBeenCalled();
+        expect(
+          communityMembership.isStaffOfStandingCommunity,
+        ).not.toHaveBeenCalled();
         expect(signups.findOne).not.toHaveBeenCalled();
       });
 

@@ -26,6 +26,7 @@ import {
   ListingAccessibilityAnswerMap,
 } from './listing-accessibility';
 import { ADULT_LISTING_CATEGORY_SLUG } from './listing-categories';
+import { listingReadSql } from './listing-read-surfaces';
 import { toDirectoryCard } from './listing-response';
 
 /**
@@ -166,12 +167,11 @@ describe('DirectoryService directory partners', () => {
     return chain;
   };
 
-  /** Every `andWhere(condition, params)` call, as `[condition, params]`. */
-  const andWhereCalls = () =>
-    (queryBuilder['andWhere'] as jest.Mock).mock.calls as [
-      unknown,
-      Record<string, unknown>?,
-    ][];
+  /** The condition handed to the builder's `where`: the grid's visibility. */
+  const whereCondition = (): string => {
+    const [firstCall] = queryBuilder.where.mock.calls as [string][];
+    return firstCall?.[0] ?? '';
+  };
 
   /** The `where` object handed to `listings.find`. */
   const listingsWhere = (): Record<string, unknown> => {
@@ -369,26 +369,17 @@ describe('DirectoryService directory partners', () => {
     it('applies the grid visibility filters: live, unmoderated, closed or paused left out, 18+ left out', async () => {
       await service.searchListedListings('first', 20);
       expect(queryBuilder.where).toHaveBeenCalledWith(
-        'listing.status = :status',
-        { status: 'live' },
+        listingReadSql('directoryGrid', 'listing'),
       );
-      const conditions = andWhereCalls().map(([condition]) =>
-        String(condition),
+      const condition = whereCondition();
+      expect(condition).toContain(`"listing"."status" = 'live'`);
+      expect(condition).toContain('NOT EXISTS');
+      expect(condition).toContain('"content_moderation"');
+      expect(condition).toContain('"listing"."is_hidden_by_owner" = false');
+      expect(condition).toContain(
+        `"listing"."operating_state" <> 'permanently_closed'`,
       );
-      expect(
-        conditions.some(
-          (condition) =>
-            condition.includes('NOT EXISTS') &&
-            condition.includes('"content_moderation"'),
-        ),
-      ).toBe(true);
-      expect(conditions).toContain('listing.isHiddenByOwner = false');
-      expect(conditions).toContain(
-        'listing.operatingState != :permanentlyClosedState',
-      );
-      expect(conditions).toContain(
-        'NOT (:adultCategory = ANY("listing"."cats"))',
-      );
+      expect(condition).toContain(`NOT ('intimacy' = ANY("listing"."cats"))`);
     });
 
     it('leaves searchByText answering the same rows without the id', async () => {

@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { ContentModerationModule } from '../content-moderation/content-moderation.module';
 import { ListingCoManager } from '../listings/entities/listing-co-manager.entity';
 import { Listing } from '../listings/entities/listing.entity';
 import { NotificationsModule } from '../notifications/notifications.module';
@@ -36,6 +37,9 @@ import { SafeSpaceVouchesService } from './safe-space-vouches.service';
     // owner. `NotificationsModule` imports only `SocialModule` + TypeORM, so it
     // never reaches back here — no cycle, plain import.
     NotificationsModule,
+    // `resolveVouchableSpace` reads the takedown of the space it resolves. The
+    // module imports only TypeORM, so no cycle.
+    ContentModerationModule,
   ],
   controllers: [SafeSpaceVouchesController],
   providers: [SafeSpaceVouchesService, SafeSpaceVisitsService],

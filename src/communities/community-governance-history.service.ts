@@ -3,13 +3,14 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { MemberLookup, MemberRef } from '../common/member-ref';
 import { Paginated, normalizePage, paginate } from '../common/pagination';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Profile } from '../users/entities/profile.entity';
 import {
   CommunityGovernanceLogEntryDTO,
   toCommunityGovernanceLogEntry,
 } from './community-governance-history-response';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
-import { resolveStaffCommunity } from './community-staff-access';
+import { resolveStaffCommunityForRead } from './community-staff-access';
 import { ListCommunityGovernanceLogQuery } from './dto/list-community-governance-log.query';
 import { CommunityMember } from './entities/community-member.entity';
 import { Community } from './entities/community.entity';
@@ -45,17 +46,21 @@ export class CommunityGovernanceHistoryService {
     @InjectRepository(Profile)
     private readonly profiles: Repository<Profile>,
     private readonly governanceLog: CommunityGovernanceLogService,
+    // The staff read resolver asks whether a moderator took the community down.
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
    * One page of this community's governance trail, newest first, for its
    * owner, co-owners and moderators.
    *
-   * Authorization is `resolveStaffCommunity` verbatim (404 for an unknown or
-   * archived slug, 403 for anyone else including a plain member), which is the
-   * same owner/co-owner/mod tier every other staff route in this module uses.
-   * It is not reimplemented here: one definition of "this community's staff"
-   * is the point of that file.
+   * Authorization is `resolveStaffCommunityForRead` verbatim: 404 for an
+   * unknown or archived slug and for a non-staff caller of a taken-down
+   * community, 403 for anyone else off the staff tier including a plain
+   * member. Staff keep reading the trail of a taken-down community. This is
+   * the same owner/co-owner/mod tier every other staff route in this module
+   * uses, and it is not reimplemented here: one definition of "this
+   * community's staff" is the point of that file.
    *
    * Actor and target names resolve through ONE batched
    * `MemberLookup.byUserIds` call per page, covering every entry at once. A
@@ -72,11 +77,12 @@ export class CommunityGovernanceHistoryService {
     userId: string,
     query: ListCommunityGovernanceLogQuery,
   ): Promise<Paginated<CommunityGovernanceLogEntryDTO>> {
-    const { community } = await resolveStaffCommunity(
+    const { community } = await resolveStaffCommunityForRead(
       this.communities,
       this.members,
       slug,
       userId,
+      this.contentModeration,
     );
 
     const queryBuilder = this.governanceLog.entriesForCommunity(community.id);

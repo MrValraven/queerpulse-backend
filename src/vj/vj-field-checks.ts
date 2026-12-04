@@ -16,6 +16,7 @@ import {
   VJ_OVERLAY_POSITIONS,
   VJ_OVERLAY_SIZES,
   VJ_OVERLAY_STYLES,
+  VJ_RENDER_MODES,
   VJ_SPEEDS,
   VJ_SPEED_DECIMALS,
   VJ_SPEED_MAX,
@@ -38,6 +39,7 @@ import type {
   VjOverlayPosition,
   VjOverlaySize,
   VjOverlayStyle,
+  VjRenderMode,
   VjSocketErrorCode,
   VjSpeed,
   VjSpeedPreset,
@@ -288,6 +290,11 @@ export function isVjSpeed(value: unknown): value is VjSpeed {
 /** Whether a value is one of the preset speeds in `VJ_SPEEDS`. */
 export function isVjSpeedPreset(value: unknown): value is VjSpeedPreset {
   return isOneOf<VjSpeedPreset>(VJ_SPEEDS, value);
+}
+
+/** Whether a value is one of the screen render modes in `VJ_RENDER_MODES`. */
+export function isVjRenderMode(value: unknown): value is VjRenderMode {
+  return isOneOf<VjRenderMode>(VJ_RENDER_MODES, value);
 }
 
 /** A transition length: exactly `unit` and `value`; 'ms' an integer 0..4000,

@@ -3,6 +3,7 @@ import {
   ListingOperatingState,
   ListingStatus,
 } from './entities/listing.entity';
+import { listingReadFailingFacts } from './listing-read-surfaces';
 
 /**
  * PRD-434. Where a suggested place stands, in the suggester's words. The
@@ -54,8 +55,8 @@ export interface MySuggestedListingDTO {
   holder: MySuggestedListingHolder;
   /**
    * The public directory slug, set only while the public page resolves: the
-   * listing is live and its owner has not hidden it. Null otherwise, so the
-   * client never links to a page that would 404.
+   * listing is live, its owner has not hidden it and no moderator took it
+   * down. Null otherwise, so the client never links to a page that would 404.
    */
   publicSlug: string | null;
   /** True once the business reported it shut for good (still browsable). */
@@ -64,6 +65,13 @@ export interface MySuggestedListingDTO {
   suggestedAt: string;
 }
 
+/**
+ * `isTakenDown` is the moderator takedown answer for this row. The caller
+ * reads it once for the whole page (`LISTING_MODERATION_SUBJECT.takenDownAmong`)
+ * and passes each row's answer in, so this mapper never reads moderation. A
+ * taken-down listing gets no `publicSlug`, and when another business holds it
+ * the suggester sees `with_business` and nothing about its state.
+ */
 export function toMySuggestedListingDTO(
   listing: Pick<
     Listing,
@@ -78,9 +86,13 @@ export function toMySuggestedListingDTO(
     | 'createdAt'
   >,
   viewerId: string,
+  isTakenDown: boolean,
 ): MySuggestedListingDTO {
+  // The `mySuggestionLink` row of `LISTING_READ_SURFACES`: live, shown and no
+  // takedown, the takedown arriving as `isTakenDown`.
   const isPubliclyVisible =
-    listing.status === ListingStatus.Live && !listing.isHiddenByOwner;
+    listingReadFailingFacts('mySuggestionLink', listing, isTakenDown).length ===
+    0;
   const holder: MySuggestedListingHolder =
     listing.ownerId === null
       ? 'platform'

@@ -6,7 +6,8 @@ import {
 } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { DataSource, EntityManager, FindOperator } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
+import { DEFAULT_LIST_LIMIT } from '../common/pagination';
 import {
   resetImageUrlBaseForTesting,
   setImageUrlBase,
@@ -35,6 +36,7 @@ import {
   ListingStatus,
   SafeSpaceStatus,
 } from './entities/listing.entity';
+import { listingReadSql } from './listing-read-surfaces';
 
 /**
  * Covers the member-facing write paths added to the directory: editing your
@@ -756,18 +758,17 @@ describe('DirectoryService', () => {
       await service.searchByText('lux', 6);
 
       expect(directoryQuery.where).toHaveBeenCalledWith(
-        'listing.status = :status',
-        { status: ListingStatus.Live },
+        listingReadSql('directoryGrid', 'listing'),
       );
+      const [[visibility]] = directoryQuery.where.mock.calls as [[string]];
+      expect(visibility).toContain(
+        `"listing"."status" = '${ListingStatus.Live}'`,
+      );
+      expect(visibility).toContain('content_moderation');
+      expect(visibility).toContain('"listing"."is_hidden_by_owner" = false');
       const predicates = directoryQuery.andWhere.mock.calls.map(
         (call: unknown[]) => String(call[0]),
       );
-      expect(
-        predicates.some((predicate) =>
-          predicate.includes('content_moderation'),
-        ),
-      ).toBe(true);
-      expect(predicates).toContain('listing.isHiddenByOwner = false');
       expect(predicates).toContain(
         `${foldedHaystack('listing', ['name', 'blurb', 'hood'])} LIKE ${foldedSearchTerm('term')} ESCAPE '\\'`,
       );
@@ -864,33 +865,52 @@ describe('DirectoryService', () => {
         ...overrides,
       }) as unknown as Listing;
 
-    // Evaluates one TypeORM `find` condition against an in-memory value. It
-    // covers the operators this read uses (`Not`, `In`, `ArrayContains`) plus
-    // plain equality, so the spec asserts which rows the query admits and
-    // stays independent of how the `where` object happens to be spelled.
-    const matchesCondition = (actual: unknown, condition: unknown): boolean => {
-      if (condition instanceof FindOperator) {
-        if (condition.type === 'not') {
-          return !matchesCondition(
-            actual,
-            (condition.child as unknown) ?? condition.value,
-          );
-        }
-        if (condition.type === 'in') {
-          return (condition.value as unknown[]).includes(actual);
-        }
-        if (condition.type === 'arrayContains') {
-          const wantedEntries = condition.value as unknown[];
-          return (
-            Array.isArray(actual) &&
-            wantedEntries.every((entry) =>
-              (actual as unknown[]).includes(entry),
-            )
-          );
-        }
-        throw new Error(`Spec matcher lacks operator "${condition.type}"`);
+    type StripQueryStub = Record<
+      'where' | 'andWhere' | 'orderBy' | 'take' | 'getMany',
+      jest.Mock
+    >;
+    let stripQuery: StripQueryStub;
+
+    // Evaluates the strip's query against an in-memory row: the visibility
+    // text handed to `where` (the `runByMemberStrip` facts, takedown aside,
+    // which the database answers) and each `andWhere` condition the read adds.
+    // An `andWhere` text this matcher does not know throws, so the spec
+    // asserts which rows the query admits and stays independent of how the
+    // builder calls are chained.
+    const isAdmittedByStripQuery = (listing: Listing): boolean => {
+      const [[visibilityText]] = stripQuery.where.mock.calls as [[string]];
+      if (visibilityText !== listingReadSql('runByMemberStrip', 'listing')) {
+        throw new Error('Spec matcher lacks the strip visibility text');
       }
-      return actual === condition;
+      const isVisible =
+        listing.status === ListingStatus.Live &&
+        !listing.isHiddenByOwner &&
+        listing.operatingState !== ListingOperatingState.PermanentlyClosed &&
+        !listing.cats.includes('intimacy');
+      const conditionCalls = stripQuery.andWhere.mock.calls as [
+        string,
+        Record<string, unknown>,
+      ][];
+      return (
+        isVisible &&
+        conditionCalls.every(([conditionText, parameters]) => {
+          if (conditionText === 'listing.ownerId = :ownerUserId') {
+            return listing.ownerId === parameters.ownerUserId;
+          }
+          if (conditionText === 'listing.linkToProfile = :isLinkedToProfile') {
+            return listing.linkToProfile === parameters.isLinkedToProfile;
+          }
+          if (
+            conditionText ===
+            'listing.visibility NOT IN (:...hiddenOwnerVisibilities)'
+          ) {
+            return !(parameters.hiddenOwnerVisibilities as string[]).includes(
+              listing.visibility,
+            );
+          }
+          throw new Error(`Spec matcher lacks condition "${conditionText}"`);
+        })
+      );
     };
 
     beforeEach(() => {
@@ -906,20 +926,36 @@ describe('DirectoryService', () => {
       Object.assign(profiles, {
         createQueryBuilder: jest.fn().mockReturnValue(slugQuery),
       });
-      Object.assign(listings, {
-        find: jest.fn(({ where }: { where: Record<string, unknown> }) =>
-          Promise.resolve(
-            storedListings.filter((listing) =>
-              Object.entries(where).every(([field, condition]) =>
-                matchesCondition(
-                  (listing as unknown as Record<string, unknown>)[field],
-                  condition,
-                ),
-              ),
-            ),
-          ),
+      const chain = (): jest.Mock =>
+        jest.fn(() => stripQuery as unknown as object);
+      stripQuery = {
+        where: chain(),
+        andWhere: chain(),
+        orderBy: chain(),
+        take: chain(),
+        getMany: jest.fn(() =>
+          Promise.resolve(storedListings.filter(isAdmittedByStripQuery)),
         ),
+      };
+      Object.assign(listings, {
+        createQueryBuilder: jest.fn().mockReturnValue(stripQuery),
       });
+    });
+
+    it('carries the takedown in the query and takes a full page of what is left', async () => {
+      storedListings = [ownedListing({})];
+
+      await service.listByMemberSlug(OWNER_SLUG);
+
+      const [[visibilityText]] = stripQuery.where.mock.calls as [[string]];
+      expect(visibilityText).toBe(
+        listingReadSql('runByMemberStrip', 'listing'),
+      );
+      expect(visibilityText).toContain('content_moderation');
+      expect(stripQuery.take).toHaveBeenCalledWith(DEFAULT_LIST_LIMIT);
+      // The takedown is the query's, so no row is dropped after `take`.
+      expect(contentModeration.statesFor).not.toHaveBeenCalled();
+      expect(contentModeration.statesForAnyType).not.toHaveBeenCalled();
     });
 
     it('lists a live listing whose owner is public and linked to the profile', async () => {
@@ -1032,6 +1068,69 @@ describe('DirectoryService', () => {
       const cards = await service.listByMemberSlug(OWNER_SLUG);
 
       expect(cards.map((card) => card.slug)).toEqual(['lux-cafe']);
+    });
+  });
+
+  /**
+   * `listPartnerSpaces` and `listSafeSpaces` apply every listing read fact in
+   * the query (`partnerSpaces`, `safeSpacesHub`), so a taken-down listing
+   * never uses up a slot of `take` and a page cannot come back short.
+   */
+  describe('partner spaces and safe spaces hub read in one query', () => {
+    let hubQuery: Record<
+      'where' | 'andWhere' | 'orderBy' | 'take' | 'getMany',
+      jest.Mock
+    >;
+
+    beforeEach(() => {
+      const chain = (): jest.Mock =>
+        jest.fn(() => hubQuery as unknown as object);
+      hubQuery = {
+        where: chain(),
+        andWhere: chain(),
+        orderBy: chain(),
+        take: chain(),
+        getMany: jest.fn().mockResolvedValue([]),
+      };
+      Object.assign(listings, {
+        createQueryBuilder: jest.fn().mockReturnValue(hubQuery),
+      });
+    });
+
+    it('carries the takedown in the partner spaces query and drops nothing after take', async () => {
+      await service.listPartnerSpaces();
+
+      expect(hubQuery.where).toHaveBeenCalledWith(
+        listingReadSql('partnerSpaces', 'listing'),
+      );
+      const [[visibilityText]] = hubQuery.where.mock.calls as [[string]];
+      expect(visibilityText).toContain('content_moderation');
+      expect(hubQuery.andWhere).toHaveBeenCalledWith(
+        'listing.isPartneredWithQueerpulse = :isPartnered',
+        { isPartnered: true },
+      );
+      expect(hubQuery.orderBy).toHaveBeenCalledWith('listing.name', 'ASC');
+      expect(hubQuery.take).toHaveBeenCalledWith(DEFAULT_LIST_LIMIT);
+      expect(contentModeration.statesFor).not.toHaveBeenCalled();
+      expect(contentModeration.statesForAnyType).not.toHaveBeenCalled();
+    });
+
+    it('carries the takedown in the safe spaces hub query and drops nothing after take', async () => {
+      await service.listSafeSpaces();
+
+      expect(hubQuery.where).toHaveBeenCalledWith(
+        listingReadSql('safeSpacesHub', 'listing'),
+      );
+      const [[visibilityText]] = hubQuery.where.mock.calls as [[string]];
+      expect(visibilityText).toContain('content_moderation');
+      expect(hubQuery.andWhere).toHaveBeenCalledWith(
+        'listing.safeSpaceStatus <> :noSafeSpaceStatus',
+        { noSafeSpaceStatus: SafeSpaceStatus.None },
+      );
+      expect(hubQuery.orderBy).toHaveBeenCalledWith('listing.name', 'ASC');
+      expect(hubQuery.take).toHaveBeenCalledWith(DEFAULT_LIST_LIMIT);
+      expect(contentModeration.statesFor).not.toHaveBeenCalled();
+      expect(contentModeration.statesForAnyType).not.toHaveBeenCalled();
     });
   });
 

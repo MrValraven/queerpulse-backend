@@ -46,11 +46,11 @@ import {
 
 /** The 404 every route shares for an unknown slug or a private outsider. */
 const COMMUNITY_NOT_FOUND_DESCRIPTION =
-  'Unknown slug, or a private community the caller is outside of (uncoded `Community not found`).';
+  'Unknown slug, or a private community the caller is outside of (`COMMUNITY_NOT_FOUND`, message `Community not found`).';
 
 /** The 404 every write shares: the read cases plus an archived community. */
 const COMMUNITY_NOT_FOUND_ON_WRITE_DESCRIPTION =
-  'Unknown slug, an archived community, or a private community the caller is outside of (uncoded `Community not found`).';
+  'Unknown slug, an archived community, or a private community the caller is outside of (`COMMUNITY_NOT_FOUND`, message `Community not found`).';
 
 /** The 400 every route answers inside a space, after the access check passes. */
 const SPACE_DESCRIPTION =

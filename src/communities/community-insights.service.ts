@@ -110,8 +110,8 @@ export class CommunityInsightsService {
   ): Promise<CommunityInsightsResponse> {
     // 404-before-403 private-tier existence gate and the owner/co-owner/mod
     // role check both live in one place now: see
-    // `CommunityMembershipService.assertOwnerOrModBySlug`.
-    const communityId = await this.membership.assertOwnerOrModBySlug(
+    // `CommunityMembershipService.assertStaffForReadBySlug`.
+    const communityId = await this.membership.assertStaffForReadBySlug(
       slug,
       userId,
     );

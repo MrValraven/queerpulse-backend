@@ -11,6 +11,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, In, IsNull } from 'typeorm';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import { enforceCommunityAct } from '../communities/community-act-gate';
 import { CommunityMembershipService } from '../communities/community-membership.service';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import { TopicPostLinkService } from '../content/topic-post-link.service';
@@ -49,7 +50,6 @@ import {
 } from './forum-community-closure';
 import {
   assertThreadCommunityNotArchived,
-  FORUM_COMMUNITY_ARCHIVED_CODE,
   FORUM_THREAD_VISIBLE_SQL,
   ForumThreadsService,
   forumOpNotTakenDownSql,
@@ -177,20 +177,55 @@ function communityAccessQbStub(hasMatch: boolean): CommunityAccessQbStub {
 /**
  * The community row the read gate (`isCommunityThreadHiddenFrom`) and the
  * reply gate (`assertCanReplyInThread`) load through
- * `threads.manager.findOne(Community, ...)`. Defaults to a live, public,
- * top-level community.
+ * `threads.manager.findOne(Community, ...)`. Defaults to a live, unfrozen,
+ * public, top-level community.
  */
 function communityRow(
   overrides: Partial<Community> = {},
-): Pick<Community, 'id' | 'slug' | 'parentId' | 'archivedAt' | 'accessTier'> {
+): Pick<
+  Community,
+  'id' | 'slug' | 'parentId' | 'archivedAt' | 'frozenAt' | 'accessTier'
+> {
   return {
     id: 'community-1',
     slug: 'lisbon-hikers',
     parentId: null,
     archivedAt: null,
+    frozenAt: null,
     accessTier: AccessTier.Public,
     ...overrides,
   };
+}
+
+/**
+ * A stand-in for `CommunityMembershipService.assertForumContributorBySlug`
+ * that runs the real `contributeToForum` act on the given community, the
+ * caller's role and the takedown state, so a thread-create case pins the
+ * gate's codes and their order.
+ */
+function forumContributorGate(
+  community: ReturnType<typeof communityRow>,
+  role: RosterRole | null,
+  isTakenDown = false,
+): () => Promise<string> {
+  return async () => {
+    await enforceCommunityAct('contributeToForum', {
+      community,
+      role,
+      isTakenDown: () => Promise.resolve(isTakenDown),
+    });
+    return community.id;
+  };
+}
+
+/** The 409 every write in an archived community answers (D1). */
+async function expectCommunityArchivedRefusal(
+  attempt: Promise<unknown>,
+): Promise<void> {
+  await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+  await expect(attempt).rejects.toMatchObject({
+    response: { code: 'COMMUNITY_ARCHIVED' },
+  });
 }
 
 /**
@@ -435,12 +470,13 @@ describe('ForumThreadsService', () => {
     unsubscribe: jest.Mock;
     markRead: jest.Mock;
   };
-  // Community roster lookups: `assertMemberBySlug` on create and `isMember`
-  // on the reply gate (PRD-407 pins that cross-posting leaves it closed).
-  // `isOwnerOrMod` backs the community takedown gate on writes, and
-  // `effectiveRole` the read gate (`isCommunityThreadHiddenFrom`).
+  // Community roster lookups: `assertForumContributorBySlug` on create and
+  // `isMember` on the reply gate (PRD-407 pins that cross-posting leaves it
+  // closed). `isOwnerOrMod` backs the takedown and freeze exemptions on the
+  // reply gate, and `effectiveRole` the read gate
+  // (`isCommunityThreadHiddenFrom`).
   let membership: {
-    assertMemberBySlug: jest.Mock;
+    assertForumContributorBySlug: jest.Mock;
     isMember: jest.Mock;
     slugById: jest.Mock;
     isOwnerOrMod: jest.Mock;
@@ -612,7 +648,7 @@ describe('ForumThreadsService', () => {
     };
 
     membership = {
-      assertMemberBySlug: jest.fn(),
+      assertForumContributorBySlug: jest.fn(),
       // Roster check behind `assertCanReplyInThread`. Default: on the roster.
       isMember: jest.fn().mockResolvedValue(true),
       // The takedown gate's slug lookup and staff exemption. Default: a known
@@ -3578,7 +3614,7 @@ describe('ForumThreadsService', () => {
       // The probe runs after the thread has committed. A rejection must not
       // turn a posted thread into a 500 (a retry would post it twice), so it
       // answers "not forum-wide", the privacy-safe reading.
-      membership.assertMemberBySlug.mockResolvedValue('community-1');
+      membership.assertForumContributorBySlug.mockResolvedValue('community-1');
       threads.manager.createQueryBuilder.mockReturnValue({
         where: jest.fn().mockReturnThis(),
         andWhere: jest.fn().mockReturnThis(),
@@ -3758,36 +3794,139 @@ describe('ForumThreadsService', () => {
       expect(contentModeration.stateFor).not.toHaveBeenCalled();
     });
 
+    const startThread = (): Promise<unknown> =>
+      service.create('author-1', {
+        title: 'Hello, World!',
+        body: 'First post body',
+        category: 'general',
+        communitySlug: 'lisbon-hikers',
+      });
+
     it('create 404s a member starting a thread in the community', async () => {
-      membership.assertMemberBySlug.mockResolvedValue('community-1');
-      await expect(
-        service.create('author-1', {
-          title: 'Hello, World!',
-          body: 'First post body',
-          category: 'general',
-          communitySlug: 'lisbon-hikers',
-        }),
-      ).rejects.toBeInstanceOf(NotFoundException);
-      expect(contentModeration.stateFor).toHaveBeenCalledWith(
-        'community',
+      membership.assertForumContributorBySlug.mockImplementation(
+        forumContributorGate(communityRow(), RosterRole.Member, true),
+      );
+
+      const attempt = startThread();
+
+      await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
+      expect(membership.assertForumContributorBySlug).toHaveBeenCalledWith(
         'lisbon-hikers',
+        'author-1',
       );
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
+    it('create 404s a caller off the roster before the roster refusal (R3-09)', async () => {
+      membership.assertForumContributorBySlug.mockImplementation(
+        forumContributorGate(communityRow(), null, true),
+      );
+
+      const attempt = startThread();
+
+      await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
     it('create lets the community staff start a thread', async () => {
-      membership.assertMemberBySlug.mockResolvedValue('community-1');
-      membership.isOwnerOrMod.mockResolvedValue(true);
+      membership.assertForumContributorBySlug.mockImplementation(
+        forumContributorGate(communityRow(), RosterRole.Mod, true),
+      );
       profiles.find.mockResolvedValue([baseProfile()]);
-      await expect(
-        service.create('author-1', {
-          title: 'Hello, World!',
-          body: 'First post body',
-          category: 'general',
-          communitySlug: 'lisbon-hikers',
-        }),
-      ).resolves.toBeDefined();
+
+      await expect(startThread()).resolves.toBeDefined();
       expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // D1 and D2 on thread create: an archived community answers 409
+  // `COMMUNITY_ARCHIVED`, a frozen one 403 `COMMUNITY_UNDER_REVIEW_FROZEN` to
+  // everyone but its staff, through the `contributeToForum` act.
+  // ---------------------------------------------------------------------------
+  describe('archived or frozen community on thread create', () => {
+    const startThread = (): Promise<unknown> =>
+      service.create('author-1', {
+        title: 'Hello, World!',
+        body: 'First post body',
+        category: 'general',
+        communitySlug: 'lisbon-hikers',
+      });
+
+    it('create answers a member of an archived community with 409 COMMUNITY_ARCHIVED', async () => {
+      membership.assertForumContributorBySlug.mockImplementation(
+        forumContributorGate(
+          communityRow({ archivedAt: new Date('2026-11-01') }),
+          RosterRole.Member,
+        ),
+      );
+
+      await expectCommunityArchivedRefusal(startThread());
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('create answers the owner of an archived community with 409 COMMUNITY_ARCHIVED too', async () => {
+      membership.assertForumContributorBySlug.mockImplementation(
+        forumContributorGate(
+          communityRow({ archivedAt: new Date('2026-11-01') }),
+          RosterRole.Owner,
+        ),
+      );
+
+      await expectCommunityArchivedRefusal(startThread());
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('create refuses a member of a frozen community with 403 COMMUNITY_UNDER_REVIEW_FROZEN', async () => {
+      membership.assertForumContributorBySlug.mockImplementation(
+        forumContributorGate(
+          communityRow({ frozenAt: new Date('2026-11-20') }),
+          RosterRole.Member,
+        ),
+      );
+
+      const attempt = startThread();
+
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_UNDER_REVIEW_FROZEN' },
+      });
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('create lets a moderator of a frozen community start a thread', async () => {
+      membership.assertForumContributorBySlug.mockImplementation(
+        forumContributorGate(
+          communityRow({ frozenAt: new Date('2026-11-20') }),
+          RosterRole.Mod,
+        ),
+      );
+      profiles.find.mockResolvedValue([baseProfile()]);
+
+      await expect(startThread()).resolves.toBeDefined();
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('create refuses a caller off the roster of a frozen community with the roster code', async () => {
+      membership.assertForumContributorBySlug.mockImplementation(
+        forumContributorGate(
+          communityRow({ frozenAt: new Date('2026-11-20') }),
+          null,
+        ),
+      );
+
+      const attempt = startThread();
+
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_ROSTER_MEMBERSHIP_REQUIRED' },
+      });
     });
   });
 
@@ -3796,34 +3935,31 @@ describe('ForumThreadsService', () => {
   // from anyone, and a thread whose community row is gone takes none either.
   // ---------------------------------------------------------------------------
   describe('archived or missing community on the reply gate', () => {
-    it('assertCanReplyInThread refuses a member of an archived community with its reason code', async () => {
+    it('assertCanReplyInThread answers a member of an archived community with 409 COMMUNITY_ARCHIVED', async () => {
       threads.manager.findOne.mockResolvedValue(
         communityRow({ archivedAt: new Date('2026-11-01') }),
       );
 
-      const attempt = service.assertCanReplyInThread(
-        baseThread({ communityId: 'community-1' }),
-        'member-1',
+      await expectCommunityArchivedRefusal(
+        service.assertCanReplyInThread(
+          baseThread({ communityId: 'community-1' }),
+          'member-1',
+        ),
       );
-
-      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
-      await expect(attempt).rejects.toMatchObject({
-        response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
-      });
     });
 
-    it('assertCanReplyInThread refuses the community staff in an archived community too', async () => {
+    it('assertCanReplyInThread answers the community staff in an archived community with 409 too', async () => {
       threads.manager.findOne.mockResolvedValue(
         communityRow({ archivedAt: new Date('2026-11-01') }),
       );
       membership.isOwnerOrMod.mockResolvedValue(true);
 
-      await expect(
+      await expectCommunityArchivedRefusal(
         service.assertCanReplyInThread(
           baseThread({ communityId: 'community-1' }),
           'owner-1',
         ),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      );
     });
 
     it('assertCanReplyInThread 404s when the community row is gone', async () => {
@@ -3836,6 +3972,92 @@ describe('ForumThreadsService', () => {
         ),
       ).rejects.toThrow('Thread not found');
       expect(membership.isMember).not.toHaveBeenCalled();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // D2: a frozen community takes no new replies or poll votes from anyone but
+  // its staff (owner, co-owner, moderator by effective role).
+  // ---------------------------------------------------------------------------
+  describe('frozen community on the reply gate', () => {
+    const frozenCommunity = (): ReturnType<typeof communityRow> =>
+      communityRow({ frozenAt: new Date('2026-11-20') });
+
+    it('assertCanReplyInThread refuses a member of a frozen community with 403 COMMUNITY_UNDER_REVIEW_FROZEN', async () => {
+      threads.manager.findOne.mockResolvedValue(frozenCommunity());
+
+      const attempt = service.assertCanReplyInThread(
+        baseThread({ communityId: 'community-1' }),
+        'member-1',
+      );
+
+      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_UNDER_REVIEW_FROZEN' },
+      });
+      expect(threads.manager.findOne).toHaveBeenCalledWith(
+        Community,
+        expect.objectContaining({
+          select: expect.objectContaining({ frozenAt: true }) as unknown,
+        }),
+      );
+      expect(membership.isOwnerOrMod).toHaveBeenCalledWith(
+        'community-1',
+        'member-1',
+      );
+    });
+
+    it('assertCanReplyInThread lets a moderator of a frozen community reply', async () => {
+      threads.manager.findOne.mockResolvedValue(frozenCommunity());
+      membership.isOwnerOrMod.mockResolvedValue(true);
+
+      await expect(
+        service.assertCanReplyInThread(
+          baseThread({ communityId: 'community-1' }),
+          'mod-1',
+        ),
+      ).resolves.toBeUndefined();
+    });
+
+    it('assertCanReplyInThread answers a caller off the roster of a frozen community with the roster code first', async () => {
+      threads.manager.findOne.mockResolvedValue(frozenCommunity());
+      membership.isMember.mockResolvedValue(false);
+
+      const attempt = service.assertCanReplyInThread(
+        baseThread({ communityId: 'community-1' }),
+        'viewer-1',
+      );
+
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: 'FORUM_REPLY_MEMBERS_ONLY' },
+      });
+      expect(membership.isOwnerOrMod).not.toHaveBeenCalled();
+    });
+
+    it('assertCanReplyInThread answers a frozen and archived community with 409 COMMUNITY_ARCHIVED', async () => {
+      threads.manager.findOne.mockResolvedValue(
+        communityRow({
+          archivedAt: new Date('2026-11-01'),
+          frozenAt: new Date('2026-11-20'),
+        }),
+      );
+
+      await expectCommunityArchivedRefusal(
+        service.assertCanReplyInThread(
+          baseThread({ communityId: 'community-1' }),
+          'member-1',
+        ),
+      );
+    });
+
+    it('assertCanReplyInThread reads no staff role in an unfrozen community', async () => {
+      await expect(
+        service.assertCanReplyInThread(
+          baseThread({ communityId: 'community-1' }),
+          'member-1',
+        ),
+      ).resolves.toBeUndefined();
+      expect(membership.isOwnerOrMod).not.toHaveBeenCalled();
     });
   });
 
@@ -3863,14 +4085,7 @@ describe('ForumThreadsService', () => {
       profiles.find.mockResolvedValue([baseProfile()]);
     };
 
-    const expectArchivedRefusal = async (
-      attempt: Promise<unknown>,
-    ): Promise<void> => {
-      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
-      await expect(attempt).rejects.toMatchObject({
-        response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
-      });
-    };
+    const expectArchivedRefusal = expectCommunityArchivedRefusal;
 
     it('refuses the author editing the title in an archived community', async () => {
       openArchivedThread();
@@ -4032,6 +4247,20 @@ describe('ForumThreadsService', () => {
       ).rejects.toThrow('Thread not found');
     });
 
+    it('assertThreadCommunityNotArchived answers an archived community with 409 COMMUNITY_ARCHIVED', async () => {
+      const manager = {
+        findOne: jest
+          .fn()
+          .mockResolvedValue(
+            communityRow({ archivedAt: new Date('2026-11-01') }),
+          ),
+      };
+
+      await expectCommunityArchivedRefusal(
+        assertThreadCommunityNotArchived(manager as never, 'community-1'),
+      );
+    });
+
     it('assertThreadCommunityNotArchived passes a live community', async () => {
       const manager = {
         findOne: jest.fn().mockResolvedValue(communityRow()),
@@ -4065,14 +4294,7 @@ describe('ForumThreadsService', () => {
       profiles.find.mockResolvedValue([baseProfile()]);
     };
 
-    const expectArchivedRefusal = async (
-      attempt: Promise<unknown>,
-    ): Promise<void> => {
-      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
-      await expect(attempt).rejects.toMatchObject({
-        response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
-      });
-    };
+    const expectArchivedRefusal = expectCommunityArchivedRefusal;
 
     const expectNoCommunityLookup = (): void => {
       expect(threads.manager.findOne).not.toHaveBeenCalledWith(
@@ -4550,14 +4772,7 @@ describe('ForumThreadsService', () => {
       expect(notifications.create).not.toHaveBeenCalled();
     };
 
-    const expectArchivedRefusal = async (
-      attempt: Promise<unknown>,
-    ): Promise<void> => {
-      await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
-      await expect(attempt).rejects.toMatchObject({
-        response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
-      });
-    };
+    const expectArchivedRefusal = expectCommunityArchivedRefusal;
 
     describe('isThreadHeldByArchive', () => {
       it('holds an unannounced thread scheduled after the archive, due now or still ahead', () => {
@@ -5093,7 +5308,7 @@ describe('ForumThreadsService', () => {
 
     it('refuses a co-author off a gated community roster with the unknown-handle message', async () => {
       stubCoAuthorHandle();
-      membership.assertMemberBySlug.mockResolvedValue('community-1');
+      membership.assertForumContributorBySlug.mockResolvedValue('community-1');
       // `isCommunityThreadHiddenFrom`: the community is gated and the
       // co-author holds no role in it.
       threads.manager.findOne.mockResolvedValue(
@@ -5117,7 +5332,7 @@ describe('ForumThreadsService', () => {
 
     it('accepts a co-author off the roster when the thread is cross-posted', async () => {
       stubCoAuthorHandle();
-      membership.assertMemberBySlug.mockResolvedValue('community-1');
+      membership.assertForumContributorBySlug.mockResolvedValue('community-1');
       threads.manager.findOne.mockResolvedValue(
         communityRow({ accessTier: AccessTier.Private }),
       );
@@ -5136,7 +5351,7 @@ describe('ForumThreadsService', () => {
 
     it('accepts a co-author on the gated community roster', async () => {
       stubCoAuthorHandle();
-      membership.assertMemberBySlug.mockResolvedValue('community-1');
+      membership.assertForumContributorBySlug.mockResolvedValue('community-1');
       threads.manager.findOne.mockResolvedValue(
         communityRow({ accessTier: AccessTier.Private }),
       );

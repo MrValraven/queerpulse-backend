@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import { communityRefusal } from '../communities/community-refusals';
 import { ForumPollOption } from './entities/forum-poll-option.entity';
 import { ForumPollVote } from './entities/forum-poll-vote.entity';
 import { ForumPoll } from './entities/forum-poll.entity';
@@ -148,6 +149,23 @@ describe('ForumPollsService.vote: the ballot rules', () => {
     );
     // And a community thread still takes writes from its roster only.
     expect(threadsService.assertCanReplyInThread).toHaveBeenCalled();
+  });
+
+  it('refuses a vote in a frozen community with 403 COMMUNITY_UNDER_REVIEW_FROZEN and records no ballot (D2)', async () => {
+    const { service, threadsService, polls, managerIncrement } = build();
+    threadsService.assertCanReplyInThread.mockRejectedValue(
+      communityRefusal('COMMUNITY_UNDER_REVIEW_FROZEN'),
+    );
+
+    const attempt = service.vote('hello-world', voter, ['a']);
+
+    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toMatchObject({
+      response: { code: 'COMMUNITY_UNDER_REVIEW_FROZEN' },
+    });
+    expect(polls.findOne).not.toHaveBeenCalled();
+    expect(polls.manager.transaction).not.toHaveBeenCalled();
+    expect(managerIncrement).not.toHaveBeenCalled();
   });
 
   it('404s a thread that carries no poll', async () => {

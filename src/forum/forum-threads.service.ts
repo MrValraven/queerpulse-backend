@@ -3,13 +3,13 @@ import {
   THREAD_AUTHOR_FILTER_COLUMN_SQL,
 } from './forum-author-filter';
 import {
-  BadRequestException,
-  ConflictException,
-  ForbiddenException,
+  HttpException,
   Injectable,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { forumRefusal } from './forum-refusals';
+import { communityRefusal } from '../communities/community-refusals';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { isUniqueViolation } from '../common/db-errors';
@@ -137,10 +137,11 @@ import {
 } from './forum-top-keyset';
 
 /**
- * Reason code on the 403 a write gets in a thread whose community was
- * archived. An archive leaves the community readable to its roster and shuts
- * its write side for everyone, its own staff and platform moderators
- * included. The archive refuses:
+ * The refusal a write gets in a thread whose community was archived: 409
+ * `COMMUNITY_ARCHIVED`, the one answer every community, board and forum
+ * write gives an archived community (D1). An archive leaves the community
+ * readable to its roster and shuts its write side for everyone, its own
+ * staff and platform moderators included. The archive refuses:
  *
  * - a reply and a poll vote (SEC-166, `assertCanReplyInThread`);
  * - a post vote (`ForumPostsService.assertCanVote`) and a post body edit
@@ -199,14 +200,8 @@ import {
  * (`ForumCoAuthorBlockListener`) clears a credit with its own update, and
  * account erasure writes raw SQL, so both keep working in an archive.
  */
-export const FORUM_COMMUNITY_ARCHIVED_CODE = 'FORUM_COMMUNITY_ARCHIVED';
-
-export function forumCommunityArchivedException(): ForbiddenException {
-  return new ForbiddenException({
-    statusCode: 403,
-    message: 'This community has been archived',
-    code: FORUM_COMMUNITY_ARCHIVED_CODE,
-  });
+export function forumCommunityArchivedException(): HttpException {
+  return communityRefusal('COMMUNITY_ARCHIVED');
 }
 
 /**
@@ -227,7 +222,7 @@ export async function assertThreadCommunityNotArchived(
     select: { id: true, archivedAt: true },
   });
   if (!community) {
-    throw new NotFoundException('Thread not found');
+    throw forumRefusal('FORUM_THREAD_NOT_FOUND');
   }
   if (community.archivedAt != null) {
     throw forumCommunityArchivedException();
@@ -1120,7 +1115,7 @@ export class ForumThreadsService {
     reason?: string,
   ): Promise<ForumThreadResponse> {
     if (!isModeratorRole(user.role)) {
-      throw new ForbiddenException('Only a moderator can lock threads');
+      throw forumRefusal('FORUM_LOCK_MODERATOR_ONLY');
     }
     // The role gate above proved a platform moderator — let them act on a
     // thread in any community, including a Private one they aren't a member of
@@ -1137,7 +1132,7 @@ export class ForumThreadsService {
     });
     // An archive freezes the lock state too (ENG-764): locking and unlocking
     // both change what the roster reads, so an archived community refuses
-    // either with `FORUM_COMMUNITY_ARCHIVED_CODE`, platform moderators
+    // either with `COMMUNITY_ARCHIVED`, platform moderators
     // included. Checked after the role gate, before anything is written.
     await assertThreadCommunityNotArchived(
       this.threads.manager,
@@ -1196,7 +1191,7 @@ export class ForumThreadsService {
     pinned: boolean,
   ): Promise<ForumThreadResponse> {
     if (!isModeratorRole(user.role)) {
-      throw new ForbiddenException('Only a moderator can pin threads');
+      throw forumRefusal('FORUM_PIN_MODERATOR_ONLY');
     }
     // See `setLocked`: a platform moderator may pin a thread regardless of the
     // community's access tier.
@@ -1227,9 +1222,9 @@ export class ForumThreadsService {
           where: { isPinned: true, deletedAt: IsNull() },
         });
         if (pinnedCount >= MAX_PINNED_THREADS) {
-          throw new ConflictException(
-            `Only ${MAX_PINNED_THREADS} threads can be pinned at once`,
-          );
+          throw forumRefusal('FORUM_PIN_LIMIT_REACHED', {
+            maxPinned: MAX_PINNED_THREADS,
+          });
         }
       }
       thread.isPinned = pinned;
@@ -1558,20 +1553,22 @@ export class ForumThreadsService {
     viewerIsModerator = false,
     viewerIsAdmin = false,
   ): Promise<ForumThreadResponse> {
-    // Resolve the optional community BEFORE the create transaction opens —
-    // a non-member gets 403 (or a missing/archived community 404s) without a
-    // thread ever being inserted. Mirrors `EventsService.create`.
+    // Resolve the optional community BEFORE the create transaction opens, so
+    // a refused author never gets a thread inserted. The `contributeToForum`
+    // act decides, in this order (R3-09: the takedown comes first, so a
+    // caller off the roster of a taken-down community hears the same 404 a
+    // member does):
+    //  1. unknown slug, or a takedown for a caller who is not its staff:
+    //     404 `COMMUNITY_NOT_FOUND`;
+    //  2. a `private` community's outsider: 404 `COMMUNITY_NOT_FOUND`;
+    //  3. off the roster: 403 `COMMUNITY_ROSTER_MEMBERSHIP_REQUIRED`;
+    //  4. archived: 409 `COMMUNITY_ARCHIVED` (D1);
+    //  5. frozen: 403 `COMMUNITY_UNDER_REVIEW_FROZEN`, the community's staff
+    //     exempt (D2), the rule its board follows for a new post.
     let communityId: string | null = null;
     if (input.communitySlug) {
-      communityId = await this.membership.assertMemberBySlug(
+      communityId = await this.membership.assertForumContributorBySlug(
         input.communitySlug,
-        authorId,
-      );
-      // `assertMemberBySlug` above already 403s a non-member, so only a
-      // member reaches this check: a community a moderator took down 404s
-      // for a member who is not its staff.
-      await this.assertCommunityNotTakenDown(
-        { id: communityId, slug: input.communitySlug },
         authorId,
       );
     }
@@ -2135,9 +2132,7 @@ export class ForumThreadsService {
   ): void {
     if (!closesAt) return;
     if (closesAt.getTime() <= publishedAt.getTime()) {
-      throw new BadRequestException(
-        'closesAt must be after the thread is published',
-      );
+      throw forumRefusal('FORUM_CLOSING_BEFORE_PUBLISH');
     }
   }
 
@@ -2272,7 +2267,7 @@ export class ForumThreadsService {
     // same reason `setLocked` repeats it, so the service cannot be reached
     // through a future caller that forgets the decorator.
     if (!isModeratorRole(user.role)) {
-      throw new ForbiddenException('Only a moderator can review threads');
+      throw forumRefusal('FORUM_REVIEW_MODERATOR_ONLY');
     }
     const thread = await this.loadOr404(slug, undefined, {
       // A pending thread is by definition not visible, so the review path has
@@ -2281,7 +2276,7 @@ export class ForumThreadsService {
       includeUnpublished: true,
     });
     if (thread.reviewState !== REVIEW_STATE_PENDING) {
-      throw new ConflictException('This thread is not waiting on a review');
+      throw forumRefusal('FORUM_THREAD_NOT_IN_REVIEW');
     }
     // An approval adds a whole new thread to an archived community and sends
     // its announcements, so the archive refuses it (ENG-764), for every
@@ -2438,7 +2433,7 @@ export class ForumThreadsService {
   ): Promise<ForumThread> {
     const thread = await this.threads.findOne({ where: { slug } });
     if (!thread) {
-      throw new NotFoundException('Thread not found');
+      throw forumRefusal('FORUM_THREAD_NOT_FOUND');
     }
     await this.assertVisibleOr404(thread, viewerId, options);
     // The read gate IS the scheduler: this request has just observed whether
@@ -2469,7 +2464,7 @@ export class ForumThreadsService {
   ): Promise<ForumThread> {
     const thread = await this.threads.findOne({ where: { id: threadId } });
     if (!thread) {
-      throw new NotFoundException('Thread not found');
+      throw forumRefusal('FORUM_THREAD_NOT_FOUND');
     }
     await this.assertVisibleOr404(thread, viewerId, options);
     // Same deferred-fan-out hook as `loadOr404`; see it for why this sits on
@@ -2485,7 +2480,7 @@ export class ForumThreadsService {
     options?: ThreadVisibilityOptions,
   ): Promise<void> {
     if (thread.deletedAt && !options?.includeDeleted) {
-      throw new NotFoundException('Thread not found');
+      throw forumRefusal('FORUM_THREAD_NOT_FOUND');
     }
     // The scheduled/under-review gate, as a row check rather than a SQL arm.
     // This is where the AUTHOR's bypass lives, and why it lives here: a single
@@ -2501,7 +2496,7 @@ export class ForumThreadsService {
       thread.authorId !== viewerId &&
       (!isThreadPublished(thread) || (await this.isHeldByArchive(thread)))
     ) {
-      throw new NotFoundException('Thread not found');
+      throw forumRefusal('FORUM_THREAD_NOT_FOUND');
     }
     // An erased author (ENG-494) blocks nobody, so there is no pair to check.
     // The hidden author of an anonymous, non-official thread is not checked
@@ -2513,7 +2508,7 @@ export class ForumThreadsService {
       !(thread.isAnonymous && !thread.isOfficial) &&
       (await this.blockFilter.isBlockedEitherWay(viewerId, thread.authorId))
     ) {
-      throw new NotFoundException('Thread not found');
+      throw forumRefusal('FORUM_THREAD_NOT_FOUND');
     }
     // The community gate (`isCommunityThreadHiddenFrom`): the community's
     // own takedown, archive and parent closures, then its access tier. A
@@ -2532,7 +2527,7 @@ export class ForumThreadsService {
         viewerId,
       ))
     ) {
-      throw new NotFoundException('Thread not found');
+      throw forumRefusal('FORUM_THREAD_NOT_FOUND');
     }
   }
 
@@ -2540,10 +2535,11 @@ export class ForumThreadsService {
    * Shared with `ForumPostsService.reply`: a thread scoped to a community
    * takes replies from that community's ROSTER only.
    *
-   * `create` has always required membership (`assertMemberBySlug`), and
-   * `loadOr404`'s access gate keeps a GATED community's threads out of a
-   * non-member's reach entirely: every tier but `public` closes its content to
-   * anyone off the roster, so the only thread a non-member can read at all is
+   * `create` has always required membership
+   * (`assertForumContributorBySlug`), and `loadOr404`'s access gate keeps a
+   * GATED community's threads out of a non-member's reach entirely: every
+   * tier but `public` closes its content to anyone off the roster, so the
+   * only thread a non-member can read at all is
    * one in a `public` community. This closes the remaining half (BE-COM-05):
    * on the `public` tier the thread is readable by any signed-in member, but
    * writing into it is a roster action, exactly as it is for the community's
@@ -2565,10 +2561,22 @@ export class ForumThreadsService {
    * roster check, so a non-member learns nothing more than a member does.
    *
    * An ARCHIVED community takes no new replies or poll votes from anyone,
-   * its own staff included (SEC-166), the same shut write side
-   * `CommunityPostsService.assertNotArchived` gives its board. Its roster
-   * still reads every thread; the 403 carries
-   * `FORUM_COMMUNITY_ARCHIVED_CODE` so the client can say why.
+   * its own staff included (SEC-166), the same shut write side its board
+   * has. Its roster still reads every thread; the refusal is 409
+   * `COMMUNITY_ARCHIVED`, the one answer every write in an archived
+   * community gives (D1).
+   *
+   * A FROZEN community (`Community.frozenAt`) takes no new replies or poll
+   * votes from anyone but its own staff (owner, co-owner, moderator, by
+   * effective role) while moderators review its reports (D2): 403
+   * `COMMUNITY_UNDER_REVIEW_FROZEN`, the rule its board follows for a new
+   * post and `create` follows for a new thread. Poll votes come through
+   * here (`ForumPollsService.vote`), so they inherit the freeze. The other
+   * forum writes (edits, deletes, follows, locks, pins) stay open in a
+   * frozen community, as edits and retractions stay open on its board.
+   *
+   * Order: missing community 404, takedown 404, archived 409, roster 403
+   * `FORUM_REPLY_MEMBERS_ONLY`, frozen 403.
    *
    * A thread whose community row is gone answers the read gate's 404
    * (ENG-745): `forum_thread.community_id` has no foreign key, so this fails
@@ -2581,10 +2589,10 @@ export class ForumThreadsService {
     if (!thread.communityId) return;
     const community = await this.threads.manager.findOne(Community, {
       where: { id: thread.communityId },
-      select: { id: true, slug: true, archivedAt: true },
+      select: { id: true, slug: true, archivedAt: true, frozenAt: true },
     });
     if (!community) {
-      throw new NotFoundException('Thread not found');
+      throw forumRefusal('FORUM_THREAD_NOT_FOUND');
     }
     await this.assertCommunityNotTakenDown(
       { id: thread.communityId, slug: community.slug },
@@ -2594,9 +2602,13 @@ export class ForumThreadsService {
       throw forumCommunityArchivedException();
     }
     if (!(await this.membership.isMember(thread.communityId, userId))) {
-      throw new ForbiddenException(
-        'Only members of this community can reply in its threads',
-      );
+      throw forumRefusal('FORUM_REPLY_MEMBERS_ONLY');
+    }
+    if (
+      community.frozenAt != null &&
+      !(await this.membership.isOwnerOrMod(thread.communityId, userId))
+    ) {
+      throw communityRefusal('COMMUNITY_UNDER_REVIEW_FROZEN');
     }
   }
 
@@ -2617,7 +2629,7 @@ export class ForumThreadsService {
     );
     if (!moderation.hidden && !moderation.removed) return;
     if (await this.membership.isOwnerOrMod(community.id, userId)) return;
-    throw new NotFoundException('Community not found');
+    throw forumRefusal('FORUM_COMMUNITY_NOT_FOUND');
   }
 
   /**
@@ -2707,23 +2719,17 @@ export class ForumThreadsService {
     const isAuthor = thread.authorId === user.userId;
     const isModerator = isModeratorRole(user.role);
     if (title !== undefined && !isAuthor) {
-      throw new ForbiddenException('Only the author can edit this thread');
+      throw forumRefusal('FORUM_THREAD_EDIT_AUTHOR_ONLY');
     }
     if (tags !== undefined && !isAuthor && !isModerator) {
-      throw new ForbiddenException(
-        "Only the author or a moderator can edit this thread's tags",
-      );
+      throw forumRefusal('FORUM_TAGS_EDIT_AUTHOR_OR_MODERATOR');
     }
     if (category !== undefined && !isAuthor && !isModerator) {
-      throw new ForbiddenException(
-        "Only the author or a moderator can change this thread's category",
-      );
+      throw forumRefusal('FORUM_CATEGORY_CHANGE_AUTHOR_OR_MODERATOR');
     }
     // Funding details follow the tag rule: author or moderator, at any time.
     if (funding !== undefined && !isAuthor && !isModerator) {
-      throw new ForbiddenException(
-        "Only the author or a moderator can edit this thread's funding details",
-      );
+      throw forumRefusal('FORUM_FUNDING_EDIT_AUTHOR_OR_MODERATOR');
     }
     // A call or a fundraiser is defined by where it lives: moved out of the
     // funding category, its details would sit on a thread no funding view
@@ -2742,9 +2748,7 @@ export class ForumThreadsService {
       !isModerator &&
       Date.now() - thread.createdAt.getTime() > CATEGORY_MOVE_WINDOW_MS
     ) {
-      throw new ForbiddenException(
-        'A thread can only be moved to another category in its first 24 hours. Ask a moderator to move it.',
-      );
+      throw forumRefusal('FORUM_CATEGORY_MOVE_WINDOW_CLOSED');
     }
     if (
       title === undefined &&
@@ -2752,7 +2756,7 @@ export class ForumThreadsService {
       category === undefined &&
       funding === undefined
     ) {
-      throw new BadRequestException('Nothing to update');
+      throw forumRefusal('FORUM_NOTHING_TO_UPDATE');
     }
 
     // Validated before the transaction opens, against the stored row, so a
@@ -2970,7 +2974,7 @@ export class ForumThreadsService {
    * WHO. The author, or a platform Moderator/Admin. A moderator's delete is
    * recorded in `mod_audit_logs`; an author withdrawing their own thread is not
    * a moderation action and writes no audit row. In an archived community
-   * both are refused with `FORUM_COMMUNITY_ARCHIVED_CODE` (ENG-761), except
+   * both are refused with `COMMUNITY_ARCHIVED` (ENG-761), except
    * the author cancelling a scheduled thread the archive holds (ENG-765).
    *
    * WHAT IT TOUCHES. The thread's `deleted_at`/`deleted_by_id`, and the OP post
@@ -3010,15 +3014,13 @@ export class ForumThreadsService {
       // stranger holding the slug that the thread exists and was withdrawn,
       // which is precisely the fact the delete was meant to retract.
       if (thread.deletedAt) {
-        throw new NotFoundException('Thread not found');
+        throw forumRefusal('FORUM_THREAD_NOT_FOUND');
       }
-      throw new ForbiddenException(
-        'Only the author or a moderator can delete this thread',
-      );
+      throw forumRefusal('FORUM_THREAD_DELETE_AUTHOR_OR_MODERATOR');
     }
     // An archive freezes deletes too (ENG-761): withdrawing a thread changes
     // what the community's roster reads, so an archived community refuses it
-    // with `FORUM_COMMUNITY_ARCHIVED_CODE` for the author and a moderator
+    // with `COMMUNITY_ARCHIVED` for the author and a moderator
     // alike, as the community board refuses a post delete. Checked after the
     // authorization gate, before anything is written.
     //
@@ -3116,9 +3118,7 @@ export class ForumThreadsService {
     });
     const isModerator = isModeratorRole(user.role);
     if (thread.authorId !== user.userId && !isModerator) {
-      throw new ForbiddenException(
-        'Only the thread author or a moderator can accept an answer',
-      );
+      throw forumRefusal('FORUM_ANSWER_AUTHOR_OR_MODERATOR');
     }
     // The accepted answer is part of what an archive freezes (ENG-751).
     await assertThreadCommunityNotArchived(
@@ -3131,15 +3131,13 @@ export class ForumThreadsService {
     } else {
       const post = await this.posts.findOne({ where: { id: postId } });
       if (!post || post.threadId !== thread.id) {
-        throw new NotFoundException('Post not found in this thread');
+        throw forumRefusal('FORUM_POST_NOT_IN_THREAD');
       }
       if (post.isOp) {
-        throw new BadRequestException(
-          'The opening post cannot be its own accepted answer',
-        );
+        throw forumRefusal('FORUM_OPENING_POST_NOT_ANSWER');
       }
       if (post.deletedAt) {
-        throw new BadRequestException('A deleted post cannot be the answer');
+        throw forumRefusal('FORUM_DELETED_POST_NOT_ANSWER');
       }
       thread.acceptedPostId = post.id;
     }
@@ -3177,7 +3175,7 @@ export class ForumThreadsService {
    * author's thread cannot be followed at all. Idempotent in both directions.
    *
    * Following a thread in an archived community answers
-   * `FORUM_COMMUNITY_ARCHIVED_CODE` (ENG-751): nothing new will be posted
+   * `COMMUNITY_ARCHIVED` (ENG-751): nothing new will be posted
    * there. Unfollowing stays open, so a member can still stop a thread's
    * notifications after its community is archived.
    */
@@ -3247,13 +3245,13 @@ export class ForumThreadsService {
   ): Promise<ForumThreadResponse> {
     const thread = await this.threads.findOne({ where: { slug } });
     if (!thread || thread.deletedAt) {
-      throw new NotFoundException('Thread not found');
+      throw forumRefusal('FORUM_THREAD_NOT_FOUND');
     }
     const isCoAuthor =
       thread.coAuthorId != null && thread.coAuthorId === user.userId;
     const isAuthor = thread.authorId === user.userId;
     if (!isCoAuthor && !isAuthor) {
-      throw new NotFoundException('Thread not found');
+      throw forumRefusal('FORUM_THREAD_NOT_FOUND');
     }
     // In an archived community the co-author removing their own name is an
     // exit and stays open; the author retracting the credit changes the
@@ -3537,23 +3535,17 @@ export class ForumThreadsService {
       normalized,
     );
     if (!coAuthorId) {
-      throw new BadRequestException(
-        'No member with that handle to credit as co-author',
-      );
+      throw forumRefusal('FORUM_CO_AUTHOR_UNKNOWN');
     }
     // A block in either direction reads exactly like an unknown handle
     // (PRD-408): crediting somebody who blocked you would put your thread on
     // their name, and a distinct message would let the author probe who has
     // blocked them.
     if (await this.blockFilter.isBlockedEitherWay(authorId, coAuthorId)) {
-      throw new BadRequestException(
-        'No member with that handle to credit as co-author',
-      );
+      throw forumRefusal('FORUM_CO_AUTHOR_UNKNOWN');
     }
     if (coAuthorId === authorId) {
-      throw new BadRequestException(
-        'You are already credited on this thread, so you cannot be its co-author',
-      );
+      throw forumRefusal('FORUM_CO_AUTHOR_SELF');
     }
     // A co-author who could not open the thread (a gated community or space
     // they are off the roster of) would carry their name on it with no way to
@@ -3572,9 +3564,7 @@ export class ForumThreadsService {
         coAuthorId,
       ))
     ) {
-      throw new BadRequestException(
-        'No member with that handle to credit as co-author',
-      );
+      throw forumRefusal('FORUM_CO_AUTHOR_UNKNOWN');
     }
     return coAuthorId;
   }
@@ -3605,19 +3595,17 @@ export class ForumThreadsService {
     if (value === undefined) return null;
     const at = new Date(value);
     if (Number.isNaN(at.getTime())) {
-      throw new BadRequestException(`${field} must be an ISO-8601 timestamp`);
+      throw forumRefusal('FORUM_TIMESTAMP_INVALID', { field });
     }
     const now = Date.now();
     if (at.getTime() <= now) {
-      throw new BadRequestException(`${field} must be in the future`);
+      throw forumRefusal('FORUM_TIMESTAMP_IN_PAST', { field });
     }
     const capStart = windowStart ? windowStart.getTime() : now;
     if (at.getTime() - capStart > MAX_SCHEDULE_AHEAD_MS) {
-      throw new BadRequestException(
-        windowStart
-          ? `${field} must be at most a year after the thread is published`
-          : `${field} must be at most a year from now`,
-      );
+      throw windowStart
+        ? forumRefusal('FORUM_TIMESTAMP_TOO_FAR_AFTER_PUBLISH', { field })
+        : forumRefusal('FORUM_TIMESTAMP_TOO_FAR', { field });
     }
     return at;
   }
@@ -3793,7 +3781,7 @@ export class ForumThreadsService {
       }
     }
     // Unreachable: the loop either returns a saved thread or rethrows.
-    throw new ConflictException('Could not allocate a unique thread slug');
+    throw forumRefusal('FORUM_THREAD_SLUG_UNAVAILABLE');
   }
 
   // Takes withdrawn threads out of a browse/count/search query (PRD-160).

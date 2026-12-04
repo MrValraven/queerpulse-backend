@@ -1,6 +1,5 @@
 import { HttpException, HttpStatus } from '@nestjs/common';
 import {
-  CULTURAL_ACCESS_STAFF_ROLES,
   CULTURAL_ASSIGNED_TO_FILTERS,
   CULTURAL_ASSIGNEE_NOT_STAFF_MESSAGES,
   CULTURAL_ASSIGNEE_REFUSAL_REASONS,
@@ -384,10 +383,6 @@ describe('cultural lists', () => {
       'no_access',
       'suspended',
       'deactivated',
-    ]);
-    expect([...CULTURAL_ACCESS_STAFF_ROLES]).toEqual([
-      'cultural_producer',
-      'music_manager_producer',
     ]);
   });
 });

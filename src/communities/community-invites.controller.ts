@@ -81,10 +81,16 @@ export class CommunityInvitesController {
     description: 'No slugs were sent, or more than the per-call cap.',
   })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
-    description: 'Unknown slug, or an archived community.',
+    description:
+      'Unknown slug, or a taken-down community the caller is not staff of.',
+  })
+  @ApiConflictResponse({
+    description:
+      'The community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   invite(
     @CurrentUser() user: CurrentUserData,
@@ -156,14 +162,16 @@ export class CommunityInvitesController {
   })
   @ApiNoContentResponse({ description: 'The invitation was withdrawn.' })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
     description:
-      'Unknown slug, an archived community, or no such invitation here.',
+      'Unknown slug, a taken-down community the caller is not staff of, or no such invitation here.',
   })
   @ApiConflictResponse({
-    description: 'The invitation has already been answered.',
+    description:
+      'The invitation has already been answered, or the community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   revoke(
     @CurrentUser() user: CurrentUserData,

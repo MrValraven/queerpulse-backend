@@ -1,4 +1,4 @@
-import { VJ_EFFECT_IDS } from './vj.contract';
+import { VJ_EFFECT_IDS, VJ_RENDER_MODES } from './vj.contract';
 import {
   canonicalVjEffectSettings,
   checkVjEffectSettingsPatch,
@@ -7,6 +7,7 @@ import {
   checkVjOverlayFields,
   checkVjOverlayText,
   checkVjTransitionFields,
+  isVjRenderMode,
   isVjSpeed,
   isVjSpeedPreset,
   mergeVjEffectSettings,
@@ -238,6 +239,17 @@ describe('vj-field-checks', () => {
     expect(isVjSpeedPreset(1.5)).toBe(true);
     expect(isVjSpeedPreset(0.85)).toBe(false);
     expect(isVjSpeedPreset('1')).toBe(false);
+  });
+
+  it('accepts every render mode in VJ_RENDER_MODES and refuses anything else', () => {
+    for (const mode of VJ_RENDER_MODES) {
+      expect(isVjRenderMode(mode)).toBe(true);
+    }
+    expect(isVjRenderMode('dom')).toBe(false);
+    expect(isVjRenderMode('')).toBe(false);
+    expect(isVjRenderMode(null)).toBe(false);
+    expect(isVjRenderMode(undefined)).toBe(false);
+    expect(isVjRenderMode(1)).toBe(false);
   });
 
   describe('transition', () => {

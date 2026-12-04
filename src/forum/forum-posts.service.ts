@@ -1,12 +1,8 @@
-import {
-  BadRequestException,
-  ForbiddenException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, In, Repository, SelectQueryBuilder } from 'typeorm';
 import { CurrentUserData } from '../auth/decorators/current-user.decorator';
+import { forumRefusal } from './forum-refusals';
 import { CursorPage, cursorPaginate } from '../common/cursor-pagination';
 import { MemberLookup } from '../common/member-ref';
 import {
@@ -883,7 +879,7 @@ export class ForumPostsService {
     // threads are readable platform-wide but still not writable by outsiders.
     await this.threadsService.assertCanReplyInThread(thread, user.userId);
     if (thread.isLocked) {
-      throw new ForbiddenException('This thread is locked');
+      throw forumRefusal('FORUM_THREAD_LOCKED');
     }
     // The AUTHOR's own deadline, enforced here rather than by a job: a
     // timestamp compared on write cannot drift and needs nothing scheduled
@@ -892,7 +888,7 @@ export class ForumPostsService {
     // up front how long it stays open are different facts, and a reader who is
     // told the wrong one goes looking for a moderator who did nothing.
     if (thread.closesAt && thread.closesAt.getTime() <= Date.now()) {
-      throw new ForbiddenException('This thread has closed to new replies');
+      throw forumRefusal('FORUM_THREAD_CLOSED_BY_AUTHOR');
     }
     // Funding & Grants: QueerPulse never handles money, so a reply under a
     // fundraiser may not carry an IBAN or a Portuguese mobile either (a
@@ -1153,7 +1149,7 @@ export class ForumPostsService {
     return this.posts.manager.transaction(async (manager) => {
       const post = await manager.findOne(ForumPost, { where: { id: postId } });
       if (!post) {
-        throw new NotFoundException('Post not found');
+        throw forumRefusal('FORUM_POST_NOT_FOUND');
       }
 
       if (value === 1) {
@@ -1231,7 +1227,7 @@ export class ForumPostsService {
    *
    * 4. NO VOTES IN AN ARCHIVED COMMUNITY (ENG-751). An archive freezes the
    *    community's threads, scores included, so a vote or a cleared vote
-   *    there answers `FORUM_COMMUNITY_ARCHIVED_CODE`, as a reply does. It
+   *    there answers 409 `COMMUNITY_ARCHIVED`, as a reply does. It
    *    runs right after the thread's visibility gate.
    *
    * 404 rather than 403 wherever the post should not be reachable, so a member
@@ -1240,7 +1236,7 @@ export class ForumPostsService {
   private async assertCanVote(postId: string, userId: string): Promise<void> {
     const post = await this.loadPostOr404(postId);
     if (post.deletedAt) {
-      throw new NotFoundException('Post not found');
+      throw forumRefusal('FORUM_POST_NOT_FOUND');
     }
     const thread = await this.threadsService.loadByIdOr404(
       post.threadId,
@@ -1252,7 +1248,7 @@ export class ForumPostsService {
     );
 
     if (post.authorId === userId) {
-      throw new ForbiddenException('You cannot upvote your own post');
+      throw forumRefusal('FORUM_OWN_POST_UPVOTE');
     }
 
     // A post by the hidden author of an anonymous thread is voted on without
@@ -1267,11 +1263,11 @@ export class ForumPostsService {
       ]),
     ]);
     if (isBlocked) {
-      throw new NotFoundException('Post not found');
+      throw forumRefusal('FORUM_POST_NOT_FOUND');
     }
     const moderation = moderationStates.get(post.id);
     if (moderation?.hidden || moderation?.removed) {
-      throw new NotFoundException('Post not found');
+      throw forumRefusal('FORUM_POST_NOT_FOUND');
     }
   }
 
@@ -1286,10 +1282,10 @@ export class ForumPostsService {
   ): Promise<ForumPostResponse> {
     const post = await this.loadPostOr404(postId);
     if (post.deletedAt) {
-      throw new NotFoundException('Post not found');
+      throw forumRefusal('FORUM_POST_NOT_FOUND');
     }
     if (post.authorId !== user.userId) {
-      throw new ForbiddenException('Only the author can edit this post');
+      throw forumRefusal('FORUM_POST_EDIT_AUTHOR_ONLY');
     }
     assertSinglePhotoSpelling(image, photos);
     const thread = await this.posts.manager.findOne(ForumThread, {
@@ -1390,7 +1386,7 @@ export class ForumPostsService {
     this.assertCanModerate(post, user);
     // An archive freezes deletes too (ENG-761): a removed reply changes what
     // readers of the thread see, so an archived community refuses it with
-    // `FORUM_COMMUNITY_ARCHIVED_CODE`, as the community board refuses a post
+    // `COMMUNITY_ARCHIVED`, as the community board refuses a post
     // delete. Checked after the authorization gate, before anything is
     // written, as `restorePost` does, and for authors and moderators alike.
     // A platform takedown of harmful content goes through report actions
@@ -1440,7 +1436,7 @@ export class ForumPostsService {
     this.assertCanModerate(post, user);
     this.assertCanRestore(post, user);
     // A restored reply changes what readers of the thread see, so an archived
-    // community refuses it with `FORUM_COMMUNITY_ARCHIVED_CODE` (ENG-759), the
+    // community refuses it with `COMMUNITY_ARCHIVED` (ENG-759), the
     // same frozen write side a reply and a body edit meet. Checked after the
     // authorization gates, before anything is written, as `updatePostBody`
     // does, and for every caller, moderators included, as a reply is.
@@ -1498,9 +1494,7 @@ export class ForumPostsService {
 
   private assertCanModerate(post: ForumPost, user: CurrentUserData): void {
     if (post.authorId !== user.userId && !isModeratorRole(user.role)) {
-      throw new ForbiddenException(
-        'Only the author or a moderator can do that',
-      );
+      throw forumRefusal('FORUM_POST_AUTHOR_OR_MODERATOR');
     }
   }
 
@@ -1524,16 +1518,14 @@ export class ForumPostsService {
     if (isModeratorRole(user.role)) return;
     if (post.deletedById === null) return;
     if (post.deletedById !== user.userId) {
-      throw new ForbiddenException(
-        'Only a moderator can restore a post a moderator removed',
-      );
+      throw forumRefusal('FORUM_RESTORE_MODERATOR_ONLY');
     }
   }
 
   private async loadPostOr404(postId: string): Promise<ForumPost> {
     const post = await this.posts.findOne({ where: { id: postId } });
     if (!post) {
-      throw new NotFoundException('Post not found');
+      throw forumRefusal('FORUM_POST_NOT_FOUND');
     }
     return post;
   }
@@ -1547,15 +1539,13 @@ export class ForumPostsService {
   ): Promise<ForumPost> {
     const parent = await this.posts.findOne({ where: { id: parentPostId } });
     if (!parent) {
-      throw new NotFoundException('Parent post not found');
+      throw forumRefusal('FORUM_PARENT_POST_NOT_FOUND');
     }
     if (parent.threadId !== threadId) {
-      throw new BadRequestException(
-        'Parent post does not belong to this thread',
-      );
+      throw forumRefusal('FORUM_PARENT_POST_OTHER_THREAD');
     }
     if (parent.deletedAt) {
-      throw new BadRequestException('Cannot reply to a deleted post');
+      throw forumRefusal('FORUM_REPLY_TO_DELETED_POST');
     }
     return parent;
   }

@@ -67,7 +67,8 @@ export class CommunityResourcesController {
   })
   @ApiForbiddenResponse({ description: 'Only roster members can do that.' })
   @ApiNotFoundResponse({
-    description: 'Unknown slug, or an archived community.',
+    description:
+      'Unknown slug, or a taken-down community the caller is not staff of. An archived community keeps its shelf readable.',
   })
   list(@CurrentUser() user: CurrentUserData, @Param('slug') slug: string) {
     return this.communityResourcesService.listBySlug(slug, user.userId);
@@ -86,12 +87,17 @@ export class CommunityResourcesController {
       'The payload is invalid, or the URL is not an absolute http/https URL.',
   })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
-    description: 'Unknown slug, or an archived community.',
+    description:
+      'Unknown slug, or a taken-down community the caller is not staff of.',
   })
-  @ApiConflictResponse({ description: 'The shelf is already at its cap.' })
+  @ApiConflictResponse({
+    description:
+      'The shelf is already at its cap, or the community is archived and read-only (`COMMUNITY_ARCHIVED`).',
+  })
   create(
     @CurrentUser() user: CurrentUserData,
     @Param('slug') slug: string,
@@ -115,10 +121,16 @@ export class CommunityResourcesController {
       "The id list does not match this community's shelf exactly, or repeats an id.",
   })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
-    description: 'Unknown slug, or an archived community.',
+    description:
+      'Unknown slug, or a taken-down community the caller is not staff of.',
+  })
+  @ApiConflictResponse({
+    description:
+      'The community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   reorder(
     @CurrentUser() user: CurrentUserData,
@@ -140,10 +152,16 @@ export class CommunityResourcesController {
       'Malformed resource id, invalid payload, or a URL that is not an absolute http/https URL.',
   })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
-    description: 'Unknown slug or resource, or an archived community.',
+    description:
+      'Unknown slug or resource, or a taken-down community the caller is not staff of.',
+  })
+  @ApiConflictResponse({
+    description:
+      'The community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   update(
     @CurrentUser() user: CurrentUserData,
@@ -162,10 +180,16 @@ export class CommunityResourcesController {
   @ApiOkResponse({ description: 'The resource was removed (`{ ok: true }`).' })
   @ApiBadRequestResponse({ description: 'Malformed resource id.' })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
-    description: 'Unknown slug or resource, or an archived community.',
+    description:
+      'Unknown slug or resource, or a taken-down community the caller is not staff of.',
+  })
+  @ApiConflictResponse({
+    description:
+      'The community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   remove(
     @CurrentUser() user: CurrentUserData,

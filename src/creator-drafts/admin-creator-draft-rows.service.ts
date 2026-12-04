@@ -4,7 +4,9 @@ import { In, Repository } from 'typeorm';
 import { MemberLookup } from '../common/member-ref';
 import { Community } from '../communities/entities/community.entity';
 import { ListingDraft } from '../listing-drafts/entities/listing-draft.entity';
-import { Listing, ListingStatus } from '../listings/entities/listing.entity';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { Listing } from '../listings/entities/listing.entity';
+import { keepListingReadRows } from '../listings/listing-read-surfaces';
 import {
   StudioRelease,
   StudioReleaseStatus,
@@ -48,7 +50,7 @@ type LoadedRowFields = Pick<
   'title' | 'madeFor' | 'progress' | 'missing'
 >;
 
-/** The listing a `listing_edit` draft edits, slug already gated on `live`. */
+/** The listing a `listing_edit` draft edits, slug already gated on its page opening. */
 interface EditedListing {
   ref: string;
   slug: string | null;
@@ -80,7 +82,14 @@ interface LoadedRow {
 
 type LoadedRows = Map<string, LoadedRow>;
 
-type ListingSummary = Pick<Listing, 'id' | 'ref' | 'slug' | 'name' | 'status'>;
+/**
+ * A listing as the rows link it. `isDetailPageOpen` is the `creatorDraftLink`
+ * answer of `LISTING_READ_SURFACES` (live, not paused, not taken down, all
+ * decided on the loaded row), decided once per batch in `findListingsById`.
+ */
+type ListingSummary = Pick<Listing, 'id' | 'ref' | 'slug' | 'name'> & {
+  isDetailPageOpen: boolean;
+};
 
 /** Trimmed text, with blank and non-string values read as null ("Untitled"). */
 function readTitle(value: unknown): string | null {
@@ -123,16 +132,19 @@ function listingWizardProgress(
   return { done, total: LISTING_WIZARD_TOTAL_STEPS };
 }
 
-/** A listing that is not live has no page to link, so its slug reads null. */
-function liveListingSlug(listing: ListingSummary): string | null {
-  return listing.status === ListingStatus.Live ? listing.slug : null;
+/**
+ * A listing whose detail page does not open (out of review, paused by its
+ * owner or taken down) has no page to link, so its slug reads null.
+ */
+function openListingSlug(listing: ListingSummary): string | null {
+  return listing.isDetailPageOpen ? listing.slug : null;
 }
 
 function listingMadeFor(listing: ListingSummary): CreatorDraftMadeFor {
   return {
     kind: 'listing',
     name: listing.name,
-    slug: liveListingSlug(listing),
+    slug: openListingSlug(listing),
   };
 }
 
@@ -203,6 +215,7 @@ export class AdminCreatorDraftRowsService {
     private readonly publicReads: SubprofilePublicReadService,
     private readonly catalog: StudioCatalogService,
     private readonly madeFor: CreatorDraftMadeForService,
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
@@ -329,7 +342,7 @@ export class AdminCreatorDraftRowsService {
     }
   }
 
-  /** The run-by listing as staff see it; a listing that is not live has no page, so its slug reads null. */
+  /** The run-by listing as staff see it; a listing whose page does not open has no page to link, so its slug reads null. */
   private async runByListingPreview(
     runByListing: DraftRef | null,
   ): Promise<{ slug: string | null; name: string } | null> {
@@ -338,7 +351,7 @@ export class AdminCreatorDraftRowsService {
       runByListing.id,
     );
     return {
-      slug: listing ? liveListingSlug(listing) : null,
+      slug: listing ? openListingSlug(listing) : null,
       name: runByListing.name,
     };
   }
@@ -575,7 +588,7 @@ export class AdminCreatorDraftRowsService {
           payload: draft.payload,
           listing: {
             ref: listing.ref,
-            slug: liveListingSlug(listing),
+            slug: openListingSlug(listing),
             name: listing.name,
           },
         },
@@ -614,8 +627,35 @@ export class AdminCreatorDraftRowsService {
     if (listingIds.length === 0) return new Map();
     const found = await this.listings.find({
       where: { id: In(listingIds) },
-      select: { id: true, ref: true, slug: true, name: true, status: true },
+      select: {
+        id: true,
+        ref: true,
+        slug: true,
+        name: true,
+        status: true,
+        isHiddenByOwner: true,
+      },
     });
-    return new Map(found.map((listing) => [listing.id, listing]));
+    // The `creatorDraftLink` surface: live and shown on the loaded rows, plus
+    // one batched takedown read for the page.
+    const openListings = new Set(
+      await keepListingReadRows(
+        this.contentModeration,
+        'creatorDraftLink',
+        found,
+      ),
+    );
+    return new Map(
+      found.map((listing) => [
+        listing.id,
+        {
+          id: listing.id,
+          ref: listing.ref,
+          slug: listing.slug,
+          name: listing.name,
+          isDetailPageOpen: openListings.has(listing),
+        },
+      ]),
+    );
   }
 }

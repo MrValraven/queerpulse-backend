@@ -9,10 +9,7 @@ import {
   toListingWorksAt,
   type ListingWorksAt,
 } from './listing-team-response';
-import {
-  notAdultListingSql,
-  publiclyVisibleListingSql,
-} from './listing-team-visibility';
+import { listingReadSqlClauses } from './listing-read-surfaces';
 
 /** The most listings one persona view names under "works at". */
 export const WORKS_AT_LIMIT = 10;
@@ -40,11 +37,10 @@ export async function loadWorksAt(
   const conditions = [
     `"member"."subprofile_id" = $1`,
     `"member"."status" = '${ListingTeamMemberStatus.Accepted}'`,
-    publiclyVisibleListingSql('listing'),
+    ...listingReadSqlClauses('worksAt', 'listing', {
+      isActiveMember: isActiveMemberViewer,
+    }),
   ];
-  if (!isActiveMemberViewer) {
-    conditions.push(notAdultListingSql('listing'));
-  }
   const linkRows = await manager.query<WorksAtLinkRow[]>(
     `SELECT "member"."listing_id", "member"."role_label"
        FROM "listing_team_members" "member"

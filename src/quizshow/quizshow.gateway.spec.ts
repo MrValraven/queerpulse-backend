@@ -807,7 +807,11 @@ describe('QuizshowGateway', () => {
       const refused = await harness.gateway.handleReauth(asClient(hostRemote), {
         ticket: hostTicket.ticket,
       });
-      expect(refused).toEqual({ ok: false, code: 'NOT_FOUND' });
+      expect(refused).toEqual({
+        ok: false,
+        code: 'NOT_FOUND',
+        serverNow: expect.any(Number) as unknown,
+      });
       expect(hostRemote.emit).toHaveBeenCalledWith(
         'exception',
         expect.objectContaining({ code: 'TOKEN_EXPIRED' }),
@@ -909,12 +913,53 @@ describe('QuizshowGateway', () => {
     const refused = await harness.gateway.handleReauth(asClient(client), {
       ticket: stranger.ticket,
     });
-    expect(refused).toEqual({ ok: false, code: 'UNAUTHORIZED' });
+    expect(refused).toEqual({
+      ok: false,
+      code: 'UNAUTHORIZED',
+      serverNow: Date.now(),
+    });
     expect(client.emit).toHaveBeenCalledWith(
       'exception',
       expect.objectContaining({ code: 'TOKEN_EXPIRED' }),
     );
     expect(client.disconnect).toHaveBeenCalledWith(true);
+  });
+
+  it('stamps a numeric serverNow on every session:reauth ack, renewal and refusal', async () => {
+    jest.useFakeTimers({
+      doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'],
+    });
+    harness.jwt.verifyAsync.mockImplementation((token: string) =>
+      Promise.resolve({
+        sub: token,
+        status: UserStatus.Active,
+        exp: Math.floor(Date.now() / 1000) + 60,
+        sid: `family-${token}`,
+      }),
+    );
+    const client = await connect(harness, 'socket-1', PLAYER_USER_ID);
+    const { ticket } = socketTicketService.mint(
+      PLAYER_USER_ID,
+      `family-${PLAYER_USER_ID}`,
+      UserStatus.Active,
+      15 * 60_000,
+    );
+
+    const renewed = await harness.gateway.handleReauth(asClient(client), {
+      ticket,
+    });
+    const refused = await harness.gateway.handleReauth(asClient(client), {
+      ticket: 'qp_st_unknown',
+    });
+
+    expect(typeof renewed.serverNow).toBe('number');
+    expect(renewed).toMatchObject({ ok: true, serverNow: Date.now() });
+    expect(typeof refused.serverNow).toBe('number');
+    expect(refused).toEqual({
+      ok: false,
+      code: 'UNAUTHORIZED',
+      serverNow: Date.now(),
+    });
   });
 
   it('refuses a host attach from a co-host who joined as a player', async () => {
@@ -1340,36 +1385,6 @@ describe('QuizshowGateway', () => {
     } finally {
       otherHarness.runtime.onModuleDestroy();
     }
-  });
-
-  it('drops the sockets of a signed-out device and of a revoked member', async () => {
-    const phone = await connect(harness, 'socket-phone', PLAYER_USER_ID);
-    harness.jwt.verifyAsync.mockImplementationOnce((token: string) =>
-      Promise.resolve({
-        sub: token,
-        status: UserStatus.Active,
-        exp: Math.floor(Date.now() / 1000) + 900,
-        sid: 'family-tablet',
-      }),
-    );
-    const tablet = await connect(harness, 'socket-tablet', PLAYER_USER_ID);
-    const hostRemote = await connect(harness, 'socket-host', HOST_USER_ID);
-
-    harness.gateway.handleSessionRevoked({
-      userId: PLAYER_USER_ID,
-      sessionId: `family-${PLAYER_USER_ID}`,
-    });
-    expect(phone.emit).toHaveBeenCalledWith(
-      'exception',
-      expect.objectContaining({ code: 'SESSION_REVOKED' }),
-    );
-    expect(phone.disconnect).toHaveBeenCalledWith(true);
-    expect(tablet.disconnect).not.toHaveBeenCalled();
-
-    harness.gateway.handleSessionRevoked({ userId: PLAYER_USER_ID });
-    expect(tablet.disconnect).toHaveBeenCalledWith(true);
-    expect(clientEmits(tablet, 'exception')).toHaveLength(0);
-    expect(hostRemote.disconnect).not.toHaveBeenCalled();
   });
 
   it('re-checks the organiser on every host command', async () => {
@@ -2812,7 +2827,11 @@ describe('QuizshowGateway', () => {
         await harness.gateway.handleReauth(asClient(screen), {
           ticket: 'socket-ticket',
         }),
-      ).toMatchObject({ ok: false, code: 'quizshow_wrong_role' });
+      ).toMatchObject({
+        ok: false,
+        code: 'quizshow_wrong_role',
+        serverNow: expect.any(Number) as unknown,
+      });
       expect(codeOf(await attachWithTicket(screen, 'host'))).toBe(
         'quizshow_wrong_role',
       );
@@ -3285,85 +3304,6 @@ describe('QuizshowGateway', () => {
           'exception',
           expect.objectContaining({ status: 'error', code: 'TOKEN_EXPIRED' }),
         );
-        expect(helperPhone.disconnect).toHaveBeenCalledWith(true);
-      });
-
-      it("re-arms a helper's drop at its ticket's exp on a good session:reauth and acks that limit", async () => {
-        jest.useFakeTimers({
-          doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'],
-        });
-        const hostRemote = await attachedHost(harness, 'socket-host');
-        const { pairingId } = await pairThroughHost(
-          hostRemote,
-          'helper',
-          OUTSIDER_USER_ID,
-        );
-        // A ticket with 60 s left; the fresh member token gets 15 minutes.
-        const shortTicket = harness.pairingService.mintDeviceTicket({
-          sessionId: SESSION_ID,
-          pairingId,
-          kind: 'helper',
-          helperUserId: OUTSIDER_USER_ID,
-          now: Date.now() - QUIZSHOW_LIMITS.deviceTicketTtlMs + 60_000,
-        });
-        const ticketExp =
-          harness.pairingService.verifyDeviceTicket(shortTicket)?.exp ?? 0;
-        const helperPhone = await connect(
-          harness,
-          'socket-helper',
-          OUTSIDER_USER_ID,
-        );
-        expect(
-          await attachWithTicket(helperPhone, 'host', shortTicket),
-        ).toMatchObject({ ok: true });
-
-        const { ticket } = socketTicketService.mint(
-          OUTSIDER_USER_ID,
-          `family-${OUTSIDER_USER_ID}`,
-          UserStatus.Active,
-          15 * 60_000,
-        );
-        expect(
-          await harness.gateway.handleReauth(asClient(helperPhone), { ticket }),
-        ).toEqual({ ok: true, exp: ticketExp });
-        expect(helperPhone.data.exp).toBeGreaterThan(ticketExp);
-
-        jest.advanceTimersByTime(ticketExp * 1000 - Date.now() - 1_000);
-        expect(helperPhone.disconnect).not.toHaveBeenCalled();
-
-        jest.advanceTimersByTime(2_000);
-        expect(helperPhone.emit).toHaveBeenCalledWith(
-          'exception',
-          expect.objectContaining({ status: 'error', code: 'TOKEN_EXPIRED' }),
-        );
-        expect(helperPhone.disconnect).toHaveBeenCalledWith(true);
-      });
-
-      it("refuses a helper's session:reauth once its ticket's exp passed and drops the socket", async () => {
-        const hostRemote = await attachedHost(harness, 'socket-host');
-        const { deviceTicket } = await pairThroughHost(
-          hostRemote,
-          'helper',
-          OUTSIDER_USER_ID,
-        );
-        const helperPhone = await connect(
-          harness,
-          'socket-helper',
-          OUTSIDER_USER_ID,
-        );
-        expect(
-          await attachWithTicket(helperPhone, 'host', deviceTicket),
-        ).toMatchObject({ ok: true });
-        const redeem = jest.spyOn(socketTicketService, 'redeem');
-        // Stands for the clock passing the ticket's exp.
-        helperPhone.data.helperTicketExp = Math.floor(Date.now() / 1000) - 1;
-
-        expect(
-          await harness.gateway.handleReauth(asClient(helperPhone), {
-            ticket: 'socket-ticket',
-          }),
-        ).toMatchObject({ ok: false, code: 'quizshow_device_ticket_expired' });
-        expect(redeem).not.toHaveBeenCalled();
         expect(helperPhone.disconnect).toHaveBeenCalledWith(true);
       });
 

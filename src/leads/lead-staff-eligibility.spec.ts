@@ -37,17 +37,11 @@ function row(status: string, role: string, isSystem = false): PersonRow {
 
 describe('lead staff eligibility', () => {
   it('holds the contract SQL', () => {
-    expect(LEAD_STAFF_HAS_ACCESS_SQL).toBe(
-      `("staff"."role" = 'admin' OR EXISTS (SELECT 1 FROM "user_staff_roles" "staff_grant" WHERE "staff_grant"."user_id" = "staff"."id" AND "staff_grant"."role" = 'music_manager_producer'))`,
-    );
     expect(LEAD_STAFF_ELIGIBLE_SQL).toBe(
       `("staff"."status" = 'active' AND "staff"."is_system" = false AND ${LEAD_STAFF_HAS_ACCESS_SQL})`,
     );
     expect(LEAD_STAFF_ROW_SQL).toContain('INNER JOIN "profiles" "profile"');
     expect(LEAD_STAFF_ROW_SQL).toMatch(/FOR SHARE OF "staff"$/);
-    expect(LEAD_STAFF_GRANT_SQL).toMatch(
-      /AND "role" = 'music_manager_producer' FOR SHARE$/,
-    );
   });
 
   it('reads the person and the grant under share locks in the caller transaction', async () => {

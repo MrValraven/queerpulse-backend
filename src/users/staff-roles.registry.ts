@@ -1,6 +1,6 @@
 /**
  * Code-defined catalog of additive "staff roles", functional grants that sit
- * on TOP of the account tier (User.role), not tiers above it. A member may hold
+ * on TOP of the account tier (User.role) and never rank above it. A member may hold
  * any set of these independent of being member/moderator/admin.
  *
  * Adding a future role: add one entry here + wire its @StaffRoles() guard on the
@@ -31,10 +31,10 @@
  * carry a little of the reserved material inside an otherwise ordinary
  * response. Closing them would take the whole surface back; passing the
  * response through unchanged would break the promise above. Those handlers
- * instead ask `isPlatformStaffTier(user.role)` — the caller's ACCOUNT tier,
- * which a grant never changes — and serve the grant holder a narrower body:
+ * ask `isPlatformStaffTier(user.role)`, the caller's ACCOUNT tier, which a
+ * grant never changes, and serve the grant holder a narrower body:
  * the community report queue without the reporter's narrative, the governance
- * log through the community's own allowlist instead of the raw jsonb, the
+ * log through the community's own allowlist with the raw jsonb withheld, the
  * badge audit without its flag rows. The gate stays where the guard put it;
  * only the amount of the answer moves. Whenever a `grants:` line below says
  * "NOT x" about a route the grant can still call, that is the mechanism.
@@ -70,7 +70,7 @@ export interface StaffRoleDef {
    * listing or spike a magazine piece is acting as the platform, and the member
    * on the other side of that decision deserves to know it without having to
    * ask. Five roles are deliberately left unbadged, and a new role should have
-   * to clear the same bar rather than inherit a default:
+   * to clear the same bar on its own merits, with no default to inherit:
    *
    *   - `magazine_writer` holds no power over anyone. Its own `grants` list says
    *     every read is scoped server-side to the caller's own work, so it never
@@ -79,7 +79,7 @@ export interface StaffRoleDef {
    *     write for it.
    *   - `partnerships` decides about organisations and about changemaker
    *     nominations, so its decisions land on applying organisations and on
-   *     third-party nominees rather than on a member's own membership or their
+   *     third-party nominees, and never on a member's own membership or their
    *     own content. Nothing it decides changes what a member may post or
    *     whether they stay. Naming a QueerPulse Ambassador does reach a member,
    *     and it grants an honour and perks while holding no power over that
@@ -253,7 +253,7 @@ export const STAFF_ROLE_IDS = Object.keys(STAFF_ROLES) as StaffRoleId[];
 /**
  * The grants whose holders earn a public staff badge, in registry order so the
  * roster and the badge row read the same way everywhere. Derived from the flag
- * rather than hand-listed: a hand-kept second list beside the catalog it mirrors
+ * with no hand-kept list: a second list beside the catalog it mirrors
  * is drift nobody can see until a badge is missing.
  */
 export const BADGED_STAFF_ROLE_IDS: StaffRoleId[] = STAFF_ROLE_IDS.filter(

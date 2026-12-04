@@ -10,10 +10,13 @@ import {
   type QuizshowMe,
   type QuizshowPhase,
   type QuizshowSessionStatus,
-  type QuizshowTeamColorKey,
 } from './quizshow.contract';
 import { quizshowAckFailure } from './quizshow-errors';
-import { competitionRanks } from './quizshow-scoring';
+import {
+  rankIndexOf,
+  type QuizshowEntrantTotal,
+  type QuizshowRankIndex,
+} from './quizshow-ranks';
 import { emptyWheelProgress, progressCursorFields } from './quizshow-wheel';
 import type {
   QuizshowCommandOutcome,
@@ -61,13 +64,8 @@ export interface QuizshowCursorAdvance {
   extraTimeMs: number | null;
 }
 
-export interface QuizshowEntrantTotal {
-  entrantId: string;
-  kind: 'player' | 'team';
-  name: string;
-  colorKey: QuizshowTeamColorKey | null;
-  score: number;
-}
+export type { QuizshowEntrantTotal, QuizshowRankIndex } from './quizshow-ranks';
+export { rankOf } from './quizshow-ranks';
 
 /** A fresh session in the lobby at phase id `'0'`, the abandonment clock started at `startedAt`. */
 export function createLobbyState(
@@ -294,32 +292,14 @@ export function entrantTotals(
     }));
 }
 
-/** Every entrant with its competition rank, sorted once, and an id lookup into it (contract 7.1). */
-export interface QuizshowRankIndex {
-  ranked: ReadonlyArray<QuizshowEntrantTotal & { rank: number }>;
-  rankByEntrantId: ReadonlyMap<string, number>;
-}
-
 /**
  * One `competitionRanks` sort for a whole frame batch, so building a frame per
- * player reads ranks from the map. Phases and frames both use it; frames
- * re-exports it under the contract's import path.
+ * player reads ranks from the map (`rankIndexOf` in `quizshow-ranks.ts`, which
+ * the demo engine runs too). Phases and frames both use it; frames re-exports
+ * it under the contract's import path.
  */
 export function buildRankIndex(state: QuizshowLiveState): QuizshowRankIndex {
-  const ranked = competitionRanks(entrantTotals(state));
-  const rankByEntrantId = new Map<string, number>();
-  for (const entry of ranked) rankByEntrantId.set(entry.entrantId, entry.rank);
-  return { ranked, rankByEntrantId };
-}
-
-/** The entrant's rank; an unknown or null id ranks after every entrant. */
-export function rankOf(
-  index: QuizshowRankIndex,
-  entrantId: string | null,
-): number {
-  const lastRank = index.ranked.length + 1;
-  if (entrantId === null) return lastRank;
-  return index.rankByEntrantId.get(entrantId) ?? lastRank;
+  return rankIndexOf(entrantTotals(state));
 }
 
 /** The distinct podium places, revealed in the order 3, 2, 1 (contract 6.7). */

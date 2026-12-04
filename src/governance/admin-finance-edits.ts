@@ -1,4 +1,3 @@
-import { BadRequestException } from '@nestjs/common';
 import { toStoredPlainText } from '../communities/community-plain-text';
 import {
   FinanceEventNote,
@@ -17,6 +16,7 @@ import {
   FinanceReserveEditDto,
   FinanceStatEditDto,
 } from './dto/update-admin-finances.dto';
+import { governanceRefusal } from './governance-refusals';
 
 /**
  * PRD-447. Pure edit helpers behind `GovernanceFinanceService.updateAdminFinances`.
@@ -50,7 +50,7 @@ export interface FinanceEditResult<Value> {
 function requiredText(value: string, fieldName: string): string {
   const stored = toStoredPlainText(value);
   if (!stored.length) {
-    throw new BadRequestException(`${fieldName} needs real text.`);
+    throw governanceRefusal('GOVERNANCE_TEXT_REQUIRED', { fieldName });
   }
   return stored;
 }
@@ -150,15 +150,14 @@ export function applyLedgerEdits(
     .sort((first, second) => first.index - second.index);
   appended.forEach((edit, position) => {
     if (edit.index !== lines.length + position) {
-      throw new BadRequestException(
-        `No ${kind} ledger row at index ${edit.index}`,
-      );
+      throw governanceRefusal('GOVERNANCE_LEDGER_ROW_NOT_FOUND', {
+        kind,
+        index: edit.index,
+      });
     }
     const hasItems = (edit.items?.length ?? 0) > 0;
     if (edit.label === undefined || (edit.amount === undefined && !hasItems)) {
-      throw new BadRequestException(
-        `A new ${kind} ledger row needs a label and an amount or line items`,
-      );
+      throw governanceRefusal('GOVERNANCE_LEDGER_ROW_INCOMPLETE', { kind });
     }
   });
   edits.forEach((edit) => {
@@ -169,9 +168,7 @@ export function applyLedgerEdits(
       (line.items?.length ?? 0) > 0;
     // A manual breakdown totals its row, so a typed amount sent without items comes from a stale form.
     if (hasManualBreakdown && toCents(edit.amount) !== toCents(line.amount)) {
-      throw new BadRequestException(
-        'The amount on this ledger row is the sum of its breakdown items. Reload to see the latest breakdown.',
-      );
+      throw governanceRefusal('GOVERNANCE_LEDGER_AMOUNT_IS_SUM');
     }
   });
 
@@ -406,9 +403,9 @@ export function replacePartners(
       const name = requiredText(partner.name, 'A partner name');
       if (partner.scope === undefined && partner.scopeKey !== undefined) {
         if (!storedScopeKeys.has(partner.scopeKey)) {
-          throw new BadRequestException(
-            `Unknown partner restriction key: ${partner.scopeKey}`,
-          );
+          throw governanceRefusal('GOVERNANCE_PARTNER_RESTRICTION_UNKNOWN', {
+            scopeKey: partner.scopeKey,
+          });
         }
         return {
           name,

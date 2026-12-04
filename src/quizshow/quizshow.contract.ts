@@ -1,7 +1,7 @@
 /**
  * Pulse Live (`quizshow`) wire contract: pure vocabulary with no runtime imports (type imports only).
- * Frontend mirror (by hand, same names and string values):
- * `queerpulse/src/shared/contracts/quizshow.ts`.
+ * This file is the source: `pnpm run contracts:emit` copies it to
+ * `queerpulse/src/shared/contracts/generated/quizshow/quizshow.contract.ts`.
  */
 
 import type {
@@ -33,6 +33,8 @@ export const QUIZSHOW_PARTY_ROUND_KINDS = [
   'caption_this',
   'drag_name',
 ] as const;
+export type QuizshowPartyRoundKind =
+  (typeof QUIZSHOW_PARTY_ROUND_KINDS)[number];
 
 export const QUIZSHOW_QUESTION_TYPES = [
   'multiple_choice',
@@ -144,6 +146,7 @@ export const QUIZSHOW_PHASES = [
 export type QuizshowPhase = (typeof QUIZSHOW_PHASES)[number];
 /** Phases with a server deadline. Every other phase waits for a host. */
 export const QUIZSHOW_TIMED_PHASES = ['read', 'open', 'write', 'vote'] as const;
+export type QuizshowTimedPhase = (typeof QUIZSHOW_TIMED_PHASES)[number];
 
 export const QUIZSHOW_ATTACH_ROLES = ['screen', 'player', 'host'] as const;
 export type QuizshowAttachRole = (typeof QUIZSHOW_ATTACH_ROLES)[number];
@@ -361,7 +364,7 @@ export const QUIZSHOW_JOIN_CODE_PATTERN =
 /** TV pairing code: 6 digits from '23456789' (item 9). */
 export const QUIZSHOW_PAIRING_CODE_PATTERN = /^[2-9]{6}$/;
 
-/** Limits and scoring numbers; the frontend mirror carries the same names and values. */
+/** Limits and scoring numbers; the frontend reads them from the generated copy of this file. */
 export const QUIZSHOW_LIMITS = {
   quizTitleMax: 120,
   roundTitleMax: 80,
@@ -882,6 +885,25 @@ export interface QuizshowOpenSessionInput {
   rematchOfSessionId: string | null;
 }
 
+export interface QuizshowOpenSessionResponse {
+  sessionId: string;
+  joinCode: string;
+  isGuestPushSent: boolean;
+}
+export interface QuizshowJoinInput {
+  code: string;
+}
+export interface QuizshowLobbyJoinInput {
+  screenName: string;
+  hasAcceptedAdultContent?: boolean;
+  isAvatarShown: boolean;
+  hasExtraTime: boolean;
+  team:
+    | { teamId: string }
+    | { newTeam: { name: string; colorKey: QuizshowTeamColorKey } }
+    | null;
+}
+
 export interface QuizshowJoinHost {
   name: string; // the owner's member display name
   avatarUrl: string | null;
@@ -1369,6 +1391,13 @@ export interface QuizshowAnswerCountFrame {
   count: number;
   total: number;
 }
+/** Kept for existing imports: the contract's name is `QuizshowAnswerCountFrame`. */
+export type QuizshowAnswerCount = QuizshowAnswerCountFrame;
+export interface QuizshowAnswerHiddenFrame {
+  questionId: string;
+  answerId: string;
+  optionId: string | null;
+}
 
 export interface QuizshowPodiumFrame {
   phaseId: string;
@@ -1380,6 +1409,12 @@ export interface QuizshowPodiumFrame {
 export interface QuizshowReactionsFrame {
   /** Reactions received in the window, by id; ids with 0 left out. Anonymous: no player ids. */
   counts: Partial<Record<QuizshowReactionId, number>>;
+}
+
+export interface QuizshowTimePong {
+  clientSentAt: number;
+  serverReceivedAt: number;
+  serverSentAt: number;
 }
 
 export interface QuizshowNextEvent {

@@ -39,8 +39,9 @@ import {
  * Its own controller on a nested path, the convention this module follows for
  * `CommunityBansController`, `CommunityPulseController` and
  * `CommunityInsightsController`. Owner, co-owner and moderator on both routes,
- * enforced inside the service through `resolveStaffCommunity` so the tier here
- * and the tier the ban list uses can never drift apart.
+ * enforced inside the service through `resolveStaffCommunity` (the decision)
+ * and `resolveStaffCommunityForRead` (the list) so the tier here and the tier
+ * the ban list uses can never drift apart.
  *
  * The platform equivalent is `GET /mod/ratifications` +
  * `PATCH /mod/ratifications/:id` on `ModerationController`, and these two are
@@ -97,14 +98,15 @@ export class CommunityBanRatificationController {
   @ApiOkResponse({ description: 'The decided hold.' })
   @ApiForbiddenResponse({
     description:
-      'Owner, co-owner or moderator role required, and you may not confirm a bar you asked for yourself.',
+      'Owner, co-owner or moderator role required, you may not confirm a bar you asked for yourself, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
-    description: 'Unknown slug, an archived community, or no such hold here.',
+    description:
+      'Unknown slug, a taken-down community the caller is not staff of, or no such hold here.',
   })
   @ApiConflictResponse({
     description:
-      'The hold has already been decided, it has lapsed to 30 days, or the bar was lifted underneath it.',
+      'The hold has already been decided, it has lapsed to 30 days, the bar was lifted underneath it, or the community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   decide(
     @CurrentUser() user: CurrentUserData,

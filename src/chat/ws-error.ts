@@ -109,10 +109,19 @@ export function buildChatWsErrorFrame(
 export class ChatWsException extends WsException {
   readonly code: ChatWsErrorCode;
   readonly statusCode?: number;
+  /** The domain code the frame carries beside `code`, when the refusal has
+   *  one (for example `vj_not_admin` from the VJ handshake). */
+  readonly domainCode?: string;
 
-  constructor(code: ChatWsErrorCode, message: unknown, statusCode?: number) {
-    super(buildChatWsErrorFrame(code, message, statusCode));
+  constructor(
+    code: ChatWsErrorCode,
+    message: unknown,
+    statusCode?: number,
+    domainCode?: string,
+  ) {
+    super(buildChatWsErrorFrame(code, message, statusCode, domainCode));
     this.code = code;
     this.statusCode = statusCode;
+    this.domainCode = domainCode;
   }
 }

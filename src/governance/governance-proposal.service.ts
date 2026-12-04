@@ -1,11 +1,4 @@
-import {
-  BadRequestException,
-  ForbiddenException,
-  HttpException,
-  HttpStatus,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository } from 'typeorm';
 import { MemberLookup, MemberRef } from '../common/member-ref';
@@ -24,6 +17,7 @@ import { CastGovernanceVoteDto } from './dto/cast-governance-vote.dto';
 import { CreateGovernanceMotionDto } from './dto/create-governance-motion.dto';
 import { CreateGovernanceProposalDto } from './dto/create-governance-proposal.dto';
 import { RejectGovernanceMotionDto } from './dto/reject-governance-motion.dto';
+import { governanceRefusal } from './governance-refusals';
 import {
   COSIGNATURE_THRESHOLD,
   GATHERING_WINDOW_DAYS,
@@ -340,14 +334,12 @@ export class GovernanceProposalService {
       dto.type === GovernanceProposalType.CouncilRemoval &&
       !dto.targetMemberId
     ) {
-      throw new BadRequestException(
-        'targetMemberId is required for a council_removal proposal',
-      );
+      throw governanceRefusal('GOVERNANCE_REMOVAL_TARGET_REQUIRED');
     }
     const opensAt = new Date(dto.opensAt);
     const closesAt = new Date(dto.closesAt);
     if (!(closesAt.getTime() > opensAt.getTime())) {
-      throw new BadRequestException('closesAt must be after opensAt');
+      throw governanceRefusal('GOVERNANCE_CLOSING_BEFORE_OPENING');
     }
 
     const saved = await this.proposals.save(
@@ -403,12 +395,12 @@ export class GovernanceProposalService {
     memberId: string,
   ): Promise<GovernanceProposalDTO> {
     const row = await this.proposals.findOne({ where: { id } });
-    if (!row) throw new NotFoundException('Proposal not found');
+    if (!row) throw governanceRefusal('GOVERNANCE_PROPOSAL_NOT_FOUND');
     const [dto] = await this.mapProposals([row], memberId);
     // `mapProposals` returns one DTO per row it was given, so a single-row
     // call always yields index 0. The guard is here for the type checker
     // rather than for a case that can occur.
-    if (!dto) throw new NotFoundException('Proposal not found');
+    if (!dto) throw governanceRefusal('GOVERNANCE_PROPOSAL_NOT_FOUND');
     return dto;
   }
 
@@ -420,28 +412,24 @@ export class GovernanceProposalService {
     const proposal = await this.proposals.findOne({
       where: { id: proposalId },
     });
-    if (!proposal) throw new NotFoundException('Proposal not found');
+    if (!proposal) throw governanceRefusal('GOVERNANCE_PROPOSAL_NOT_FOUND');
 
     const now = Date.now();
     if (now < proposal.opensAt.getTime()) {
-      throw new BadRequestException(
-        'Voting has not opened for this proposal yet',
-      );
+      throw governanceRefusal('GOVERNANCE_VOTING_NOT_OPEN');
     }
     if (
       proposal.status !== GovernanceProposalStatus.Open ||
       now >= proposal.closesAt.getTime()
     ) {
-      throw new BadRequestException('Voting is closed for this proposal');
+      throw governanceRefusal('GOVERNANCE_VOTING_CLOSED');
     }
     // Nobody votes on a proposal about themselves (BE-COM-10). A council
     // removal names its subject in `targetMemberId`, and letting that member
     // vote on their own removal is the plainest conflict of interest the
     // process has.
     if (proposal.targetMemberId && proposal.targetMemberId === memberId) {
-      throw new ForbiddenException(
-        'You cannot vote on a proposal about yourself',
-      );
+      throw governanceRefusal('GOVERNANCE_VOTE_ON_SELF');
     }
 
     // A member may change their mind while the window is open. The unique
@@ -497,12 +485,9 @@ export class GovernanceProposalService {
         },
       });
       if (gatheringMotionCount >= MAX_GATHERING_MOTIONS_PER_MEMBER) {
-        throw new HttpException(
-          `You already have ${MAX_GATHERING_MOTIONS_PER_MEMBER} motions gathering ` +
-            'co-signatures. Wait for one of them to be screened, rejected, or to ' +
-            'lapse before filing another.',
-          HttpStatus.TOO_MANY_REQUESTS,
-        );
+        throw governanceRefusal('GOVERNANCE_MOTION_CAP_REACHED', {
+          count: MAX_GATHERING_MOTIONS_PER_MEMBER,
+        });
       }
 
       const saved = await manager.save(
@@ -561,19 +546,15 @@ export class GovernanceProposalService {
     const proposal = await this.proposals.findOne({
       where: { id: proposalId },
     });
-    if (!proposal) throw new NotFoundException('Proposal not found');
+    if (!proposal) throw governanceRefusal('GOVERNANCE_PROPOSAL_NOT_FOUND');
     if (proposal.status !== GovernanceProposalStatus.Gathering) {
-      throw new BadRequestException(
-        'This proposal is not gathering co-signatures',
-      );
+      throw governanceRefusal('GOVERNANCE_NOT_GATHERING');
     }
     if (
       proposal.gatheringClosesAt &&
       proposal.gatheringClosesAt.getTime() <= Date.now()
     ) {
-      throw new BadRequestException(
-        'The co-signature window for this motion has closed',
-      );
+      throw governanceRefusal('GOVERNANCE_COSIGN_WINDOW_CLOSED');
     }
 
     // `ON CONFLICT DO NOTHING` on
@@ -626,16 +607,12 @@ export class GovernanceProposalService {
     const proposal = await this.proposals.findOne({
       where: { id: proposalId },
     });
-    if (!proposal) throw new NotFoundException('Proposal not found');
+    if (!proposal) throw governanceRefusal('GOVERNANCE_PROPOSAL_NOT_FOUND');
     if (proposal.status !== GovernanceProposalStatus.Gathering) {
-      throw new BadRequestException(
-        'This proposal is not gathering co-signatures',
-      );
+      throw governanceRefusal('GOVERNANCE_NOT_GATHERING');
     }
     if (proposal.proposedByMemberId === memberId) {
-      throw new ForbiddenException(
-        'The member who filed a motion cannot withdraw their own founding signature',
-      );
+      throw governanceRefusal('GOVERNANCE_FOUNDING_SIGNATURE_FIXED');
     }
 
     // Deleting a signature that was never there is a no-op, for the same
@@ -689,11 +666,9 @@ export class GovernanceProposalService {
     adminId: string,
   ): Promise<GovernanceProposalDTO> {
     const proposal = await this.proposals.findOne({ where: { id } });
-    if (!proposal) throw new NotFoundException('Proposal not found');
+    if (!proposal) throw governanceRefusal('GOVERNANCE_PROPOSAL_NOT_FOUND');
     if (proposal.status !== GovernanceProposalStatus.Screening) {
-      throw new BadRequestException(
-        'Only a motion awaiting screening can be approved',
-      );
+      throw governanceRefusal('GOVERNANCE_MOTION_NOT_AWAITING_SCREENING');
     }
 
     const opensAt = new Date(dto.opensAt);
@@ -701,7 +676,7 @@ export class GovernanceProposalService {
     // The same check `createProposal` runs, for the same reason:
     // class-validator cannot compare two sibling fields cleanly.
     if (!(closesAt.getTime() > opensAt.getTime())) {
-      throw new BadRequestException('closesAt must be after opensAt');
+      throw governanceRefusal('GOVERNANCE_CLOSING_BEFORE_OPENING');
     }
 
     await this.proposals.update(id, {
@@ -730,14 +705,12 @@ export class GovernanceProposalService {
     adminId: string,
   ): Promise<GovernanceProposalDTO> {
     const proposal = await this.proposals.findOne({ where: { id } });
-    if (!proposal) throw new NotFoundException('Proposal not found');
+    if (!proposal) throw governanceRefusal('GOVERNANCE_PROPOSAL_NOT_FOUND');
     if (
       proposal.status !== GovernanceProposalStatus.Gathering &&
       proposal.status !== GovernanceProposalStatus.Screening
     ) {
-      throw new BadRequestException(
-        'Only a motion still gathering co-signatures or awaiting screening can be rejected',
-      );
+      throw governanceRefusal('GOVERNANCE_MOTION_NOT_REJECTABLE');
     }
 
     await this.proposals.update(id, {

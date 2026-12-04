@@ -1,4 +1,3 @@
-import { BadRequestException } from '@nestjs/common';
 import { EntityManager, In } from 'typeorm';
 import {
   CreateThreadPollDto,
@@ -8,6 +7,7 @@ import {
 import { ForumPollOption } from './entities/forum-poll-option.entity';
 import { ForumPollVote } from './entities/forum-poll-vote.entity';
 import { ForumPoll } from './entities/forum-poll.entity';
+import { forumRefusal } from './forum-refusals';
 import { ForumPollOptionView, ForumPollView } from './forum-response';
 
 /**
@@ -53,18 +53,19 @@ export interface ResolvedPollInput {
 export function resolvePollLabels(poll: CreateThreadPollDto): string[] {
   const labels = poll.options.map((option) => option.label.trim());
   if (labels.some((label) => !label)) {
-    throw new BadRequestException('Every poll option needs a label');
+    throw forumRefusal('FORUM_POLL_OPTION_LABEL_REQUIRED');
   }
   if (labels.length < MIN_POLL_OPTIONS || labels.length > MAX_POLL_OPTIONS) {
-    throw new BadRequestException(
-      `A poll needs between ${MIN_POLL_OPTIONS} and ${MAX_POLL_OPTIONS} options`,
-    );
+    throw forumRefusal('FORUM_POLL_OPTION_COUNT', {
+      minOptions: MIN_POLL_OPTIONS,
+      maxOptions: MAX_POLL_OPTIONS,
+    });
   }
   const seen = new Set<string>();
   for (const label of labels) {
     const key = label.toLowerCase();
     if (seen.has(key)) {
-      throw new BadRequestException('Poll options must be different');
+      throw forumRefusal('FORUM_POLL_OPTIONS_DUPLICATE');
     }
     seen.add(key);
   }

@@ -1,33 +1,34 @@
 import type { EntityManager } from 'typeorm';
-import { UserRole, UserStatus } from '../users/entities/user.entity';
 import {
-  CULTURAL_ACCESS_STAFF_ROLES,
-  type CulturalAssigneeRefusalReason,
-} from './cultural-production.constants';
+  staffWorkspaceAccessSql,
+  staffWorkspaceGrantLockSql,
+  tierOpensStaffWorkspace,
+} from '../staff-workspaces/staff-workspaces';
+import { UserRole, UserStatus } from '../users/entities/user.entity';
+import type { CulturalAssigneeRefusalReason } from './cultural-production.constants';
 
 /**
  * Cultural Production: who may be put on a task. One rule shared by the staff
  * picker (`CULTURAL_STAFF_ELIGIBLE_SQL` in its query), the assign route
  * (`culturalStaffEligibility`, which reads the same columns one by one to name
  * a reason) and the access-loss hook (`CULTURAL_STAFF_HAS_ACCESS_SQL` inside
- * its DELETE). In every statement `"staff"` is the `users` alias.
+ * its DELETE). In every statement `"staff"` is the `users` alias. The tiers
+ * and grants that open Cultural Production come from its policy in
+ * `STAFF_WORKSPACES` (`src/staff-workspaces/staff-workspaces.ts`).
  *
  * A suspension that lapsed stays `suspended` on the row until the member's
  * next request writes it back (`JwtStrategy.validate`), so that member reads
  * as suspended until then.
  */
 
-/** The grant role literals, quoted for an SQL `IN` list. */
-const CULTURAL_GRANT_ROLE_LIST = CULTURAL_ACCESS_STAFF_ROLES.map(
-  (staffRole) => `'${staffRole}'`,
-).join(', ');
-
 /**
- * Has Cultural Production access: the `users` row ("staff") is in the staff
- * tier (moderator or admin) or holds one of the two grants. The access-loss
- * hook keeps assignments while this holds.
+ * Has Cultural Production access: the `users` row ("staff") is in one of its
+ * tiers (moderator or admin) or holds one of its grants, read from the
+ * Cultural Production workspace policy. The access-loss hook keeps
+ * assignments while this holds.
  */
-export const CULTURAL_STAFF_HAS_ACCESS_SQL = `("staff"."role" IN ('moderator', 'admin') OR EXISTS (SELECT 1 FROM "user_staff_roles" "staff_grant" WHERE "staff_grant"."user_id" = "staff"."id" AND "staff_grant"."role" IN (${CULTURAL_GRANT_ROLE_LIST})))`;
+export const CULTURAL_STAFF_HAS_ACCESS_SQL =
+  staffWorkspaceAccessSql('culturalProduction');
 
 /**
  * Eligible to be newly assigned: access on an active, human account. The
@@ -43,11 +44,13 @@ export const CULTURAL_STAFF_ELIGIBLE_SQL = `("staff"."status" = 'active' AND "st
 export const CULTURAL_STAFF_ROW_SQL = `SELECT "staff"."status", "staff"."role", "staff"."is_system" FROM "users" "staff" INNER JOIN "profiles" "profile" ON "profile"."user_id" = "staff"."id" WHERE "staff"."id" = $1 FOR SHARE OF "staff"`;
 
 /**
- * `$1` the user id. One row per grant that opens Cultural Production. The
- * share lock makes a concurrent grant revoke wait for the assignment to
- * commit, so the access-loss hook always sees a committed assignment.
+ * `$1` the user id. One row per grant the person holds that opens Cultural
+ * Production, read from its workspace policy. The share lock makes a
+ * concurrent grant revoke wait for the assignment to commit, so the
+ * access-loss hook always sees a committed assignment.
  */
-export const CULTURAL_STAFF_GRANT_SQL = `SELECT 1 FROM "user_staff_roles" WHERE "user_id" = $1 AND "role" IN (${CULTURAL_GRANT_ROLE_LIST}) FOR SHARE`;
+export const CULTURAL_STAFF_GRANT_SQL =
+  staffWorkspaceGrantLockSql('culturalProduction');
 
 /** What the assign route learns about one person. */
 export type CulturalStaffEligibility =
@@ -83,9 +86,9 @@ export async function culturalStaffEligibility(
   const person = personRows[0];
   if (!person) return { kind: 'not_found' };
   if (person.is_system) return { kind: 'ineligible', reason: 'no_access' };
-  const isStaffTier =
-    person.role === UserRole.Moderator || person.role === UserRole.Admin;
-  const hasCulturalAccess = isStaffTier || grantRows.length > 0;
+  const hasCulturalAccess =
+    tierOpensStaffWorkspace('culturalProduction', person.role) ||
+    grantRows.length > 0;
   if (!hasCulturalAccess) return { kind: 'ineligible', reason: 'no_access' };
   if (person.status === UserStatus.Suspended) {
     return { kind: 'ineligible', reason: 'suspended' };

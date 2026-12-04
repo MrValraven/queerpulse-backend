@@ -22,7 +22,7 @@ import { UsersService } from '../users/users.service';
 import { ChatGateway } from './chat.gateway';
 import { PresenceService } from './presence.service';
 
-/** The delivered bucket's burst allowance (`deliveredLimiter.capacity`). */
+/** The delivered bucket's burst allowance (`CHAT_LIMITERS.delivered`). */
 const DELIVERED_BURST_CAPACITY = 20;
 const FROZEN_NOW = new Date('2026-09-15T09:00:00.000Z').getTime();
 

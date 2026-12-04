@@ -1,5 +1,5 @@
 import { HttpException, NotFoundException } from '@nestjs/common';
-import { IsNull, Repository } from 'typeorm';
+import { Repository } from 'typeorm';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import {
   AccessTier,
@@ -187,18 +187,149 @@ describe('community badge access', () => {
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
-    it('loads writes with the archive filter and reads without it', async () => {
+    it('loads writes and reads without the archive filter', async () => {
       await resolveForRole(deps, {
         ...staffInput('gift_sender_not_staff'),
         isWrite: true,
       });
       expect(communities.findOne).toHaveBeenLastCalledWith({
-        where: { slug: 'night-swim', archivedAt: IsNull() },
+        where: { slug: 'night-swim' },
       });
       await resolveForBoardRead(deps, { slug: 'night-swim', userId: 'u1' });
       expect(communities.findOne).toHaveBeenLastCalledWith({
         where: { slug: 'night-swim' },
       });
+    });
+
+    it('answers a write on an archived community with 409 COMMUNITY_ARCHIVED for staff', async () => {
+      stage({ archivedAt: new Date() }, RosterRole.Mod);
+      const error = await resolveForRole(deps, {
+        ...staffInput('gift_sender_not_staff'),
+        isWrite: true,
+      }).catch((caught: unknown) => caught as HttpException);
+      expect((error as HttpException).getStatus()).toBe(409);
+      expect(
+        ((error as HttpException).getResponse() as { code?: string }).code,
+      ).toBe('COMMUNITY_ARCHIVED');
+    });
+
+    it('still answers the route code and the private 404 before the archived refusal on a write', async () => {
+      stage({ archivedAt: new Date() }, RosterRole.Member);
+      expect(
+        await codeOfRejection(
+          resolveForRole(deps, {
+            ...staffInput('badge_settings_staff_only'),
+            isWrite: true,
+          }),
+        ),
+      ).toBe('badge_settings_staff_only');
+      stage({ archivedAt: new Date(), accessTier: AccessTier.Private }, null);
+      await expect(
+        resolveForRole(deps, {
+          ...staffInput('badge_settings_staff_only'),
+          isWrite: true,
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('leaves a read on an archived community unchanged', async () => {
+      stage({ archivedAt: new Date() }, RosterRole.Mod);
+      await expect(
+        resolveForRole(deps, staffInput('gift_sender_not_staff')),
+      ).resolves.toEqual(expect.objectContaining({ role: RosterRole.Mod }));
+    });
+
+    describe('on a taken-down community (D3)', () => {
+      beforeEach(() => {
+        contentModeration.stateFor.mockResolvedValue({
+          hidden: true,
+          removed: false,
+        });
+      });
+
+      it.each([
+        ['staff', RosterRole.Mod],
+        ['owner_level', RosterRole.Owner],
+      ] as const)(
+        'answers a %s write by staff with 403 COMMUNITY_TAKEN_DOWN',
+        async (tier, role) => {
+          stage({ accessTier: AccessTier.Public }, role);
+          const error = await resolveForRole(deps, {
+            ...staffInput('gift_sender_not_staff'),
+            isWrite: true,
+            tier,
+          }).catch((caught: unknown) => caught as HttpException);
+          expect((error as HttpException).getStatus()).toBe(403);
+          expect(
+            ((error as HttpException).getResponse() as { code?: string }).code,
+          ).toBe('COMMUNITY_TAKEN_DOWN');
+        },
+      );
+
+      it.each([
+        [RosterRole.Member, AccessTier.Public],
+        [null, AccessTier.Public],
+        [null, AccessTier.Private],
+      ])(
+        'answers a member write by role %p on a %s community with 404 COMMUNITY_NOT_FOUND',
+        async (role, accessTier) => {
+          stage({ accessTier }, role);
+          const error = await resolveForRole(deps, {
+            ...staffInput('COMMUNITY_MEMBERS_ONLY'),
+            isWrite: true,
+            tier: 'member',
+          }).catch((caught: unknown) => caught as HttpException);
+          expect((error as HttpException).getStatus()).toBe(404);
+          expect(
+            ((error as HttpException).getResponse() as { code?: string }).code,
+          ).toBe('COMMUNITY_NOT_FOUND');
+        },
+      );
+
+      it('answers a plain member on a staff write with 404 before the route code', async () => {
+        stage({ accessTier: AccessTier.Public }, RosterRole.Member);
+        expect(
+          await codeOfRejection(
+            resolveForRole(deps, {
+              ...staffInput('gift_sender_not_staff'),
+              isWrite: true,
+            }),
+          ),
+        ).toBe('COMMUNITY_NOT_FOUND');
+      });
+
+      it('lets staff through a member write', async () => {
+        stage({ accessTier: AccessTier.Public }, RosterRole.Mod);
+        await expect(
+          resolveForRole(deps, {
+            ...staffInput('COMMUNITY_MEMBERS_ONLY'),
+            isWrite: true,
+            tier: 'member',
+          }),
+        ).resolves.toEqual(expect.objectContaining({ role: RosterRole.Mod }));
+      });
+
+      it('leaves a staff read unchanged and skips the takedown read', async () => {
+        stage({ accessTier: AccessTier.Public }, RosterRole.Mod);
+        await expect(
+          resolveForRole(deps, staffInput('gift_sender_not_staff')),
+        ).resolves.toEqual(expect.objectContaining({ role: RosterRole.Mod }));
+        expect(contentModeration.stateFor).not.toHaveBeenCalled();
+      });
+    });
+
+    it('leaves a staff write on a live community unchanged', async () => {
+      stage({ accessTier: AccessTier.Public }, RosterRole.Mod);
+      await expect(
+        resolveForRole(deps, {
+          ...staffInput('gift_sender_not_staff'),
+          isWrite: true,
+        }),
+      ).resolves.toEqual(expect.objectContaining({ role: RosterRole.Mod }));
+      expect(contentModeration.stateFor).toHaveBeenCalledWith(
+        'community',
+        'night-swim',
+      );
     });
   });
 
@@ -303,14 +434,14 @@ describe('community badge access', () => {
       ).toBe('SUBCOMMUNITY_FEATURE_UNAVAILABLE');
     });
 
-    it('applies the archive filter to writes only', async () => {
+    it('loads writes and reads without the archive filter', async () => {
       await resolveForAnyCaller(deps, {
         slug: 'night-swim',
         userId: 'u1',
         isWrite: true,
       });
       expect(communities.findOne).toHaveBeenLastCalledWith({
-        where: { slug: 'night-swim', archivedAt: IsNull() },
+        where: { slug: 'night-swim' },
       });
       await resolveForAnyCaller(deps, {
         slug: 'night-swim',
@@ -319,6 +450,93 @@ describe('community badge access', () => {
       });
       expect(communities.findOne).toHaveBeenLastCalledWith({
         where: { slug: 'night-swim' },
+      });
+    });
+
+    it('answers a write on an archived community with 409 COMMUNITY_ARCHIVED', async () => {
+      stage({ archivedAt: new Date() }, RosterRole.Member);
+      const error = await resolveForAnyCaller(deps, {
+        slug: 'night-swim',
+        userId: 'u1',
+        isWrite: true,
+      }).catch((caught: unknown) => caught as HttpException);
+      expect((error as HttpException).getStatus()).toBe(409);
+      expect(
+        ((error as HttpException).getResponse() as { code?: string }).code,
+      ).toBe('COMMUNITY_ARCHIVED');
+    });
+
+    it('404s a private outsider before the archived refusal on a write', async () => {
+      stage({ archivedAt: new Date(), accessTier: AccessTier.Private }, null);
+      await expect(
+        resolveForAnyCaller(deps, {
+          slug: 'night-swim',
+          userId: 'u1',
+          isWrite: true,
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('leaves a read on an archived community unchanged', async () => {
+      stage({ archivedAt: new Date() }, RosterRole.Member);
+      await expect(
+        resolveForAnyCaller(deps, {
+          slug: 'night-swim',
+          userId: 'u1',
+          isWrite: false,
+        }),
+      ).resolves.toEqual(expect.objectContaining({ role: RosterRole.Member }));
+    });
+
+    describe('on a taken-down community (D3)', () => {
+      beforeEach(() => {
+        contentModeration.stateFor.mockResolvedValue({
+          hidden: false,
+          removed: true,
+        });
+      });
+
+      it.each([[RosterRole.Member], [null]])(
+        'answers a write by role %p with 404 COMMUNITY_NOT_FOUND',
+        async (role) => {
+          stage({ accessTier: AccessTier.Public }, role);
+          const error = await resolveForAnyCaller(deps, {
+            slug: 'night-swim',
+            userId: 'u1',
+            isWrite: true,
+          }).catch((caught: unknown) => caught as HttpException);
+          expect((error as HttpException).getStatus()).toBe(404);
+          expect(
+            ((error as HttpException).getResponse() as { code?: string }).code,
+          ).toBe('COMMUNITY_NOT_FOUND');
+        },
+      );
+
+      it('lets staff write', async () => {
+        stage({ accessTier: AccessTier.Public }, RosterRole.CoOwner);
+        await expect(
+          resolveForAnyCaller(deps, {
+            slug: 'night-swim',
+            userId: 'u1',
+            isWrite: true,
+          }),
+        ).resolves.toEqual(
+          expect.objectContaining({ role: RosterRole.CoOwner }),
+        );
+      });
+
+      it('leaves a read unchanged and skips the takedown read', async () => {
+        stage({ accessTier: AccessTier.Public }, RosterRole.Member);
+        await expect(
+          resolveForAnyCaller(deps, {
+            slug: 'night-swim',
+            userId: 'u1',
+            isWrite: false,
+          }),
+        ).resolves.toEqual(
+          expect.objectContaining({ role: RosterRole.Member }),
+        );
+        expect(contentModeration.stateFor).not.toHaveBeenCalled();
       });
     });
   });

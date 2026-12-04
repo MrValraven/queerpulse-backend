@@ -14,8 +14,8 @@ import { ListingLookupService } from './listing-lookup.service';
 // The venue predicate lives in the `where` handed to Postgres, so these tests
 // pin that object: a mocked repository cannot evaluate it, and the real
 // guarantee ("an online-only or 18+ listing never resolves") is the SQL it
-// becomes. `DirectoryService.PUBLICLY_LISTED` already proves the same
-// `Not(ArrayContains(...))` shape against the 18+ category.
+// becomes. `listingReadFindWhere` in `listing-read-surfaces.ts` renders the
+// same `Not(ArrayContains(...))` shape against the 18+ category.
 describe('ListingLookupService', () => {
   let listings: {
     findOne: jest.Mock<Promise<unknown>, [FindOneOptions<Listing>]>;
@@ -108,6 +108,22 @@ describe('ListingLookupService', () => {
       // Selling online is no bar for a place: only `online` is constrained.
       expect(whereOfLastLookup()).not.toHaveProperty('hasOnlineShop');
     });
+
+    it('refuses a taken-down venue exactly as a missing one (R3-07)', async () => {
+      listings.findOne.mockResolvedValue(placeWithOnlineShop);
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['corner-books', { hidden: true, removed: false }]]),
+      );
+
+      await expect(
+        service.findAttachable(placeWithOnlineShop.id),
+      ).resolves.toBeNull();
+
+      listings.findOne.mockResolvedValue(null);
+      await expect(
+        service.findAttachable(placeWithOnlineShop.id),
+      ).resolves.toBeNull();
+    });
   });
 
   describe('findLinkable', () => {
@@ -118,6 +134,17 @@ describe('ListingLookupService', () => {
         mobile: false,
         cats: Not(ArrayContains([ADULT_LISTING_CATEGORY_SLUG])),
       });
+    });
+
+    it('refuses a removed venue as a missing one, through the shared predicate (R3-07)', async () => {
+      listings.findOne.mockResolvedValue(placeWithOnlineShop);
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['corner-books', { hidden: false, removed: true }]]),
+      );
+
+      await expect(
+        service.findLinkable(placeWithOnlineShop.id),
+      ).resolves.toBeNull();
     });
   });
 

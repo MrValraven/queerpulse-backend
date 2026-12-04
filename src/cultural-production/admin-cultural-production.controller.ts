@@ -10,7 +10,6 @@ import {
   Post,
   Put,
   Query,
-  UseGuards,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -28,11 +27,11 @@ import {
   CurrentUser,
   CurrentUserData,
 } from '../auth/decorators/current-user.decorator';
-import { Roles } from '../auth/decorators/roles.decorator';
-import { StaffRoles } from '../auth/decorators/staff-roles.decorator';
-import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
-import { RolesOrStaffGuard } from '../auth/guards/roles-or-staff.guard';
-import { UserRole } from '../users/entities/user.entity';
+import { StaffWorkspaceGuard } from '../staff-workspaces/staff-workspace.decorator';
+import {
+  staffWorkspaceForbiddenDescription,
+  staffWorkspaceLacksClause,
+} from '../staff-workspaces/staff-workspaces';
 import { CulturalGuidesService } from './cultural-guides.service';
 import { CulturalIdeasService } from './cultural-ideas.service';
 import { CulturalTasksService } from './cultural-tasks.service';
@@ -80,9 +79,11 @@ const CULTURAL_ASSIGNEE_ELIGIBILITY_CODES =
  * guides made of sections with checklists, and a guide-to-task-list batch.
  *
  * Moderator and Admin tiers, or the `cultural_producer` or
- * `music_manager_producer` staff grant. The class carries
+ * `music_manager_producer` staff grant, as the Cultural Production policy in
+ * `STAFF_WORKSPACES` declares. The class carries
+ * `@StaffWorkspaceGuard('culturalProduction')`, which puts
  * `@Roles(UserRole.Moderator, UserRole.Admin)` and
- * `@StaffRoles('cultural_producer', 'music_manager_producer')`, so
+ * `@StaffRoles('cultural_producer', 'music_manager_producer')` on it, so
  * `RolesOrStaffGuard` lets a Moderator or an Admin through on the tier and a
  * grant holder through on either grant. No handler adds a role or a grant. The
  * class carries no feature tag and no analytics or cache interceptor, and
@@ -193,13 +194,10 @@ const CULTURAL_ASSIGNEE_ELIGIBILITY_CODES =
 @ApiCookieAuth()
 @ApiUnauthorizedResponse({ description: 'Not authenticated.' })
 @ApiForbiddenResponse({
-  description:
-    'Requires the moderator or admin tier, or the cultural_producer or music_manager_producer staff grant.',
+  description: staffWorkspaceForbiddenDescription('culturalProduction'),
 })
 @Controller('admin/cultural-production')
-@UseGuards(ActiveMemberGuard, RolesOrStaffGuard)
-@Roles(UserRole.Moderator, UserRole.Admin)
-@StaffRoles('cultural_producer', 'music_manager_producer')
+@StaffWorkspaceGuard('culturalProduction')
 export class AdminCulturalProductionController {
   constructor(
     private readonly culturalIdeas: CulturalIdeasService,
@@ -310,7 +308,8 @@ export class AdminCulturalProductionController {
   })
   @ApiForbiddenResponse({
     description:
-      'Code `CULTURAL_IDEA_NOT_YOURS`: the caller did not write the idea and is no Moderator or Admin. Without a code: the caller lacks the moderator or admin tier and both staff grants.',
+      'Code `CULTURAL_IDEA_NOT_YOURS`: the caller did not write the idea and is no Moderator or Admin. Without a code: ' +
+      staffWorkspaceLacksClause('culturalProduction'),
   })
   deleteIdea(
     @Param('id') ideaId: string,
@@ -387,7 +386,8 @@ export class AdminCulturalProductionController {
   })
   @ApiForbiddenResponse({
     description:
-      'Code `CULTURAL_COMMENT_NOT_YOURS`: the caller did not write the comment and is no Moderator or Admin. Without a code: the caller lacks the moderator or admin tier and both staff grants.',
+      'Code `CULTURAL_COMMENT_NOT_YOURS`: the caller did not write the comment and is no Moderator or Admin. Without a code: ' +
+      staffWorkspaceLacksClause('culturalProduction'),
   })
   deleteComment(
     @Param('id') ideaId: string,
@@ -486,7 +486,8 @@ export class AdminCulturalProductionController {
   })
   @ApiForbiddenResponse({
     description:
-      'Code `CULTURAL_TASK_NOT_YOURS`: the caller did not write the task and is no Moderator or Admin. Without a code: the caller lacks the moderator or admin tier and both staff grants.',
+      'Code `CULTURAL_TASK_NOT_YOURS`: the caller did not write the task and is no Moderator or Admin. Without a code: ' +
+      staffWorkspaceLacksClause('culturalProduction'),
   })
   deleteTask(
     @Param('id') taskId: string,
@@ -623,7 +624,8 @@ export class AdminCulturalProductionController {
   })
   @ApiForbiddenResponse({
     description:
-      'Code `CULTURAL_GUIDE_NOT_YOURS`: the caller did not write the guide and is no Moderator or Admin. Without a code: the caller lacks the moderator or admin tier and both staff grants.',
+      'Code `CULTURAL_GUIDE_NOT_YOURS`: the caller did not write the guide and is no Moderator or Admin. Without a code: ' +
+      staffWorkspaceLacksClause('culturalProduction'),
   })
   deleteGuide(
     @Param('id') guideId: string,

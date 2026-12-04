@@ -105,7 +105,7 @@ export class CardScanLogService {
     slug: string,
     actorId: string,
   ): Promise<CardVerificationCountsDTO> {
-    const communityId = await this.membership.assertOwnerOrModBySlug(
+    const communityId = await this.membership.assertStaffForReadBySlug(
       slug,
       actorId,
     );

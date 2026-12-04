@@ -1,10 +1,11 @@
 /**
- * VJ (`vj`) socket namespace `/vj`. The handshake copies the Pulse Live one
- * (origin allowlist, cookie or `auth.token`, pinned JWT verify, a handshake
- * bucket on the verified user, the live user row and a live refresh-token
- * family) and admits an active Admin or an active holder of the
- * `vj_operator` staff grant (`isAdminOrHoldsStaffRole`, the rule
- * `RolesOrStaffGuard` applies to `admin/vj`). Anyone else gets
+ * VJ (`vj`) socket namespace `/vj`. The handshake, `session:reauth`, the
+ * expiry drop at the token's `exp`, the session-revoked and lockdown drops
+ * and the per-socket bucket cleanup run in the gateway lifecycle
+ * (`src/realtime-gateway/`) with VJ's Socket profile below; the origin
+ * allowlist stays on the decorator. The profile admits an active Admin or an
+ * active holder of the `vj_operator` staff grant (`isAdminOrHoldsStaffRole`,
+ * the rule `RolesOrStaffGuard` applies to `admin/vj`). Anyone else gets
  * `exception FORBIDDEN` with `domainCode: 'vj_not_admin'` and is dropped; the
  * wire code keeps its name, and its message names the missing VJ access.
  * Each caller drives a stage of their own, keyed by their user id.
@@ -57,11 +58,9 @@ import {
   WebSocketServer,
   WsException,
 } from '@nestjs/websockets';
-import { parseCookie } from 'cookie';
-import type { DefaultEventsMap, Namespace, Socket } from 'socket.io';
-import { IsNull, MoreThan, Repository } from 'typeorm';
+import type { Namespace } from 'socket.io';
+import { Repository } from 'typeorm';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
-import { socketTicketService } from '../auth/socket-ticket.service';
 import { isAdminOrHoldsStaffRole } from '../auth/staff-grant-access';
 import {
   USER_SESSION_REVOKED,
@@ -75,7 +74,6 @@ import {
   type ChatWsErrorFrame,
 } from '../chat/ws-error';
 import { TokenBucketLimiter } from '../chat/ws-rate-limiter';
-import { DEFAULT_LOCKDOWN_MESSAGE } from '../common/lockdown.constants';
 import { reportBackgroundError } from '../common/report-background-error';
 import { VALIDATION_PIPE_OPTIONS } from '../common/validation-pipe.options';
 import {
@@ -84,6 +82,15 @@ import {
 } from '../config/frontend-origins';
 import { PLATFORM_LOCKDOWN_ENABLED } from '../platform-settings/platform-settings.events';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
+import { GatewayLifecycle } from '../realtime-gateway/gateway-lifecycle';
+import type {
+  GatewaySocketProfile,
+  LifecycleSocket,
+  LifecycleSocketData,
+  LimiterSpec,
+  ReauthDrop,
+} from '../realtime-gateway/gateway-lifecycle.types';
+import { withServerNow } from '../realtime-gateway/server-now';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { User, UserRole, UserStatus } from '../users/entities/user.entity';
 import type { StaffRoleId } from '../users/staff-roles.registry';
@@ -118,9 +125,9 @@ import {
   VjSwapMixPayloadDto,
 } from './dto/vj-socket-payloads';
 import { vjAttachApplyAt } from './stage/vj-quantize';
+import { isVjRenderMode } from './vj-field-checks';
 import {
   EMPTY_VJ_LOOKUP_RESULTS,
-  isOneOf,
   isRecord,
   isUuidString,
   type VjLookupResults,
@@ -136,7 +143,6 @@ import {
   VJ_CONTRACT_VERSION,
   VJ_LIBRARY_CHANGED,
   VJ_LIMITS,
-  VJ_RENDER_MODES,
   type VjAck,
   type VjAckFailure,
   type VjAttachRole,
@@ -146,14 +152,12 @@ import {
   type VjLibraryChange,
   type VjReauthAck,
   type VjRemoteCommandName,
-  type VjRenderMode,
   type VjScreenIdentifyFrame,
   type VjScreenRenderModeFrame,
   type VjSetlistFollowRead,
   type VjSocketErrorCode,
   type VjStageFrame,
   type VjStageState,
-  type VjWsTransportCode,
 } from './vj.contract';
 import { readVjCreatorProfiles } from './vj-library-reads';
 import {
@@ -197,6 +201,47 @@ const RENDER_MODE_RATE_LIMIT = { capacity: 5, refillPerSecond: 0.5 };
 /** `clock:sync` per socket: 10, then one per second. */
 const CLOCK_SYNC_RATE_LIMIT = { capacity: 10, refillPerSecond: 1 };
 
+/** The names of the gateway's own buckets in the lifecycle's registry. */
+type VjLimiterName =
+  | 'attach'
+  | 'command'
+  | 'advance'
+  | 'status'
+  | 'mix'
+  | 'effects'
+  | 'identify'
+  | 'renderMode'
+  | 'clockSync';
+
+/** Every VJ bucket is keyed by the socket id, so a disconnect clears it.
+ *  The order is the sweep order. */
+const VJ_SOCKET_LIMITERS: Record<VjLimiterName, LimiterSpec> = {
+  attach: { rate: ATTACH_RATE_LIMIT, keyedBy: 'socket' },
+  command: { rate: VJ_COMMAND_RATE_LIMIT, keyedBy: 'socket' },
+  advance: { rate: ADVANCE_RATE_LIMIT, keyedBy: 'socket' },
+  status: { rate: STATUS_RATE_LIMIT, keyedBy: 'socket' },
+  mix: { rate: VJ_MIX_RATE_LIMIT, keyedBy: 'socket' },
+  effects: { rate: VJ_EFFECTS_RATE_LIMIT, keyedBy: 'socket' },
+  identify: { rate: IDENTIFY_RATE_LIMIT, keyedBy: 'socket' },
+  renderMode: { rate: RENDER_MODE_RATE_LIMIT, keyedBy: 'socket' },
+  clockSync: { rate: CLOCK_SYNC_RATE_LIMIT, keyedBy: 'socket' },
+};
+
+/** How a refused `session:reauth` ends the socket: a caller who lost VJ
+ *  access gets the `vj_not_admin` drop, a lockdown refusal its own
+ *  `PLATFORM_LOCKED` frame, and every other code `TOKEN_EXPIRED`. */
+const VJ_REAUTH_DROP: Record<ChatWsErrorCode, ReauthDrop> = {
+  UNAUTHORIZED: 'expiredCredential',
+  TOKEN_EXPIRED: 'expiredCredential',
+  SESSION_REVOKED: 'expiredCredential',
+  PLATFORM_LOCKED: 'refusalFrame',
+  RATE_LIMITED: 'expiredCredential',
+  FORBIDDEN: 'lostAccess',
+  NOT_FOUND: 'expiredCredential',
+  BAD_REQUEST: 'expiredCredential',
+  SERVER_ERROR: 'expiredCredential',
+};
+
 /** The staff grant that opens VJ to a caller who is not an Admin. */
 const VJ_STAFF_ROLES: readonly StaffRoleId[] = ['vj_operator'];
 
@@ -207,9 +252,6 @@ export const VJ_ROLE_RECHECK_MS = 5000;
 const VJ_SWEEP_INTERVAL_MS = 600_000;
 /** The trailing throttle of `screens:update` per stage. */
 const SCREENS_UPDATE_THROTTLE_MS = 250;
-
-/** `setTimeout` clamps a longer delay to 1 ms, so the expiry timer chains legs of at most this length. */
-const MAX_SET_TIMEOUT_DELAY_MS = 2_147_483_647;
 
 /** The room every screen and remote of one stage owner (an Admin or a VJ
  *  operator) joins; it receives `stage:state`. */
@@ -254,38 +296,13 @@ const SETLIST_FOLLOW_CHANGE_KINDS: ReadonlySet<VjLibraryChange['kind']> =
 type VjUnstampedAck<Success extends object> =
   ({ ok: true } & Success) | VjAckFailure;
 
-/** A `session:reauth` ack before `serverNow` is stamped. */
-type VjUnstampedReauthAck =
-  { ok: true; exp: number } | { ok: false; code: VjWsTransportCode };
+/** Stamps the server clock on an ack right before it leaves (contract 7.2);
+ *  still exported from the gateway, where it always lived. */
+export { withServerNow } from '../realtime-gateway/server-now';
 
-/**
- * Stamps the server clock on an ack right before it leaves (contract 7.2),
- * overwriting the time `vjAckFailure` read when the refusal was built, so a
- * refusal that waited in the command queue still reports the time it left.
- */
-export function withServerNow<Ack extends object>(
-  ack: Ack,
-): Ack & { serverNow: number } {
-  return { ...ack, serverNow: Date.now() };
-}
-
-/** Verified access-token claims the handshake reads. */
-interface AccessTokenClaims {
-  sub: string;
-  status: UserStatus;
-  exp: number;
-  sid?: string;
-}
-
-interface VjSocketData {
-  /** Resolves to the admitted user id, or null for a refused handshake. */
-  admission?: Promise<string | null>;
-  userId?: string;
-  /** Epoch seconds the current credential expires at. */
-  exp?: number;
-  /** The refresh-token family of the current credential, so a signed-out device can be found. */
-  familyId?: string;
-  expiryTimer?: NodeJS.Timeout;
+/** The lifecycle's fields (the admission, the user id, the credential's
+ *  `exp` and family, the expiry timer) plus VJ's own. */
+interface VjSocketData extends LifecycleSocketData {
   /** Claimed when an attach starts; cleared again when that attach is refused. */
   role?: VjAttachRole;
   /** Set once the stage holds this socket; frames before it answer `vj_not_attached`. */
@@ -311,12 +328,7 @@ interface VjSocketData {
   attachedAt?: number;
 }
 
-type VjSocket = Socket<
-  DefaultEventsMap,
-  DefaultEventsMap,
-  DefaultEventsMap,
-  VjSocketData
->;
+type VjSocket = LifecycleSocket<VjSocketData>;
 
 /** What one access read found: no VJ access, an Admin, or a caller let in by
  *  the `vj_operator` grant alone. */
@@ -431,32 +443,11 @@ export class VjGateway
 {
   @WebSocketServer() namespace!: Namespace;
   private readonly logger = new Logger(VjGateway.name);
-  private sweepTimer: NodeJS.Timeout | null = null;
   /** One trailing `screens:update` timer per stage owner's user id. */
   private readonly screensUpdateTimers = new Map<string, NodeJS.Timeout>();
-  private readonly handshakeLimiter = new TokenBucketLimiter(
-    HANDSHAKE_RATE_LIMIT,
-  );
-  private readonly reauthLimiter = new TokenBucketLimiter(REAUTH_RATE_LIMIT);
-  private readonly attachLimiter = new TokenBucketLimiter(ATTACH_RATE_LIMIT);
-  private readonly commandLimiter = new TokenBucketLimiter(
-    VJ_COMMAND_RATE_LIMIT,
-  );
-  private readonly advanceLimiter = new TokenBucketLimiter(ADVANCE_RATE_LIMIT);
-  private readonly statusLimiter = new TokenBucketLimiter(STATUS_RATE_LIMIT);
-  private readonly mixLimiter = new TokenBucketLimiter(VJ_MIX_RATE_LIMIT);
-  private readonly effectsLimiter = new TokenBucketLimiter(
-    VJ_EFFECTS_RATE_LIMIT,
-  );
-  private readonly identifyLimiter = new TokenBucketLimiter(
-    IDENTIFY_RATE_LIMIT,
-  );
-  private readonly renderModeLimiter = new TokenBucketLimiter(
-    RENDER_MODE_RATE_LIMIT,
-  );
-  private readonly clockSyncLimiter = new TokenBucketLimiter(
-    CLOCK_SYNC_RATE_LIMIT,
-  );
+  /** The handshake, reauth, expiry, revoke and lockdown drops, and every
+   *  bucket, run by VJ's Socket profile. */
+  private readonly lifecycle: GatewayLifecycle<VjSocketData, VjLimiterName>;
 
   constructor(
     private readonly jwt: JwtService,
@@ -470,7 +461,81 @@ export class VjGateway
     private readonly staffRoles: Repository<UserStaffRole>,
     private readonly platformSettings: PlatformSettingsService,
     private readonly setlists: VjSetlistService,
-  ) {}
+  ) {
+    this.lifecycle = new GatewayLifecycle<VjSocketData, VjLimiterName>(
+      this.vjSocketProfile(),
+      {
+        jwt,
+        config,
+        users,
+        refreshTokens,
+        platformSettings,
+        logger: this.logger,
+        namespace: () => this.namespace,
+      },
+    );
+  }
+
+  /**
+   * VJ's Socket profile: an Admin or a `vj_operator` holder is admitted
+   * (`vj_not_admin` otherwise), an Admin passes a lockdown before the
+   * settings are read, a lockdown drops only the grant sockets, and a reauth
+   * that finds the access gone drops the socket the way a frame recheck does.
+   */
+  private vjSocketProfile(): GatewaySocketProfile<
+    VjSocketData,
+    VjLimiterName,
+    never
+  > {
+    return {
+      rates: { handshake: HANDSHAKE_RATE_LIMIT, reauth: REAUTH_RATE_LIMIT },
+      limiters: VJ_SOCKET_LIMITERS,
+      sweep: {
+        intervalMs: VJ_SWEEP_INTERVAL_MS,
+        afterSweep: (now) => this.stages.sweep(now),
+      },
+      credentialOf: () => ({ kind: 'memberSession' }),
+      checkMember: async (user, _moment, _client, checkStartedAt) => {
+        const access = await this.accessOf(user);
+        if (access === 'none') {
+          throw new ChatWsException(
+            'FORBIDDEN',
+            VJ_NOT_ADMIN_MESSAGE,
+            undefined,
+            'vj_not_admin',
+          );
+        }
+        return (data) => {
+          data.accessCheckedAt = checkStartedAt;
+          data.isAdmittedByGrant = access === 'grant';
+        };
+      },
+      lockoutOrder: 'adminBeforeSettings',
+      reauthDrop: VJ_REAUTH_DROP,
+      onLostAccess: (client) => this.dropForLostVjAccess(client),
+      connectionCeilingOf: (data) => data.exp ?? 0,
+      lockdownDrop: {
+        kind: 'matchingSockets',
+        isDropped: (data) => data.isAdmittedByGrant === true,
+        logLine: (droppedCount) =>
+          `Lockdown enabled: disconnecting ${droppedCount} VJ operator sockets`,
+      },
+      logLines: {
+        handshakeRefused: (frame, socketId) =>
+          frame.domainCode === 'vj_not_admin'
+            ? `VJ handshake refused: FORBIDDEN vj_not_admin (no Admin role or VJ operator grant) socket ${socketId}`
+            : `VJ handshake refused: ${frame.code} socket ${socketId}`,
+        handshakeFailed: (socketId) =>
+          `VJ handshake failed: SERVER_ERROR socket ${socketId}`,
+        reauthRefused: (code, userId, socketId) =>
+          `VJ session:reauth refused: ${code} user ${userId} socket ${socketId}`,
+      },
+      errorReportKeys: {
+        sessionRevoked: 'vj-on-session-revoked',
+        lockdownEnabled: 'vj-on-lockdown-enabled',
+      },
+    };
+  }
 
   /** The stage service broadcasts its timer frames (strobe, overlay and
    *  countdown) through this binding, queued on the next tick behind any
@@ -484,20 +549,11 @@ export class VjGateway
   }
 
   onModuleInit(): void {
-    const timer = setInterval(() => {
-      const now = Date.now();
-      for (const limiter of this.allLimiters()) limiter.sweepIdle(now);
-      this.stages.sweep(now);
-    }, VJ_SWEEP_INTERVAL_MS);
-    timer.unref?.();
-    this.sweepTimer = timer;
+    this.lifecycle.startSweeps();
   }
 
   onModuleDestroy(): void {
-    if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
-    }
+    this.lifecycle.stopSweeps();
     for (const timer of this.screensUpdateTimers.values()) clearTimeout(timer);
     this.screensUpdateTimers.clear();
   }
@@ -508,21 +564,11 @@ export class VjGateway
    * `connect` waits for the verdict.
    */
   async handleConnection(client: VjSocket): Promise<void> {
-    client.data.admission = this.admit(client);
-    await client.data.admission;
+    await this.lifecycle.connect(client);
   }
 
   handleDisconnect(client: VjSocket): void {
-    if (client.data.expiryTimer) clearTimeout(client.data.expiryTimer);
-    this.attachLimiter.clear(client.id);
-    this.commandLimiter.clear(client.id);
-    this.advanceLimiter.clear(client.id);
-    this.statusLimiter.clear(client.id);
-    this.mixLimiter.clear(client.id);
-    this.effectsLimiter.clear(client.id);
-    this.identifyLimiter.clear(client.id);
-    this.renderModeLimiter.clear(client.id);
-    this.clockSyncLimiter.clear(client.id);
+    this.lifecycle.release(client);
     const { userId, role } = client.data;
     if (userId === undefined || role === undefined) return;
     const { leadChange, hasScreenListChanged } = this.stages.detachSocket(
@@ -537,32 +583,14 @@ export class VjGateway
   }
 
   /**
-   * As `QuizshowGateway.handleSessionRevoked`: a signed-out device (a family
-   * id) gets `SESSION_REVOKED` and is dropped; every other revocation drops
-   * all of the member's sockets with no frame and lets the handshake decide.
+   * The gateway lifecycle's session-revoked drop: a signed-out device (a
+   * family id) gets `SESSION_REVOKED` and is dropped; every other revocation
+   * drops all of the member's sockets with no frame and lets the handshake
+   * decide.
    */
   @OnEvent(USER_SESSION_REVOKED)
   handleSessionRevoked(payload: UserSessionRevokedEvent): void {
-    try {
-      const frame = buildChatWsErrorFrame(
-        'SESSION_REVOKED',
-        'This device was signed out',
-      );
-      for (const socket of [...(this.namespace?.sockets.values() ?? [])]) {
-        const memberSocket = socket as VjSocket;
-        if (memberSocket.data.userId !== payload.userId) continue;
-        if (!payload.sessionId) {
-          memberSocket.disconnect(true);
-        } else if (memberSocket.data.familyId === payload.sessionId) {
-          memberSocket.emit('exception', frame);
-          memberSocket.disconnect(true);
-        } else if (memberSocket.data.familyId === undefined) {
-          memberSocket.disconnect(true);
-        }
-      }
-    } catch (error) {
-      reportBackgroundError(this.logger, 'vj-on-session-revoked', error);
-    }
+    this.lifecycle.dropRevokedSessions(payload);
   }
 
   /**
@@ -573,30 +601,7 @@ export class VjGateway
    */
   @OnEvent(PLATFORM_LOCKDOWN_ENABLED)
   async handleLockdownEnabled(): Promise<void> {
-    try {
-      const grantSockets = [...(this.namespace?.sockets.values() ?? [])].filter(
-        (socket) => (socket as VjSocket).data.isAdmittedByGrant === true,
-      );
-      if (grantSockets.length === 0) return;
-      this.logger.warn(
-        `Lockdown enabled: disconnecting ${grantSockets.length} VJ operator sockets`,
-      );
-      let lockdownMessage = DEFAULT_LOCKDOWN_MESSAGE;
-      try {
-        lockdownMessage =
-          (await this.platformSettings.get()).lockdownMessage ||
-          DEFAULT_LOCKDOWN_MESSAGE;
-      } catch {
-        // The drop matters more than the wording; the default copy stands in.
-      }
-      const frame = buildChatWsErrorFrame('PLATFORM_LOCKED', lockdownMessage);
-      for (const socket of grantSockets) {
-        socket.emit('exception', frame);
-        socket.disconnect(true);
-      }
-    } catch (error) {
-      reportBackgroundError(this.logger, 'vj-on-lockdown-enabled', error);
-    }
+    return this.lifecycle.dropForLockdown();
   }
 
   /**
@@ -648,7 +653,7 @@ export class VjGateway
     @ConnectedSocket() client: VjSocket,
     @MessageBody() payload: VjReauthPayloadDto,
   ): Promise<VjReauthAck> {
-    return withServerNow(await this.reauth(client, payload));
+    return withServerNow(await this.lifecycle.reauth(client, payload.ticket));
   }
 
   /** `clock:sync` (contract 7.3): any admitted socket, attached or not, gets
@@ -663,7 +668,7 @@ export class VjGateway
     const gate = await this.frameGate(
       client,
       'clock:sync',
-      this.clockSyncLimiter,
+      this.lifecycle.limiters.clockSync,
       null,
     );
     if (gate.failure !== null) return withServerNow(gate.failure);
@@ -681,7 +686,7 @@ export class VjGateway
     const gate = await this.frameGate(
       client,
       frame,
-      this.identifyLimiter,
+      this.lifecycle.limiters.identify,
       'remote',
     );
     if (gate.failure !== null) return withServerNow(gate.failure);
@@ -720,12 +725,12 @@ export class VjGateway
     const gate = await this.frameGate(
       client,
       frame,
-      this.renderModeLimiter,
+      this.lifecycle.limiters.renderMode,
       'remote',
     );
     if (gate.failure !== null) return withServerNow(gate.failure);
     const { mode } = payload;
-    if (!isOneOf<VjRenderMode>(VJ_RENDER_MODES, mode)) {
+    if (!isVjRenderMode(mode)) {
       return withServerNow(
         this.refusal(frame, client, vjAckFailure('vj_render_mode_invalid')),
       );
@@ -960,7 +965,7 @@ export class VjGateway
     const ack = await this.queueMeteredFrame(
       client,
       frame,
-      this.advanceLimiter,
+      this.lifecycle.limiters.advance,
       async () => {
         const gate = await this.frameGate(client, frame, null, 'screen');
         if (gate.failure !== null) return gate.failure;
@@ -990,7 +995,7 @@ export class VjGateway
     const gate = await this.frameGate(
       client,
       'screen:status',
-      this.statusLimiter,
+      this.lifecycle.limiters.status,
       'screen',
     );
     if (gate.failure !== null) return;
@@ -1012,68 +1017,6 @@ export class VjGateway
     if (update.isStored) this.scheduleScreensUpdate(gate.userId);
   }
 
-  /** The reauth checks; the handler stamps `serverNow` on the answer. */
-  private async reauth(
-    client: VjSocket,
-    payload: VjReauthPayloadDto,
-  ): Promise<VjUnstampedReauthAck> {
-    const userId = client.data.userId ?? (await client.data.admission) ?? null;
-    if (userId === null) return { ok: false, code: 'UNAUTHORIZED' };
-    if (!this.reauthLimiter.tryConsume(userId)) {
-      return { ok: false, code: 'RATE_LIMITED' };
-    }
-    let exp: number;
-    let familyId: string | undefined;
-    let access: VjAccess;
-    const checkStartedAt = Date.now();
-    try {
-      const record = socketTicketService.redeem(payload.ticket, userId);
-      if (record === null || record.userId !== userId) {
-        throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-      }
-      if (record.status !== UserStatus.Active) {
-        throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
-      }
-      const user = await this.loadAdmittableUser(userId);
-      access = await this.accessOf(user);
-      if (access === 'none') {
-        throw new ChatWsException('FORBIDDEN', VJ_NOT_ADMIN_MESSAGE);
-      }
-      await this.assertNotLockedOut(user.role);
-      await this.assertSessionLive(record.sessionId);
-      exp = record.exp;
-      familyId = record.sessionId;
-    } catch (error: unknown) {
-      const code: ChatWsErrorCode =
-        error instanceof ChatWsException ? error.code : 'SERVER_ERROR';
-      this.logger.debug(
-        `VJ session:reauth refused: ${code} user ${userId} socket ${client.id}`,
-      );
-      if (code === 'FORBIDDEN') {
-        this.dropForLostVjAccess(client);
-      } else if (
-        code === 'PLATFORM_LOCKED' &&
-        error instanceof ChatWsException
-      ) {
-        this.refuseHandshake(client, error.getError() as ChatWsErrorFrame);
-      } else {
-        this.dropForExpiredCredential(client);
-      }
-      return { ok: false, code };
-    }
-    // The socket may have gone while the checks above awaited; a dead socket arms no timer.
-    if (!client.connected) return { ok: false, code: 'TOKEN_EXPIRED' };
-    if (client.data.expiryTimer) clearTimeout(client.data.expiryTimer);
-    client.data.exp = exp;
-    client.data.familyId = familyId;
-    client.data.accessCheckedAt = checkStartedAt;
-    client.data.isAdmittedByGrant = access === 'grant';
-    if (!this.scheduleTokenExpiry(client, exp)) {
-      return { ok: false, code: 'TOKEN_EXPIRED' };
-    }
-    return { ok: true, exp };
-  }
-
   /**
    * The attach checks in contract 7.1 order: the common checks,
    * `vj_already_attached`, then `vj_client_outdated` for any
@@ -1085,7 +1028,12 @@ export class VjGateway
     payload: VjAttachPayloadDto,
   ): Promise<VjUnstampedAck<VjAttachSuccess>> {
     const frame = 'vj:attach';
-    const gate = await this.frameGate(client, frame, this.attachLimiter, null);
+    const gate = await this.frameGate(
+      client,
+      frame,
+      this.lifecycle.limiters.attach,
+      null,
+    );
     if (gate.failure !== null) return gate.failure;
     if (client.data.role !== undefined) {
       return this.refusal(frame, client, vjAckFailure('vj_already_attached'));
@@ -1111,65 +1059,6 @@ export class VjGateway
     return ack;
   }
 
-  private async admit(client: VjSocket): Promise<string | null> {
-    try {
-      const claims = await this.verifyHandshakeToken(client);
-      // Metered on the verified user id, before any database read.
-      if (!this.handshakeLimiter.tryConsume(claims.sub)) {
-        throw new ChatWsException(
-          'RATE_LIMITED',
-          'You are reconnecting too quickly',
-        );
-      }
-      const checkStartedAt = Date.now();
-      const user = await this.loadAdmittableUser(claims.sub);
-      const access = await this.accessOf(user);
-      if (access === 'none') {
-        this.logger.debug(
-          `VJ handshake refused: FORBIDDEN vj_not_admin (no Admin role or VJ operator grant) socket ${client.id}`,
-        );
-        this.refuseHandshake(client, notAdminFrame());
-        return null;
-      }
-      await this.assertNotLockedOut(user.role);
-      await this.assertSessionLive(claims.sid);
-      // The client may have gone while the checks above awaited.
-      if (!client.connected) return null;
-      client.data.userId = user.id;
-      client.data.exp = claims.exp;
-      client.data.familyId = claims.sid;
-      client.data.accessCheckedAt = checkStartedAt;
-      client.data.isAdmittedByGrant = access === 'grant';
-      if (!this.scheduleTokenExpiry(client, claims.exp)) {
-        client.data.userId = undefined;
-        return null;
-      }
-      return user.id;
-    } catch (error: unknown) {
-      if (error instanceof ChatWsException) {
-        const frame = error.getError() as ChatWsErrorFrame;
-        this.logger.debug(
-          `VJ handshake refused: ${frame.code} socket ${client.id}`,
-        );
-        this.refuseHandshake(client, frame);
-        return null;
-      }
-      this.logger.error(
-        `VJ handshake failed: SERVER_ERROR socket ${client.id}`,
-      );
-      this.refuseHandshake(
-        client,
-        buildChatWsErrorFrame('SERVER_ERROR', 'Internal server error'),
-      );
-      return null;
-    }
-  }
-
-  private refuseHandshake(client: VjSocket, frame: ChatWsErrorFrame): void {
-    client.emit('exception', frame);
-    client.disconnect(true);
-  }
-
   /**
    * The checks every frame runs before its own rules (note 8): admission,
    * the frame's bucket, the VJ access recheck, then for every frame but attach
@@ -1183,7 +1072,7 @@ export class VjGateway
     limiter: TokenBucketLimiter | null,
     expectedRole: VjAttachRole | null,
   ): Promise<VjFrameGate> {
-    const userId = await this.admittedUserId(client);
+    const userId = await this.lifecycle.admittedUserId(client);
     const deny = (code: VjSocketErrorCode): VjFrameGate => ({
       userId: null,
       failure: this.refusal(frame, client, vjAckFailure(code)),
@@ -1268,26 +1157,6 @@ export class VjGateway
       VJ_STAFF_ROLES,
     );
     return hasGrant ? 'grant' : 'none';
-  }
-
-  /**
-   * The `PlatformLockdownGuard` predicate: an Admin passes, a moderator when
-   * the lockdown allows moderators, and anyone else (a member holding the
-   * `vj_operator` grant) gets `PLATFORM_LOCKED` with the lockdown message.
-   * Settings come from an in-process cache, so an unlocked platform pays
-   * nothing here.
-   */
-  private async assertNotLockedOut(role: UserRole): Promise<void> {
-    if (role === UserRole.Admin) return;
-    const settings = await this.platformSettings.get();
-    if (!settings.lockdownEnabled) return;
-    if (role === UserRole.Moderator && settings.lockdownAllowsModerators) {
-      return;
-    }
-    throw new ChatWsException(
-      'PLATFORM_LOCKED',
-      settings.lockdownMessage || DEFAULT_LOCKDOWN_MESSAGE,
-    );
   }
 
   /** The `exception FORBIDDEN vj_not_admin` frame and the drop, on the next tick so the frame's ack leaves first. */
@@ -1568,9 +1437,9 @@ export class VjGateway
 
   /** The bucket a remote command is metered on (contract 7.12). */
   private commandLimiterOf(name: VjRemoteCommandName): TokenBucketLimiter {
-    if (name === 'stage:setMix') return this.mixLimiter;
-    if (name === 'stage:setEffects') return this.effectsLimiter;
-    return this.commandLimiter;
+    if (name === 'stage:setMix') return this.lifecycle.limiters.mix;
+    if (name === 'stage:setEffects') return this.lifecycle.limiters.effects;
+    return this.lifecycle.limiters.command;
   }
 
   /**
@@ -1682,30 +1551,6 @@ export class VjGateway
     return failure;
   }
 
-  private async admittedUserId(client: VjSocket): Promise<string> {
-    const userId = client.data.userId ?? (await client.data.admission) ?? null;
-    if (userId === null) {
-      throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    }
-    return userId;
-  }
-
-  private allLimiters(): TokenBucketLimiter[] {
-    return [
-      this.handshakeLimiter,
-      this.reauthLimiter,
-      this.attachLimiter,
-      this.commandLimiter,
-      this.advanceLimiter,
-      this.statusLimiter,
-      this.mixLimiter,
-      this.effectsLimiter,
-      this.identifyLimiter,
-      this.renderModeLimiter,
-      this.clockSyncLimiter,
-    ];
-  }
-
   /**
    * The follow read (item ids and Loop) of each set list the change names
    * that some stage has active, read in parallel and keyed by lowercased id;
@@ -1740,96 +1585,6 @@ export class VjGateway
       );
     }
     return follows;
-  }
-
-  /** Signature, pinned algorithm and the claims-level status. */
-  private async verifyHandshakeToken(
-    client: VjSocket,
-  ): Promise<AccessTokenClaims> {
-    const fromAuth = client.handshake.auth?.token as string | undefined;
-    const fromCookie = parseCookie(client.handshake.headers.cookie ?? '')[
-      'access_token'
-    ];
-    const rawToken = fromAuth ?? fromCookie;
-    if (!rawToken) throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    const secret = this.config.getOrThrow<string>('auth.jwtAccessSecret');
-    let claims: AccessTokenClaims;
-    try {
-      claims = await this.jwt.verifyAsync<AccessTokenClaims>(rawToken, {
-        secret,
-        algorithms: ['HS256'],
-      });
-    } catch {
-      throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    }
-    if (claims.status !== UserStatus.Active) {
-      throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
-    }
-    return claims;
-  }
-
-  /** The row's status, read live, so a ban lands even while the credential carries the old claim. */
-  private async loadAdmittableUser(
-    userId: string,
-  ): Promise<Pick<User, 'id' | 'role' | 'status'>> {
-    const user = await this.users.findOne({
-      where: { id: userId },
-      select: { id: true, role: true, status: true },
-    });
-    if (!user) throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    if (user.status !== UserStatus.Active) {
-      throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
-    }
-    return user;
-  }
-
-  /** An absent `sid` is a pre-claim token and is admitted; a signed-out device is refused. */
-  private async assertSessionLive(familyId: unknown): Promise<void> {
-    if (familyId === undefined || familyId === '') return;
-    if (typeof familyId !== 'string') {
-      throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    }
-    const isSessionLive = await this.refreshTokens.exists({
-      where: {
-        familyId,
-        revokedAt: IsNull(),
-        expiresAt: MoreThan(new Date()),
-      },
-    });
-    if (!isSessionLive) {
-      throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
-    }
-  }
-
-  private dropForExpiredCredential(client: VjSocket): void {
-    client.emit(
-      'exception',
-      buildChatWsErrorFrame('TOKEN_EXPIRED', 'Token expired'),
-    );
-    client.disconnect(true);
-  }
-
-  /** True when the drop at `exp` is armed; false when `exp` had passed and the socket was dropped now. */
-  private scheduleTokenExpiry(client: VjSocket, exp: number): boolean {
-    const armTimer = (delayMs: number): void => {
-      const timer = setTimeout(() => {
-        const remainingMs = exp * 1000 - Date.now();
-        if (remainingMs <= 0) {
-          this.dropForExpiredCredential(client);
-          return;
-        }
-        armTimer(Math.min(remainingMs, MAX_SET_TIMEOUT_DELAY_MS));
-      }, delayMs);
-      timer.unref?.();
-      client.data.expiryTimer = timer;
-    };
-    const millisecondsLeft = exp * 1000 - Date.now();
-    if (millisecondsLeft <= 0) {
-      this.dropForExpiredCredential(client);
-      return false;
-    }
-    armTimer(Math.min(millisecondsLeft, MAX_SET_TIMEOUT_DELAY_MS));
-    return true;
   }
 
   /**

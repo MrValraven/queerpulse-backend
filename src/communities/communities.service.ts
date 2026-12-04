@@ -5,7 +5,6 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -56,6 +55,13 @@ import { allocateUniqueSlug, slugify } from '../common/slug.util';
 import { MediaCropService } from '../media-crops/media-crops.service';
 import { knownCommunityTags } from './community-tags';
 import { isGatedTier, membersOnlyException } from './community-gate';
+import {
+  enforceCommunityAct,
+  isCommunityOwnerOfRecord,
+  isRoleInTier,
+  ROSTER_TIER_ROLES,
+} from './community-act-gate';
+import { communityRefusal } from './community-refusals';
 import { knownLanguages } from '../profiles/languages';
 import { toStoredPlainTextOrNull } from './community-plain-text';
 import { Profile } from '../users/entities/profile.entity';
@@ -138,7 +144,10 @@ import {
   toCommunityTagRequestResponse,
   toCommunityTagRequest,
 } from './community-tag-request-response';
-import { resolveStaffCommunity } from './community-staff-access';
+import {
+  communityTakedownProbe,
+  resolveStaffCommunityForRead,
+} from './community-staff-access';
 import { CommunityMembershipService } from './community-membership.service';
 import { CommunityBanEvasionService } from '../ban-evasion/community-ban-evasion.service';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -520,8 +529,9 @@ export class CommunitiesService {
    *     `rosterVisible` (the community's privacy promise), and acting on a
    *     moderator (removing one, or changing their role). Handing those to a
    *     trusted second person is the entire point of the co-owner role.
-   *  3. A bare `role === RosterRole.Owner`, or `assertOwner` (which reads
-   *     `Community.ownerId`, the source of truth), is the OWNER-ONLY gate.
+   *  3. `isCommunityOwnerOfRecord` (`community-act-gate.ts`, which reads
+   *     `Community.ownerId`, the owner of record) is the one OWNER-ONLY
+   *     check; `assertOwner` throws on it. Roster roles never decide it.
    *     Exactly three powers stay here and a co-owner never reaches them:
    *     transferring ownership, archiving the community, and changing or
    *     removing an owner or a co-owner. Those three are the ones that decide
@@ -532,19 +542,17 @@ export class CommunitiesService {
    * `Community.ownerId` still holds exactly one accountable owner of record.
    * A co-owner is never the community's owner, and promoting one is still an
    * explicit ownership transfer.
+   *
+   * Tiers 1 and 2 read their roles from `community-act-gate.ts`.
    */
   private static isStaffRole(role: RosterRole | null): boolean {
-    return (
-      role === RosterRole.Owner ||
-      role === RosterRole.CoOwner ||
-      role === RosterRole.Mod
-    );
+    return isRoleInTier(role, 'staff');
   }
 
   /** Tier 2 of the model above: owner-level powers, held by the owner and by
    *  a co-owner. See `isStaffRole`'s comment for the full matrix. */
   private static isOwnerLevelRole(role: RosterRole | null): boolean {
-    return role === RosterRole.Owner || role === RosterRole.CoOwner;
+    return isRoleInTier(role, 'ownerLevel');
   }
 
   /**
@@ -566,19 +574,9 @@ export class CommunitiesService {
    *  quietly left unlisted would show the owner a switch that lies. */
   private static assertPublicListingAllowed(tier: AccessTier): void {
     if (!CommunitiesService.isPublicListingAllowedAtTier(tier)) {
-      throw new BadRequestException(
-        'A community can only be publicly listed while its access tier is public or request. Change the tier first, or leave it unlisted.',
-      );
+      throw communityRefusal('COMMUNITY_LISTING_NEEDS_OPEN_TIER');
     }
   }
-
-  /** The roles that are the community's staff for notification fan-out and
-   *  for the moderated-listing exemption. Same set as `isStaffRole`. */
-  private static readonly STAFF_ROLES: RosterRole[] = [
-    RosterRole.Owner,
-    RosterRole.CoOwner,
-    RosterRole.Mod,
-  ];
 
   // Excludes moderator-taken-down communities from a browse/search query, in
   // the query itself so the paginated `total` stays consistent with the rows
@@ -598,7 +596,7 @@ export class CommunitiesService {
         ) OR m.role IN (:...communityStaffRoles))`,
       {
         communitySubjectType: CommunitiesService.SUBJECT_TYPE,
-        communityStaffRoles: CommunitiesService.STAFF_ROLES,
+        communityStaffRoles: ROSTER_TIER_ROLES.staff,
       },
     );
   }
@@ -795,15 +793,13 @@ export class CommunitiesService {
             // transaction (the aborted one can't be resumed).
             continue;
           }
-          throw new ConflictException(
-            'Could not allocate a unique community ref',
-          );
+          throw communityRefusal('COMMUNITY_REF_UNAVAILABLE');
         }
         throw err;
       }
     }
     // Unreachable: the loop either returns a saved community or throws above.
-    throw new ConflictException('Could not allocate a unique community ref');
+    throw communityRefusal('COMMUNITY_REF_UNAVAILABLE');
   }
 
   /**
@@ -1142,6 +1138,13 @@ export class CommunitiesService {
    * never surface. `viewerId` also drives `myRole` on each returned card,
    * same as every other card-producing method here.
    *
+   * The SOURCE community is gated like `roster` gates its own read (R3-09):
+   * the private 404 for a caller with no effective role, then
+   * `assertCommunityInteriorReadable`, so a taken-down slug 404s for
+   * everyone but its staff, an archived slug 404s for a caller off its
+   * roster, and a space under a gone, archived or taken-down parent 404s for
+   * a caller with no role in it.
+   *
    * The overlap count is computed with `cardinality(ARRAY(... INTERSECT
    * ...))` rather than a bespoke intersection operator — Postgres has no
    * built-in array-intersection operator (`&&` only tests *whether* two
@@ -1155,7 +1158,16 @@ export class CommunitiesService {
     viewerId: string,
   ): Promise<CommunityCardDTO[]> {
     const community = await this.loadOr404(slug);
-    await this.assert404IfPrivateOutsider(community, viewerId);
+    const viewerRole = await this.myRole(community, viewerId);
+    if (community.accessTier === AccessTier.Private && !viewerRole) {
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
+    }
+    await assertCommunityInteriorReadable({
+      community,
+      viewerRole,
+      communities: this.communities,
+      contentModeration: this.contentModeration,
+    });
     if (!community.tags.length) return [];
 
     const relatedCommunitiesQuery = this.communities
@@ -1339,7 +1351,7 @@ export class CommunitiesService {
       !role &&
       !pendingInvite
     ) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // A space sits behind its parent's view gate. A parent taken down or
     // archived hides its spaces from everyone without an effective role in
@@ -1357,7 +1369,7 @@ export class CommunitiesService {
       (moderation.hidden || moderation.removed) &&
       !CommunitiesService.isStaffRole(role)
     ) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // An archived community 404s for everyone but its own ROSTER — same
     // "don't leak existence" posture as the private-tier and takedown gates,
@@ -1367,10 +1379,10 @@ export class CommunitiesService {
     // this detail: gating it on `isStaffRole` made both of those a lie and
     // took every post and resource a member wrote there away from them the
     // moment an owner archived it. Read-only is enforced on the write paths
-    // (see `assertNotArchived`), never by hiding the room from the people who
-    // built it. A non-member still gets nothing.
+    // (the act gate's 409 `COMMUNITY_ARCHIVED`), and the people who built the
+    // community keep seeing it. A non-member still gets nothing.
     if (community.archivedAt != null && role == null) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // THE TIER GATE. Every tier but `public` is closed to anyone off the
     // roster, and closed to their DETAILS as well as their contents: the house
@@ -1406,14 +1418,14 @@ export class CommunitiesService {
   private async assertParentViewable(parentId: string): Promise<void> {
     const parent = await this.communities.findOne({ where: { id: parentId } });
     if (!parent || parent.archivedAt != null) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     const parentModeration = await this.contentModeration.stateFor(
       CommunitiesService.SUBJECT_TYPE,
       parent.slug,
     );
     if (parentModeration.hidden || parentModeration.removed) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
   }
 
@@ -1426,9 +1438,10 @@ export class CommunitiesService {
    * exposes the roster and every post at once, and listing it publicly makes
    * it findable by people who are not on this platform. That is the same
    * class of act as archiving or transferring it, and those are already
-   * owner-only. An archived community takes no edits at
-   * all — it is down for everyone but its own staff, and editing it would
-   * quietly reshape something no member can see.
+   * owner-only. An archived community takes no edits at all: the
+   * `moderateCommunity` act answers it with 409 `COMMUNITY_ARCHIVED` after
+   * the role checks, and a taken-down one with 403 `COMMUNITY_TAKEN_DOWN`
+   * for staff (404 for anyone else).
    *
    * Every effective change is written to `community_governance_log` with its
    * before/after diff. This was the only mutating community route with no
@@ -1443,12 +1456,6 @@ export class CommunitiesService {
     const community = await this.loadOr404(slug);
     await this.assert404IfPrivateOutsider(community, userId);
     const actorRole = await this.assertOwnerOrMod(community, userId);
-
-    if (community.archivedAt != null) {
-      throw new ConflictException(
-        'An archived community cannot be edited. Unarchive it first.',
-      );
-    }
 
     // Spaces never show the setup checklist, so a dismissal sent to one is
     // refused with its reason code before anything in the patch is written.
@@ -1526,16 +1533,14 @@ export class CommunitiesService {
         (dto.isPubliclyListed !== undefined &&
           dto.isPubliclyListed !== community.isPubliclyListed))
     ) {
-      throw new ForbiddenException(
-        'Only an owner or co-owner can change who can see or join this community',
-      );
+      throw communityRefusal('COMMUNITY_ACCESS_CHANGE_OWNER_LEVEL_ONLY');
     }
 
     // Tier rules for spaces. A space is never more open than its parent and
     // never publicly listed: its parent's teaser is the only public face.
     if (community.parentId) {
       if (dto.isPubliclyListed === true) {
-        throw new BadRequestException('A space cannot be publicly listed');
+        throw communityRefusal('COMMUNITY_SPACE_CANNOT_BE_LISTED');
       }
       if (dto.accessTier !== undefined) {
         const parent = await this.loadParent(community);
@@ -1804,12 +1809,29 @@ export class CommunitiesService {
    * first `archivedAt` timestamp stands), matching this module's posture on
    * `join`, reaction-add and approve-triage. The owner is still staff, so the
    * returned detail carries `archived: true` rather than 404ing.
+   *
+   * D11: a community that moderators took down cannot be archived. The
+   * takedown answer comes first, before the private-tier 404 and the owner
+   * check: its owner, its staff and (on a space) the parent's owner hear 403
+   * `COMMUNITY_TAKEN_DOWN`, and everyone else hears the 404
+   * `COMMUNITY_NOT_FOUND` an unknown slug answers. The idempotent no-op
+   * above applies to an archived community that is live.
    */
   async archive(slug: string, userId: string): Promise<CommunityDetailDTO> {
     const community = await this.loadOr404(slug);
-    await this.assert404IfPrivateOutsider(community, userId);
     // On a space the parent's owner holds this power as well.
     const parent = await this.loadParent(community);
+    if (await communityTakedownProbe(this.contentModeration, community)()) {
+      const isStaffOfTakenDownCommunity =
+        isCommunityOwnerOfRecord(community, userId, parent) ||
+        CommunitiesService.isStaffRole(await this.myRole(community, userId));
+      throw communityRefusal(
+        isStaffOfTakenDownCommunity
+          ? 'COMMUNITY_TAKEN_DOWN'
+          : 'COMMUNITY_NOT_FOUND',
+      );
+    }
+    await this.assert404IfPrivateOutsider(community, userId);
     this.assertOwner(community, userId, parent);
 
     if (community.archivedAt == null) {
@@ -1879,11 +1901,11 @@ export class CommunitiesService {
     const community = await this.loadOr404(slug);
     await this.assert404IfPrivateOutsider(community, userId);
     const role = await this.myRole(community, userId);
-    if (!CommunitiesService.isStaffRole(role)) {
-      throw new ForbiddenException(
-        'Only an owner or mod can freeze a community',
-      );
-    }
+    await enforceCommunityAct('freezeCommunity', {
+      community,
+      role,
+      isTakenDown: communityTakedownProbe(this.contentModeration, community),
+    });
 
     // Members read this, so it is stripped to plain text on the way in like
     // every other member-facing free-text field in this module.
@@ -1983,26 +2005,22 @@ export class CommunitiesService {
     const community = await this.loadOr404(slug);
     await this.assert404IfPrivateOutsider(community, userId);
     const role = await this.myRole(community, userId);
-    if (!CommunitiesService.isStaffRole(role)) {
-      throw new ForbiddenException(
-        'Only an owner or mod can unfreeze a community',
-      );
-    }
+    await enforceCommunityAct('unfreezeCommunity', {
+      community,
+      role,
+      isTakenDown: communityTakedownProbe(this.contentModeration, community),
+    });
     // A freeze inherited from the parent lifts only with the parent's own
     // unfreeze. No staff role inside the space reaches past it.
     if (community.frozenReason === CommunityFrozenReason.ParentFrozen) {
-      throw new ConflictException(
-        'This space is paused because its parent community is paused',
-      );
+      throw communityRefusal('COMMUNITY_PARENT_PAUSED');
     }
     if (community.frozenAt != null) {
       if (community.frozenReason !== CommunityFrozenReason.Manual) {
         const openReports =
           await this.autoFreeze.openMemberReportCount(community);
         if (openReports > 0) {
-          throw new ConflictException(
-            'This community was frozen by moderation. It can be unfrozen once its open reports have been resolved.',
-          );
+          throw communityRefusal('COMMUNITY_FROZEN_BY_MODERATION');
         }
       }
       community.frozenAt = null;
@@ -2076,6 +2094,8 @@ export class CommunitiesService {
     actorId: string,
     memberSlug: string,
   ): Promise<CommunityOwnershipOfferDTO> {
+    // D11: the hand-over stays open in an archived or taken-down community,
+    // so its owner can still pass responsibility for it to somebody else.
     const community = await this.loadOr404(slug);
     await this.assert404IfPrivateOutsider(community, actorId);
 
@@ -2205,6 +2225,8 @@ export class CommunitiesService {
     slug: string,
     actorId: string,
   ): Promise<CommunityOwnershipOfferDTO> {
+    // D11: the hand-over stays open in an archived or taken-down community,
+    // so a pending offer can still be withdrawn there.
     const community = await this.loadOr404(slug);
     await this.assert404IfPrivateOutsider(community, actorId);
     const parent = await this.loadParent(community);
@@ -2347,6 +2369,8 @@ export class CommunitiesService {
     userId: string,
     isAccepted: boolean,
   ): Promise<CommunityOwnershipOfferDTO> {
+    // D11: the hand-over stays open in an archived or taken-down community,
+    // so the member offered it can still take responsibility for it.
     const respondedAt = new Date();
 
     const { offer, community } = await this.dataSource.transaction(
@@ -2376,7 +2400,7 @@ export class CommunitiesService {
           lock: { mode: 'pessimistic_write' },
         });
         if (!lockedCommunity) {
-          throw new NotFoundException('Community not found');
+          throw communityRefusal('COMMUNITY_NOT_FOUND');
         }
 
         // The conditional flip runs FIRST under the lock, so of two
@@ -2497,7 +2521,7 @@ export class CommunitiesService {
           lock: { mode: 'pessimistic_write' },
         });
         if (!lockedCommunity) {
-          throw new NotFoundException('Community not found');
+          throw communityRefusal('COMMUNITY_NOT_FOUND');
         }
         if (lockedCommunity.ownerId !== community.ownerId) {
           throw new ConflictException({
@@ -2740,7 +2764,7 @@ export class CommunitiesService {
     // was there. Existing members short-circuit above, so none of this
     // touches someone already on the roster.
     if (community.archivedAt != null) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // The caller's standing invitation, read once for every tier with a door
     // to open: `private`, `invite` and `request`. A `public` community admits
@@ -2758,7 +2782,7 @@ export class CommunitiesService {
       // invitation-only — exactly the case `getBySlug` refuses to confirm the
       // existence of. Refused HERE, before the moderation/freeze gates below,
       // so that a private community can never be inferred from a 403 either.
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // A space admits only people its parent already admitted, and a bar in
     // the parent bars every space under it. Checked after the private 404
@@ -2774,7 +2798,7 @@ export class CommunitiesService {
       community.slug,
     );
     if (moderation.hidden || moderation.removed) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     // A frozen community stays visible but takes no new members until an
@@ -2837,7 +2861,7 @@ export class CommunitiesService {
       // a 404 on `private`, `invite_required` on `invite`, and an ordinary
       // request on `request`.
       if (community.accessTier === AccessTier.Private) {
-        throw new NotFoundException('Community not found');
+        throw communityRefusal('COMMUNITY_NOT_FOUND');
       }
     }
 
@@ -3021,11 +3045,11 @@ export class CommunitiesService {
         }),
       ]);
       if (!membership && !anyRequest) {
-        throw new NotFoundException('Community not found');
+        throw communityRefusal('COMMUNITY_NOT_FOUND');
       }
     }
 
-    // NO `assertNotArchived` HERE, deliberately, and it is the same exception
+    // NO archive check HERE, deliberately, and it is the same exception
     // `removeMember` already makes for a self-leave: walking out is always the
     // member's own to do, and a room that closed with them still queued
     // outside it is the very complaint this endpoint answers. Nothing the
@@ -3065,9 +3089,7 @@ export class CommunitiesService {
     //    dialog and confirming it put them in the room, and telling them they
     //    withdrew would hide a membership they now hold.
     if (membership) {
-      throw new ConflictException(
-        'You are already a member of this community.',
-      );
+      throw communityRefusal('COMMUNITY_ALREADY_MEMBER');
     }
     // 2. A decline with a LIVE reapply window. `assertReapplyWindowPassed`
     //    refuses a new request while such a window stands, so a live lock
@@ -3403,7 +3425,7 @@ export class CommunitiesService {
     const role = await this.myRole(community, viewerId);
 
     if (community.accessTier === AccessTier.Private && !role) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     // ENG-426. The roster follows the same interior rule as posts and
@@ -3433,7 +3455,7 @@ export class CommunitiesService {
     // owner-level permission and its meaning for members; what it no longer
     // does is stand alone as the whole gate.
     if (!community.rosterVisible && !role) {
-      throw new ForbiddenException('Roster is private to members');
+      throw communityRefusal('COMMUNITY_ROSTER_PRIVATE');
     }
 
     const normalizedPage = normalizePage(page);
@@ -3544,11 +3566,10 @@ export class CommunitiesService {
   ): Promise<CommunityTagRequestResponseDTO> {
     const community = await this.loadOr404(slug);
     await this.assert404IfPrivateOutsider(community, actorId);
+    // The gate also refuses an archived community (409): nothing is left to
+    // tag on a closed room, and the queue that answers these is worked by
+    // people, whose time it would spend on a community nobody can post in.
     await this.assertOwnerOrMod(community, actorId);
-    // Nothing is left to tag on a closed room, and the queue that answers
-    // these is worked by people, whose time it would spend on a community
-    // nobody can post in.
-    CommunitiesService.assertNotArchived(community);
 
     const saved = await this.tagRequests.save(
       this.tagRequests.create({
@@ -3584,10 +3605,10 @@ export class CommunitiesService {
    * decision (see `CommunityTagRequest`'s docstring), and `resolved` means an
    * admin has read the suggestion, never that the tag now exists.
    *
-   * Authorization is `resolveStaffCommunity`, the same gate the invites,
-   * resources and bans routes use, so a CO-OWNER is admitted here exactly as
-   * they are there. It 404s an archived community, which is the standing
-   * posture of every route built on it.
+   * Authorization is `resolveStaffCommunityForRead`, the staff read gate the
+   * invites, resources and bans list routes use, so a CO-OWNER is admitted
+   * here exactly as they are there. It 404s an archived community, and staff
+   * keep reading a taken-down one.
    *
    * BOUNDED BY A CAP rather than paginated, the `DEFAULT_LIST_LIMIT` idiom
    * this codebase uses for whole-array responses. A suggestion is free text
@@ -3601,11 +3622,12 @@ export class CommunitiesService {
     slug: string,
     actorId: string,
   ): Promise<CommunityTagRequestsResponseDTO> {
-    const { community } = await resolveStaffCommunity(
+    const { community } = await resolveStaffCommunityForRead(
       this.communities,
       this.members,
       slug,
       actorId,
+      this.contentModeration,
     );
 
     const requests = await this.tagRequests.find({
@@ -3666,7 +3688,9 @@ export class CommunitiesService {
   ): Promise<Paginated<CommunityJoinRequestDTO>> {
     const community = await this.loadOr404(slug);
     await this.assert404IfPrivateOutsider(community, actorId);
-    await this.assertOwnerOrMod(community, actorId);
+    // A READ: an archived community's queue stays readable to its staff, and
+    // staff keep reading a taken-down one.
+    await this.assertStaffForRead(community, actorId);
 
     const page = normalizePage(query.page);
     const joinRequestsQuery = this.joinRequests
@@ -3817,23 +3841,29 @@ export class CommunitiesService {
     const { action } = input;
     const community = await this.loadOr404(slug);
     await this.assert404IfPrivateOutsider(community, actorId);
-    await this.assertOwnerOrMod(community, actorId);
+    // The gate refuses an archived community with 409 after the role checks.
     // Approving somebody into an archived community would walk them into a
     // room they cannot post in, and `join` has refused every new applicant
     // since it was archived. Declines are refused with it: a request left in
     // the queue when the room closed is answered by the archive itself, and a
     // decline would write a reapply window against a community nobody can
     // apply to.
-    CommunitiesService.assertNotArchived(community);
+    await this.assertOwnerOrMod(community, actorId);
+    // D2: a frozen community admits nobody new, staff included, so an
+    // approval waits for the unfreeze and nothing is written. Declining stays
+    // open while frozen.
+    if (action === 'approve' && community.frozenAt != null) {
+      throw communityRefusal('COMMUNITY_FROZEN_NO_APPROVALS');
+    }
 
     const request = await this.joinRequests.findOne({
       where: { id, communityId: community.id },
     });
     if (!request) {
-      throw new NotFoundException('Join request not found');
+      throw communityRefusal('COMMUNITY_JOIN_REQUEST_NOT_FOUND');
     }
     if (request.status !== JoinRequestStatus.Pending) {
-      throw new ConflictException('Join request already resolved');
+      throw communityRefusal('COMMUNITY_JOIN_REQUEST_RESOLVED');
     }
 
     // A live ban bars admission through this door too. `join` has always
@@ -3859,9 +3889,7 @@ export class CommunitiesService {
       community.requiresSecondVouch &&
       !(await this.hasMemberVouch(community.id, request.userId))
     ) {
-      throw new UnprocessableEntityException(
-        'This community requires a vouch from a current member before this applicant can be admitted',
-      );
+      throw communityRefusal('COMMUNITY_VOUCH_REQUIRED');
     }
 
     const newStatus =
@@ -3903,7 +3931,7 @@ export class CommunitiesService {
       if (claim.affected === 0) {
         // Rolls the transaction back (nothing was inserted, since the roster
         // insert is gated on this claim succeeding).
-        throw new ConflictException('Join request already resolved');
+        throw communityRefusal('COMMUNITY_JOIN_REQUEST_RESOLVED');
       }
 
       if (action === 'approve') {
@@ -4031,9 +4059,12 @@ export class CommunitiesService {
    *
    * Guardrails, in the order enforced below:
    *  1. Anyone may remove THEMSELVES (leaving); removing anyone else requires
-   *     owner/mod. Authorization runs before the owner check so an
-   *     unauthorized stranger gets Forbidden rather than a hint about who owns
-   *     the community.
+   *     owner/mod. On that staff branch authorization runs before anything
+   *     reads the target's roster row (R3-01), so a caller off the staff tier
+   *     gets the same 403 whether or not the slug names somebody on the
+   *     roster, and learns nothing about who owns the community. The gate
+   *     also refuses a staff removal in an archived community (409) and in a
+   *     taken-down one.
    *  2. Only an OWNER-LEVEL actor (owner or co-owner) may remove another
    *     moderator. `setMemberRole` already refuses to let a mod demote a peer
    *     ("only the owner can change a moderator's role"), but `removeMember`
@@ -4048,7 +4079,8 @@ export class CommunitiesService {
    *     self-consuming: two co-owners could race to unseat each other, and the
    *     owner would find their governance team dismantled by someone they
    *     appointed. This is one of the three powers the owner keeps alone (see
-   *     the permission model at `isStaffRole`).
+   *     the permission model at `isStaffRole`), read from the owner of record
+   *     (`isCommunityOwnerOfRecord`).
    *  4. The owner is never removable — they'd orphan the community.
    *
    * REMOVAL BARS RETURN BY DEFAULT. Deleting the roster row alone means a
@@ -4081,6 +4113,22 @@ export class CommunitiesService {
     const targetUserId = await new MemberLookup(this.profiles).userIdForSlug(
       memberSlug,
     );
+    // A slug with no profile is never a self-leave, so it takes the staff
+    // branch and its role check below.
+    const isSelfLeave = targetUserId !== null && targetUserId === actorId;
+    // R3-01: on the staff branch the role check runs before anything below
+    // reveals whether the slug is on this roster. A staff removal is a write
+    // over somebody else, and the gate refuses it in an archived community
+    // (409, PRD-143): it would cost that member the read-only history they
+    // are entitled to and write a bar against a room nobody can enter. A
+    // SELF-LEAVE skips the gate and stays open at every stage of a
+    // community's life. Walking out is always the member's own to do, and an
+    // archived community they can no longer leave would be a room that
+    // closed with them still listed in it.
+    const actorRole = isSelfLeave
+      ? null
+      : await this.assertOwnerOrMod(community, actorId);
+
     if (!targetUserId) {
       throw communityMemberNotOnRosterError();
     }
@@ -4091,24 +4139,14 @@ export class CommunitiesService {
       throw communityMemberNotOnRosterError();
     }
 
-    const isSelfLeave = actorId === targetUserId;
     if (!isSelfLeave) {
-      // A staff removal is a write over somebody else, and an archived
-      // community takes none (PRD-143): it would cost that member the
-      // read-only history they are entitled to and write a bar against a room
-      // nobody can enter. A SELF-LEAVE stays open at every stage of a
-      // community's life. Walking out is always the member's own to do, and
-      // an archived community they can no longer leave would be a room that
-      // closed with them still listed in it.
-      CommunitiesService.assertNotArchived(community);
-      const actorRole = await this.assertOwnerOrMod(community, actorId);
       // Rule 3, checked before rule 2 because it is the stricter of the two:
-      // removing a co-owner is owner-only.
+      // removing a co-owner is owner-only, read from the owner of record.
       if (
         targetMembership.role === RosterRole.CoOwner &&
-        actorRole !== RosterRole.Owner
+        !isCommunityOwnerOfRecord(community, actorId)
       ) {
-        throw new ForbiddenException('Only the owner can remove a co-owner');
+        throw communityRefusal('COMMUNITY_CO_OWNER_REMOVAL_OWNER_ONLY');
       }
       // Rule 2, mirroring `setMemberRole`'s rule 5 — see this method's doc
       // comment. Owner-level, so a co-owner may remove a mod.
@@ -4116,14 +4154,12 @@ export class CommunitiesService {
         targetMembership.role === RosterRole.Mod &&
         !CommunitiesService.isOwnerLevelRole(actorRole)
       ) {
-        throw new ForbiddenException(
-          'Only an owner or co-owner can remove a moderator',
-        );
+        throw communityRefusal('COMMUNITY_MOD_REMOVAL_OWNER_LEVEL_ONLY');
       }
     }
 
     if (targetMembership.role === RosterRole.Owner) {
-      throw new BadRequestException('The owner cannot be removed');
+      throw communityRefusal('COMMUNITY_OWNER_NOT_REMOVABLE');
     }
 
     // Leaving, removal and a ban in a parent all end the member's place in
@@ -4504,13 +4540,14 @@ export class CommunitiesService {
    *
    * Authorization rules, in the order enforced below:
    *
-   *  1. **Actor must be owner or mod** — the same `assertOwnerOrMod` gate the
-   *     join-request review routes (`listJoinRequests`/`triageJoinRequest`)
-   *     and `update` already use. Checked *first*, before the target is even
-   *     resolved, so an unauthorized caller learns nothing about who is on
-   *     the roster (stricter than `removeMember`, which has to resolve the
-   *     target first because self-leave is an authorized path there; this
-   *     route has no self path at all — see rule 4).
+   *  1. **Actor must be owner or mod**: the same `assertOwnerOrMod` gate
+   *     `triageJoinRequest`, `update` and the staff branch of `removeMember`
+   *     use. Checked *first*, before the target is even resolved, so an
+   *     unauthorized caller learns nothing about who is on the roster. The
+   *     gate also answers an archived community with 409
+   *     `COMMUNITY_ARCHIVED` after the role checks, and a taken-down one
+   *     with 403 `COMMUNITY_TAKEN_DOWN` for staff. This route has no self
+   *     path at all (see rule 4).
    *  2. **Target must be on this roster** — unknown/inactive member slug, or
    *     a real member of some *other* community, both 404 `Member not found`,
    *     mirroring `removeMember`.
@@ -4542,8 +4579,9 @@ export class CommunitiesService {
    *     a co-owner who could appoint another co-owner, or demote one, could
    *     rebuild the community's governance around themselves without the
    *     owner. This is one of the three owner-only powers in the permission
-   *     model (see `isStaffRole`). 403, since the actor's role is the reason
-   *     the change is refused.
+   *     model (see `isStaffRole`), read from the owner of record
+   *     (`isCommunityOwnerOfRecord`). 403, since the actor's standing is the
+   *     reason the change is refused.
    *
    * The rules are evaluated against the *current* roles only, never against
    * the role being requested, so authorization can't be steered by the body.
@@ -4560,12 +4598,11 @@ export class CommunitiesService {
   ): Promise<MemberRoleDTO> {
     const community = await this.loadOr404(slug);
     await this.assert404IfPrivateOutsider(community, actorId);
-    // An archived community's roster is a record of who was there. Handing
-    // somebody moderator standing over a room that takes no writes changes
-    // nothing anybody can act on, so it is refused with every other write.
-    CommunitiesService.assertNotArchived(community);
 
-    // 1. actor is owner/mod
+    // 1. actor is owner/mod. The gate then refuses an archived community
+    //    with 409: its roster is a record of who was there, and handing
+    //    somebody moderator standing over a room that takes no writes changes
+    //    nothing anybody can act on.
     const actorRole = await this.assertOwnerOrMod(community, actorId);
 
     // 2. target is on this roster
@@ -4584,28 +4621,24 @@ export class CommunitiesService {
 
     // 3. the owner's role can never change
     if (targetMembership.role === RosterRole.Owner) {
-      throw new BadRequestException("The owner's role cannot be changed");
+      throw communityRefusal('COMMUNITY_OWNER_ROLE_FIXED');
     }
 
     // 4. no self role change
     if (targetUserId === actorId) {
-      throw new ForbiddenException('You cannot change your own role');
+      throw communityRefusal('COMMUNITY_OWN_ROLE_FIXED');
     }
 
-    // 6a. only the owner may change a co-owner's role (checked before rule 5,
-    //     being the stricter of the two)
-    if (
-      targetMembership.role === RosterRole.CoOwner &&
-      actorRole !== RosterRole.Owner
-    ) {
-      throw new ForbiddenException(
-        "Only the owner can change a co-owner's role",
-      );
+    // 6a. only the owner of record may change a co-owner's role (checked
+    //     before rule 5, being the stricter of the two)
+    const isActorOwnerOfRecord = isCommunityOwnerOfRecord(community, actorId);
+    if (targetMembership.role === RosterRole.CoOwner && !isActorOwnerOfRecord) {
+      throw communityRefusal('COMMUNITY_CO_OWNER_ROLE_CHANGE_OWNER_ONLY');
     }
 
-    // 6b. only the owner may GRANT co-owner, whoever the target is
-    if (role === RosterRole.CoOwner && actorRole !== RosterRole.Owner) {
-      throw new ForbiddenException('Only the owner can appoint a co-owner');
+    // 6b. only the owner of record may GRANT co-owner, whoever the target is
+    if (role === RosterRole.CoOwner && !isActorOwnerOfRecord) {
+      throw communityRefusal('COMMUNITY_CO_OWNER_APPOINT_OWNER_ONLY');
     }
 
     // 5. only an owner-level actor may change a moderator's role
@@ -4613,9 +4646,7 @@ export class CommunitiesService {
       targetMembership.role === RosterRole.Mod &&
       !CommunitiesService.isOwnerLevelRole(actorRole)
     ) {
-      throw new ForbiddenException(
-        "Only an owner or co-owner can change a moderator's role",
-      );
+      throw communityRefusal('COMMUNITY_MOD_ROLE_CHANGE_OWNER_LEVEL_ONLY');
     }
 
     if (targetMembership.role !== role) {
@@ -4646,7 +4677,7 @@ export class CommunitiesService {
   private async loadOr404(slug: string): Promise<Community> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     return community;
   }
@@ -4677,7 +4708,7 @@ export class CommunitiesService {
     // still reach a private space they moderate.
     const role = await this.myRole(community, viewerId);
     if (!role) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
   }
 
@@ -4686,50 +4717,66 @@ export class CommunitiesService {
    * so inside a space parent staff pass on the role they inherit. Returns that
    * role on success, so callers that need to tell those three apart
    * (`update`, `removeMember`, `setMemberRole`) don't re-query for it.
-   * Callers that only need the gate can keep ignoring the value. */
+   * Callers that only need the gate can keep ignoring the value.
+   * The `moderateCommunity` act also answers a private outsider with a 404;
+   * every caller already ran `assert404IfPrivateOutsider` on the same role
+   * read, so that branch only repeats a check that has passed.
+   *
+   * The act is a WRITE, so the gate also answers a taken-down community
+   * (403 `COMMUNITY_TAKEN_DOWN` for staff, 404 for everyone else, D3) and,
+   * after the role checks, an archived one (409 `COMMUNITY_ARCHIVED`, D1).
+   * An archived community is read-only for its staff as much as for its
+   * members (PRD-143): it still opens for everybody on its roster (see
+   * `getBySlug`) and takes no writes from anybody. The two exceptions are
+   * deliberate and live elsewhere: `archive` itself is idempotent, and a
+   * platform admin can reverse the archive through
+   * `AdminCommunitiesService.unarchive`. */
   private async assertOwnerOrMod(
-    community: Pick<Community, 'id' | 'parentId'>,
+    community: Pick<
+      Community,
+      'id' | 'parentId' | 'accessTier' | 'slug' | 'archivedAt'
+    >,
     userId: string,
   ): Promise<RosterRole> {
     const role = await this.myRole(community, userId);
-    if (!role || !CommunitiesService.isStaffRole(role)) {
-      throw new ForbiddenException('Only the owner or a moderator can do that');
-    }
-    return role;
+    return enforceCommunityAct('moderateCommunity', {
+      community,
+      role,
+      isTakenDown: communityTakedownProbe(this.contentModeration, community),
+    });
   }
 
-  /**
-   * An archived community is READ-ONLY, for its staff as much as for its
-   * members (PRD-143). Archiving is how an owner closes a room while leaving
-   * everything written in it standing, so the room still opens for everybody
-   * on its roster (see `getBySlug`) and takes no writes from anybody. The two
-   * exceptions are deliberate and live elsewhere: `archive` itself is
-   * idempotent, and a platform admin can reverse the archive through
-   * `AdminCommunitiesService.unarchive`.
-   */
-  private static assertNotArchived(community: Community): void {
-    if (community.archivedAt != null) {
-      throw new ConflictException(
-        'This community has been archived. It is read-only.',
-      );
-    }
+  /** The staff READ twin of `assertOwnerOrMod` (the `readAsStaff` act):
+   * owner, co-owner or mod, own or inherited. Staff keep reading a
+   * taken-down community and an archived one; anyone else off the staff
+   * tier hears 404 for a taken-down community and 403
+   * `COMMUNITY_STAFF_ROLE_REQUIRED` otherwise. */
+  private async assertStaffForRead(
+    community: Pick<Community, 'id' | 'parentId' | 'accessTier' | 'slug'>,
+    userId: string,
+  ): Promise<RosterRole> {
+    const role = await this.myRole(community, userId);
+    return enforceCommunityAct('readAsStaff', {
+      community,
+      role,
+      isTakenDown: communityTakedownProbe(this.contentModeration, community),
+    });
   }
 
   /** Tier 3 of the permission model (see `isStaffRole`): the owner-only gate,
-   * read from `Community.ownerId` (the source of truth for ownership — a
-   * roster row can never contradict it). Used by the two community-level
-   * actions no co-owner or mod may reach (`archive`, `offerOwnership`).
-   * On a space, `parent` is passed where the parent's owner holds the same
-   * power (`archive`). Throws Forbidden otherwise. */
+   * read from `Community.ownerId` through `isCommunityOwnerOfRecord` (the
+   * source of truth for ownership; a roster row can never contradict it).
+   * Used by the community-level actions no co-owner or mod may reach
+   * (`archive`, `offerOwnership`). On a space, `parent` is passed where the
+   * parent's owner holds the same power (`archive`). Throws Forbidden
+   * otherwise. */
   private assertOwner(
     community: Community,
     userId: string,
     parent: Community | null = null,
   ): void {
-    const isOwner = community.ownerId === userId;
-    const isParentOwner = parent !== null && parent.ownerId === userId;
-    if (!isOwner && !isParentOwner) {
-      throw new ForbiddenException('Only the owner can do that');
+    if (!isCommunityOwnerOfRecord(community, userId, parent)) {
+      throw communityRefusal('COMMUNITY_OWNER_ONLY');
     }
   }
 
@@ -4760,7 +4807,7 @@ export class CommunitiesService {
     const refs = await new MemberLookup(this.profiles).byUserIds([userId]);
     const ref = refs.get(userId);
     if (!ref) {
-      throw new NotFoundException('Member profile not found');
+      throw communityRefusal('COMMUNITY_MEMBER_PROFILE_NOT_FOUND');
     }
     return ref;
   }
@@ -5080,7 +5127,7 @@ export class CommunitiesService {
   ): Promise<CommunitySetupChecklistCounts> {
     const [staffCount, postCount] = await Promise.all([
       this.members.count({
-        where: { communityId, role: In(CommunitiesService.STAFF_ROLES) },
+        where: { communityId, role: In(ROSTER_TIER_ROLES.staff) },
       }),
       this.posts.count({ where: { communityId, deletedAt: IsNull() } }),
     ]);
@@ -5210,7 +5257,7 @@ export class CommunitiesService {
     const staff = await this.members.find({
       where: {
         communityId: community.id,
-        role: In(CommunitiesService.STAFF_ROLES),
+        role: In(ROSTER_TIER_ROLES.staff),
       },
       select: { userId: true },
     });

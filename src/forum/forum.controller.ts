@@ -382,8 +382,10 @@ export class ForumController {
   @ApiOperation({ summary: 'Soft-delete (tombstone) a post; author or staff' })
   @ApiOkResponse({ description: 'The tombstoned post.' })
   @ApiForbiddenResponse({
-    description:
-      'Only the author or a moderator can delete this post, and not while its community is archived (`FORUM_COMMUNITY_ARCHIVED`).',
+    description: 'Only the author or a moderator can delete this post.',
+  })
+  @ApiConflictResponse({
+    description: "The post's community is archived (`COMMUNITY_ARCHIVED`).",
   })
   @ApiBadRequestResponse({ description: 'Malformed post id.' })
   @ApiNotFoundResponse({ description: 'Post not found.' })
@@ -500,8 +502,11 @@ export class ForumController {
   })
   @ApiOkResponse({ description: 'The withdrawn thread.' })
   @ApiForbiddenResponse({
+    description: 'Only the author or a moderator can delete this thread.',
+  })
+  @ApiConflictResponse({
     description:
-      'Only the author or a moderator can delete this thread, and not while its community is archived (`FORUM_COMMUNITY_ARCHIVED`).',
+      "The thread's community is archived (`COMMUNITY_ARCHIVED`). Its author can still cancel a scheduled thread the archive holds.",
   })
   @ApiNotFoundResponse({ description: 'Thread not found.' })
   deleteThread(
@@ -593,9 +598,9 @@ export class ForumController {
       "Remove the co-author credit from a thread (the co-author or the thread's author)",
   })
   @ApiOkResponse({ description: 'The updated thread.' })
-  @ApiForbiddenResponse({
+  @ApiConflictResponse({
     description:
-      "The thread's author cannot retract the credit while its community is archived (`FORUM_COMMUNITY_ARCHIVED`). The co-author can still remove their own name.",
+      "The thread's author cannot retract the credit while its community is archived (`COMMUNITY_ARCHIVED`). The co-author can still remove their own name.",
   })
   @ApiNotFoundResponse({
     description:
@@ -614,8 +619,10 @@ export class ForumController {
   })
   @ApiCreatedResponse({ description: 'The updated (locked) thread.' })
   @ApiForbiddenResponse({
-    description:
-      'Only a moderator can lock threads, and not while the community is archived (`FORUM_COMMUNITY_ARCHIVED`).',
+    description: 'Only a moderator can lock threads.',
+  })
+  @ApiConflictResponse({
+    description: "The thread's community is archived (`COMMUNITY_ARCHIVED`).",
   })
   @ApiNotFoundResponse({ description: 'Thread not found.' })
   lockThread(
@@ -630,8 +637,10 @@ export class ForumController {
   @ApiOperation({ summary: 'Unlock a thread (moderator only)' })
   @ApiCreatedResponse({ description: 'The updated (unlocked) thread.' })
   @ApiForbiddenResponse({
-    description:
-      'Only a moderator can unlock threads, and not while the community is archived (`FORUM_COMMUNITY_ARCHIVED`).',
+    description: 'Only a moderator can unlock threads.',
+  })
+  @ApiConflictResponse({
+    description: "The thread's community is archived (`COMMUNITY_ARCHIVED`).",
   })
   @ApiNotFoundResponse({ description: 'Thread not found.' })
   unlockThread(
@@ -645,11 +654,11 @@ export class ForumController {
   @ApiOperation({ summary: 'Pin a thread (moderator only)' })
   @ApiCreatedResponse({ description: 'The updated (pinned) thread.' })
   @ApiForbiddenResponse({
-    description:
-      'Only a moderator can pin threads, and not while the community is archived (`FORUM_COMMUNITY_ARCHIVED`).',
+    description: 'Only a moderator can pin threads.',
   })
   @ApiConflictResponse({
-    description: 'The pinned-thread cap has already been reached.',
+    description:
+      "The pinned-thread cap has already been reached, or the thread's community is archived (`COMMUNITY_ARCHIVED`).",
   })
   @ApiNotFoundResponse({ description: 'Thread not found.' })
   pinThread(@CurrentUser() user: CurrentUserData, @Param('slug') slug: string) {

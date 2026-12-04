@@ -1,10 +1,4 @@
-import {
-  BadRequestException,
-  ForbiddenException,
-  Injectable,
-  Logger,
-  NotFoundException,
-} from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { MoreThanOrEqual, Repository } from 'typeorm';
@@ -14,6 +8,7 @@ import {
 } from '../ban-evasion/ban-evasion.events';
 import { RemovalKind } from '../ban-evasion/entities/removed-account-signal.entity';
 import { MemberLookup, MemberRef } from '../common/member-ref';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -32,10 +27,12 @@ import {
   CommunityGovernanceLogService,
 } from './community-governance-log.service';
 import { CommunityBanRatificationService } from './community-ban-ratification.service';
+import { communityRefusal } from './community-refusals';
 import {
   isCommunityOwnerLevelRole,
   loadEffectiveCommunityRole,
   resolveStaffCommunity,
+  resolveStaffCommunityForRead,
 } from './community-staff-access';
 import { UpdateCommunityBanDto } from './dto/update-community-ban.dto';
 import {
@@ -111,6 +108,8 @@ export class CommunityBansService {
     // registered `@Global()` in `AppModule` (see `CommunitiesService`, which
     // already injects it the same way), so no module change is needed here.
     private readonly eventEmitter: EventEmitter2,
+    // The staff resolvers ask whether a moderator took the community down.
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
@@ -130,11 +129,12 @@ export class CommunityBansService {
    * `MemberLookup.byUserIds` call rather than a query per row.
    */
   async listBySlug(slug: string, userId: string): Promise<CommunityBanListDTO> {
-    const { community } = await resolveStaffCommunity(
+    const { community } = await resolveStaffCommunityForRead(
       this.communities,
       this.members,
       slug,
       userId,
+      this.contentModeration,
     );
 
     const rules: CommunityRuleOptionDTO[] = (community.rules ?? [])
@@ -229,14 +229,10 @@ export class CommunityBansService {
     dto: UpdateCommunityBanDto,
   ): Promise<CommunityBanDTO> {
     if (dto.banDays !== undefined && dto.makePermanent) {
-      throw new BadRequestException(
-        'An end date and `makePermanent` contradict each other. Send one.',
-      );
+      throw communityRefusal('COMMUNITY_BAN_END_CONTRADICTION');
     }
     if (dto.ruleIndex !== undefined && dto.clearRule) {
-      throw new BadRequestException(
-        'A rule to cite and `clearRule` contradict each other. Send one.',
-      );
+      throw communityRefusal('COMMUNITY_BAN_RULE_CONTRADICTION');
     }
 
     const { community, role: actorRole } = await resolveStaffCommunity(
@@ -244,6 +240,7 @@ export class CommunityBansService {
       this.members,
       slug,
       actorUserId,
+      this.contentModeration,
     );
     const ban = await this.findBanOr404(community.id, memberSlug);
 
@@ -284,9 +281,7 @@ export class CommunityBansService {
       // Refused up front, before anything is written. A community whose only
       // staff member is the person asking cannot make a bar permanent at all,
       // which is exactly the case the second signature exists for.
-      throw new BadRequestException(
-        'A permanent bar needs a second signature from another owner, co-owner or moderator, and this community has nobody else who could give one. Set an end date instead.',
-      );
+      throw communityRefusal('COMMUNITY_BAR_NO_SECOND_SIGNATORY');
     }
 
     const patch: Partial<CommunityBan> = {};
@@ -306,9 +301,7 @@ export class CommunityBansService {
         dto.ruleIndex,
       );
       if (!snapshot) {
-        throw new BadRequestException(
-          "That rule is outside this community's current rules",
-        );
+        throw communityRefusal('COMMUNITY_BAN_RULE_STALE');
       }
       patch.ruleIndex = snapshot.ruleIndex;
       patch.ruleVersion = snapshot.ruleVersion;
@@ -321,10 +314,10 @@ export class CommunityBansService {
 
     const hasColumnChange = Object.keys(patch).length > 0;
     if (!hasColumnChange && !isMakePermanentRequested) {
-      throw new BadRequestException(
+      throw communityRefusal(
         dto.makePermanent
-          ? 'That bar is already permanent.'
-          : 'Nothing to change',
+          ? 'COMMUNITY_BAR_ALREADY_PERMANENT'
+          : 'COMMUNITY_BAN_NOTHING_TO_CHANGE',
       );
     }
 
@@ -394,6 +387,7 @@ export class CommunityBansService {
       this.members,
       slug,
       actorUserId,
+      this.contentModeration,
     );
 
     const ban = await this.findBanOr404(community.id, memberSlug);
@@ -571,7 +565,7 @@ export class CommunityBansService {
         })
       : null;
     if (!ban) {
-      throw new NotFoundException('No ban found for that member');
+      throw communityRefusal('COMMUNITY_BAN_NOT_FOUND');
     }
     return ban;
   }

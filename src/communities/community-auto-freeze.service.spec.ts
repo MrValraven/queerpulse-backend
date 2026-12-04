@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { FindOperator } from 'typeorm';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   Report,
@@ -12,7 +13,10 @@ import { EventPhoto } from '../events/entities/event-photo.entity';
 import { CommunityAutoFreezeService } from './community-auto-freeze.service';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
 import { GovernanceLogAction } from './entities/community-governance-log.entity';
-import { CommunityMember } from './entities/community-member.entity';
+import {
+  CommunityMember,
+  RosterRole,
+} from './entities/community-member.entity';
 import { CommunityPostReply } from './entities/community-post-reply.entity';
 import { CommunityPost } from './entities/community-post.entity';
 import { Community, CommunityFrozenReason } from './entities/community.entity';
@@ -172,6 +176,29 @@ describe('CommunityAutoFreezeService', () => {
       // short-circuits before `isReportPileUp` runs.
       expect(reports.createQueryBuilder).not.toHaveBeenCalled();
       expect(updateQueryBuilder.execute).toHaveBeenCalled();
+    });
+
+    it('notifies the owner, a co-owner and a moderator of the freeze', async () => {
+      eventPhotos.findOne.mockResolvedValue({ eventId: 'ev-1' });
+      gatherings.findOne.mockResolvedValue({ communityId: 'c1' });
+      members.find.mockResolvedValue([
+        { userId: 'co-owner-1' },
+        { userId: 'mod-1' },
+      ]);
+
+      await service.onReportCreated(PHOTO_REPORT);
+
+      const [memberQuery] = members.find.mock.calls[0] as [
+        { where: { role: FindOperator<RosterRole[]> } },
+      ];
+      expect(memberQuery.where.role.value).toEqual(
+        expect.arrayContaining([RosterRole.CoOwner]),
+      );
+      const [recipientIds] = notifications.createForRecipients.mock
+        .calls[0] as [string[]];
+      expect(new Set(recipientIds)).toEqual(
+        new Set(['owner-1', 'co-owner-1', 'mod-1']),
+      );
     });
 
     it('freezes nothing when the gathering belongs to no community', async () => {

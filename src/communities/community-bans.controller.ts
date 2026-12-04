@@ -10,6 +10,7 @@ import {
 import { Throttle, seconds } from '@nestjs/throttler';
 import {
   ApiBadRequestResponse,
+  ApiConflictResponse,
   ApiCookieAuth,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
@@ -81,11 +82,16 @@ export class CommunityBansController {
       "Contradictory fields (an end date with `makePermanent`, or a rule with `clearRule`), a rule index outside the community's current rules, an empty body, or a `makePermanent` this community has nobody else who could sign.",
   })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
     description:
-      'Unknown slug, an archived community, or no ban on that member here.',
+      'Unknown slug, a taken-down community the caller is not staff of, or no ban on that member here.',
+  })
+  @ApiConflictResponse({
+    description:
+      'The community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   update(
     @CurrentUser() user: CurrentUserData,
@@ -109,11 +115,16 @@ export class CommunityBansController {
   })
   @ApiOkResponse({ description: 'The ban was lifted (`{ ok: true }`).' })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
     description:
-      'Unknown slug, an archived community, or no ban on that member here.',
+      'Unknown slug, a taken-down community the caller is not staff of, or no ban on that member here.',
+  })
+  @ApiConflictResponse({
+    description:
+      'The community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   lift(
     @CurrentUser() user: CurrentUserData,

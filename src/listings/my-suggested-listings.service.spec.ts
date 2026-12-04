@@ -1,4 +1,5 @@
 import { Repository } from 'typeorm';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import {
   Listing,
   ListingOperatingState,
@@ -33,9 +34,13 @@ describe('MySuggestedListingsService (PRD-434)', () => {
     take: jest.Mock;
     getManyAndCount: jest.Mock;
   };
+  let contentModeration: { statesForAnyType: jest.Mock };
   let service: MySuggestedListingsService;
 
   beforeEach(() => {
+    contentModeration = {
+      statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+    };
     queryBuilder = {
       where: jest.fn().mockReturnThis(),
       orderBy: jest.fn().mockReturnThis(),
@@ -46,7 +51,57 @@ describe('MySuggestedListingsService (PRD-434)', () => {
     const repository = {
       createQueryBuilder: jest.fn().mockReturnValue(queryBuilder),
     } as unknown as Repository<Listing>;
-    service = new MySuggestedListingsService(repository);
+    service = new MySuggestedListingsService(
+      repository,
+      contentModeration as unknown as ContentModerationService,
+    );
+  });
+
+  it('reads takedowns once for the whole page and keeps a taken-down listing from linking (R3-12)', async () => {
+    queryBuilder.getManyAndCount.mockResolvedValue([
+      [
+        makeListing({
+          ref: 'QPL-1',
+          slug: 'live-ok',
+          status: ListingStatus.Live,
+        }),
+        makeListing({
+          ref: 'QPL-2',
+          slug: 'live-down',
+          status: ListingStatus.Live,
+        }),
+        makeListing({
+          ref: 'QPL-3',
+          slug: 'other-down',
+          status: ListingStatus.Live,
+          ownerId: 'business-owner-1',
+        }),
+      ],
+      3,
+    ]);
+    contentModeration.statesForAnyType.mockResolvedValue(
+      new Map([
+        ['live-down', { hidden: true, removed: false }],
+        ['other-down', { hidden: false, removed: true }],
+      ]),
+    );
+
+    const result = await service.listMine(SUGGESTER_ID);
+
+    expect(contentModeration.statesForAnyType).toHaveBeenCalledTimes(1);
+    expect(contentModeration.statesForAnyType).toHaveBeenCalledWith(
+      ['business', 'listing'],
+      ['live-ok', 'live-down', 'other-down'],
+    );
+    expect(result.items.map((item) => item.publicSlug)).toEqual([
+      'live-ok',
+      null,
+      null,
+    ]);
+    expect(result.items[2]).toMatchObject({
+      state: 'with_business',
+      holder: 'claimed',
+    });
   });
 
   it('reads only the listings the caller suggested, newest first', async () => {
@@ -95,18 +150,21 @@ describe('toMySuggestedListingDTO', () => {
       toMySuggestedListingDTO(
         makeListing({ status: ListingStatus.Review }),
         SUGGESTER_ID,
+        false,
       ).state,
     ).toBe('in_review');
     expect(
       toMySuggestedListingDTO(
         makeListing({ status: ListingStatus.Question }),
         SUGGESTER_ID,
+        false,
       ).state,
     ).toBe('needs_info');
     expect(
       toMySuggestedListingDTO(
         makeListing({ status: ListingStatus.Live }),
         SUGGESTER_ID,
+        false,
       ).state,
     ).toBe('published');
   });
@@ -116,37 +174,75 @@ describe('toMySuggestedListingDTO', () => {
       toMySuggestedListingDTO(
         makeListing({ status: ListingStatus.Live }),
         SUGGESTER_ID,
+        false,
       ).publicSlug,
     ).toBe('cafe-arco');
     expect(
       toMySuggestedListingDTO(
         makeListing({ status: ListingStatus.Live, isHiddenByOwner: true }),
         SUGGESTER_ID,
+        false,
       ).publicSlug,
     ).toBeNull();
     expect(
       toMySuggestedListingDTO(
         makeListing({ status: ListingStatus.Question }),
         SUGGESTER_ID,
+        false,
       ).publicSlug,
     ).toBeNull();
   });
 
+  it('gives a taken-down live listing no public slug (R3-12)', () => {
+    const dto = toMySuggestedListingDTO(
+      makeListing({ status: ListingStatus.Live }),
+      SUGGESTER_ID,
+      true,
+    );
+    expect(dto.publicSlug).toBeNull();
+    // The suggester's own suggestion still shows where it stands.
+    expect(dto.state).toBe('published');
+  });
+
+  it("does not reveal another business's listing state once it is taken down (R3-12)", () => {
+    expect(
+      toMySuggestedListingDTO(
+        makeListing({
+          status: ListingStatus.Live,
+          ownerId: 'business-owner-1',
+        }),
+        SUGGESTER_ID,
+        true,
+      ),
+    ).toEqual(
+      expect.objectContaining({
+        state: 'with_business',
+        holder: 'claimed',
+        publicSlug: null,
+      }),
+    );
+  });
+
   it('says who holds the listing now', () => {
     expect(
-      toMySuggestedListingDTO(makeListing({ ownerId: null }), SUGGESTER_ID)
-        .holder,
+      toMySuggestedListingDTO(
+        makeListing({ ownerId: null }),
+        SUGGESTER_ID,
+        false,
+      ).holder,
     ).toBe('platform');
     expect(
       toMySuggestedListingDTO(
         makeListing({ ownerId: SUGGESTER_ID }),
         SUGGESTER_ID,
+        false,
       ).holder,
     ).toBe('claimed_by_you');
     expect(
       toMySuggestedListingDTO(
         makeListing({ ownerId: 'business-owner-1' }),
         SUGGESTER_ID,
+        false,
       ).holder,
     ).toBe('claimed');
   });
@@ -159,6 +255,7 @@ describe('toMySuggestedListingDTO', () => {
         contactEmail: 'owner@example.com',
       }),
       SUGGESTER_ID,
+      false,
     );
     expect(Object.keys(dto).sort()).toEqual(
       [
@@ -179,6 +276,7 @@ describe('toMySuggestedListingDTO', () => {
       const dto = toMySuggestedListingDTO(
         makeListing({ status, ownerId: 'business-owner-1' }),
         SUGGESTER_ID,
+        false,
       );
       expect(dto.state).toBe('with_business');
       expect(dto.publicSlug).toBeNull();
@@ -192,6 +290,7 @@ describe('toMySuggestedListingDTO', () => {
           operatingState: ListingOperatingState.PermanentlyClosed,
         }),
         SUGGESTER_ID,
+        false,
       ),
     ).toEqual(
       expect.objectContaining({
@@ -210,6 +309,7 @@ describe('toMySuggestedListingDTO', () => {
           ownerId: 'business-owner-1',
         }),
         SUGGESTER_ID,
+        false,
       ),
     ).toEqual(
       expect.objectContaining({
@@ -225,6 +325,7 @@ describe('toMySuggestedListingDTO', () => {
       toMySuggestedListingDTO(
         makeListing({ status: ListingStatus.Question, ownerId: SUGGESTER_ID }),
         SUGGESTER_ID,
+        false,
       ).state,
     ).toBe('needs_info');
   });
@@ -237,6 +338,7 @@ describe('toMySuggestedListingDTO', () => {
           operatingState: ListingOperatingState.PermanentlyClosed,
         }),
         SUGGESTER_ID,
+        false,
       ).isPermanentlyClosed,
     ).toBe(true);
   });

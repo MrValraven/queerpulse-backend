@@ -3,6 +3,7 @@ import type {
   PersonaWallHiddenState,
   PersonaWallPublicState,
 } from '../subprofiles/persona-wall.constants';
+import { STAFF_WORKSPACES } from '../staff-workspaces/staff-workspaces';
 
 /** What kind of act or place a lead is. */
 export const LEAD_TYPES = [
@@ -78,8 +79,9 @@ export const LEAD_ASSIGNEE_REFUSAL_REASONS = [
 export type LeadAssigneeRefusalReason =
   (typeof LEAD_ASSIGNEE_REFUSAL_REASONS)[number];
 
-/** The staff grant that opens Leads below the Admin tier. */
-export const LEAD_ACCESS_STAFF_ROLE = 'music_manager_producer';
+/** The staff grant that opens Leads below the Admin tier, read from the
+ *  Leads policy in `STAFF_WORKSPACES`. */
+export const LEAD_ACCESS_STAFF_ROLE = STAFF_WORKSPACES.leads.grants[0];
 
 /** Longest trimmed lead name, in code points. */
 export const LEAD_NAME_MAX = 120;

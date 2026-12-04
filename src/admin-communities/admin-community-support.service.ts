@@ -1,10 +1,11 @@
-import { ConflictException, Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
 import { MemberLookup } from '../common/member-ref';
 import { toStoredPlainTextOrNull } from '../communities/community-plain-text';
 import { CommunityGovernanceLogService } from '../communities/community-governance-log.service';
+import { communityRefusal } from '../communities/community-refusals';
 import {
   COMMUNITY_STAFF_ROLES,
   loadActiveCommunityOr404,
@@ -47,11 +48,6 @@ import { CreateCommunitySupportOfferDto } from './dto/create-community-support-o
  *  `1795700000000-AddCommunitySupportOfferOpenUniqueIndex.ts`. Named here so
  *  the catch below cannot mistake some other unique violation for this one. */
 const OPEN_OFFER_UNIQUE_INDEX = 'UQ_community_support_offers_open';
-
-/** One sentence for both the pre-check and the lost-race catch, so a staff
- *  member never learns which of the two answered them. */
-const ALREADY_OFFERED_MESSAGE =
-  'This community already has an offer of support waiting for an answer';
 
 @Injectable()
 export class AdminCommunitySupportService {
@@ -105,7 +101,7 @@ export class AdminCommunitySupportService {
       },
     });
     if (isAlreadyOffered) {
-      throw new ConflictException(ALREADY_OFFERED_MESSAGE);
+      throw communityRefusal('COMMUNITY_SUPPORT_OFFER_ALREADY_WAITING');
     }
 
     const lookup = new MemberLookup(this.profiles);
@@ -133,7 +129,7 @@ export class AdminCommunitySupportService {
       );
     } catch (error) {
       if (isUniqueViolation(error, OPEN_OFFER_UNIQUE_INDEX)) {
-        throw new ConflictException(ALREADY_OFFERED_MESSAGE);
+        throw communityRefusal('COMMUNITY_SUPPORT_OFFER_ALREADY_WAITING');
       }
       throw error;
     }

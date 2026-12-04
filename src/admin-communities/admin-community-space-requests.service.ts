@@ -1,14 +1,11 @@
-import {
-  ConflictException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { isPlatformStaffTier } from '../auth/platform-staff-tier';
 import { MemberLookup } from '../common/member-ref';
 import { PAGE_SIZE } from '../common/pagination';
 import { toStoredPlainTextOrNull } from '../communities/community-plain-text';
+import { communityRefusal } from '../communities/community-refusals';
 import { Community } from '../communities/entities/community.entity';
 import {
   CommunitySpaceRequest,
@@ -161,7 +158,9 @@ export class AdminCommunitySpaceRequestsService {
 
   private async loadOpen(id: string): Promise<CommunitySpaceRequest> {
     const request = await this.requests.findOne({ where: { id } });
-    if (!request) throw new NotFoundException('Space request not found');
+    if (!request) {
+      throw communityRefusal('COMMUNITY_ADMIN_SPACE_REQUEST_NOT_FOUND');
+    }
     if (request.status !== CommunitySpaceRequestStatus.Open) {
       throw AdminCommunitySpaceRequestsService.notOpenConflict();
     }
@@ -179,7 +178,7 @@ export class AdminCommunitySpaceRequestsService {
     const community = await this.communities.findOne({
       where: { id: communityId },
     });
-    if (!community) throw new NotFoundException('Community not found');
+    if (!community) throw communityRefusal('COMMUNITY_NOT_FOUND');
     return community;
   }
 

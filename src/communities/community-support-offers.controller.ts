@@ -10,6 +10,7 @@ import {
 import { Throttle, seconds } from '@nestjs/throttler';
 import {
   ApiBadRequestResponse,
+  ApiConflictResponse,
   ApiCookieAuth,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
@@ -77,10 +78,16 @@ export class CommunitySupportOffersController {
     description: 'Malformed offer id, or the offer was already answered.',
   })
   @ApiForbiddenResponse({
-    description: 'Owner, co-owner or moderator role required.',
+    description:
+      'Owner, co-owner or moderator role required, or the community was taken down by moderators (`COMMUNITY_TAKEN_DOWN`).',
   })
   @ApiNotFoundResponse({
-    description: 'Unknown slug or offer, or an archived community.',
+    description:
+      'Unknown slug or offer, or a taken-down community the caller is not staff of.',
+  })
+  @ApiConflictResponse({
+    description:
+      'The community is archived and read-only (`COMMUNITY_ARCHIVED`).',
   })
   respond(
     @CurrentUser() user: CurrentUserData,

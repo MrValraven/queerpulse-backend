@@ -901,7 +901,7 @@ describe('AdminCommunitiesService', () => {
       expect(communityMembers.find).toHaveBeenCalledWith({
         where: {
           communityId: 'community-1',
-          role: In([RosterRole.Owner, RosterRole.Mod]),
+          role: In([RosterRole.Owner, RosterRole.CoOwner, RosterRole.Mod]),
         },
         order: { joinedAt: 'ASC' },
       });
@@ -933,6 +933,62 @@ describe('AdminCommunitiesService', () => {
       expect(result.description).toBe('A place to land softly.');
       expect(result.visibility).toBe('network');
       expect(result.foundedAt).toBe(daysAgo(400).toISOString());
+    });
+
+    it('lists a co-owner among the moderation staff', async () => {
+      communities.findOne.mockResolvedValue(makeCommunity());
+      const fullRoster = [
+        makeCommunityMember({
+          id: 'member-co-owner',
+          userId: 'user-co-owner',
+          role: RosterRole.CoOwner,
+          joinedAt: daysAgo(250),
+        }),
+        makeCommunityMember({
+          id: 'member-plain',
+          userId: 'user-plain',
+          role: RosterRole.Member,
+          joinedAt: daysAgo(100),
+        }),
+      ];
+      communityMembers.find.mockImplementation(
+        (options: FindManyOptions<CommunityMember>) => {
+          const roleFilter = (
+            options.where as unknown as { role: FindOperator<RosterRole[]> }
+          ).role;
+          return Promise.resolve(
+            fullRoster.filter((member) =>
+              roleFilter.value.includes(member.role),
+            ),
+          );
+        },
+      );
+      profiles.find.mockResolvedValue([
+        makeProfile({
+          userId: 'user-co-owner',
+          slug: 'co-owner-casey',
+          firstName: 'Casey',
+          lastName: 'Co',
+        }),
+      ]);
+
+      const result = await service.getCommunity('circle-of-care', true);
+
+      expect(result.moderators.map((moderator) => moderator.userId)).toEqual([
+        'user-co-owner',
+      ]);
+      expect(result.moderators[0]?.role).toBe('co_owner');
+    });
+
+    it('answers an unknown slug with the COMMUNITY_NOT_FOUND code', async () => {
+      communities.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.getCommunity('no-such-place', true),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
     });
 
     it("scopes the queue to that community's open reports", async () => {
@@ -2039,6 +2095,12 @@ describe('AdminCommunitiesService', () => {
       await expect(
         service.reassignOwner('circle-of-care', 'user-admin', 'house-account'),
       ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.reassignOwner('circle-of-care', 'user-admin', 'house-account'),
+      ).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'COMMUNITY_OWNER_HOUSE_ACCOUNT' },
+      });
       expect(governanceLog.log).not.toHaveBeenCalled();
     });
 
@@ -2116,6 +2178,12 @@ describe('AdminCommunitiesService', () => {
       await expect(
         service.removeMember('circle-of-care', 'user-admin', 'ada-lovelace'),
       ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.removeMember('circle-of-care', 'user-admin', 'ada-lovelace'),
+      ).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'COMMUNITY_OWNER_NOT_REMOVABLE' },
+      });
       expect(communityMembers.delete).not.toHaveBeenCalled();
     });
 

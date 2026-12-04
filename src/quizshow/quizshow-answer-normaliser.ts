@@ -1,6 +1,7 @@
 /**
- * Typed answer matching for Pulse Live. The frontend demo engine copies these
- * bodies exactly, so a typed answer scores the same in demo and live.
+ * Typed answer matching for Pulse Live. `pnpm run contracts:emit` copies this
+ * file to the frontend, where the demo engine runs it, so a typed answer
+ * scores the same in demo and live.
  */
 import type { QuizshowText } from './quizshow.contract';
 

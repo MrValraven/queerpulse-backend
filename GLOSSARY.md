@@ -127,3 +127,98 @@ The staff list of **Access requests** from active members who hold no grant, old
 
 **Quiet dismiss**:
 Staff remove an **Access request** and the member hears nothing. Cinema also writes an audit row naming the member; Studio does not.
+
+### Refusals
+
+**Refusal**:
+A request the backend turns down on purpose (a missing record, a missing permission, a broken rule). Every refusal carries a machine `code`, an HTTP status and an English `message`; the frontend picks its copy by code, the message is for logs and API readers.
+
+**Refusal code**:
+The stable machine name of one refusal cause, for example `COMMUNITY_OWNER_OR_MOD_REQUIRED`. A frozen wire name: renaming one needs the frontend change in the same deploy.
+
+**Refusal catalog**:
+A domain's table of its refusal codes, statuses and messages (`community-refusals.ts`, `forum-refusals.ts`, `governance-refusals.ts`), built on `src/refusals/refusal-catalog.ts`. Code is thrown by name from the catalog.
+
+**Refusal domain**:
+A domain registered in `src/refusals/refusal-domains.ts`. `pnpm run refusals:emit-codes` writes one code union per domain to the frontend (`--check` reports staleness).
+
+### Communities
+
+**Roster tier**:
+One of the three role sets every community permission check uses: `member` (any roster role), `staff` (owner, co-owner, moderator), `ownerLevel` (owner, co-owner). Defined once in `ROSTER_TIER_ROLES`.
+
+**Community act**:
+A named thing a caller does in a community (`manageAsStaff`, `contributeToBoard`, `speakForCommunity`, ...). Each act is a row of `COMMUNITY_ACTS` saying which **Roster tier** passes and which refusals it answers with.
+
+**Community act gate**:
+`enforceCommunityAct`: checks one **Community act** for one caller in a fixed order (takedown, private outsider, no role, below tier, archived, frozen) and returns the caller's role or throws the act's refusal. Reads go through the community read gate.
+_Avoid_: permission check (name the act)
+
+**Owner of record**:
+The member named by `Community.ownerId`. The owner-only tier (archive, ownership offers, appointing, changing or removing a co-owner) reads it through `isCommunityOwnerOfRecord` in `community-act-gate.ts`, the one owner-only check.
+
+**Staff write / staff read**:
+A staff-tier act that changes a community (`manageAsStaff`, `speakForCommunity`, `moderateCommunity`, `governAsOwnerLevel`, freeze, unfreeze) or one that only reads its staff data (`readAsStaff`). A write answers 409 in an archived community and nobody may do it in a taken-down one; a read keeps the archived 404 and lets staff keep reading a taken-down community.
+
+**Takedown kind**:
+A **Community act**'s `takedown` field: `open` (takedown not read), `hiddenExceptStaff` (others hear 404, staff pass), `closedToAll` (others hear 404, staff hear 403 `COMMUNITY_TAKEN_DOWN`).
+
+### Listings
+
+**Listing read surface**:
+A place that lists, shows, links or names a business listing to someone (the directory grid, a detail page, the "Run by" line, a mention). Each one is a row of `LISTING_READ_SURFACES` in `src/listings/listing-read-surfaces.ts`.
+
+**Listing read fact**:
+One of the five conditions a **Listing read surface** may hide a listing on: `live` (moderation reached live), `shown` (its owner has not paused it), `takedown` (no moderator hid or removed it), `trading` (not permanently closed), `adult` (the 18+ category).
+
+**Placement**:
+Where a surface applies a **Listing read fact**: `sql`, `find` (TypeORM find options) or `row` (on loaded rows). A fact a surface leaves unapplied is `skip` (deliberate, reason in the row's comment) or `gap` (pinned as found, waiting for a decision).
+
+### Wire contracts and live shows
+
+**Contract file**:
+A pure backend `*.contract.ts` module (no runtime imports outside other contract files) holding a feature's wire vocabulary: lists, payload and frame shapes, refusal codes and pure helpers both sides run. Listed in `CONTRACT_EMIT`, it is copied verbatim to the frontend.
+
+**Contract emit**:
+The CLI `pnpm run contracts:emit` (`src/contract-emit/`) that copies each **Contract file** and rule file listed in `CONTRACT_EMIT` to `queerpulse/src/shared/contracts/generated/`, rewriting only imports that point at shims; `--check` reports stale or orphaned files.
+
+**Shim** (contract emit):
+A hand-written frontend module standing in for a backend import an emitted file needs but which is not itself emitted (for example `class-validator`). Trusted by name only.
+
+**Frame map**:
+A type mapping each socket frame name to its payload (server frames) or to its payload and ack success (client frames): `VjClientFrameMap`, `VjServerFrameMap`, `QuizshowClientFrameMap`, `QuizshowServerFrameMap`. A coverage type fails the build when a frame name list and its map disagree.
+
+**Live-show rulebook**:
+The pure backend rule files for VJ and Pulse Live that the frontend demo runs as they are, through the **Contract emit**: for VJ `src/vj/stage/vj-landing.ts`, `vj-quantize.ts`, `vj-restore.ts`, the readers they compose and `src/vj/vj-field-checks.ts`; for Pulse Live `quizshow-scoring.ts`, `quizshow-answer-normaliser.ts`, `quizshow-ranks.ts`. A rule change lands in the backend file and the emit carries it to the demo.
+
+**Landing** (VJ):
+Placing one accepted stage change: canonical next state, its applyAt from the cause and the tempo grid, departed screens' overrides dropped, time stamps, the noop compare, then revision and pending applyAt. `landVjStageChange` answers it as a value; the live stage service and the demo stage each apply it to their own stage record.
+
+**Restore adoption** (VJ):
+A screen's saved stage taken over by a stage still at revision 0: `vjRestoreLookups` names the library reads, a **Lookup resolver** answers them, `adoptVjRestore` builds the restored state.
+
+**Lookup resolver** (VJ):
+The adapter that answers a list of `VjCommandLookup` reads. Two exist: live over Postgres (`src/vj/vj-lookup-resolver.ts`, async) and demo over the demo library (`queerpulse/src/features/vj/demo/vjDemoLookupResolver.ts`, sync).
+
+**Rank index** (Pulse Live):
+Every entrant with its competition rank, sorted once per frame batch, with an id lookup (`rankIndexOf`, `rankOf` in `src/quizshow/quizshow-ranks.ts`).
+
+### Realtime
+
+**Gateway lifecycle**:
+The shared module (`src/realtime-gateway/`, `GatewayLifecycle`) owning what every authenticated socket.io gateway does around its command handlers: handshake and admission, `session:reauth` with a socket ticket, the chained expiry timer, session-revoked and lockdown drops, the limiter registry with per-socket cleanup, and `serverNow` stamping. VJ and Pulse Live use all of it. Chat uses its limiter registry, idle sweep, expiry timer, expired-credential drop, disconnect release and session-revoked drop, and its own handshake and reauth admit a member by the lifecycle's rule (`admittableUserOf`: a missing row, or a banned, suspended or deactivated member, is refused). Server side of the frontend's Authenticated socket.
+
+**Socket profile (server)**:
+What a gateway tells the **Gateway lifecycle** about itself as data and small functions: its buckets, accepted credentials, its member check, the lockout order, how a refused reauth ends the socket, its connection ceiling, which sockets a lockdown drops, its log lines. Code: `GatewaySocketProfile`.
+
+**Per-socket bucket / member bucket**:
+A rate-limit bucket keyed by the socket id is cleared when that socket disconnects; one keyed by a user, player or pairing id stays until the idle sweep reclaims it, so reconnecting never refills it. Code: `LimiterSpec.keyedBy`.
+
+### Staff workspaces
+
+**Staff workspace**:
+A staff-only area whose members can be put in charge of work (today Leads and Cultural Production). Each declares once, in `src/staff-workspaces/staff-workspaces.ts`, the account tiers and staff grants that open it; the class guard, the assignee eligibility SQL and the access-lost hooks all read that declaration.
+_Avoid_: console section, queue (a queue is a list of things waiting on staff)
+
+**Access-lost hook**:
+What a **Staff workspace** does when a role change or a grant revoke ends someone's access, such as dropping their lead or task assignments. `endLostStaffWorkspaceAccess` asks each workspace whether the change ended access and runs its hook inside the caller's transaction.

@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Listing } from '../listings/entities/listing.entity';
 import { Profile } from '../users/entities/profile.entity';
 import { CreateInquiryDto } from './dto/create-inquiry.dto';
@@ -18,6 +19,9 @@ describe('InquiriesService', () => {
     count: jest.Mock;
   };
   let listings: { find: jest.Mock };
+  // A listing takedown is filed under either listing subject type, so the
+  // batched read is `statesForAnyType`.
+  let contentModeration: { statesForAnyType: jest.Mock };
   let queryBuilder: {
     orderBy: jest.Mock;
     addOrderBy: jest.Mock;
@@ -60,6 +64,9 @@ describe('InquiriesService', () => {
       getManyAndCount: jest.fn().mockResolvedValue([[], 0]),
     };
     listings = { find: jest.fn().mockResolvedValue([]) };
+    contentModeration = {
+      statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+    };
     adminQueueNotifications = {
       announce: jest.fn().mockResolvedValue(undefined),
     };
@@ -74,6 +81,7 @@ describe('InquiriesService', () => {
           provide: AdminQueueNotificationsService,
           useValue: adminQueueNotifications,
         },
+        { provide: ContentModerationService, useValue: contentModeration },
       ],
     }).compile();
 
@@ -263,6 +271,30 @@ describe('InquiriesService', () => {
       const result = await service.list({});
 
       expect(result.items[0]?.listing?.isPublic).toBe(false);
+    });
+
+    it('marks a taken-down live shown listing as not public, from one takedown read', async () => {
+      queryBuilder.getManyAndCount.mockResolvedValue([
+        [storedInquiry(), storedInquiry({ id: 'inquiry-2' })],
+        2,
+      ]);
+      listings.find.mockResolvedValue([
+        {
+          ref: 'QPL-2026-0007',
+          name: 'Café Arco',
+          slug: 'cafe-arco',
+          status: 'live',
+          isHiddenByOwner: false,
+        },
+      ]);
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['cafe-arco', { hidden: true, removed: false }]]),
+      );
+
+      const result = await service.list({});
+
+      expect(result.items[0]?.listing?.isPublic).toBe(false);
+      expect(contentModeration.statesForAnyType).toHaveBeenCalledTimes(1);
     });
 
     it('skips the listing read when no row carries a ref', async () => {

@@ -1,7 +1,6 @@
 import { HttpStatus } from '@nestjs/common';
 import {
   DEFAULT_LEAD_STAGE,
-  LEAD_ACCESS_STAFF_ROLE,
   LEAD_ASSIGNED_TO_FILTERS,
   LEAD_ASSIGNEE_NOT_STAFF_MESSAGES,
   LEAD_ASSIGNEE_REFUSAL_REASONS,
@@ -341,7 +340,6 @@ describe('lead constants', () => {
       'suspended',
       'deactivated',
     ]);
-    expect(LEAD_ACCESS_STAFF_ROLE).toBe('music_manager_producer');
     expect(
       Math.max(...LEAD_ENTRY_KINDS.map((kind) => kind.length)),
     ).toBeLessThanOrEqual(32);

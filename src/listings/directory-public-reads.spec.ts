@@ -38,6 +38,7 @@ import {
   toDirectoryCard,
 } from './listing-response';
 import { LISTING_ATTRIBUTE_GROUPS } from './listing-attributes';
+import { listingReadSql } from './listing-read-surfaces';
 
 /**
  * The public directory reads that changed with the 2026-08-25 "Local" build:
@@ -848,12 +849,20 @@ describe('DirectoryService public reads', () => {
   });
 
   describe('online and 18+ reads', () => {
-    const ADULT_PREDICATE = 'NOT (:adultCategory = ANY("listing"."cats"))';
-    const ONLY_ADULT_PREDICATE = ':adultCategory = ANY("listing"."cats")';
+    const ADULT_PREDICATE = `NOT ('intimacy' = ANY("listing"."cats"))`;
+    const ONLY_ADULT_PREDICATE = `'intimacy' = ANY("listing"."cats")`;
     const ONLINE_PREDICATE =
       '("listing"."online" = true OR "listing"."has_online_shop" = true)';
 
     const predicateTexts = () => andWhereCalls().map((call) => String(call[0]));
+
+    /** The condition handed to the builder's `where`: the read's visibility. */
+    const whereText = (): string => {
+      const [firstCall] = (queryBuilder['where'] as jest.Mock).mock.calls as [
+        string,
+      ][];
+      return firstCall?.[0] ?? '';
+    };
 
     it('narrows to listings that sell online when online=true', async () => {
       await service.listDirectory({ online: 'true' });
@@ -870,19 +879,20 @@ describe('DirectoryService public reads', () => {
     it('leaves 18+ listings out of the public grid, in the query itself', async () => {
       await service.listDirectory({});
 
-      expect(andWhereCalls()).toContainEqual([
-        ADULT_PREDICATE,
-        { adultCategory: 'intimacy' },
-      ]);
+      expect(queryBuilder['where']).toHaveBeenCalledWith(
+        listingReadSql('directoryGrid', 'listing'),
+      );
+      expect(whereText()).toContain(ADULT_PREDICATE);
     });
 
     it('keeps only 18+ listings on the members’ list, capped at 100', async () => {
       await service.listAdultDirectory({ cat: ['intimacy'] });
 
-      expect(andWhereCalls()).toContainEqual([
-        ONLY_ADULT_PREDICATE,
-        { adultCategory: 'intimacy' },
-      ]);
+      expect(queryBuilder['where']).toHaveBeenCalledWith(
+        listingReadSql('adultDirectory', 'listing'),
+      );
+      expect(whereText()).toContain(ONLY_ADULT_PREDICATE);
+      expect(whereText()).not.toContain(ADULT_PREDICATE);
       expect(predicateTexts()).not.toContain(ADULT_PREDICATE);
       expect(queryBuilder['take']).toHaveBeenCalledWith(ADULT_DIRECTORY_LIMIT);
       expect(ADULT_DIRECTORY_LIMIT).toBe(100);
@@ -901,7 +911,7 @@ describe('DirectoryService public reads', () => {
       expect(detail.isAdultsOnly).toBe(true);
     });
 
-    it('never serves an 18+ listing as a safe space', async () => {
+    it('opens an 18+ safe space for a member, flagged isAdultsOnly like the directory detail', async () => {
       listings.findOne.mockResolvedValue(
         makeListing({
           cats: ['intimacy'],
@@ -910,8 +920,58 @@ describe('DirectoryService public reads', () => {
         }),
       );
 
-      await expect(service.getSafeSpaceBySlug('casa-t')).rejects.toThrow(
-        NotFoundException,
+      const detail = await service.getSafeSpaceBySlug('casa-t');
+
+      expect(detail.status).toBe('verified');
+      expect(detail.isAdultsOnly).toBe(true);
+    });
+
+    it('flags a removed 18+ safe space isAdultsOnly and a plain one not', async () => {
+      listings.findOne.mockResolvedValueOnce(
+        makeListing({
+          cats: ['intimacy'],
+          online: true,
+          safeSpaceStatus: SafeSpaceStatus.Removed,
+        }),
+      );
+      const removedAdultDetail = await service.getSafeSpaceBySlug('casa-t');
+      listings.findOne.mockResolvedValueOnce(
+        makeListing({ safeSpaceStatus: SafeSpaceStatus.Verified }),
+      );
+      const plainDetail = await service.getSafeSpaceBySlug('casa-t');
+
+      expect(removedAdultDetail.status).toBe('removed');
+      expect(removedAdultDetail.isAdultsOnly).toBe(true);
+      expect(plainDetail.isAdultsOnly).toBe(false);
+    });
+
+    it('answers a taken-down safe space with the same 404 as a missing one', async () => {
+      const moderation = (
+        service as unknown as {
+          contentModeration: { statesForAnyType: jest.Mock };
+        }
+      ).contentModeration;
+      listings.findOne.mockResolvedValueOnce(
+        makeListing({ safeSpaceStatus: SafeSpaceStatus.Verified }),
+      );
+      moderation.statesForAnyType.mockResolvedValueOnce(
+        new Map([['casa-t', { hidden: true, removed: false }]]),
+      );
+      const takenDownError: unknown = await service
+        .getSafeSpaceBySlug('casa-t')
+        .catch((error: unknown) => error);
+      listings.findOne.mockResolvedValueOnce(null);
+      const missingError: unknown = await service
+        .getSafeSpaceBySlug('no-such-space')
+        .catch((error: unknown) => error);
+
+      expect(takenDownError).toBeInstanceOf(NotFoundException);
+      expect(missingError).toBeInstanceOf(NotFoundException);
+      expect((takenDownError as NotFoundException).getResponse()).toEqual(
+        (missingError as NotFoundException).getResponse(),
+      );
+      expect((takenDownError as NotFoundException).message).toBe(
+        'Safe space not found',
       );
     });
   });

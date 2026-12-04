@@ -7,11 +7,12 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { Listing, SafeSpaceStatus } from '../listings/entities/listing.entity';
 import {
-  Listing,
-  ListingStatus,
-  SafeSpaceStatus,
-} from '../listings/entities/listing.entity';
+  isListingReadable,
+  listingReadFindWhere,
+} from '../listings/listing-read-surfaces';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -46,6 +47,7 @@ export class SafeSpaceVouchesService {
     private readonly notifications: NotificationsService,
     @InjectRepository(SafeSpaceNomination)
     private readonly nominations: Repository<SafeSpaceNomination>,
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
@@ -178,13 +180,25 @@ export class SafeSpaceVouchesService {
    *
    * A listing its owner has paused is unreachable on the public page the vouch
    * button lives on, so it resolves as not-found here for the same reason
-   * `DirectoryService.getSafeSpaceBySlug` 404s it.
+   * `DirectoryService.getSafeSpaceBySlug` 404s it. The `safeSpaceVouch` row of
+   * `LISTING_READ_SURFACES` holds the same facts as the `safeSpaceDetail` row
+   * that method reads: live, shown and not taken down. An 18+ space resolves,
+   * as it does on the detail page. A taken-down space answers exactly like a
+   * missing one.
    */
   private async resolveVouchableSpace(slug: string): Promise<Listing> {
     const listing = await this.listings.findOne({
-      where: { slug, status: ListingStatus.Live, isHiddenByOwner: false },
+      where: { slug, ...listingReadFindWhere('safeSpaceVouch') },
     });
     if (!listing) {
+      throw new NotFoundException('Safe space not found');
+    }
+    const isReadable = await isListingReadable(
+      this.contentModeration,
+      'safeSpaceVouch',
+      listing,
+    );
+    if (!isReadable) {
       throw new NotFoundException('Safe space not found');
     }
     if (listing.safeSpaceStatus === SafeSpaceStatus.Verified) {

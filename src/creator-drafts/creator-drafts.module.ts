@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { CommunityMembershipModule } from '../communities/community-membership.module';
 import { Community } from '../communities/entities/community.entity';
+import { ContentModerationModule } from '../content-moderation/content-moderation.module';
 import { ListingDraft } from '../listing-drafts/entities/listing-draft.entity';
 import { ListingCoManager } from '../listings/entities/listing-co-manager.entity';
 import { Listing } from '../listings/entities/listing.entity';
@@ -34,6 +35,9 @@ import { CreatorDraftsExportContributor } from './creator-drafts-export-contribu
  * - `CommunityMembershipModule` exports `CommunityMembershipService`, which
  *   `CreatorDraftMadeForService` uses to keep a community only when the
  *   author is on its roster.
+ * - `ContentModerationModule` exports `ContentModerationService`, which
+ *   `AdminCreatorDraftRowsService` reads for the listing takedown behind a
+ *   linked listing's page (`creatorDraftLink` in `LISTING_READ_SURFACES`).
  * - `ModerationModule` exports `ModAuditService`, the writer of the
  *   `creator_draft_viewed` row on every Admin detail read.
  * - `SubprofilesModule` exports `SubprofilePublicReadService`, the persona
@@ -66,6 +70,7 @@ import { CreatorDraftsExportContributor } from './creator-drafts-export-contribu
       Profile,
     ]),
     CommunityMembershipModule,
+    ContentModerationModule,
     ModerationModule,
     SubprofilesModule,
     StudioModule,

@@ -318,7 +318,7 @@ export class SubprofilePublicReadService {
   // NOT EXISTS predicate dropping any persona under a `subprofile` takedown
   // (hidden OR removed) from a persona query builder (alias `sp`), in-query so
   // the capped result stays consistent. Mirrors
-  // `DirectoryService.excludeModeratedListings`. The subject keys the persona
+  // the takedown fact of `LISTING_READ_SURFACES` (`src/listings/listing-read-surfaces.ts`). The subject keys the persona
   // by its uuid as text and binds the subject type as a parameter.
   private excludeModeratedSubprofiles(
     qb: SelectQueryBuilder<Subprofile>,

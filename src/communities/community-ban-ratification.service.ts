@@ -1,13 +1,8 @@
-import {
-  ConflictException,
-  ForbiddenException,
-  Injectable,
-  Logger,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, LessThanOrEqual, Not, Repository } from 'typeorm';
 import { MemberLookup, MemberRef } from '../common/member-ref';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Profile } from '../users/entities/profile.entity';
@@ -25,9 +20,11 @@ import {
   COMMUNITY_BAN_AUDIT_ACTION,
   CommunityGovernanceLogService,
 } from './community-governance-log.service';
+import { communityRefusal } from './community-refusals';
 import {
   COMMUNITY_STAFF_ROLES,
   resolveStaffCommunity,
+  resolveStaffCommunityForRead,
 } from './community-staff-access';
 import { RatifyCommunityBanDto } from './dto/ratify-community-ban.dto';
 import {
@@ -124,6 +121,8 @@ export class CommunityBanRatificationService {
     // whose terms move without the person serving it being told is the
     // unexplained enforcement the notification pipeline exists to prevent.
     private readonly notifications: NotificationsService,
+    // The staff resolvers ask whether a moderator took the community down.
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
@@ -253,11 +252,12 @@ export class CommunityBanRatificationService {
     userId: string,
     status: CommunityBanRatificationStatus = CommunityBanRatificationStatus.Pending,
   ): Promise<CommunityBanRatificationListDTO> {
-    const { community } = await resolveStaffCommunity(
+    const { community } = await resolveStaffCommunityForRead(
       this.communities,
       this.members,
       slug,
       userId,
+      this.contentModeration,
     );
     await this.expireDueHolds(community.id);
 
@@ -305,6 +305,7 @@ export class CommunityBanRatificationService {
       this.members,
       slug,
       actorUserId,
+      this.contentModeration,
     );
     await this.expireDueHolds(community.id);
 
@@ -312,20 +313,16 @@ export class CommunityBanRatificationService {
       where: { id: ratificationId, communityId: community.id },
     });
     if (!hold) {
-      throw new NotFoundException('That bar is not waiting on anyone.');
+      throw communityRefusal('COMMUNITY_BAR_NOT_PENDING');
     }
     if (hold.status !== CommunityBanRatificationStatus.Pending) {
-      throw new ConflictException(
-        'That bar has already been decided, or it has lapsed to 30 days.',
-      );
+      throw communityRefusal('COMMUNITY_BAR_ALREADY_DECIDED');
     }
     // The whole point of the control. `requestedBy` is NULL only when the
     // proposer has since erased their account, and an unknown proposer can
     // never equal a live `actorUserId`, so this fails to "not you".
     if (hold.requestedBy && hold.requestedBy === actorUserId) {
-      throw new ForbiddenException(
-        'You asked for this bar, so you cannot be the one who confirms it. It needs a second pair of eyes.',
-      );
+      throw communityRefusal('COMMUNITY_BAR_SELF_CONFIRM');
     }
 
     const ban = await this.bans.findOne({
@@ -342,9 +339,7 @@ export class CommunityBanRatificationService {
           decidedAt: new Date(),
         },
       );
-      throw new ConflictException(
-        'That bar has already been lifted, so there is nothing left to confirm.',
-      );
+      throw communityRefusal('COMMUNITY_BAR_ALREADY_LIFTED');
     }
 
     const now = new Date();
@@ -368,9 +363,7 @@ export class CommunityBanRatificationService {
         },
       );
       if (claimed.affected !== 1) {
-        throw new ConflictException(
-          'Someone else decided this bar while you were looking at it.',
-        );
+        throw communityRefusal('COMMUNITY_BAR_DECIDED_MEANWHILE');
       }
 
       if (isRatifying) {

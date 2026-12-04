@@ -1,10 +1,10 @@
-import { NotFoundException } from '@nestjs/common';
 import { Repository } from 'typeorm';
 import {
   ContentModerationService,
   ContentModerationState,
 } from '../content-moderation/content-moderation.service';
 import { isGatedTier, membersOnlyException } from './community-gate';
+import { communityRefusal } from './community-refusals';
 import { isCommunityStaffRole } from './community-staff-access';
 import { RosterRole } from './entities/community-member.entity';
 import { AccessTier, Community } from './entities/community.entity';
@@ -51,24 +51,24 @@ export async function assertCommunityInteriorReadable(input: {
     community.slug,
   );
   if ((moderation.hidden || moderation.removed) && !isStaff) {
-    throw new NotFoundException('Community not found');
+    throw communityRefusal('COMMUNITY_NOT_FOUND');
   }
   if (community.archivedAt != null && viewerRole === null) {
-    throw new NotFoundException('Community not found');
+    throw communityRefusal('COMMUNITY_NOT_FOUND');
   }
   if (community.parentId && viewerRole === null) {
     const parent = await communities.findOne({
       where: { id: community.parentId },
     });
     if (!parent || parent.archivedAt != null) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     const parentModeration = await contentModeration.stateFor(
       COMMUNITY_MODERATION_SUBJECT_TYPE,
       parent.slug,
     );
     if (parentModeration.hidden || parentModeration.removed) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
   }
 }
@@ -98,7 +98,7 @@ export async function assertCommunityBoardReadable(input: {
   const { community, viewerRole } = input;
   if (!isGatedTier(community.accessTier) || viewerRole !== null) return;
   if (community.accessTier === AccessTier.Private) {
-    throw new NotFoundException('Community not found');
+    throw communityRefusal('COMMUNITY_NOT_FOUND');
   }
   throw membersOnlyException();
 }

@@ -51,6 +51,8 @@ function build(
   };
   const contentModeration = {
     stateFor: jest.fn().mockResolvedValue(takedown),
+    // A business fan-out reads the listing takedown; default none.
+    statesForAnyType: jest.fn().mockResolvedValue(new Map()),
   };
   const eventAudience = {
     audienceAmong: jest.fn().mockResolvedValue({

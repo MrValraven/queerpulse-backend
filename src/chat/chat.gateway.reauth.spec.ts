@@ -10,7 +10,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
 import { socketTicketService } from '../auth/socket-ticket.service';
-import { UserStatus } from '../users/entities/user.entity';
+import { UserRole, UserStatus } from '../users/entities/user.entity';
 import { ConnectionsService } from '../connections/connections.service';
 import { IdentitiesService } from '../identities/identities.service';
 import { ConversationParticipant } from '../messaging/entities/conversation-participant.entity';
@@ -102,7 +102,16 @@ describe('ChatGateway session:reauth', () => {
         },
         {
           provide: UsersService,
-          useValue: { findById: jest.fn().mockResolvedValue(null) },
+          // D12: reauth reads the live user row; an active member's here.
+          useValue: {
+            findById: jest.fn((userId: string) =>
+              Promise.resolve({
+                id: userId,
+                role: UserRole.Member,
+                status: UserStatus.Active,
+              }),
+            ),
+          },
         },
         {
           provide: IdentitiesService,
@@ -422,7 +431,16 @@ describe('ChatGateway session:reauth (ticket path)', () => {
         },
         {
           provide: UsersService,
-          useValue: { findById: jest.fn().mockResolvedValue(null) },
+          // D12: reauth reads the live user row; an active member's here.
+          useValue: {
+            findById: jest.fn((userId: string) =>
+              Promise.resolve({
+                id: userId,
+                role: UserRole.Member,
+                status: UserStatus.Active,
+              }),
+            ),
+          },
         },
         {
           provide: IdentitiesService,

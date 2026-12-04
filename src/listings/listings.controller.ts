@@ -20,6 +20,7 @@ import {
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { NotRestrictedGuard } from '../auth/guards/not-restricted.guard';
 import { Feature } from '../common/feature.decorator';
+import { UserStatus } from '../users/entities/user.entity';
 import { AnswerListingQuestionDto } from './dto/answer-listing-question.dto';
 import { CreateListingClaimDto } from './dto/create-listing-claim.dto';
 import { CreateListingDto } from './dto/create-listing.dto';
@@ -172,12 +173,16 @@ export class ListingsController {
   @ApiUnauthorizedResponse({
     description: 'Not an authenticated active member.',
   })
-  findSimilar(@Query() query: SimilarListingsQuery) {
+  findSimilar(
+    @Query() query: SimilarListingsQuery,
+    @CurrentUser() user: CurrentUserData,
+  ) {
     return this.listingsService.findSimilar(
       query.name,
       query.lat,
       query.lng,
       query.excludeRef,
+      { isActiveMember: (user.status as UserStatus) === UserStatus.Active },
     );
   }
 

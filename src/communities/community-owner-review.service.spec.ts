@@ -247,6 +247,21 @@ describe('CommunityOwnerReviewService', () => {
       await expect(refusal).rejects.toThrow('Community not found');
     });
 
+    // D1 keeps the private outsider's 404 on an archived community too: the
+    // roster check answers before the archive does.
+    it('answers an archived private community with the unknown-slug 404', async () => {
+      communities.findOne.mockResolvedValue({
+        ...ARCHIVED_COMMUNITY,
+        accessTier: AccessTier.Private,
+      });
+      members.findOne.mockResolvedValue(null);
+
+      await expect(call()).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
+    });
+
     it('answers a public community with 403', async () => {
       communities.findOne.mockResolvedValue(LIVE_COMMUNITY);
       members.findOne.mockResolvedValue(null);
@@ -269,6 +284,88 @@ describe('CommunityOwnerReviewService', () => {
       ]);
 
       await expect(call()).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  // D1: an archived community is read-only. Its roster hears 409
+  // `COMMUNITY_ARCHIVED` after the roster check, and nothing is read or
+  // written past it.
+  describe.each([
+    [
+      'open',
+      () =>
+        service.open('queer-devs', 'user-1', {
+          reason: 'The owner has not been seen here for months.',
+        }),
+    ],
+    ['withdraw', () => service.withdraw('queer-devs', 'user-1')],
+  ])('%s on an archived community', (_method, call) => {
+    it('answers a roster member with 409 COMMUNITY_ARCHIVED', async () => {
+      communities.findOne.mockResolvedValue(ARCHIVED_COMMUNITY);
+      members.findOne.mockResolvedValue(MEMBERSHIP);
+
+      await expect(call()).rejects.toMatchObject({
+        status: 409,
+        response: { code: 'COMMUNITY_ARCHIVED' },
+      });
+      expect(reviewRequests.findOne).not.toHaveBeenCalled();
+    });
+  });
+
+  // R3-11: the owner-only tier reads the owner of record
+  // (`Community.ownerId`) through `isCommunityOwnerOfRecord`.
+  describe('the owner of record', () => {
+    const OWNER_MEMBERSHIP: CommunityMember = {
+      ...MEMBERSHIP,
+      id: 'membership-owner',
+      userId: 'owner-1',
+      role: RosterRole.Owner,
+    };
+
+    it('is refused when filing about their own community', async () => {
+      communities.findOne.mockResolvedValue(LIVE_COMMUNITY);
+      members.findOne.mockResolvedValue(OWNER_MEMBERSHIP);
+
+      await expect(
+        service.open('queer-devs', 'owner-1', {
+          reason: 'The owner has not been seen here for months.',
+        }),
+      ).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_OWNER_REVIEW_OWN_COMMUNITY' },
+      });
+    });
+
+    it('reads canOpen false and canWithdraw true while a request is open', async () => {
+      communities.findOne.mockResolvedValue(LIVE_COMMUNITY);
+      members.findOne.mockResolvedValue(OWNER_MEMBERSHIP);
+      reviewRequests.findOne.mockResolvedValue({
+        id: 'request-1',
+        communityId: 'community-1',
+        requestedByUserId: 'user-1',
+        reason: null,
+        status: CommunityOwnerReviewRequestStatus.Open,
+        createdAt: new Date('2026-02-15T00:00:00.000Z'),
+        resolvedAt: null,
+      });
+      profiles.find.mockResolvedValue([REQUESTER_PROFILE_ROW]);
+
+      const state = await service.getState('queer-devs', 'owner-1');
+
+      expect(state.canOpen).toBe(false);
+      expect(state.canWithdraw).toBe(true);
+    });
+
+    it('treats a co-owner as a member who may file', async () => {
+      communities.findOne.mockResolvedValue(LIVE_COMMUNITY);
+      members.findOne.mockResolvedValue({
+        ...MEMBERSHIP,
+        role: RosterRole.CoOwner,
+      });
+      reviewRequests.findOne.mockResolvedValue(null);
+
+      const state = await service.getState('queer-devs', 'user-1');
+
+      expect(state.canOpen).toBe(true);
     });
   });
 });

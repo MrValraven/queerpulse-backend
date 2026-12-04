@@ -1,12 +1,13 @@
-import { NotFoundException } from '@nestjs/common';
 import { Repository } from 'typeorm';
+import { isRoleInTier } from '../communities/community-act-gate';
 import { membersOnlyException } from '../communities/community-gate';
 import { CommunityMembershipService } from '../communities/community-membership.service';
 import { assertCommunityBoardReadable } from '../communities/community-read-gate';
+import { communityRefusal } from '../communities/community-refusals';
 import {
   isCommunityOwnerLevelRole,
   isCommunityStaffRole,
-  loadActiveCommunityOr404,
+  communityTakedownProbe,
   loadCommunityOr404,
 } from '../communities/community-staff-access';
 import { RosterRole } from '../communities/entities/community-member.entity';
@@ -58,13 +59,72 @@ function roleMeetsTier(
   return true;
 }
 
-/** A private community answers an outsider with the same 404 as a missing slug. */
+/** A private community answers an outsider with the same 404 as a missing
+ *  slug, `COMMUNITY_NOT_FOUND`, so the two bodies are indistinguishable. */
 function assertPrivateOutsiderSees404(
   community: Community,
   role: RosterRole | null,
 ): void {
   if (role === null && community.accessTier === AccessTier.Private) {
-    throw new NotFoundException('Community not found');
+    throw communityRefusal('COMMUNITY_NOT_FOUND');
+  }
+}
+
+/** A taken-down community answers a badge or gift write, and a staff or
+ *  owner-level read, by the caller's roster tier (D3), before the private 404
+ *  and the role checks (R3-09), so a caller outside the staff learns nothing
+ *  about whether it exists:
+ *   - outside the staff tier: 404 `COMMUNITY_NOT_FOUND`, the unknown-slug
+ *     answer, the same as the community staff read (`readAsStaff`)
+ *   - staff on a staff or owner-level write: 403 `COMMUNITY_TAKEN_DOWN`,
+ *     because nobody speaks for a taken-down community
+ *   - staff on a member write (wearing a flair): passes, the board's rule for
+ *     member writes
+ *   - staff on a staff or owner-level read: passes, staff keep reading
+ *  A member-tier or tier-less read skips the state read and stays as it was,
+ *  and so does a staff read. `tier` is null for a route that names no role
+ *  tier. */
+async function assertTakedown(
+  deps: CommunityBadgeAccessDeps,
+  community: Community,
+  role: RosterRole | null,
+  input: { isWrite: boolean; tier: CommunityBadgeRoleTier | null },
+): Promise<void> {
+  const isStaffTierRead =
+    !input.isWrite &&
+    (input.tier === 'staff' || input.tier === 'owner_level') &&
+    !isRoleInTier(role, 'staff');
+  if (!input.isWrite && !isStaffTierRead) {
+    return;
+  }
+  const isTakenDown = await communityTakedownProbe(
+    deps.contentModeration,
+    community,
+  )();
+  if (!isTakenDown) {
+    return;
+  }
+  if (!isRoleInTier(role, 'staff')) {
+    throw communityRefusal('COMMUNITY_NOT_FOUND');
+  }
+  if (
+    input.isWrite &&
+    (input.tier === 'staff' || input.tier === 'owner_level')
+  ) {
+    throw communityRefusal('COMMUNITY_TAKEN_DOWN');
+  }
+}
+
+/** An archived community answers a write with 409 `COMMUNITY_ARCHIVED` (D1).
+ *  Called only after the roster and tier checks, so a private outsider has
+ *  already heard 404 and a caller below the tier has heard the route's own
+ *  refusal. */
+function assertNotArchivedForWrite(
+  community: Community,
+  isWrite: boolean,
+): void {
+  if (isWrite && community.archivedAt != null) {
+    throw communityRefusal('COMMUNITY_ARCHIVED');
   }
 }
 
@@ -77,9 +137,12 @@ function assertNotSpace(community: Community): void {
 
 /**
  * Resolve a community for a route that demands a role tier. Refusals come in
- * this order: unknown slug (or archived slug on a write) 404, a private
- * outsider 404, the route's own refusal code when the role misses the tier,
- * then the space refusal.
+ * this order: unknown slug 404, the takedown answer for a write, or a staff
+ * or owner-level read by a caller outside the staff, on a taken-down
+ * community (see `assertTakedown`), a private outsider 404, the route's own
+ * refusal code when the role misses the tier, 409 `COMMUNITY_ARCHIVED` for a
+ * write on an archived community, then the space refusal. Reads load the
+ * archived community like any other.
  */
 export async function resolveForRole(
   deps: CommunityBadgeAccessDeps,
@@ -91,16 +154,16 @@ export async function resolveForRole(
     refusalCode: CommunityBadgeRefusalCode | 'COMMUNITY_MEMBERS_ONLY';
   },
 ): Promise<CommunityBadgeAccess> {
-  const community = input.isWrite
-    ? await loadActiveCommunityOr404(deps.communities, input.slug)
-    : await loadCommunityOr404(deps.communities, input.slug);
+  const community = await loadCommunityOr404(deps.communities, input.slug);
   const role = await deps.membership.effectiveRole(community, input.userId);
+  await assertTakedown(deps, community, role, input);
   assertPrivateOutsiderSees404(community, role);
   if (!roleMeetsTier(role, input.tier)) {
     throw input.refusalCode === 'COMMUNITY_MEMBERS_ONLY'
       ? membersOnlyException()
       : communityBadgeError(input.refusalCode);
   }
+  assertNotArchivedForWrite(community, input.isWrite);
   assertNotSpace(community);
   return { community, role };
 }
@@ -128,17 +191,23 @@ export async function resolveForBoardRead(
 
 /**
  * Resolve a community for a route that decides on the gift itself and needs
- * no role: a private outsider still 404s first, then the space refusal.
+ * no role: a write on a taken-down community answers a caller outside the
+ * staff with 404 first, then a private outsider 404s, then 409
+ * `COMMUNITY_ARCHIVED` for a write on an archived community, then the space
+ * refusal. Staff pass the takedown here, as on any member write.
  */
 export async function resolveForAnyCaller(
   deps: CommunityBadgeAccessDeps,
   input: { slug: string; userId: string; isWrite: boolean },
 ): Promise<CommunityBadgeAccess> {
-  const community = input.isWrite
-    ? await loadActiveCommunityOr404(deps.communities, input.slug)
-    : await loadCommunityOr404(deps.communities, input.slug);
+  const community = await loadCommunityOr404(deps.communities, input.slug);
   const role = await deps.membership.effectiveRole(community, input.userId);
+  await assertTakedown(deps, community, role, {
+    isWrite: input.isWrite,
+    tier: null,
+  });
   assertPrivateOutsiderSees404(community, role);
+  assertNotArchivedForWrite(community, input.isWrite);
   assertNotSpace(community);
   return { community, role };
 }

@@ -1,15 +1,11 @@
-import {
-  BadRequestException,
-  ForbiddenException,
-  Injectable,
-  Logger,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { escapeLikeTerm } from '../common/like-escape';
 import { MemberLookup } from '../common/member-ref';
+import { ROSTER_TIER_ROLES } from '../communities/community-act-gate';
 import { CommunityGovernanceLogService } from '../communities/community-governance-log.service';
+import { communityRefusal } from '../communities/community-refusals';
 import { communityMemberNotOnRosterError } from '../communities/community-roster-errors';
 import { GovernanceLogAction } from '../communities/entities/community-governance-log.entity';
 import {
@@ -28,15 +24,17 @@ import { Profile } from '../users/entities/profile.entity';
 import {
   AdminCommunityModeratorDTO,
   toAdminModerator,
+  adminModeratorRoleFor,
 } from './admin-communities-response';
 import {
   AdminModeratorCandidateDTO,
   toModeratorCandidate,
 } from './admin-community-moderators-response';
 
-/** Roster roles that count as moderation staff — the owner (founder) plus any
- *  promoted moderators. Mirrors `AdminCommunitiesService`'s own constant. */
-const MODERATOR_ROLES = [RosterRole.Owner, RosterRole.Mod];
+/** Roster roles that count as moderation staff: the owner (founder), the
+ *  co-owners and any promoted moderators. Read from the staff tier of the
+ *  community act gate, the same list `AdminCommunitiesService` uses. */
+const MODERATOR_ROLES: RosterRole[] = [...ROSTER_TIER_ROLES.staff];
 
 /** Most candidates the add-moderator picker receives in one answer (ENG-492).
  *  The frontend reads a full page as "search to narrow". */
@@ -82,7 +80,8 @@ export class AdminCommunityModeratorsService {
     private readonly notifications: NotificationsService,
   ) {}
 
-  /** The community's current moderation staff (owner + mods), oldest first. */
+  /** The community's current moderation staff (owner, co-owners and mods),
+   *  oldest first. */
   async listModerators(slug: string): Promise<AdminCommunityModeratorDTO[]> {
     const community = await this.loadOr404(slug);
     return this.moderatorsFor(community.id);
@@ -90,8 +89,8 @@ export class AdminCommunityModeratorsService {
 
   /**
    * The plain members eligible to be promoted: everyone on the roster who is
-   * still a plain member (the owner and moderators are already staff). Backs
-   * the add-moderator picker.
+   * still a plain member (the owner, co-owners and moderators already hold a
+   * staff seat). Backs the add-moderator picker.
    *
    * Capped at `MODERATOR_CANDIDATE_LIMIT` in SQL and ordered by name (ENG-492):
    * a large community used to answer with its whole roster plus one huge
@@ -156,6 +155,8 @@ export class AdminCommunityModeratorsService {
    *  - 403 if the target is the caller. See below.
    *  - 400 if the target is the owner — the founder is already the community's
    *    root moderator and their role is immovable (see the class doc).
+   *  - 400 if the target is a co-owner, who already holds a staff seat that
+   *    includes moderation; promoting them would lower their role.
    *  - Idempotent: re-adding an existing moderator is a no-op that returns the
    *    current moderator, matching this codebase's posture on join / triage /
    *    `setMemberRole`.
@@ -186,17 +187,17 @@ export class AdminCommunityModeratorsService {
     // the same person. A rule that bends for the most privileged caller is the
     // one nobody can reason about later.
     if (memberId === actorUserId) {
-      throw new ForbiddenException(
-        'Someone else has to appoint you as a moderator of this community',
-      );
+      throw communityRefusal('COMMUNITY_ADMIN_MODERATOR_SELF_APPOINT');
     }
 
     const membership = await this.membershipOr404(community.id, memberId);
 
     if (membership.role === RosterRole.Owner) {
-      throw new BadRequestException(
-        'The founder is already this community’s moderator.',
-      );
+      throw communityRefusal('COMMUNITY_ADMIN_FOUNDER_ALREADY_MODERATOR');
+    }
+
+    if (membership.role === RosterRole.CoOwner) {
+      throw communityRefusal('COMMUNITY_CO_OWNER_ALREADY_STAFF');
     }
 
     if (membership.role !== RosterRole.Mod) {
@@ -226,6 +227,8 @@ export class AdminCommunityModeratorsService {
    *    moderator, so a community can never be left without one (this is the
    *    "last owner/founder" guard: there is exactly one owner, fixed by
    *    `Community.ownerId`, and it is never touched here).
+   *  - 400 (`COMMUNITY_CO_OWNER_NOT_MODERATOR`) if the target is a co-owner,
+   *    who holds a staff seat of its own and is listed as `co_owner`.
    *  - 400 if the target is a plain member — there is no moderator to remove.
    */
   async removeModerator(
@@ -237,12 +240,15 @@ export class AdminCommunityModeratorsService {
     const membership = await this.membershipOr404(community.id, memberId);
 
     if (membership.role === RosterRole.Owner) {
-      throw new BadRequestException(
-        'The founder cannot be removed as a moderator.',
+      throw communityRefusal(
+        'COMMUNITY_ADMIN_FOUNDER_NOT_REMOVABLE_AS_MODERATOR',
       );
     }
+    if (membership.role === RosterRole.CoOwner) {
+      throw communityRefusal('COMMUNITY_CO_OWNER_NOT_MODERATOR');
+    }
     if (membership.role !== RosterRole.Mod) {
-      throw new BadRequestException('That member is not a moderator.');
+      throw communityRefusal('COMMUNITY_ADMIN_MEMBER_NOT_MODERATOR');
     }
 
     membership.role = RosterRole.Member;
@@ -317,7 +323,7 @@ export class AdminCommunityModeratorsService {
   private async loadOr404(slug: string): Promise<Community> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     return community;
   }
@@ -347,12 +353,12 @@ export class AdminCommunityModeratorsService {
       })
     ).get(membership.userId);
     if (!memberRef) {
-      throw new NotFoundException('Member profile not found');
+      throw communityRefusal('COMMUNITY_MEMBER_PROFILE_NOT_FOUND');
     }
     return toAdminModerator(
       membership.userId,
       memberRef,
-      membership.role === RosterRole.Owner ? 'owner' : 'mod',
+      adminModeratorRoleFor(membership.role),
       membership.joinedAt,
     );
   }
@@ -384,7 +390,7 @@ export class AdminCommunityModeratorsService {
         toAdminModerator(
           moderatorMember.userId,
           memberRef,
-          moderatorMember.role === RosterRole.Owner ? 'owner' : 'mod',
+          adminModeratorRoleFor(moderatorMember.role),
           moderatorMember.joinedAt,
         ),
       );

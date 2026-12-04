@@ -17,7 +17,6 @@ import {
   DROP_LEAD_ASSIGNMENTS_SQL,
   LOCK_LEADS_OF_ASSIGNEE_SQL,
 } from '../leads/lead-assignee-access';
-import { dropCulturalTaskAssignmentsOfUser } from '../cultural-production/cultural-task-assignee-access';
 import { Invite, InviteStatus } from '../membership/entities/invite.entity';
 import { ModAuditLog } from '../moderation/entities/mod-audit-log.entity';
 import {
@@ -47,11 +46,6 @@ jest.mock('../cultural-production/cultural-task-assignee-access', () => ({
   >('../cultural-production/cultural-task-assignee-access'),
   dropCulturalTaskAssignmentsOfUser: jest.fn().mockResolvedValue([]),
 }));
-
-/** The mocked Cultural Production access hook. */
-const dropCulturalTaskAssignmentsMock = jest.mocked(
-  dropCulturalTaskAssignmentsOfUser,
-);
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FIXED_NOW = new Date('2026-07-21T12:00:00.000Z');
@@ -642,6 +636,28 @@ describe('AdminMembersService', () => {
           (entry) => entry.action === 'no_reports',
         ),
       ).toBe(true);
+    });
+
+    it('labels a co-owner seat as co_owner on the communities list', async () => {
+      profiles.findOne.mockResolvedValue(makeProfile());
+      vouchService.getVouchCount.mockResolvedValue(0);
+      vouches.find.mockResolvedValue([]);
+      reports.find.mockResolvedValue([]);
+      communityMembers.createQueryBuilder.mockReturnValue(
+        makeQueryBuilderStub({
+          getRawMany: [
+            { role: RosterRole.CoOwner, name: 'Circle of Care' },
+            { role: RosterRole.Mod, name: 'Night Swim' },
+          ],
+        }),
+      );
+
+      const result = await service.getMember('ines-martins');
+
+      expect(result.communities).toEqual([
+        { name: 'Circle of Care', role: 'co_owner' },
+        { name: 'Night Swim', role: 'mod' },
+      ]);
     });
 
     it('excludes spaces (subcommunities) from the communities list', async () => {
@@ -1563,131 +1579,6 @@ describe('AdminMembersService', () => {
           [DROP_LEAD_ASSIGNMENTS_SQL, ['user-ines']],
         ]);
       });
-
-      it('keeps the assignments of an admin when the grant goes', async () => {
-        transactionUsers.findOne.mockResolvedValue({
-          id: 'user-ines',
-          role: UserRole.Admin,
-          isSystem: false,
-        });
-        transactionStaffRoles.delete.mockResolvedValue({ affected: 1 });
-
-        await service.revokeStaffRole(
-          'user-admin',
-          'ines-martins',
-          'music_manager_producer',
-        );
-
-        expect(dropCalls()).toEqual([]);
-      });
-
-      it('leaves lead assignments alone when another grant goes', async () => {
-        transactionUsers.findOne.mockResolvedValue({
-          id: 'user-ines',
-          role: UserRole.Member,
-          isSystem: false,
-        });
-        transactionStaffRoles.delete.mockResolvedValue({ affected: 1 });
-
-        await service.revokeStaffRole(
-          'user-admin',
-          'ines-martins',
-          'magazine_editor',
-        );
-
-        expect(dropCalls()).toEqual([]);
-      });
-    });
-
-    describe('cultural task assignments', () => {
-      /** Pins one hook call on the manager the transaction stub handed out. */
-      const expectCulturalDropInTransaction = () => {
-        expect(dropCulturalTaskAssignmentsMock).toHaveBeenCalledTimes(1);
-        expect(dropCulturalTaskAssignmentsMock).toHaveBeenCalledWith(
-          expect.objectContaining({ query: transactionQuery }),
-          'user-ines',
-        );
-        const transactionCallOrder =
-          dataSource.transaction.mock.invocationCallOrder[0] ?? 0;
-        const grantDeleteCallOrder =
-          transactionStaffRoles.delete.mock.invocationCallOrder[0] ?? 0;
-        const hookCallOrder =
-          dropCulturalTaskAssignmentsMock.mock.invocationCallOrder[0] ?? 0;
-        const holdingsReadCallOrder =
-          transactionStaffRoles.find.mock.invocationCallOrder[0] ?? 0;
-        expect(transactionCallOrder).toBeGreaterThan(0);
-        expect(grantDeleteCallOrder).toBeGreaterThan(transactionCallOrder);
-        expect(hookCallOrder).toBeGreaterThan(grantDeleteCallOrder);
-        expect(holdingsReadCallOrder).toBeGreaterThan(hookCallOrder);
-      };
-
-      beforeEach(() => {
-        dropCulturalTaskAssignmentsMock.mockClear();
-        dropCulturalTaskAssignmentsMock.mockResolvedValue([]);
-        profiles.findOne.mockResolvedValue(makeProfile());
-        transactionStaffRoles.delete.mockResolvedValue({ affected: 1 });
-      });
-
-      it('drops them when the last cultural grant goes', async () => {
-        const culturalGrants = [
-          'cultural_producer',
-          'music_manager_producer',
-        ] as const;
-
-        for (const culturalGrant of culturalGrants) {
-          dropCulturalTaskAssignmentsMock.mockClear();
-          dataSource.transaction.mockClear();
-          transactionStaffRoles.find.mockClear();
-          transactionStaffRoles.delete.mockClear();
-          transactionUsers.findOne.mockResolvedValue({
-            id: 'user-ines',
-            role: UserRole.Member,
-            isSystem: false,
-          });
-
-          await service.revokeStaffRole(
-            'user-admin',
-            'ines-martins',
-            culturalGrant,
-          );
-
-          expectCulturalDropInTransaction();
-        }
-      });
-
-      it('skips the cultural hook for an unrelated grant', async () => {
-        transactionUsers.findOne.mockResolvedValue({
-          id: 'user-ines',
-          role: UserRole.Member,
-          isSystem: false,
-        });
-
-        await service.revokeStaffRole(
-          'user-admin',
-          'ines-martins',
-          'magazine_editor',
-        );
-
-        expect(dataSource.transaction).toHaveBeenCalled();
-        expect(dropCulturalTaskAssignmentsMock).not.toHaveBeenCalled();
-      });
-
-      it('skips it on a revoke for a moderator', async () => {
-        transactionUsers.findOne.mockResolvedValue({
-          id: 'user-ines',
-          role: UserRole.Moderator,
-          isSystem: false,
-        });
-
-        await service.revokeStaffRole(
-          'user-admin',
-          'ines-martins',
-          'cultural_producer',
-        );
-
-        expect(dataSource.transaction).toHaveBeenCalled();
-        expect(dropCulturalTaskAssignmentsMock).not.toHaveBeenCalled();
-      });
     });
   });
 
@@ -1960,119 +1851,6 @@ describe('AdminMembersService', () => {
         expect(auditSaveCallOrder).toBeGreaterThan(0);
         expect(dropCallOrder).toBeGreaterThan(roleWriteCallOrder);
         expect(dropCallOrder).toBeGreaterThan(auditSaveCallOrder);
-      });
-
-      it('drops them when an admin becomes a moderator', async () => {
-        transactionUsers.findOne.mockResolvedValue({
-          id: 'user-ines',
-          role: UserRole.Admin,
-          isSystem: false,
-        });
-
-        await service.updateRole(
-          'user-admin',
-          'ines-martins',
-          UserRole.Moderator,
-        );
-
-        expect(dropCalls()).toEqual([
-          [LOCK_LEADS_OF_ASSIGNEE_SQL, ['user-ines']],
-          [DROP_LEAD_ASSIGNMENTS_SQL, ['user-ines']],
-        ]);
-      });
-
-      it('leaves lead assignments alone outside a move down from the admin tier', async () => {
-        const roleMoves: Array<[UserRole, UserRole]> = [
-          [UserRole.Member, UserRole.Admin],
-          [UserRole.Member, UserRole.Moderator],
-          [UserRole.Moderator, UserRole.Member],
-          [UserRole.Admin, UserRole.Admin],
-        ];
-
-        for (const [previousRole, targetRole] of roleMoves) {
-          transactionQuery.mockClear();
-          transactionUsers.findOne.mockResolvedValue({
-            id: 'user-ines',
-            role: previousRole,
-            isSystem: false,
-          });
-
-          await service.updateRole('user-admin', 'ines-martins', targetRole);
-
-          expect(dropCalls()).toEqual([]);
-        }
-      });
-    });
-
-    describe('cultural task assignments', () => {
-      /** Pins one hook call on the manager the transaction stub handed out,
-       *  after the role write and its audit row. */
-      const expectCulturalDropInTransaction = () => {
-        expect(dropCulturalTaskAssignmentsMock).toHaveBeenCalledTimes(1);
-        expect(dropCulturalTaskAssignmentsMock).toHaveBeenCalledWith(
-          expect.objectContaining({ query: transactionQuery }),
-          'user-ines',
-        );
-        const transactionCallOrder =
-          dataSource.transaction.mock.invocationCallOrder[0] ?? 0;
-        const roleWriteCallOrder =
-          transactionUsers.update.mock.invocationCallOrder[0] ?? 0;
-        const auditSaveCallOrder =
-          transactionAuditLogs.save.mock.invocationCallOrder[0] ?? 0;
-        const hookCallOrder =
-          dropCulturalTaskAssignmentsMock.mock.invocationCallOrder[0] ?? 0;
-        expect(transactionCallOrder).toBeGreaterThan(0);
-        expect(roleWriteCallOrder).toBeGreaterThan(transactionCallOrder);
-        expect(auditSaveCallOrder).toBeGreaterThan(roleWriteCallOrder);
-        expect(hookCallOrder).toBeGreaterThan(auditSaveCallOrder);
-      };
-
-      beforeEach(() => {
-        dropCulturalTaskAssignmentsMock.mockClear();
-        dropCulturalTaskAssignmentsMock.mockResolvedValue([]);
-        profiles.findOne.mockResolvedValue(makeProfile());
-      });
-
-      it('drops cultural task assignments when a moderator becomes a member', async () => {
-        transactionUsers.findOne.mockResolvedValue({
-          id: 'user-ines',
-          role: UserRole.Moderator,
-          isSystem: false,
-        });
-
-        await service.updateRole('user-admin', 'ines-martins', UserRole.Member);
-
-        expectCulturalDropInTransaction();
-      });
-
-      it('drops them when an admin becomes a member', async () => {
-        transactionUsers.findOne.mockResolvedValue({
-          id: 'user-ines',
-          role: UserRole.Admin,
-          isSystem: false,
-        });
-
-        await service.updateRole('user-admin', 'ines-martins', UserRole.Member);
-
-        expectCulturalDropInTransaction();
-      });
-
-      it('keeps them when an admin becomes a moderator', async () => {
-        transactionUsers.findOne.mockResolvedValue({
-          id: 'user-ines',
-          role: UserRole.Admin,
-          isSystem: false,
-        });
-
-        await service.updateRole(
-          'user-admin',
-          'ines-martins',
-          UserRole.Moderator,
-        );
-
-        expect(dataSource.transaction).toHaveBeenCalled();
-        expect(transactionUsers.update).toHaveBeenCalled();
-        expect(dropCulturalTaskAssignmentsMock).not.toHaveBeenCalled();
       });
     });
   });

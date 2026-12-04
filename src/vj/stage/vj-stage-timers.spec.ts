@@ -10,6 +10,10 @@ import {
   vjTimerTargets,
   type VjTimerKind,
 } from './vj-stage-timers';
+import {
+  vjTimerFireState as vjTimerFireStateFromSource,
+  vjTimerTargets as vjTimerTargetsFromSource,
+} from './vj-timer-targets';
 
 const STAGE_EPOCH = '11111111-1111-4111-8111-111111111111';
 const START = 1_800_000_000_000;
@@ -189,19 +193,9 @@ describe('vj stage timers', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it('answers null for a fire whose field already changed', () => {
-    const state = baseState();
-    expect(vjTimerFireState('strobe', state)).toBeNull();
-    expect(vjTimerFireState('overlay', state)).toBeNull();
-    expect(vjTimerFireState('overlay', overlayState(null))).toBeNull();
-    expect(vjTimerFireState('countdown', state)).toBeNull();
-    expect(vjTimerTargets(overlayState(null)).overlay).toBeNull();
-    expect(vjTimerTargets(state)).toEqual({
-      strobe: null,
-      overlay: null,
-      countdown: null,
-      setlist: null,
-    });
+  it('re-exports the fire target rules from vj-timer-targets as they are', () => {
+    expect(vjTimerTargets).toBe(vjTimerTargetsFromSource);
+    expect(vjTimerFireState).toBe(vjTimerFireStateFromSource);
   });
 
   it('fires the step timer quantizedAdvanceEarlyMs before the step ends', () => {

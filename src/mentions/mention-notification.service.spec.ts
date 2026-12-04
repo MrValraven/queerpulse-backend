@@ -4,7 +4,9 @@ import type { NotificationsService } from '../notifications/notifications.servic
 import { RosterRole } from '../communities/entities/community-member.entity';
 import { AccessTier } from '../communities/entities/community.entity';
 import { MemberLookup } from '../common/member-ref';
-import { IsNull } from 'typeorm';
+import { FindOperator, IsNull } from 'typeorm';
+import type { ContentModerationState } from '../content-moderation/content-moderation.service';
+import { ListingStatus } from '../listings/entities/listing.entity';
 
 // Minimal fake repositories; only the paths exercised below are stubbed.
 // Member-slug resolution goes through `MemberLookup` (constructed fresh
@@ -18,7 +20,10 @@ function build() {
     findOne: jest.fn().mockResolvedValue(null),
   };
   const members = { find: jest.fn().mockResolvedValue([]) };
-  const listings = { findOne: jest.fn() };
+  const listings = {
+    findOne: jest.fn(),
+    find: jest.fn().mockResolvedValue([]),
+  };
   const events = { findOne: jest.fn() };
   const threads = { findOne: jest.fn() };
   // A `message`-source mention is restricted to the conversation's own
@@ -66,6 +71,11 @@ function build() {
   // visible, so the community-source cases below keep their own audience.
   const contentModeration = {
     stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
+    // A business fan-out reads the listing takedown across its subject types;
+    // default no takedown on any slug.
+    statesForAnyType: jest
+      .fn()
+      .mockResolvedValue(new Map<string, ContentModerationState>()),
   };
 
   const service = new MentionNotificationService(
@@ -94,6 +104,7 @@ function build() {
     threads,
     notifications,
     userIdsForSlugs,
+    contentModeration,
   };
 }
 
@@ -150,6 +161,95 @@ describe('MentionNotificationService.notify', () => {
       entityRef: 'pride',
     });
     expect(actorId).toBe('author-1');
+  });
+
+  it('community mention notifies a co-owner as part of the staff', async () => {
+    const { service, communities, members, notifications } = build();
+    communities.find.mockResolvedValue([
+      {
+        id: 'community-1',
+        slug: 'pride',
+        ownerId: 'owner-1',
+      },
+    ]);
+    members.find.mockResolvedValue([
+      {
+        communityId: 'community-1',
+        userId: 'co-owner-1',
+        role: RosterRole.CoOwner,
+      },
+    ]);
+
+    await service.notify('shoutout to c/pride', 'author-1', payloadBase);
+
+    const [memberQuery] = members.find.mock.calls[0] as [
+      { where: { role: FindOperator<RosterRole[]> } },
+    ];
+    expect(memberQuery.where.role.value).toEqual(
+      expect.arrayContaining([RosterRole.CoOwner]),
+    );
+    const [recipients] = notifications.createForRecipients.mock.calls[0]!;
+    expect(new Set(recipients)).toEqual(new Set(['owner-1', 'co-owner-1']));
+  });
+
+  // R3-07 neighbour (F3 handoff): a business mention notifies the listing's
+  // owner only when the mention renders as a resolved name.
+  describe('business mention', () => {
+    it('notifies the owner of a live, shown listing and reads only live, shown rows', async () => {
+      const { service, listings, notifications } = build();
+      listings.find.mockResolvedValue([
+        { slug: 'corner-cafe', ownerId: 'owner-9' },
+      ]);
+
+      await service.notify('thanks b/corner-cafe', 'author-1', payloadBase);
+
+      expect(listings.find).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          status: ListingStatus.Live,
+          isHiddenByOwner: false,
+        }) as unknown,
+      });
+      expect(notifications.createForRecipients).toHaveBeenCalledWith(
+        ['owner-9'],
+        NotificationType.Mention,
+        { ...payloadBase, entityKind: 'business', entityRef: 'corner-cafe' },
+        'author-1',
+      );
+    });
+
+    it('notifies nobody when the listing is paused or in review (the read returns no row)', async () => {
+      const { service, listings, notifications } = build();
+      listings.find.mockResolvedValue([]);
+
+      await service.notify('thanks b/paused-shop', 'author-1', payloadBase);
+
+      // The mock returns no row either way, so the read's own filter is what
+      // keeps a paused or in-review listing out: it must ask for live, shown
+      // rows only.
+      expect(listings.find).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          status: ListingStatus.Live,
+          isHiddenByOwner: false,
+        }) as unknown,
+      });
+      expect(notifications.createForRecipients).not.toHaveBeenCalled();
+    });
+
+    it('notifies nobody when the listing is taken down', async () => {
+      const { service, listings, notifications, contentModeration } = build();
+      listings.find.mockResolvedValue([
+        { slug: 'taken-down-shop', ownerId: 'owner-9' },
+      ]);
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map<string, ContentModerationState>([
+          ['taken-down-shop', { hidden: true, removed: false }],
+        ]),
+      );
+
+      await service.notify('thanks b/taken-down-shop', 'author-1', payloadBase);
+
+      expect(notifications.createForRecipients).not.toHaveBeenCalled();
+    });
   });
 
   it('never notifies the author, even when the author is mentioned', async () => {

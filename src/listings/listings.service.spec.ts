@@ -9,7 +9,15 @@ import {
   setImageUrlBase,
 } from '../common/image-url';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, IsNull, MoreThan, Not } from 'typeorm';
+import {
+  ArrayContains,
+  DataSource,
+  EntityManager,
+  In,
+  IsNull,
+  MoreThan,
+  Not,
+} from 'typeorm';
 import { DEFAULT_LIST_LIMIT } from '../common/pagination';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { SafeSpaceVisitsService } from '../safe-space-vouches/safe-space-visits.service';
@@ -1199,6 +1207,7 @@ describe('ListingsService', () => {
         status: ListingStatus.Live,
         isHiddenByOwner: false,
         operatingState: Not(ListingOperatingState.PermanentlyClosed),
+        cats: Not(ArrayContains([ADULT_LISTING_CATEGORY_SLUG])),
       };
 
       it('lists the runnable listings the member owns or co-manages, by name, with kind and meeting point', async () => {
@@ -1265,6 +1274,22 @@ describe('ListingsService', () => {
             meetingPoint: null,
           },
         ]);
+      });
+
+      it('leaves 18+ businesses out of both the owned and the co-managed branch, as the run-by check refuses them (D6)', async () => {
+        coManagers.listingIdsCoManagedBy.mockResolvedValue(['listing-co']);
+
+        await service.listManaged(OWNER_ID);
+
+        const [options] = listings.find.mock.calls.at(-1) as [
+          { where: { cats: unknown }[] },
+        ];
+        expect(options.where).toHaveLength(2);
+        for (const branch of options.where) {
+          expect(branch.cats).toEqual(
+            Not(ArrayContains([ADULT_LISTING_CATEGORY_SLUG])),
+          );
+        }
       });
 
       it('asks for the owned listings alone when the member co-manages none', async () => {
@@ -4016,7 +4041,13 @@ describe('ListingsService', () => {
       ]);
       listings.createQueryBuilder.mockReturnValueOnce(similarQb);
 
-      const result = await service.findSimilar('Cafe Lux');
+      const result = await service.findSimilar(
+        'Cafe Lux',
+        undefined,
+        undefined,
+        undefined,
+        { isActiveMember: true },
+      );
 
       expect(result).toEqual([
         {
@@ -4027,6 +4058,50 @@ describe('ListingsService', () => {
           distanceM: null,
         },
       ]);
+    });
+
+    it('leaves a taken-down listing out of the query for any viewer (R3-06)', async () => {
+      for (const isActiveMember of [true, false]) {
+        const similarQb = qbStub();
+        similarQb.getMany = jest.fn().mockResolvedValue([]);
+        listings.createQueryBuilder.mockReturnValueOnce(similarQb);
+
+        await service.findSimilar('Cafe Lux', undefined, undefined, undefined, {
+          isActiveMember,
+        });
+
+        const [whereSql] = similarQb.where!.mock.calls[0] as [string];
+        expect(whereSql).toContain('NOT EXISTS');
+        expect(whereSql).toContain('FROM "content_moderation"');
+      }
+    });
+
+    it('leaves an 18+ listing out of the query when the submitter is not an active member (R3-06)', async () => {
+      const similarQb = qbStub();
+      similarQb.getMany = jest.fn().mockResolvedValue([]);
+      listings.createQueryBuilder.mockReturnValueOnce(similarQb);
+
+      await service.findSimilar('Cafe Lux', undefined, undefined, undefined, {
+        isActiveMember: false,
+      });
+
+      const [whereSql] = similarQb.where!.mock.calls[0] as [string];
+      expect(whereSql).toContain(
+        `NOT ('${ADULT_LISTING_CATEGORY_SLUG}' = ANY("listing"."cats"))`,
+      );
+    });
+
+    it('keeps an 18+ listing in the query for an active member (R3-06)', async () => {
+      const similarQb = qbStub();
+      similarQb.getMany = jest.fn().mockResolvedValue([]);
+      listings.createQueryBuilder.mockReturnValueOnce(similarQb);
+
+      await service.findSimilar('Cafe Lux', undefined, undefined, undefined, {
+        isActiveMember: true,
+      });
+
+      const [whereSql] = similarQb.where!.mock.calls[0] as [string];
+      expect(whereSql).not.toContain(ADULT_LISTING_CATEGORY_SLUG);
     });
   });
 

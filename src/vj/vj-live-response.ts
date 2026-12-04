@@ -1,54 +1,27 @@
 /**
- * Response shapes of the live connections routes at `admin/vj/live` and the
- * pure builder that sorts them. Every object is a literal of its contract
- * fields; a connection is named by its socket id only, and an owner by the
- * profile name the admin member lists show.
+ * The pure builder of the live connections answer at `admin/vj/live`; the
+ * response shapes live in `./vj-rest.contract`. Every object is a literal of
+ * its contract fields; a connection is named by its socket id only, and an
+ * owner by the profile name the admin member lists show.
  */
 import type { VjRenderer } from './vj.contract';
+import type {
+  VjLiveConnectionDTO,
+  VjLiveDTO,
+  VjLiveStageDTO,
+} from './vj-rest.contract';
 
-export type VjLiveRole = 'screen' | 'remote';
-
-export interface VjLiveConnectionDTO {
-  /** The socket id. */
-  connectionId: string;
-  role: VjLiveRole;
-  /** Screens only; null for a remote. */
-  screenNumber: number | null;
-  /** Screens only; false for a remote. */
-  isLead: boolean;
-  /** ISO. A screen's attach time, or the time a remote's attach landed. */
-  connectedAt: string;
-  /** A screen's last status report; null before the first one and for a remote. */
-  isFullscreen: boolean | null;
-  /** A screen's reported renderer; null before a valid health report and for a remote. */
-  renderer: VjRenderer | null;
-}
-
-export interface VjLiveOwnerDTO {
-  userId: string;
-  /** `${firstName} ${lastName}`.trim() from profiles; empty when the profile is gone. */
-  displayName: string;
-}
-
-export interface VjLiveStageDTO {
-  owner: VjLiveOwnerDTO;
-  isOwnStage: boolean;
-  /** Screens by number, then remotes by `connectedAt`. */
-  connections: VjLiveConnectionDTO[];
-}
-
-export interface VjLiveDTO {
-  /** Stages with at least one attached connection: the caller's own first,
-   *  then by owner name. */
-  stages: VjLiveStageDTO[];
-  /** Stages in scope held in memory with no attached connection. */
-  idleStageCount: number;
-}
-
-export interface VjLiveStoppedDTO {
-  stoppedScreenCount: number;
-  stoppedRemoteCount: number;
-}
+/** The live connections shapes live in `./vj-rest.contract`, which the
+ *  frontend receives as a copy; these re-exports keep every importer of this
+ *  file working. */
+export type {
+  VjLiveConnectionDTO,
+  VjLiveDTO,
+  VjLiveOwnerDTO,
+  VjLiveRole,
+  VjLiveStageDTO,
+  VjLiveStoppedDTO,
+} from './vj-rest.contract';
 
 /** One connected screen of a stage, as the gateway reads it. */
 export interface VjLiveScreenSnapshot {

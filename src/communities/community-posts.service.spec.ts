@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
@@ -2003,30 +2004,46 @@ describe('CommunityPostsService', () => {
       communities.findOne.mockResolvedValue(ARCHIVED_COMMUNITY);
     });
 
+    // D1: every write into an archived community answers 409
+    // `COMMUNITY_ARCHIVED`.
+    const ARCHIVED_REFUSAL = { response: { code: 'COMMUNITY_ARCHIVED' } };
+
     it('refuses a new post, from the owner as much as from a member', async () => {
       members.findOne.mockResolvedValue({ role: RosterRole.Owner });
-      await expect(
-        service.createPost('queer-devs', 'owner-1', { body: 'hi' }),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const refusal = service.createPost('queer-devs', 'owner-1', {
+        body: 'hi',
+      });
+      await expect(refusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(refusal).rejects.toMatchObject(ARCHIVED_REFUSAL);
       expect(posts.save).not.toHaveBeenCalled();
     });
 
     it('refuses a reply', async () => {
       members.findOne.mockResolvedValue({ role: RosterRole.Member });
-      await expect(
-        service.addReply('queer-devs', 'p1', 'u1', 'hi'),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const refusal = service.addReply('queer-devs', 'p1', 'u1', 'hi');
+      await expect(refusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(refusal).rejects.toMatchObject(ARCHIVED_REFUSAL);
       expect(replies.save).not.toHaveBeenCalled();
     });
 
     it('refuses adding a reaction and taking one back', async () => {
       members.findOne.mockResolvedValue({ role: RosterRole.Member });
-      await expect(
-        service.addReaction('queer-devs', 'p1', 'u1', ReactionKey.Heart),
-      ).rejects.toBeInstanceOf(ForbiddenException);
-      await expect(
-        service.removeReaction('queer-devs', 'p1', 'u1', ReactionKey.Heart),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const addRefusal = service.addReaction(
+        'queer-devs',
+        'p1',
+        'u1',
+        ReactionKey.Heart,
+      );
+      await expect(addRefusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(addRefusal).rejects.toMatchObject(ARCHIVED_REFUSAL);
+      const removeRefusal = service.removeReaction(
+        'queer-devs',
+        'p1',
+        'u1',
+        ReactionKey.Heart,
+      );
+      await expect(removeRefusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(removeRefusal).rejects.toMatchObject(ARCHIVED_REFUSAL);
       expect(reactions.delete).not.toHaveBeenCalled();
     });
 
@@ -2035,9 +2052,11 @@ describe('CommunityPostsService', () => {
         userId: 'author-1',
         role: RosterRole.Member,
       });
-      await expect(
-        service.updatePost('queer-devs', 'p1', 'author-1', { body: 'edited' }),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const refusal = service.updatePost('queer-devs', 'p1', 'author-1', {
+        body: 'edited',
+      });
+      await expect(refusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(refusal).rejects.toMatchObject(ARCHIVED_REFUSAL);
       expect(posts.save).not.toHaveBeenCalled();
     });
 
@@ -2046,16 +2065,16 @@ describe('CommunityPostsService', () => {
         userId: 'author-1',
         role: RosterRole.Member,
       });
-      await expect(
-        service.deletePost('queer-devs', 'p1', 'author-1'),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const authorRefusal = service.deletePost('queer-devs', 'p1', 'author-1');
+      await expect(authorRefusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(authorRefusal).rejects.toMatchObject(ARCHIVED_REFUSAL);
       members.findOne.mockResolvedValue({
         userId: 'mod-1',
         role: RosterRole.Mod,
       });
-      await expect(
-        service.deletePost('queer-devs', 'p1', 'mod-1'),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const modRefusal = service.deletePost('queer-devs', 'p1', 'mod-1');
+      await expect(modRefusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(modRefusal).rejects.toMatchObject(ARCHIVED_REFUSAL);
       expect(posts.save).not.toHaveBeenCalled();
       expect(governanceLog.log).not.toHaveBeenCalled();
     });
@@ -2070,9 +2089,9 @@ describe('CommunityPostsService', () => {
         deletedAt: new Date(),
         deletedById: 'mod-1',
       });
-      await expect(
-        service.restorePost('queer-devs', 'p1', 'mod-1'),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const refusal = service.restorePost('queer-devs', 'p1', 'mod-1');
+      await expect(refusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(refusal).rejects.toMatchObject(ARCHIVED_REFUSAL);
       expect(posts.save).not.toHaveBeenCalled();
     });
 
@@ -2384,6 +2403,314 @@ describe('CommunityPostsService', () => {
       expect(posts.save).toHaveBeenCalledWith(
         expect.objectContaining({ deletedAt: null, deletedById: null }),
       );
+    });
+  });
+
+  // R3-05: every nested post write runs the act gate before it reads the
+  // post, so a caller off the roster of a private community hears the
+  // unknown-slug 404 for an unknown post id and a real one alike, and the
+  // post table is never read on the refusal.
+  describe('nested post writes: gate before the post lookup (R3-05)', () => {
+    const PRIVATE_COMMUNITY: Community = {
+      ...COMMUNITY,
+      accessTier: AccessTier.Private,
+    };
+    const NOT_FOUND_REFUSAL = { response: { code: 'COMMUNITY_NOT_FOUND' } };
+
+    beforeEach(() => {
+      communities.findOne.mockResolvedValue(PRIVATE_COMMUNITY);
+      members.findOne.mockResolvedValue(null);
+    });
+
+    const nestedWrites: Array<[string, (postId: string) => Promise<unknown>]> =
+      [
+        [
+          'updatePost',
+          (postId) =>
+            service.updatePost('queer-devs', postId, 'outsider', {
+              body: 'edited',
+            }),
+        ],
+        [
+          'addReply',
+          (postId) => service.addReply('queer-devs', postId, 'outsider', 'hi'),
+        ],
+        [
+          'addReaction',
+          (postId) =>
+            service.addReaction(
+              'queer-devs',
+              postId,
+              'outsider',
+              ReactionKey.Heart,
+            ),
+        ],
+        [
+          'updateReply',
+          (postId) =>
+            service.updateReply('queer-devs', postId, 'r1', 'outsider', 'x'),
+        ],
+      ];
+
+    describe.each(nestedWrites)('%s', (_methodName, write) => {
+      it('404s an unknown post id with COMMUNITY_NOT_FOUND and reads no post', async () => {
+        posts.findOne.mockResolvedValue(null);
+        const refusal = write('missing');
+        await expect(refusal).rejects.toBeInstanceOf(NotFoundException);
+        await expect(refusal).rejects.toMatchObject(NOT_FOUND_REFUSAL);
+        expect(posts.findOne).not.toHaveBeenCalled();
+        expect(replies.findOne).not.toHaveBeenCalled();
+      });
+
+      it('404s a real post id the same way and reads no post', async () => {
+        const refusal = write('p1');
+        await expect(refusal).rejects.toBeInstanceOf(NotFoundException);
+        await expect(refusal).rejects.toMatchObject(NOT_FOUND_REFUSAL);
+        expect(posts.findOne).not.toHaveBeenCalled();
+        expect(replies.findOne).not.toHaveBeenCalled();
+      });
+    });
+
+    // A delete off the roster reads the post to see whether the caller wrote
+    // it (D5), so the lookup does run here; what R3-05 needs is that the
+    // answer never depends on whether the post exists.
+    it('deletePost gives a non-author outsider the same 404 for an unknown and a real post', async () => {
+      posts.findOne.mockResolvedValueOnce(null);
+      const unknownRefusal = service.deletePost(
+        'queer-devs',
+        'missing',
+        'outsider',
+      );
+      await expect(unknownRefusal).rejects.toBeInstanceOf(NotFoundException);
+      await expect(unknownRefusal).rejects.toMatchObject(NOT_FOUND_REFUSAL);
+      const realRefusal = service.deletePost('queer-devs', 'p1', 'outsider');
+      await expect(realRefusal).rejects.toBeInstanceOf(NotFoundException);
+      await expect(realRefusal).rejects.toMatchObject(NOT_FOUND_REFUSAL);
+      expect(posts.save).not.toHaveBeenCalled();
+    });
+  });
+
+  // D5 (user decision): an author a moderator removed or banned (a ban takes
+  // the roster row) may still delete their own post or reply through the
+  // nested route, as the flat route already lets them. Restoring stays
+  // roster-gated (SEC-39).
+  describe('nested delete: an author off the roster (D5)', () => {
+    const ROSTER_REFUSAL = {
+      response: { code: 'COMMUNITY_ROSTER_MEMBERSHIP_REQUIRED' },
+    };
+
+    beforeEach(() => {
+      members.findOne.mockResolvedValue(null);
+    });
+
+    it('lets a removed author delete their own post', async () => {
+      const deleted = await service.deletePost('queer-devs', 'p1', 'author-1');
+      expect(posts.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          deletedAt: expect.any(Date) as unknown,
+          deletedById: 'author-1',
+        }),
+      );
+      expect(deleted.deleted).toBe(true);
+      // Their own delete is housekeeping and logs no takedown.
+      expect(governanceLog.log).not.toHaveBeenCalled();
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+
+    it('lets a removed author delete their own reply', async () => {
+      await service.deleteReply('queer-devs', 'p1', 'r1', 'author-1');
+      expect(replies.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          deletedAt: expect.any(Date) as unknown,
+          deletedById: 'author-1',
+        }),
+      );
+      expect(governanceLog.log).not.toHaveBeenCalled();
+    });
+
+    it('403s a removed non-author deleting a post, whether or not it exists', async () => {
+      const realRefusal = service.deletePost('queer-devs', 'p1', 'stranger');
+      await expect(realRefusal).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(realRefusal).rejects.toMatchObject(ROSTER_REFUSAL);
+      posts.findOne.mockResolvedValue(null);
+      const unknownRefusal = service.deletePost(
+        'queer-devs',
+        'missing',
+        'stranger',
+      );
+      await expect(unknownRefusal).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(unknownRefusal).rejects.toMatchObject(ROSTER_REFUSAL);
+      expect(posts.save).not.toHaveBeenCalled();
+    });
+
+    it('403s a removed non-author deleting a reply, whether or not it exists', async () => {
+      const realRefusal = service.deleteReply(
+        'queer-devs',
+        'p1',
+        'r1',
+        'stranger',
+      );
+      await expect(realRefusal).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(realRefusal).rejects.toMatchObject(ROSTER_REFUSAL);
+      replies.findOne.mockResolvedValue(null);
+      const unknownReplyRefusal = service.deleteReply(
+        'queer-devs',
+        'p1',
+        'missing',
+        'stranger',
+      );
+      await expect(unknownReplyRefusal).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      await expect(unknownReplyRefusal).rejects.toMatchObject(ROSTER_REFUSAL);
+      posts.findOne.mockResolvedValue(null);
+      const unknownPostRefusal = service.deleteReply(
+        'queer-devs',
+        'missing',
+        'r1',
+        'stranger',
+      );
+      await expect(unknownPostRefusal).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      await expect(unknownPostRefusal).rejects.toMatchObject(ROSTER_REFUSAL);
+      expect(replies.save).not.toHaveBeenCalled();
+    });
+
+    it('409s a removed author deleting their own post in an archived community', async () => {
+      communities.findOne.mockResolvedValue({
+        ...COMMUNITY,
+        archivedAt: new Date('2026-01-06T00:00:00.000Z'),
+      });
+      const refusal = service.deletePost('queer-devs', 'p1', 'author-1');
+      await expect(refusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(refusal).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_ARCHIVED' },
+      });
+      expect(posts.save).not.toHaveBeenCalled();
+    });
+
+    it('still refuses a removed author restoring their own post', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        deletedAt: new Date(),
+        deletedById: 'author-1',
+      });
+      const refusal = service.restorePost('queer-devs', 'p1', 'author-1');
+      await expect(refusal).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(refusal).rejects.toMatchObject(ROSTER_REFUSAL);
+      expect(posts.save).not.toHaveBeenCalled();
+    });
+  });
+
+  // The flat delete echoes the deleted item back with the caller's flags. A
+  // removed author may still delete their own item here (D5), but the server
+  // refuses them its history and restore, so the echo must not offer either.
+  describe('flat delete: echoed flags follow the caller role', () => {
+    const EDITED_AT = new Date('2026-01-03T00:00:00.000Z');
+
+    beforeEach(() => {
+      posts.findOne.mockResolvedValue({ ...POST, editedAt: EDITED_AT });
+      replies.findOne.mockResolvedValue({ ...REPLY, editedAt: EDITED_AT });
+    });
+
+    it('a removed author deleting a post hears canViewHistory and canRestore false', async () => {
+      members.findOne.mockResolvedValue(null);
+      const dto = await service.deleteFlatPost('p1', 'author-1');
+      expect(dto.deleted).toBe(true);
+      expect(dto.canViewHistory).toBe(false);
+      expect(dto.canRestore).toBe(false);
+    });
+
+    it('a removed author deleting a reply hears canViewHistory and canRestore false', async () => {
+      members.findOne.mockResolvedValue(null);
+      const dto = await service.deleteFlatReply('p1', 'r1', 'author-1');
+      expect(dto.deleted).toBe(true);
+      expect(dto.canViewHistory).toBe(false);
+      expect(dto.canRestore).toBe(false);
+    });
+
+    it('an author on the roster deleting a post keeps canViewHistory and canRestore true', async () => {
+      members.findOne.mockResolvedValue({
+        userId: 'author-1',
+        role: RosterRole.Member,
+      });
+      const dto = await service.deleteFlatPost('p1', 'author-1');
+      expect(dto.canViewHistory).toBe(true);
+      expect(dto.canRestore).toBe(true);
+    });
+
+    it('an author on the roster deleting a reply keeps canViewHistory and canRestore true', async () => {
+      members.findOne.mockResolvedValue({
+        userId: 'author-1',
+        role: RosterRole.Member,
+      });
+      const dto = await service.deleteFlatReply('p1', 'r1', 'author-1');
+      expect(dto.canViewHistory).toBe(true);
+      expect(dto.canRestore).toBe(true);
+    });
+
+    it('a global post keeps both flags true, since it has no roster to read', async () => {
+      posts.findOne.mockResolvedValue({
+        ...POST,
+        communityId: null,
+        editedAt: EDITED_AT,
+      });
+      const dto = await service.deleteFlatPost('p1', 'author-1');
+      expect(dto.canViewHistory).toBe(true);
+      expect(dto.canRestore).toBe(true);
+      expect(communities.findOne).not.toHaveBeenCalled();
+    });
+  });
+
+  // D5 (user decision): the flat history reads were author-only with no
+  // community check, so an author a moderator removed or banned kept reading
+  // the edit history. A post in a community now needs a role there first; a
+  // global post keeps author-only.
+  describe('flat history: roster gate (D5)', () => {
+    const ROSTER_REFUSAL = {
+      response: { code: 'COMMUNITY_ROSTER_MEMBERSHIP_REQUIRED' },
+    };
+
+    it('403s a removed author reading their post history', async () => {
+      members.findOne.mockResolvedValue(null);
+      const refusal = service.listFlatPostHistory('p1', 'author-1');
+      await expect(refusal).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(refusal).rejects.toMatchObject(ROSTER_REFUSAL);
+      expect(postEdits.find).not.toHaveBeenCalled();
+    });
+
+    it('403s a removed author reading their reply history', async () => {
+      members.findOne.mockResolvedValue(null);
+      const refusal = service.listFlatReplyHistory('p1', 'r1', 'author-1');
+      await expect(refusal).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(refusal).rejects.toMatchObject(ROSTER_REFUSAL);
+      expect(replyEdits.find).not.toHaveBeenCalled();
+    });
+
+    it('lets an author still on the roster read both histories', async () => {
+      members.findOne.mockResolvedValue({
+        userId: 'author-1',
+        role: RosterRole.Member,
+      });
+      await expect(
+        service.listFlatPostHistory('p1', 'author-1'),
+      ).resolves.toEqual({ revisions: [] });
+      await expect(
+        service.listFlatReplyHistory('p1', 'r1', 'author-1'),
+      ).resolves.toEqual({ revisions: [] });
+    });
+
+    it('leaves a global post history to its author with no roster to read', async () => {
+      posts.findOne.mockResolvedValue({ ...POST, communityId: null });
+      await expect(
+        service.listFlatPostHistory('p1', 'author-1'),
+      ).resolves.toEqual({ revisions: [] });
+      await expect(
+        service.listFlatReplyHistory('p1', 'r1', 'author-1'),
+      ).resolves.toEqual({ revisions: [] });
+      expect(communities.findOne).not.toHaveBeenCalled();
+      expect(members.findOne).not.toHaveBeenCalled();
     });
   });
 
@@ -2878,12 +3205,14 @@ describe('CommunityPostsService', () => {
         archivedAt: new Date('2026-02-01T00:00:00.000Z'),
       });
       members.findOne.mockResolvedValue({ role: RosterRole.Mod });
-      await expect(
-        service.createFlatPost('mod-1', {
-          body: 'hi',
-          communitySlug: 'queer-devs',
-        }),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const refusal = service.createFlatPost('mod-1', {
+        body: 'hi',
+        communitySlug: 'queer-devs',
+      });
+      await expect(refusal).rejects.toBeInstanceOf(ConflictException);
+      await expect(refusal).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_ARCHIVED' },
+      });
       expect(posts.save).not.toHaveBeenCalled();
     });
   });

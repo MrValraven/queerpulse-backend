@@ -1,4 +1,8 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { FindOperator, In, IsNull } from 'typeorm';
@@ -379,31 +383,103 @@ describe('CommunityMembershipService', () => {
       },
     );
 
-    it('throws NotFoundException when the community is missing or archived', async () => {
+    it('throws NotFoundException when the community is missing', async () => {
       communities.findOne.mockResolvedValue(null);
 
       await expect(
         service.assertOwnerOrModBySlug('unknown-slug', 'user-1'),
       ).rejects.toBeInstanceOf(NotFoundException);
+      expect(communities.findOne).toHaveBeenCalledWith({
+        where: { slug: 'unknown-slug' },
+      });
       expect(members.find).not.toHaveBeenCalled();
     });
 
-    it('throws ForbiddenException when the caller is not on the roster', async () => {
+    // D1: an archived community is read-only, so staff hear one 409.
+    it.each([RosterRole.Owner, RosterRole.CoOwner, RosterRole.Mod])(
+      'answers the %s of an archived community with 409 COMMUNITY_ARCHIVED',
+      async (role) => {
+        communities.findOne.mockResolvedValue({
+          ...COMMUNITY,
+          archivedAt: new Date('2026-03-01T00:00:00.000Z'),
+        });
+        givenRoster([{ ...MEMBERSHIP, role }]);
+
+        const refusal = service.assertOwnerOrModBySlug('queer-devs', 'user-1');
+
+        await expect(refusal).rejects.toBeInstanceOf(ConflictException);
+        await expect(refusal).rejects.toMatchObject({
+          response: { code: 'COMMUNITY_ARCHIVED' },
+        });
+      },
+    );
+
+    // D3: nobody speaks for a taken-down community, its staff included.
+    it.each([RosterRole.Owner, RosterRole.CoOwner, RosterRole.Mod])(
+      'answers the %s of a taken-down community with 403 COMMUNITY_TAKEN_DOWN',
+      async (role) => {
+        communities.findOne.mockResolvedValue(COMMUNITY);
+        givenRoster([{ ...MEMBERSHIP, role }]);
+        contentModeration.stateFor.mockResolvedValue({
+          hidden: true,
+          removed: false,
+        });
+
+        await expect(
+          service.assertOwnerOrModBySlug('queer-devs', 'user-1'),
+        ).rejects.toMatchObject({
+          status: 403,
+          response: { code: 'COMMUNITY_TAKEN_DOWN' },
+        });
+      },
+    );
+
+    // R3-09: takedown comes first, so somebody off the staff tier hears 404.
+    it.each([
+      ['a plain member', [MEMBERSHIP]],
+      ['a caller off the roster', []],
+    ] as [string, CommunityMember[]][])(
+      'answers %s of a taken-down community with the 404',
+      async (_callerName, roster) => {
+        communities.findOne.mockResolvedValue(COMMUNITY);
+        givenRoster(roster);
+        contentModeration.stateFor.mockResolvedValue({
+          hidden: false,
+          removed: true,
+        });
+
+        await expect(
+          service.assertOwnerOrModBySlug('queer-devs', 'user-1'),
+        ).rejects.toBeInstanceOf(NotFoundException);
+      },
+    );
+
+    // D4: off the roster and a plain member hear the same sentence.
+    it('throws COMMUNITY_STAFF_ROLE_REQUIRED when the caller is not on the roster', async () => {
       communities.findOne.mockResolvedValue(COMMUNITY);
       givenRoster([]);
 
-      await expect(
-        service.assertOwnerOrModBySlug('queer-devs', 'stranger-1'),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const refusal = service.assertOwnerOrModBySlug(
+        'queer-devs',
+        'stranger-1',
+      );
+
+      await expect(refusal).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(refusal).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_STAFF_ROLE_REQUIRED' },
+      });
     });
 
-    it('throws ForbiddenException when the caller is only a plain member', async () => {
+    it('throws COMMUNITY_STAFF_ROLE_REQUIRED when the caller is only a plain member', async () => {
       communities.findOne.mockResolvedValue(COMMUNITY);
       givenRoster([MEMBERSHIP]);
 
-      await expect(
-        service.assertOwnerOrModBySlug('queer-devs', 'user-1'),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      const refusal = service.assertOwnerOrModBySlug('queer-devs', 'user-1');
+
+      await expect(refusal).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(refusal).rejects.toMatchObject({
+        response: { code: 'COMMUNITY_STAFF_ROLE_REQUIRED' },
+      });
     });
 
     it('throws NotFoundException for a private-tier caller with no roster row', async () => {
@@ -453,6 +529,140 @@ describe('CommunityMembershipService', () => {
     );
   });
 
+  describe('assertStaffForReadBySlug', () => {
+    it.each([RosterRole.Owner, RosterRole.CoOwner, RosterRole.Mod])(
+      'returns the community id to its %s',
+      async (role) => {
+        communities.findOne.mockResolvedValue(COMMUNITY);
+        givenRoster([{ ...MEMBERSHIP, role }]);
+
+        await expect(
+          service.assertStaffForReadBySlug('queer-devs', 'user-1'),
+        ).resolves.toBe('community-1');
+        expect(communities.findOne).toHaveBeenCalledWith({
+          where: { slug: 'queer-devs', archivedAt: IsNull() },
+        });
+      },
+    );
+
+    // The live lookup filters an archived row out, so it reads as unknown.
+    it('keeps the 404 for an archived community', async () => {
+      communities.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.assertStaffForReadBySlug('queer-devs', 'user-1'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(members.find).not.toHaveBeenCalled();
+    });
+
+    it('lets staff read a taken-down community', async () => {
+      communities.findOne.mockResolvedValue(COMMUNITY);
+      givenRoster([{ ...MEMBERSHIP, role: RosterRole.Mod }]);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: true,
+      });
+
+      await expect(
+        service.assertStaffForReadBySlug('queer-devs', 'user-1'),
+      ).resolves.toBe('community-1');
+    });
+
+    it('answers a plain member of a taken-down community with the 404', async () => {
+      communities.findOne.mockResolvedValue(COMMUNITY);
+      givenRoster([MEMBERSHIP]);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      await expect(
+        service.assertStaffForReadBySlug('queer-devs', 'user-1'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('refuses a plain member with COMMUNITY_STAFF_ROLE_REQUIRED', async () => {
+      communities.findOne.mockResolvedValue(COMMUNITY);
+      givenRoster([MEMBERSHIP]);
+
+      await expect(
+        service.assertStaffForReadBySlug('queer-devs', 'user-1'),
+      ).rejects.toMatchObject({
+        status: 403,
+        response: { code: 'COMMUNITY_STAFF_ROLE_REQUIRED' },
+      });
+    });
+  });
+
+  describe('assertForumContributorBySlug', () => {
+    it('returns the community id to a roster member', async () => {
+      communities.findOne.mockResolvedValue(COMMUNITY);
+      givenRoster([MEMBERSHIP]);
+
+      await expect(
+        service.assertForumContributorBySlug('queer-devs', 'user-1'),
+      ).resolves.toBe('community-1');
+      expect(communities.findOne).toHaveBeenCalledWith({
+        where: { slug: 'queer-devs' },
+      });
+    });
+
+    it('answers an archived community with 409 COMMUNITY_ARCHIVED', async () => {
+      communities.findOne.mockResolvedValue({
+        ...COMMUNITY,
+        archivedAt: new Date('2026-03-01T00:00:00.000Z'),
+      });
+      givenRoster([MEMBERSHIP]);
+
+      await expect(
+        service.assertForumContributorBySlug('queer-devs', 'user-1'),
+      ).rejects.toMatchObject({
+        status: 409,
+        response: { code: 'COMMUNITY_ARCHIVED' },
+      });
+    });
+
+    it('refuses a plain member of a frozen community with 403', async () => {
+      communities.findOne.mockResolvedValue({
+        ...COMMUNITY,
+        frozenAt: new Date('2026-03-01T00:00:00.000Z'),
+      });
+      givenRoster([MEMBERSHIP]);
+
+      await expect(
+        service.assertForumContributorBySlug('queer-devs', 'user-1'),
+      ).rejects.toMatchObject({
+        status: 403,
+        response: { code: 'COMMUNITY_UNDER_REVIEW_FROZEN' },
+      });
+    });
+
+    it('lets staff open a thread in a frozen community', async () => {
+      communities.findOne.mockResolvedValue({
+        ...COMMUNITY,
+        frozenAt: new Date('2026-03-01T00:00:00.000Z'),
+      });
+      givenRoster([{ ...MEMBERSHIP, role: RosterRole.Mod }]);
+
+      await expect(
+        service.assertForumContributorBySlug('queer-devs', 'user-1'),
+      ).resolves.toBe('community-1');
+    });
+
+    it('answers a plain member of a taken-down community with the 404', async () => {
+      communities.findOne.mockResolvedValue(COMMUNITY);
+      givenRoster([MEMBERSHIP]);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      await expect(
+        service.assertForumContributorBySlug('queer-devs', 'user-1'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+
   // Backs moderation's community-mod dismiss carve-out
   // (`ModerationService.assertCanActOnReport`): a boolean owner/mod check by
   // community id, no slug resolution, no throw.
@@ -485,6 +695,41 @@ describe('CommunityMembershipService', () => {
 
       await expect(
         service.isOwnerOrMod('community-1', 'stranger-1'),
+      ).resolves.toBe(false);
+    });
+  });
+
+  // The boolean form of D3 for staff checks that cannot throw (volunteering).
+  describe('isStaffOfStandingCommunity', () => {
+    beforeEach(() => {
+      givenCommunities([COMMUNITY]);
+    });
+
+    it('returns true for staff of a community that is standing', async () => {
+      givenRoster([{ ...MEMBERSHIP, role: RosterRole.Mod }]);
+
+      await expect(
+        service.isStaffOfStandingCommunity('community-1', 'user-1'),
+      ).resolves.toBe(true);
+    });
+
+    it('returns false for staff of a taken-down community', async () => {
+      givenRoster([{ ...MEMBERSHIP, role: RosterRole.Mod }]);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      await expect(
+        service.isStaffOfStandingCommunity('community-1', 'user-1'),
+      ).resolves.toBe(false);
+    });
+
+    it('returns false for a plain member', async () => {
+      givenRoster([MEMBERSHIP]);
+
+      await expect(
+        service.isStaffOfStandingCommunity('community-1', 'user-1'),
       ).resolves.toBe(false);
     });
   });

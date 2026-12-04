@@ -1,20 +1,15 @@
-import {
-  ConflictException,
-  ForbiddenException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
 import { isUniqueViolation } from '../common/db-errors';
 import { MemberLookup } from '../common/member-ref';
-import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Profile } from '../users/entities/profile.entity';
 import { bookClubNoSpacesError, isBookClub } from './community-kind';
 import { CommunityMembershipService } from './community-membership.service';
 import { toStoredPlainTextOrNull } from './community-plain-text';
+import { communityRefusal } from './community-refusals';
 import { CreateSpaceRequestDto } from './dto/create-space-request.dto';
 import { Community } from './entities/community.entity';
 import { RosterRole } from './entities/community-member.entity';
@@ -33,10 +28,6 @@ import {
   SUBCOMMUNITIES_NOT_ALLOWED_CODE,
 } from './subcommunity-rules';
 
-// `CommunitiesService.SUBJECT_TYPE`, private there: the
-// `content_moderation.subject_type` a community takedown is keyed under.
-const COMMUNITY_MODERATION_SUBJECT_TYPE = 'community';
-
 /**
  * A community owner or co-owner asking platform staff to switch spaces on.
  * Staff (owner, co-owner, mod) can read the latest request; only the owner
@@ -53,7 +44,6 @@ export class SpaceRequestsService {
     @InjectRepository(Profile)
     private readonly profiles: Repository<Profile>,
     private readonly membership: CommunityMembershipService,
-    private readonly contentModeration: ContentModerationService,
     private readonly adminQueueNotifications: AdminQueueNotificationsService,
   ) {}
 
@@ -61,7 +51,7 @@ export class SpaceRequestsService {
     slug: string,
     actorId: string,
   ): Promise<LatestSpaceRequestResponseDTO> {
-    const communityId = await this.membership.assertOwnerOrModBySlug(
+    const communityId = await this.membership.assertStaffForReadBySlug(
       slug,
       actorId,
     );
@@ -93,18 +83,7 @@ export class SpaceRequestsService {
       });
     }
     if (community.frozenAt) {
-      throw new ForbiddenException(
-        'This community is frozen while moderators review recent reports',
-      );
-    }
-    const moderation = await this.contentModeration.stateFor(
-      COMMUNITY_MODERATION_SUBJECT_TYPE,
-      community.slug,
-    );
-    if (moderation.hidden || moderation.removed) {
-      throw new ForbiddenException(
-        'This community is under moderator review and cannot open spaces',
-      );
+      throw communityRefusal('COMMUNITY_UNDER_REVIEW_FROZEN');
     }
     const alreadyOpen = await this.openRequestFor(community.id);
     if (alreadyOpen) throw SpaceRequestsService.alreadyOpen();
@@ -134,7 +113,7 @@ export class SpaceRequestsService {
   async withdraw(slug: string, actorId: string): Promise<SpaceRequestDTO> {
     const community = await this.loadForOwnerLevel(slug, actorId);
     const open = await this.openRequestFor(community.id);
-    if (!open) throw new NotFoundException('No open space request');
+    if (!open) throw communityRefusal('COMMUNITY_SPACE_REQUEST_NOT_FOUND');
     const decidedAt = new Date();
     // Conditional on status still being `open`: a concurrent approval or
     // decline may have already closed this row between the read above and
@@ -148,7 +127,7 @@ export class SpaceRequestsService {
       },
     );
     if (!result.affected) {
-      throw new NotFoundException('No open space request');
+      throw communityRefusal('COMMUNITY_SPACE_REQUEST_NOT_FOUND');
     }
     return this.toDto({
       ...open,
@@ -159,9 +138,12 @@ export class SpaceRequestsService {
   }
 
   /**
-   * 404 for an archived community or a private one the caller is outside of,
-   * 403 for a plain member (both from `assertOwnerOrModBySlug`), then 403 for
-   * a mod: filing and withdrawing are owner-level decisions.
+   * Staff write gate (`assertOwnerOrModBySlug`): 404 for a private community
+   * the caller is outside of and for a non-staff caller of a taken-down
+   * community, 403 `COMMUNITY_TAKEN_DOWN` for its staff, 409
+   * `COMMUNITY_ARCHIVED` for staff of an archived community, and 403 for a
+   * plain member. Then 403 for a mod: filing and withdrawing are owner-level
+   * decisions.
    */
   private async loadForOwnerLevel(
     slug: string,
@@ -174,12 +156,10 @@ export class SpaceRequestsService {
     const community = await this.communities.findOne({
       where: { id: communityId },
     });
-    if (!community) throw new NotFoundException('Community not found');
+    if (!community) throw communityRefusal('COMMUNITY_NOT_FOUND');
     const role = await this.membership.effectiveRole(community, actorId);
     if (role !== RosterRole.Owner && role !== RosterRole.CoOwner) {
-      throw new ForbiddenException(
-        'Only an owner or co-owner can ask for spaces',
-      );
+      throw communityRefusal('COMMUNITY_SPACE_REQUEST_OWNER_LEVEL_ONLY');
     }
     return community;
   }

@@ -29,7 +29,7 @@ import { BlockFilterService } from '../social/block-filter.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { PreferencesService } from '../preferences/preferences.service';
-import { UserRole } from '../users/entities/user.entity';
+import { UserRole, UserStatus } from '../users/entities/user.entity';
 import { UsersService } from '../users/users.service';
 import { ArgumentMetadata, ValidationPipe } from '@nestjs/common';
 import { PIPES_METADATA } from '@nestjs/common/constants';
@@ -180,9 +180,17 @@ describe('ChatGateway', () => {
       getMessagingPrivacyForUsers: jest.fn().mockResolvedValue(new Map()),
     };
     // Lockdown off by default so existing auth/presence/etc. tests are
-    // unaffected by the Task 8 check — `findById` is never even reached
-    // unless a test flips `lockdownEnabled` to true.
-    users = { findById: jest.fn().mockResolvedValue(null) };
+    // unaffected by the Task 8 check. D12: every handshake reads the live
+    // user row, so by default every member's row is an active member's.
+    users = {
+      findById: jest.fn((userId: string) =>
+        Promise.resolve({
+          id: userId,
+          role: UserRole.Member,
+          status: UserStatus.Active,
+        }),
+      ),
+    };
     // Live session by default. Tokens in most tests below carry no `sid` at
     // all, so the gateway never even asks. See the legacy-token test.
     refreshTokens = {
@@ -649,7 +657,9 @@ describe('ChatGateway', () => {
         status: 'active',
         exp: futureExp(),
       });
-      users.findById.mockResolvedValue(role ? { id: 'u1', role } : null);
+      users.findById.mockResolvedValue(
+        role ? { id: 'u1', role, status: UserStatus.Active } : null,
+      );
       const client = makeClient({
         handshake: { auth: { token: 'OK' }, headers: {} },
       });
@@ -699,25 +709,31 @@ describe('ChatGateway', () => {
       expect(client.disconnect).toHaveBeenCalledWith(true);
     });
 
-    it('allows a member when lockdown is off, without looking the user up', async () => {
-      // Lockdown off is the default mock; the DB read must be skipped entirely.
+    it('allows a member when lockdown is off, after reading the live user row once', async () => {
+      // D12: the row is read on every handshake, locked or not.
       const client = await connectAs(UserRole.Member);
 
       expect(client.disconnect).not.toHaveBeenCalled();
       expect(client.data.userId).toBe('u1');
-      expect(users.findById).not.toHaveBeenCalled();
+      expect(users.findById).toHaveBeenCalledTimes(1);
+      expect(users.findById).toHaveBeenCalledWith('u1');
       clearTimeout(client.data.expiryTimer as NodeJS.Timeout);
     });
 
     it('fails closed when the user row is gone (deleted mid-session)', async () => {
-      // No row means no role, and an absent role is not staff — the token alone
-      // must never be enough to walk through a lockdown.
+      // No row means the member was removed: the token alone must never be
+      // enough to walk through a lockdown, or to connect at all (D12).
       lock({ lockdownAllowsModerators: true });
       const client = await connectAs(undefined);
 
       expect(users.findById).toHaveBeenCalledWith('u1');
       expect(client.disconnect).toHaveBeenCalledWith(true);
       expect(client.data.userId).toBeUndefined();
+      expect(client.emit).toHaveBeenCalledWith('exception', {
+        status: 'error',
+        code: 'UNAUTHORIZED',
+        message: 'Unauthorized',
+      });
     });
 
     it('tells the client it was a lockdown, not an auth failure', async () => {

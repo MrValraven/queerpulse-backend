@@ -70,8 +70,8 @@ interface QueueTallyRow {
  * cannot work costs no query and appears nowhere in the answer. That ordering
  * serves privacy and also accounts for most of the cost: a full request is 34
  * round trips for an admin (35 queues, one of them uncountable, and no grant
- * lookup because Admin is a superset of every grant), 13 for a moderator (the
- * grant lookup plus 12 moderator-tier queues), and 3 for a plain member
+ * lookup because Admin is a superset of every grant), 22 for a moderator (the
+ * grant lookup plus 21 moderator-tier queues), and 3 for a plain member
  * holding a single grant such as `editorial`.
  */
 @Injectable()

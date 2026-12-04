@@ -1,11 +1,10 @@
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
+import { Listing } from './entities/listing.entity';
 import {
-  Listing,
-  ListingOperatingState,
-  ListingStatus,
-} from './entities/listing.entity';
-import { isAdultListing } from './listing-categories';
+  keepListingReadRows,
+  listingReadFailingFacts,
+} from './listing-read-surfaces';
 
 /**
  * ENG-742. Whether a public link to a listing lands on a page the public
@@ -53,21 +52,21 @@ export async function takenDownListingSlugs(
 }
 
 /**
- * The rule itself: live, shown by its owner, still trading (a permanently
- * closed business leaves browse, search and the map), outside the 18+
- * category (every public directory read leaves those out), and not taken
- * down by a moderator.
+ * The rule itself, the `movedSuccessor` row of `LISTING_READ_SURFACES`:
+ * live, shown by its owner, still trading (a permanently closed business
+ * leaves browse, search and the map), outside the 18+ category, and not
+ * taken down by a moderator.
  */
 export function isPubliclyLinkableListing(
   listing: PublicLinkFields,
   takenDownSlugs: ReadonlySet<string>,
 ): boolean {
   return (
-    listing.status === ListingStatus.Live &&
-    !listing.isHiddenByOwner &&
-    listing.operatingState !== ListingOperatingState.PermanentlyClosed &&
-    !isAdultListing(listing.cats) &&
-    !takenDownSlugs.has(listing.slug)
+    listingReadFailingFacts(
+      'movedSuccessor',
+      listing,
+      takenDownSlugs.has(listing.slug),
+    ).length === 0
   );
 }
 
@@ -80,11 +79,5 @@ export async function publiclyLinkableListings<
   listings: ListingLike[],
 ): Promise<ListingLike[]> {
   if (!listings.length) return listings;
-  const takenDownSlugs = await takenDownListingSlugs(
-    contentModeration,
-    listings.map((listing) => listing.slug),
-  );
-  return listings.filter((listing) =>
-    isPubliclyLinkableListing(listing, takenDownSlugs),
-  );
+  return keepListingReadRows(contentModeration, 'movedSuccessor', listings);
 }

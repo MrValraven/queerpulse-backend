@@ -7,19 +7,16 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
-  ArrayContains,
   DataSource,
   EntityManager,
   In,
   IsNull,
   MoreThanOrEqual,
-  Not,
   Raw,
   Repository,
   SelectQueryBuilder,
 } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
-import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
   EVENT_MODERATION_SUBJECT_TYPE,
   effectiveRoleSpaceSql,
@@ -77,9 +74,11 @@ import {
   type DirectoryFacetLift,
 } from './directory-facets';
 import {
-  ADULT_LISTING_CATEGORY_SLUG,
-  isAdultListing,
-} from './listing-categories';
+  isListingReadable,
+  keepListingReadRows,
+  listingReadFindWhere,
+  listingReadSql,
+} from './listing-read-surfaces';
 import {
   PUBLIC_LINK_COLUMNS,
   publiclyLinkableListings,
@@ -102,7 +101,6 @@ import { ListingReview } from './entities/listing-review.entity';
 import {
   Listing,
   ListingOperatingState,
-  ListingStatus,
   SafeSpaceStatus,
   type SafeSpaceVouch,
 } from './entities/listing.entity';
@@ -185,6 +183,13 @@ export const ADULT_DIRECTORY_LIMIT = 100;
  */
 export const HOSTED_GATHERING_LOOKBACK_DAYS = 180;
 
+/**
+ * The one message every refused `GET /directory/safe-spaces/:slug` carries: a
+ * missing slug, a listing that is not a safe space and a taken-down space read
+ * the same, so the 404 says nothing about which of them a member hit.
+ */
+export const SAFE_SPACE_NOT_FOUND_MESSAGE = 'Safe space not found';
+
 /** The filters `buildDirectoryQuery` reads off a directory request. */
 type DirectoryFilterQuery = Pick<
   ListListingDirectoryQuery,
@@ -215,12 +220,12 @@ function directoryCategoryScope(
 }
 
 /**
- * Public, read-only views over the `listings` (businesses) table for the
- * marketing surfaces — the host page's partner spaces here, and the
- * `/local/directory` grid + detail in later sub-projects. Kept separate from
+ * Read-only views over the `listings` (businesses) table for members: the
+ * host page's partner spaces here, and the `/local/directory` grid and
+ * detail. Kept separate from
  * `ListingsService` (which is the owner-scoped submission-tracking surface) so
- * the growing public read logic — filters, ratings, event joins — has its own
- * home and never accidentally exposes owner/moderation fields.
+ * the growing read logic (filters, ratings, event joins) has its own home and
+ * never accidentally exposes owner/moderation fields.
  */
 @Injectable()
 export class DirectoryService {
@@ -259,17 +264,10 @@ export class DirectoryService {
     private readonly imageSlots: ImageSlots,
   ) {}
 
-  // A directory business is reported (and taken down) under either the
-  // `business` code (what the directory's own report control sends) or the
-  // `listing` code, both keyed by the listing slug. Reads check both.
-  private static readonly SUBJECT_TYPES = [
-    ...LISTING_MODERATION_SUBJECT.subjectTypes,
-  ];
-
   // A review is reported (and taken down) under the `review` code, keyed by the
   // review's uuid. A hidden OR removed review is dropped from every public
-  // review read here — the directory is a public marketing surface with no
-  // per-viewer staff role, so a takedown withholds the review from everyone (a
+  // review read here. The directory has no per-viewer staff role, so a
+  // takedown withholds the review from every member (a
   // removed review isn't rendered as a tombstone here the way a post is; it just
   // vanishes, keeping the star aggregate honest).
   private static readonly REVIEW_SUBJECT_TYPE = 'review';
@@ -279,7 +277,8 @@ export class DirectoryService {
   // stay consistent. `reviewIdColumn` is spliced verbatim into raw SQL, so pass
   // an actual column reference (never user input); it is cast to text because
   // `content_moderation.subject_id` is varchar while a review id is uuid. Mirrors
-  // `excludeModeratedListings` and `ContentModerationService.excludeHidden`.
+  // the takedown fact of `listingReadSql` (`listing-read-surfaces.ts`) and
+  // `ContentModerationService.excludeHidden`.
   private excludeModeratedReviews(
     qb: SelectQueryBuilder<ListingReview>,
     reviewIdColumn: string,
@@ -312,6 +311,12 @@ export class DirectoryService {
     });
   }
 
+  // The rules below are the `trading` and `shown` facts of the directory rows
+  // in `LISTING_READ_SURFACES` (`listing-read-surfaces.ts`): `directoryGrid`,
+  // `adultDirectory`, `partnerSpaces`, `directoryPartners`, `runByMemberStrip`
+  // and `safeSpacesHub` withdraw both, `listingDetail` and `safeSpaceDetail`
+  // withdraw only the paused listing.
+  //
   // A business the owner has reported as PERMANENTLY closed is withdrawn from
   // every public result set: browse, search, the map, the by-member strip, the
   // partner-spaces card, the safe-spaces hub, and every count derived from
@@ -330,9 +335,8 @@ export class DirectoryService {
   // not be silently dropped from it.
   //
   // A listing its OWNER has paused (`isHiddenByOwner`) is withdrawn from the
-  // very same result sets, which is why both predicates live in this one
-  // helper rather than as a second condition scattered alongside it. The two
-  // answer different questions and must not be folded into each other:
+  // very same result sets, so each of those rows places both facts together.
+  // The two answer different questions and must not be folded into each other:
   // `operating_state` is about whether the BUSINESS is trading, and
   // `is_hidden_by_owner` is about whether the owner is currently showing the
   // LISTING. A thriving business can pause its listing; a permanently closed
@@ -346,61 +350,18 @@ export class DirectoryService {
   // such claim on being readable: the owner asked for it not to be shown, and
   // leaving the page live would answer that request with "shown anyway,
   // just harder to find".
-  private excludeHiddenFromDirectory(qb: SelectQueryBuilder<Listing>): void {
-    qb.andWhere('listing.operatingState != :permanentlyClosedState', {
-      permanentlyClosedState: ListingOperatingState.PermanentlyClosed,
-    });
-    qb.andWhere('listing.isHiddenByOwner = false');
-  }
-
-  // `find()`-option twin of `excludeHiddenFromDirectory` and of the 18+
-  // exclusion in `buildDirectoryQuery`, for the read paths that do not build a
-  // query builder (`listPartnerSpaces`, `listByMemberSlug`, `listSafeSpaces`).
-  // Spread into the `where` object so the filters are applied IN the query,
-  // keeping any `take` honest. Every one of those reads is public and
-  // CDN-cached, so an 18+ listing appears in none of them, signed in or out.
-  // `resolveMovedToListing` reads one row and applies the same filters
-  // through `isPubliclyLinkableListing` (`listing-public-link.ts`), which the
-  // owner's successor save shares.
-  private static readonly PUBLICLY_LISTED = {
-    operatingState: Not(ListingOperatingState.PermanentlyClosed),
-    isHiddenByOwner: false,
-    cats: Not(ArrayContains([ADULT_LISTING_CATEGORY_SLUG])),
-  } as const;
-
-  // Excludes moderator-taken-down listings from a directory query, in-query so
-  // the "showing X of Y" count stays consistent. The directory is a public
-  // marketing surface with no per-viewer staff role — a takedown hides the
-  // business from everyone here; the owner still manages it through the
-  // owner/admin routes, which do not go through this service.
-  private excludeModeratedListings(qb: SelectQueryBuilder<Listing>): void {
-    const notTakenDown = LISTING_MODERATION_SUBJECT.whereNotTakenDown(
-      'listing',
-      { innerAlias: 'cm', parameterName: 'listingSubjectTypes' },
-    );
-    qb.andWhere(notTakenDown.sql, notTakenDown.parameters);
-  }
-
-  // Post-query variant for the `find`-based reads (`listByMemberSlug`,
-  // `listSafeSpaces`, `listPartnerSpaces`, `listDirectoryPartners`) that
-  // don't build a querybuilder. Drops any listing whose slug carries a
-  // takedown. Twin of `moderatedListingSlugs` (below): both read the same
-  // subject types and count a slug as moderated when it is hidden or removed.
-  private async dropModeratedListings<ListingLike extends { slug: string }>(
-    rows: ListingLike[],
-  ): Promise<ListingLike[]> {
-    return LISTING_MODERATION_SUBJECT.dropTakenDown(
-      this.contentModeration,
-      rows,
-    );
-  }
+  //
+  // A moderator takedown (the `takedown` fact) hides the business from every
+  // member on these rows; the owner still manages it through the owner and
+  // admin routes, which do not go through this service.
 
   /**
    * The slugs among `slugs` that carry a takedown (hidden or removed) under
-   * either listing subject type. Twin of `dropModeratedListings` (above),
-   * with the same subject types and the same hidden-or-removed rule, for a
-   * caller that holds slugs and needs the answer per slug: the admin partner
-   * list reports a moderated partner as `moderated`.
+   * either listing subject type. The same read `keepListingReadRows` runs for
+   * the `directoryPartners` row, with the same subject types and the same
+   * hidden-or-removed rule, for a caller that holds slugs and needs the
+   * answer per slug: the admin partner list reports a moderated partner as
+   * `moderated` (`partnerPublicStateOf`).
    */
   async moderatedListingSlugs(slugs: readonly string[]): Promise<Set<string>> {
     return takenDownListingSlugs(this.contentModeration, slugs);
@@ -580,24 +541,27 @@ export class DirectoryService {
   }
 
   /**
-   * Every live listing flagged as a QueerPulse partner venue, for the public
-   * host page. Only `status = live` rows surface — a listing still in review
-   * must never appear as a partner space even if the flag is set.
+   * Every listing flagged as a QueerPulse partner venue, for the host page
+   * members read. Its facts are the `partnerSpaces` row of
+   * `LISTING_READ_SURFACES`: a listing still in review never appears as a
+   * partner space even if the flag is set.
    */
   async listPartnerSpaces(): Promise<PartnerSpaceDTO[]> {
-    const rows = await this.listings.find({
-      where: {
-        status: ListingStatus.Live,
-        isPartneredWithQueerpulse: true,
-        // A partner venue that shut for good is no longer a place anyone can
-        // be hosted at, so it drops off the host page entirely, and a venue
-        // whose owner paused the listing is not on offer either.
-        ...DirectoryService.PUBLICLY_LISTED,
-      },
-      order: { name: 'ASC' },
-      take: DEFAULT_LIST_LIMIT,
-    });
-    return (await this.dropModeratedListings(rows)).map(toPartnerSpace);
+    // A partner venue that shut for good is no longer a place anyone can be
+    // hosted at, so it drops off the host page entirely, a venue whose owner
+    // paused the listing is not on offer either, and a taken-down one is
+    // gone: the `partnerSpaces` row of `LISTING_READ_SURFACES`, every fact in
+    // the query so a taken-down venue never uses up a slot of `take`.
+    const rows = await this.listings
+      .createQueryBuilder('listing')
+      .where(listingReadSql('partnerSpaces', 'listing'))
+      .andWhere('listing.isPartneredWithQueerpulse = :isPartnered', {
+        isPartnered: true,
+      })
+      .orderBy('listing.name', 'ASC')
+      .take(DEFAULT_LIST_LIMIT)
+      .getMany();
+    return rows.map(toPartnerSpace);
   }
 
   /**
@@ -605,11 +569,11 @@ export class DirectoryService {
    * admin picked, in the admin's order, as grid cards carrying the admin's
    * note as `partnerNote`.
    *
-   * A pick shows only while its listing passes the same four visibility rules
-   * as the grid: live, unmoderated, still trading (closed for good drops out)
-   * and not paused by its owner. The 18+ category is left out in the query
-   * (`PUBLICLY_LISTED`), because this read is CDN-cached and served to
-   * everybody from one stored copy. Owner and persona fields are exactly the
+   * A pick shows only while its listing passes the grid's visibility rules,
+   * the `directoryPartners` row of `LISTING_READ_SURFACES`: live,
+   * unmoderated, still trading (closed for good drops out), not paused by its
+   * owner, and outside the 18+ category, which the query leaves out. Owner
+   * and persona fields are exactly the
    * grid card's (`toDirectoryCards`), so a partner card reveals nothing its
    * grid card would withhold. A pick whose listing fails a rule is skipped
    * and the rest keep their order.
@@ -626,13 +590,15 @@ export class DirectoryService {
     const rows = await this.listings.find({
       where: {
         id: In(picks.map((pick) => pick.listingId)),
-        status: ListingStatus.Live,
-        ...DirectoryService.PUBLICLY_LISTED,
+        ...listingReadFindWhere('directoryPartners'),
       },
     });
-    const visibleRowsById = new Map(
-      (await this.dropModeratedListings(rows)).map((row) => [row.id, row]),
+    const visibleRows = await keepListingReadRows(
+      this.contentModeration,
+      'directoryPartners',
+      rows,
     );
+    const visibleRowsById = new Map(visibleRows.map((row) => [row.id, row]));
     const orderedRows = picks.flatMap(
       (pick) => visibleRowsById.get(pick.listingId) ?? [],
     );
@@ -704,9 +670,19 @@ export class DirectoryService {
     adultListings: 'exclude' | 'only',
     lift: DirectoryFacetLift | null,
   ): SelectQueryBuilder<Listing> {
+    // Every visibility fact (live, shown, takedown, trading, 18+) is the
+    // `directoryGrid` row of `LISTING_READ_SURFACES`, or `adultDirectory` for
+    // `GET /directory/adult`, which keeps the 18+ category alone. It sits in
+    // the ONE query the bare list, the paginated page and the facet counts
+    // share, so browse, category filters, free-text search, the map pins and
+    // the "related places" strip all drop the same listings, and
+    // `listDirectoryPage`'s `total` counts only what a member can reach. No
+    // `lift` touches it.
+    const readSurface =
+      adultListings === 'only' ? 'adultDirectory' : 'directoryGrid';
     const qb = this.listings
       .createQueryBuilder('listing')
-      .where('listing.status = :status', { status: ListingStatus.Live });
+      .where(listingReadSql(readSurface, 'listing'));
 
     if (lift !== 'cat' && query.cat?.length) {
       // The primary category, read in the tab's vocabulary; several chips
@@ -834,25 +810,6 @@ export class DirectoryService {
       // (`CHK_listings_not_online_and_mobile`).
       qb.andWhere('"listing"."mobile" = true');
     }
-
-    // The 18+ category stays off every public grid. This query backs
-    // CDN-cached reads served to everybody from one stored copy, so it carries
-    // no per-caller variant; signed-in members ask `GET /directory/adult`,
-    // which passes `only`.
-    qb.andWhere(
-      adultListings === 'only'
-        ? ':adultCategory = ANY("listing"."cats")'
-        : 'NOT (:adultCategory = ANY("listing"."cats"))',
-      { adultCategory: ADULT_LISTING_CATEGORY_SLUG },
-    );
-
-    this.excludeModeratedListings(qb);
-    // Applied here, in the ONE query both the bare list and the paginated page
-    // share, so browse, category filters, free-text search, the map pins and
-    // the "related places" strip all drop permanently closed businesses and
-    // owner-paused listings together, and `listDirectoryPage`'s `total`
-    // counts only what a visitor can actually reach.
-    this.excludeHiddenFromDirectory(qb);
 
     return qb;
   }
@@ -1054,23 +1011,26 @@ export class DirectoryService {
     );
     if (!ownerUserId) return [];
 
-    const rows = await this.listings.find({
-      where: {
-        ownerId: ownerUserId,
-        status: ListingStatus.Live,
-        // "Businesses run by <member>" is a present-tense claim about what
-        // they run now, so a business they closed for good leaves the strip,
-        // and so does one whose listing they have paused.
-        ...DirectoryService.PUBLICLY_LISTED,
-        // `isOwnerPubliclyNamed`, applied in the query so `take` stays honest.
-        // `visibility` is a NOT NULL column, so `NOT IN` keeps the unset ''.
-        linkToProfile: true,
-        visibility: Not(In(['anon', 'role'])),
-      },
-      order: { createdAt: 'DESC' },
-      take: DEFAULT_LIST_LIMIT,
-    });
-    const visibleRows = await this.dropModeratedListings(rows);
+    // "Businesses run by <member>" is a present-tense claim about what they
+    // run now, so a business they closed for good leaves the strip, and so
+    // does one whose listing they have paused or a moderator took down: the
+    // `runByMemberStrip` row of `LISTING_READ_SURFACES`, every fact in the
+    // query so `take` stays honest.
+    const visibleRows = await this.listings
+      .createQueryBuilder('listing')
+      .where(listingReadSql('runByMemberStrip', 'listing'))
+      .andWhere('listing.ownerId = :ownerUserId', { ownerUserId })
+      // `isOwnerPubliclyNamed`, applied in the query so `take` stays honest.
+      // `visibility` is a NOT NULL column, so `NOT IN` keeps the unset ''.
+      .andWhere('listing.linkToProfile = :isLinkedToProfile', {
+        isLinkedToProfile: true,
+      })
+      .andWhere('listing.visibility NOT IN (:...hiddenOwnerVisibilities)', {
+        hiddenOwnerVisibilities: ['anon', 'role'],
+      })
+      .orderBy('listing.createdAt', 'DESC')
+      .take(DEFAULT_LIST_LIMIT)
+      .getMany();
     // ONE batched crop lookup for the strip's cover photos (see
     // `listDirectory`), never a per-row query.
     const crops = await this.mediaCropService.getMany(
@@ -1277,7 +1237,7 @@ export class DirectoryService {
    * ENG-742. The rule is `isPubliclyLinkableListing` (`listing-public-link.ts`):
    * live, shown by its owner, still trading (permanently closed is out), outside the 18+
    * category, and not taken down by a moderator (the link would lead to a
-   * 404, see `assertNotModerated`). The save check and the editor's picker
+   * 404, see `loadLiveOr404`). The save check and the editor's picker
    * read the same rule, so an owner can only pick a successor this link shows.
    */
   private async resolveMovedToListing(
@@ -1916,22 +1876,22 @@ export class DirectoryService {
    * resolves and says a review is open (`getSafeSpaceBySlug`).
    */
   async listSafeSpaces(): Promise<SafeSpaceListDTO> {
-    const allRows = await this.listings.find({
-      where: {
-        status: ListingStatus.Live,
-        safeSpaceStatus: Not(SafeSpaceStatus.None),
-        // Filtered here rather than after the fetch, so the hub's hero
-        // numbers (`stats.verified`, `stats.removed`, `stats.reviews`, all
-        // derived from these rows below) count only spaces someone could
-        // still walk into. A safe space that shut for good is not a safe
-        // space you can go to, and a removed one that also shut is doubly
-        // not. A paused listing is likewise not on offer.
-        ...DirectoryService.PUBLICLY_LISTED,
-      },
-      order: { name: 'ASC' },
-      take: DEFAULT_LIST_LIMIT,
-    });
-    const listedRows = await this.dropModeratedListings(allRows);
+    // Filtered in the query, so the hub's hero numbers (`stats.verified`,
+    // `stats.removed`, `stats.reviews`, all derived from these rows below)
+    // count only spaces someone could still walk into, and a taken-down space
+    // never uses up a slot of `take`. A safe space that shut for good is not a
+    // safe space you can go to, and a removed one that also shut is doubly
+    // not. A paused listing is likewise not on offer. The `safeSpacesHub` row
+    // of `LISTING_READ_SURFACES`.
+    const listedRows = await this.listings
+      .createQueryBuilder('listing')
+      .where(listingReadSql('safeSpacesHub', 'listing'))
+      .andWhere('listing.safeSpaceStatus <> :noSafeSpaceStatus', {
+        noSafeSpaceStatus: SafeSpaceStatus.None,
+      })
+      .orderBy('listing.name', 'ASC')
+      .take(DEFAULT_LIST_LIMIT)
+      .getMany();
     // ONE query for every badge on the page, then a set difference. Dropping
     // the suspended spaces HERE, before anything is derived from `rows`, is
     // what makes the rest of this method honest for free: the rating aggregate
@@ -2040,19 +2000,31 @@ export class DirectoryService {
    * An owner-PAUSED listing is the opposite case and does 404 here, for the
    * same reason it does on the directory detail: the owner asked for the
    * listing not to be shown, and a safe-space page is still the listing being
-   * shown. Nothing is deleted; unhiding brings the page straight back. */
+   * shown. Nothing is deleted; unhiding brings the page straight back.
+   *
+   * The facts are the `safeSpaceDetail` row of `LISTING_READ_SURFACES`. A
+   * missing space, a listing that is not a safe space, one outside the column
+   * facts and a taken-down one all answer the same 404 ("Safe space not
+   * found"), so the answer never tells a member which of them they hit.
+   *
+   * An 18+ listing opens here the way it opens on `GET /directory/:slug`: the
+   * route is members only, and the payload carries `isAdultsOnly` as the
+   * directory detail does. */
   async getSafeSpaceBySlug(slug: string): Promise<AnySafeSpaceDetailDTO> {
     const listing = await this.listings.findOne({
-      where: { slug, status: ListingStatus.Live, isHiddenByOwner: false },
+      where: { slug, ...listingReadFindWhere('safeSpaceDetail') },
     });
-    if (
-      !listing ||
-      listing.safeSpaceStatus === SafeSpaceStatus.None ||
-      isAdultListing(listing.cats)
-    ) {
-      throw new NotFoundException('Safe space not found');
+    if (!listing || listing.safeSpaceStatus === SafeSpaceStatus.None) {
+      throw new NotFoundException(SAFE_SPACE_NOT_FOUND_MESSAGE);
     }
-    await this.assertNotModerated(slug);
+    const isReadable = await isListingReadable(
+      this.contentModeration,
+      'safeSpaceDetail',
+      listing,
+    );
+    if (!isReadable) {
+      throw new NotFoundException(SAFE_SPACE_NOT_FOUND_MESSAGE);
+    }
     if (listing.safeSpaceStatus === SafeSpaceStatus.Removed) {
       return toRemovedSpaceDetail(listing);
     }
@@ -2081,7 +2053,10 @@ export class DirectoryService {
   }
 
   // Shared detail-page load for `getDirectoryBySlug`, `listReviews` and
-  // `addReview`. Gates on the MODERATION status and on the owner's own pause.
+  // `addReview`. Gates on the MODERATION status and on the owner's own pause:
+  // the `listingDetail` row of `LISTING_READ_SURFACES`. A taken-down listing
+  // 404s with the same message as one in review, so the answer does not leak
+  // that it exists.
   //
   // The permanently-closed exclusion is deliberately NOT applied here: it
   // belongs to the list reads, and folding it in would 404 the detail page and
@@ -2096,26 +2071,19 @@ export class DirectoryService {
   // own paused listing through the owner-scoped `GET /listings/:ref`.
   private async loadLiveOr404(slug: string): Promise<Listing> {
     const listing = await this.listings.findOne({
-      where: { slug, status: ListingStatus.Live, isHiddenByOwner: false },
+      where: { slug, ...listingReadFindWhere('listingDetail') },
     });
     if (!listing) {
       throw new NotFoundException('Listing not found');
     }
-    await this.assertNotModerated(slug);
-    return listing;
-  }
-
-  // 404s a taken-down listing on the public detail/review paths — same
-  // don't-leak-existence posture as an in-review listing. Shared chokepoint for
-  // `getDirectoryBySlug`, `listReviews`, `addReview`, and `getSafeSpaceBySlug`.
-  private async assertNotModerated(slug: string): Promise<void> {
-    const states = await this.contentModeration.statesForAnyType(
-      DirectoryService.SUBJECT_TYPES,
-      [slug],
+    const isReadable = await isListingReadable(
+      this.contentModeration,
+      'listingDetail',
+      listing,
     );
-    const state = states.get(slug);
-    if (state && (state.hidden || state.removed)) {
+    if (!isReadable) {
       throw new NotFoundException('Listing not found');
     }
+    return listing;
   }
 }

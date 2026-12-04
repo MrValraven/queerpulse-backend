@@ -1,12 +1,4 @@
-import {
-  ConflictException,
-  ForbiddenException,
-  HttpException,
-  HttpStatus,
-  Injectable,
-  Logger,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, MoreThanOrEqual, Repository } from 'typeorm';
 import { MemberLookup } from '../common/member-ref';
@@ -19,17 +11,16 @@ import {
   CommunityOwnerReviewStateDTO,
   toCommunityOwnerReviewRequestDTO,
 } from './community-owner-review-response';
+import { isCommunityOwnerOfRecord } from './community-act-gate';
 import { toStoredPlainText } from './community-plain-text';
+import { communityRefusal } from './community-refusals';
 import {
-  loadActiveCommunityOr404,
+  loadCommunityOr404,
   loadMembershipOrRefuse,
   resolveMemberCommunityInterior,
 } from './community-staff-access';
 import { CreateCommunityOwnerReviewDto } from './dto/create-community-owner-review.dto';
-import {
-  CommunityMember,
-  RosterRole,
-} from './entities/community-member.entity';
+import { CommunityMember } from './entities/community-member.entity';
 import {
   CommunityOwnerReviewRequest,
   CommunityOwnerReviewRequestStatus,
@@ -167,18 +158,17 @@ export class CommunityOwnerReviewService {
     slug: string,
     userId: string,
   ): Promise<CommunityOwnerReviewStateDTO> {
-    const { community, membership, role } =
-      await resolveMemberCommunityInterior(
-        this.communities,
-        this.members,
-        this.contentModeration,
-        slug,
-        userId,
-      );
+    const { community, membership } = await resolveMemberCommunityInterior(
+      this.communities,
+      this.members,
+      this.contentModeration,
+      slug,
+      userId,
+    );
     // Parent staff reach a space through an inherited role with no roster
     // row, and `open` requires one, so the file control must stay off for
     // them.
-    return this.buildState(community, role, membership !== null, userId);
+    return this.buildState(community, membership !== null, userId);
   }
 
   /**
@@ -192,39 +182,35 @@ export class CommunityOwnerReviewService {
    * Rate limited per member over a rolling 24 hours across every community, in
    * addition to the controller's `@Throttle` burst limit. See this service's
    * doc comment for why both layers exist.
+   *
+   * An archived community is read-only (D1): after the roster check its
+   * roster hears 409 `COMMUNITY_ARCHIVED`, and a caller off the roster of a
+   * private one still hears the unknown-slug 404.
    */
   async open(
     slug: string,
     userId: string,
     dto: CreateCommunityOwnerReviewDto,
   ): Promise<CommunityOwnerReviewStateDTO> {
-    const community = await loadActiveCommunityOr404(this.communities, slug);
+    const community = await loadCommunityOr404(this.communities, slug);
     // SEC-41: a caller off the roster of a private community gets the same
     // 404 as an unknown slug.
-    const membership = await loadMembershipOrRefuse(
-      this.members,
-      community,
-      userId,
-    );
-    // Read the owner from BOTH sources, the same pairing `withdraw` and
-    // `buildState` use: `communities.owner_id` is the owner of record, and the
-    // roster row is what a community's own surfaces render from. Either one
-    // saying "owner" is enough to refuse.
-    const isViewerTheOwner =
-      community.ownerId === userId || membership.role === RosterRole.Owner;
+    await loadMembershipOrRefuse(this.members, community, userId);
+    if (community.archivedAt != null) {
+      throw communityRefusal('COMMUNITY_ARCHIVED');
+    }
+    // The owner-only tier reads the owner of record, the same check
+    // `withdraw` and `buildState` make.
+    const isViewerTheOwner = isCommunityOwnerOfRecord(community, userId);
     if (isViewerTheOwner) {
-      throw new ForbiddenException(
-        'A community owner cannot file an owner review for their own community',
-      );
+      throw communityRefusal('COMMUNITY_OWNER_REVIEW_OWN_COMMUNITY');
     }
 
     await this.assertMemberFilingWindowIsClear(userId);
 
     const alreadyOpen = await this.openRequestFor(community.id);
     if (alreadyOpen) {
-      throw new ConflictException(
-        'This community already has an open owner review',
-      );
+      throw communityRefusal('COMMUNITY_OWNER_REVIEW_ALREADY_OPEN');
     }
 
     const reason = toStoredPlainText(dto.reason);
@@ -243,9 +229,7 @@ export class CommunityOwnerReviewService {
       // partial unique index is the real backstop, and this turns its 23505
       // into the same 409 rather than a 500.
       if (isUniqueViolation(error)) {
-        throw new ConflictException(
-          'This community already has an open owner review',
-        );
+        throw communityRefusal('COMMUNITY_OWNER_REVIEW_ALREADY_OPEN');
       }
       throw error;
     }
@@ -260,7 +244,7 @@ export class CommunityOwnerReviewService {
 
     await this.notifyPlatformStaff(community, userId, reason);
 
-    return this.buildState(community, membership.role, true, userId, saved);
+    return this.buildState(community, true, userId, saved);
   }
 
   /**
@@ -278,31 +262,30 @@ export class CommunityOwnerReviewService {
    *
    * Withdrawing does NOT restore the filer's 24-hour filing allowance, which
    * is counted on `createdAt` regardless of a request's final status.
+   *
+   * An archived community answers 409 `COMMUNITY_ARCHIVED` after the roster
+   * check, the same as `open`.
    */
   async withdraw(
     slug: string,
     userId: string,
   ): Promise<CommunityOwnerReviewStateDTO> {
-    const community = await loadActiveCommunityOr404(this.communities, slug);
+    const community = await loadCommunityOr404(this.communities, slug);
     // SEC-41: same private-outsider 404 as `open`.
-    const membership = await loadMembershipOrRefuse(
-      this.members,
-      community,
-      userId,
-    );
+    await loadMembershipOrRefuse(this.members, community, userId);
+    if (community.archivedAt != null) {
+      throw communityRefusal('COMMUNITY_ARCHIVED');
+    }
 
     const request = await this.openRequestFor(community.id);
     if (!request) {
-      throw new NotFoundException('No open owner review for this community');
+      throw communityRefusal('COMMUNITY_OWNER_REVIEW_NOT_OPEN');
     }
 
     const isRequester = request.requestedByUserId === userId;
-    const isOwner =
-      community.ownerId === userId || membership.role === RosterRole.Owner;
+    const isOwner = isCommunityOwnerOfRecord(community, userId);
     if (!isRequester && !isOwner) {
-      throw new ForbiddenException(
-        'Only the member who filed this review, or the community owner, can withdraw it',
-      );
+      throw communityRefusal('COMMUNITY_OWNER_REVIEW_WITHDRAW_FORBIDDEN');
     }
 
     request.status = CommunityOwnerReviewRequestStatus.Withdrawn;
@@ -317,18 +300,18 @@ export class CommunityOwnerReviewService {
       community.needsOwnerReviewAt = null;
     }
 
-    return this.buildState(community, membership.role, true, userId, saved);
+    return this.buildState(community, true, userId, saved);
   }
 
   /**
    * The durable per-member filing limit: one owner review across ALL
    * communities in a rolling 24 hours, or a 429.
    *
-   * `HttpException` with `HttpStatus.TOO_MANY_REQUESTS` rather than
-   * `@nestjs/throttler`'s own `ThrottlerException`, which is only throwable
-   * from inside a guard and carries a fixed "ThrottlerException: Too Many
-   * Requests" message. This rule is a product rule about a person and a day,
-   * so it gets a message that says so.
+   * The refusal is `COMMUNITY_OWNER_REVIEW_DAILY_LIMIT`, a plain 429
+   * `HttpException` from the refusal catalog. `@nestjs/throttler`'s own
+   * `ThrottlerException` is only throwable from inside a guard and carries a
+   * fixed "ThrottlerException: Too Many Requests" message. This rule is a
+   * product rule about a person and a day, so it gets a message that says so.
    *
    * Counted on `createdAt` with no status filter on purpose: see this
    * service's doc comment. Served by the existing
@@ -345,10 +328,7 @@ export class CommunityOwnerReviewService {
       },
     });
     if (recentFilingCount > 0) {
-      throw new HttpException(
-        'You can file one owner review a day. Please try again tomorrow.',
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
+      throw communityRefusal('COMMUNITY_OWNER_REVIEW_DAILY_LIMIT');
     }
   }
 
@@ -371,7 +351,6 @@ export class CommunityOwnerReviewService {
    */
   private async buildState(
     community: Community,
-    viewerRole: RosterRole,
     // Whether the viewer holds their OWN roster row here. `open` reads that
     // row, so an inherited-only role (parent staff in a space) cannot file.
     hasOwnRosterRow: boolean,
@@ -388,14 +367,13 @@ export class CommunityOwnerReviewService {
       : null;
 
     const isOpen = request?.status === CommunityOwnerReviewRequestStatus.Open;
-    const isViewerTheOwner =
-      community.ownerId === viewerUserId || viewerRole === RosterRole.Owner;
+    const isViewerTheOwner = isCommunityOwnerOfRecord(community, viewerUserId);
     // `getState` reads through `resolveMemberCommunityInterior` (PRD-412),
     // which admits an archived community for its member roster; `open` and
-    // `withdraw` both still resolve through `loadActiveCommunityOr404` and
-    // 404 an archived slug outright. Both controls have to read as
-    // unavailable here too, or a member of an archived community sees a
-    // button that 404s the moment it is pressed.
+    // `withdraw` both answer an archived community with 409
+    // `COMMUNITY_ARCHIVED`. Both controls have to read as unavailable here
+    // too, or a member of an archived community sees a button that refuses
+    // the moment it is pressed.
     const isCommunityArchived = community.archivedAt !== null;
 
     return {

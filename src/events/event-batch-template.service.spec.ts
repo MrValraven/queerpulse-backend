@@ -577,6 +577,40 @@ describe('EventBatchTemplateService', () => {
       expect(resolved.templateFields.communitySlug).toBeNull();
     });
 
+    it('drops an archived community that answers 409 with unavailable', async () => {
+      membership.assertOwnerOrModBySlug.mockRejectedValue(
+        new ConflictException({
+          code: 'COMMUNITY_ARCHIVED',
+          message: 'This community has been archived. It is read-only.',
+        }),
+      );
+
+      const resolved = await service.resolveForCaller(TEMPLATE_SLUG, HOST_ID);
+
+      expect(resolved.community).toBeNull();
+      expect(resolved.communityDropped).toEqual({
+        name: 'Queer Runners',
+        reason: 'unavailable',
+      });
+    });
+
+    it('drops a taken-down community with unavailable for its staff', async () => {
+      membership.assertOwnerOrModBySlug.mockRejectedValue(
+        new ForbiddenException({
+          code: 'COMMUNITY_TAKEN_DOWN',
+          message:
+            'This community was taken down by the QueerPulse moderators. Nobody can act in its name while it is down.',
+        }),
+      );
+
+      const resolved = await service.resolveForCaller(TEMPLATE_SLUG, HOST_ID);
+
+      expect(resolved.communityDropped).toEqual({
+        name: 'Queer Runners',
+        reason: 'unavailable',
+      });
+    });
+
     it('reads a missing community row as no community', async () => {
       membership.hostingRefById.mockResolvedValue(null);
 

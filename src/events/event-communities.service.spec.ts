@@ -19,6 +19,7 @@ import {
   Community,
 } from '../communities/entities/community.entity';
 import { ConnectionsService } from '../connections/connections.service';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Profile } from '../users/entities/profile.entity';
 import { EventCohost } from './entities/event-cohost.entity';
 import {
@@ -140,6 +141,7 @@ describe('EventCommunitiesService', () => {
   };
   let connectionsService: { visibleMutualCountsByUserIds: jest.Mock };
   let emitter: { emit: jest.Mock };
+  let contentModeration: { stateFor: jest.Mock };
 
   beforeEach(async () => {
     insertBuilder = {
@@ -208,6 +210,9 @@ describe('EventCommunitiesService', () => {
       visibleMutualCountsByUserIds: jest.fn().mockResolvedValue(new Map()),
     };
     emitter = { emit: jest.fn() };
+    contentModeration = {
+      stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -229,6 +234,7 @@ describe('EventCommunitiesService', () => {
         { provide: CommunityMembershipService, useValue: membership },
         { provide: ConnectionsService, useValue: connectionsService },
         { provide: EventEmitter2, useValue: emitter },
+        { provide: ContentModerationService, useValue: contentModeration },
       ],
     }).compile();
     service = module.get(EventCommunitiesService);
@@ -350,6 +356,26 @@ describe('EventCommunitiesService', () => {
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
+    it('carries the COMMUNITY_NOT_FOUND code on both 404 answers', async () => {
+      communities.findOne.mockResolvedValue(null);
+      await expect(
+        service.invite('pride-picnic', 'host-1', 'nowhere'),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
+
+      communities.findOne.mockResolvedValue(
+        guestCommunity({ accessTier: AccessTier.Private }),
+      );
+      await expect(
+        service.invite('pride-picnic', 'host-1', 'drag-club'),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
+    });
+
     it('answers 404 for a private community the inviter is off', async () => {
       communities.findOne.mockResolvedValue(
         guestCommunity({ accessTier: AccessTier.Private }),
@@ -370,6 +396,39 @@ describe('EventCommunitiesService', () => {
       const view = await service.invite('pride-picnic', 'host-1', 'drag-club');
 
       expect(view.status).toBe(EventCommunityStatus.Pending);
+    });
+
+    it('answers 403 COMMUNITY_TAKEN_DOWN to the staff of a taken-down community, and inserts nothing', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+      membership.effectiveRole.mockResolvedValue(RosterRole.Mod);
+
+      await expect(
+        service.invite('pride-picnic', 'host-1', 'drag-club'),
+      ).rejects.toMatchObject({
+        status: 403,
+        response: { code: 'COMMUNITY_TAKEN_DOWN' },
+      });
+      expect(insertBuilder.execute).not.toHaveBeenCalled();
+      expect(emitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('answers 404 COMMUNITY_NOT_FOUND to an outsider inviting a taken-down community, and inserts nothing', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: false,
+        removed: true,
+      });
+      membership.effectiveRole.mockResolvedValue(null);
+
+      await expect(
+        service.invite('pride-picnic', 'host-1', 'drag-club'),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
+      expect(insertBuilder.execute).not.toHaveBeenCalled();
     });
 
     it('answers 409 when the community already leads the gathering', async () => {
@@ -842,6 +901,64 @@ describe('EventCommunitiesService', () => {
       expect(eventCommunities.update).not.toHaveBeenCalled();
     });
 
+    it('refuses a plain member with COMMUNITY_STAFF_ROLE_REQUIRED', async () => {
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+
+      await expect(
+        service.respond('invite-1', 'member-9', 'accept'),
+      ).rejects.toMatchObject({
+        status: 403,
+        response: { code: 'COMMUNITY_STAFF_ROLE_REQUIRED' },
+      });
+      expect(eventCommunities.update).not.toHaveBeenCalled();
+    });
+
+    it('answers 403 COMMUNITY_TAKEN_DOWN to the guest staff of a taken-down community, and saves nothing', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      await expect(
+        service.respond('invite-1', 'mod-1', 'accept'),
+      ).rejects.toMatchObject({
+        status: 403,
+        response: { code: 'COMMUNITY_TAKEN_DOWN' },
+      });
+      expect(eventCommunities.update).not.toHaveBeenCalled();
+      expect(emitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('answers 404 COMMUNITY_NOT_FOUND to a non-staff caller of a taken-down community', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: false,
+        removed: true,
+      });
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+
+      await expect(
+        service.respond('invite-1', 'member-9', 'decline'),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
+      expect(eventCommunities.update).not.toHaveBeenCalled();
+    });
+
+    it('answers 409 COMMUNITY_ARCHIVED for an archived guest community', async () => {
+      communities.findOne.mockResolvedValue(
+        guestCommunity({ archivedAt: new Date('2026-10-02T00:00:00.000Z') }),
+      );
+
+      await expect(
+        service.respond('invite-1', 'mod-1', 'accept'),
+      ).rejects.toMatchObject({
+        status: 409,
+        response: { code: 'COMMUNITY_ARCHIVED' },
+      });
+      expect(eventCommunities.update).not.toHaveBeenCalled();
+    });
+
     it('answers 409 once the invite is no longer pending', async () => {
       eventCommunities.findOne.mockResolvedValue(
         inviteRow({ status: EventCommunityStatus.Declined }),
@@ -958,6 +1075,33 @@ describe('EventCommunitiesService', () => {
         ForbiddenException,
       );
       expect(eventCommunities.update).not.toHaveBeenCalled();
+    });
+
+    it('refuses a plain member with COMMUNITY_STAFF_ROLE_REQUIRED', async () => {
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+
+      await expect(service.leave('invite-1', 'member-9')).rejects.toMatchObject(
+        {
+          status: 403,
+          response: { code: 'COMMUNITY_STAFF_ROLE_REQUIRED' },
+        },
+      );
+      expect(eventCommunities.update).not.toHaveBeenCalled();
+    });
+
+    it('stays open for guest staff when the community is taken down', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      await service.leave('invite-1', 'owner-2');
+
+      expect(eventCommunities.update).toHaveBeenCalledWith(
+        { id: 'invite-1', status: EventCommunityStatus.Accepted },
+        expect.objectContaining({ status: EventCommunityStatus.Declined }),
+      );
+      expect(contentModeration.stateFor).not.toHaveBeenCalled();
     });
 
     it('answers 409 on an invite that was never accepted', async () => {

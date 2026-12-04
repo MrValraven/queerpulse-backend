@@ -83,7 +83,7 @@ export class HousingDirectoryService {
   // NOT EXISTS predicate dropping any listing under a `housing` takedown
   // (hidden OR removed) from a listing query builder (alias `l`), in-query so
   // the paginated/capped result stays consistent. Mirrors
-  // `DirectoryService.excludeModeratedListings`.
+  // the takedown fact of `LISTING_READ_SURFACES` (`src/listings/listing-read-surfaces.ts`).
   private excludeModeratedListings(
     qb: SelectQueryBuilder<HousingListing>,
   ): void {

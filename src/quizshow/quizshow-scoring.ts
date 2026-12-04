@@ -1,6 +1,7 @@
 /**
- * Pulse Live scoring. Pure functions with no clock and no randomness; the
- * frontend demo engine copies these formulas exactly.
+ * Pulse Live scoring. Pure functions with no clock and no randomness;
+ * `pnpm run contracts:emit` copies this file to the frontend, where the demo
+ * engine runs it.
  */
 import {
   isTypedAnswerMatch,

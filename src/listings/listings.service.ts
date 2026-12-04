@@ -72,6 +72,12 @@ import {
   PublicLinkFields,
   takenDownListingSlugs,
 } from './listing-public-link';
+import {
+  ListingReadViewer,
+  isListingReadable,
+  listingReadFindWhere,
+  listingReadSql,
+} from './listing-read-surfaces';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import {
   assertNoOwnerPersonalListingFields,
@@ -1127,17 +1133,6 @@ export interface ListingPhotoFramingResult {
 }
 
 /**
- * Whether the directory shows this listing to members: live, with its team's
- * pause off. The same rule the directory's own reads apply
- * (`status: Live, isHiddenByOwner: false` in `directory.service.ts`).
- */
-function isListingShownInDirectory(
-  listing: Pick<Listing, 'status' | 'isHiddenByOwner'>,
-): boolean {
-  return listing.status === ListingStatus.Live && !listing.isHiddenByOwner;
-}
-
-/**
  * The 404 both photo-framing routes answer when the ref names no listing, and
  * the member route also answers when a listing the directory hides is asked
  * for by someone outside its team (see `updatePhotoFraming`).
@@ -1453,12 +1448,15 @@ export class ListingsService {
    * Lux" flags an existing "Café Lux") OR sit within ~150m of
    * the supplied coordinates. Distance is computed per returned row and is
    * `null` for rows matched by name alone when no coordinates were supplied.
+   * `viewer` is the submitter's membership: an 18+ listing is named only to an
+   * active member.
    */
   async findSimilar(
     name: string,
-    latitude?: number,
-    longitude?: number,
-    excludeRef?: string,
+    latitude: number | undefined,
+    longitude: number | undefined,
+    excludeRef: string | undefined,
+    viewer: ListingReadViewer,
   ): Promise<SimilarListingDTO[]> {
     const trimmedName = name.trim();
     const hasCoordinates =
@@ -1473,15 +1471,18 @@ export class ListingsService {
     const useNameMatch = trimmedName.length >= 2;
     if (!useNameMatch && !hasCoordinates) return [];
 
+    // The `duplicateCheck` row of `LISTING_READ_SURFACES`: live, shown, no
+    // takedown, and the 18+ fact for this viewer. A listing its owner has
+    // paused or a moderator took down is out of the directory, so it is not
+    // something a new submission can be a duplicate "of" from the
+    // submitter's point of view, and surfacing its name/slug/neighbourhood
+    // here would announce a business that chose to be withdrawn. An 18+
+    // listing is named only to an active member, as on a persona's works-at
+    // list. A duplicate row landing in the moderation queue is the cheaper
+    // problem.
     const queryBuilder = this.listings
       .createQueryBuilder('listing')
-      .where('listing.status = :status', { status: ListingStatus.Live })
-      // A listing its owner has paused is out of the directory, so it is not
-      // something a new submission can be a duplicate "of" from the
-      // submitter's point of view, and surfacing its name/slug/neighbourhood
-      // here would announce a business that chose to be withdrawn. A duplicate
-      // row landing in the moderation queue is the cheaper problem.
-      .andWhere('listing.isHiddenByOwner = false');
+      .where(listingReadSql('duplicateCheck', 'listing', viewer));
 
     // The edit wizard re-runs this dedupe check against the listing's own
     // (unchanged) name — exclude it so it never surfaces as a duplicate of
@@ -1832,21 +1833,20 @@ export class ListingsService {
 
   /**
    * `GET /listings/managed`: the listings the member owns or co-manages that
-   * can take a new "Run by" link, for "Run by one of your businesses". Live,
-   * shown by their owner and still trading: the listings
-   * `ListingRunByService.assertCanRunGatherings` accepts, apart from a
-   * moderator takedown, which that check answers with a 400. Sorted by name
+   * can take a new "Run by" link, for "Run by one of your businesses". The
+   * `runByPicker` row of `LISTING_READ_SURFACES`: live, shown by their owner,
+   * still trading and not 18+, the listings
+   * `ListingRunByService.assertCanRunGatherings` (`runByAttach`) accepts,
+   * apart from a moderator takedown, which that check answers with a 400.
+   * The scope's 18+ `cats` key joins each branch's own `ownerId`/`id` key, so
+   * neither branch carries a `cats` condition of its own. Sorted by name
    * and bounded by `DEFAULT_LIST_LIMIT`. Co-managed ids are folded in as an
    * `IN` list, the same single-table shape `listMine` uses.
    */
   async listManaged(userId: string): Promise<ManagedListingItem[]> {
     const coManagedListingIds =
       await this.coManagers.listingIdsCoManagedBy(userId);
-    const runnableScope = {
-      status: ListingStatus.Live,
-      isHiddenByOwner: false,
-      operatingState: Not(ListingOperatingState.PermanentlyClosed),
-    };
+    const runnableScope = listingReadFindWhere('runByPicker');
     const rows = await this.listings.find({
       where: [
         { ...runnableScope, ownerId: userId },
@@ -2606,8 +2606,8 @@ export class ListingsService {
   }
 
   /**
-   * Owner-only (`loadOwnedOr404`, the same gate as `update`/`remove`): declare
-   * whether the business is still trading.
+   * Owner or active co-manager (`loadOwnedOrCoManagedOr404`, the same gate as
+   * `update`): declare whether the business is still trading.
    *
    * This is the business reporting on itself, so it deliberately does NOT
    * touch `listing.status`, does not write a moderation event, and does not
@@ -2773,8 +2773,9 @@ export class ListingsService {
    * editor offers as a moved business's new home. Same gate as the
    * operating-state write (`loadOwnedOrCoManagedOr404`), and every row passes
    * `successorRefusal`, the rule the write applies. The query only narrows
-   * the rows it reads; the predicate decides. Sorted by name and bounded by
-   * `DEFAULT_LIST_LIMIT`.
+   * the rows it reads (the `movedSuccessorPicker` row of
+   * `LISTING_READ_SURFACES`); the predicate (`movedSuccessor`) decides.
+   * Sorted by name and bounded by `DEFAULT_LIST_LIMIT`.
    */
   async listMovedToCandidates(
     ref: string,
@@ -2784,7 +2785,7 @@ export class ListingsService {
     const coManagedListingIdList =
       await this.coManagers.listingIdsCoManagedBy(userId);
     const coManagedListingIds = new Set(coManagedListingIdList);
-    const liveScope = { status: ListingStatus.Live, isHiddenByOwner: false };
+    const liveScope = listingReadFindWhere('movedSuccessorPicker');
     // The listing itself is left to the predicate (`self`), which keeps the
     // co-managed arm a plain `IN`.
     const rows = await this.listings.find({
@@ -4088,8 +4089,8 @@ export class ListingsService {
   }
 
   /**
-   * Owner-only (`loadOwnedOr404`, the same gate as `update`/`remove`): pause
-   * or resume the listing's appearance in the directory.
+   * Owner or active co-manager (`loadOwnedOrCoManagedOr404`, the same gate as
+   * `update`): pause or resume the listing's appearance in the directory.
    *
    * Distinct from `setOperatingState`, and the two are deliberately not folded
    * together. That one reports on the BUSINESS (is it trading); this one
@@ -4163,7 +4164,8 @@ export class ListingsService {
    * 403 `LISTING_NOT_MANAGER` only on a listing the directory shows. That split
    * is safe because every member can already open a shown listing's page, so
    * the 403 confirms nothing they could not see for themselves. A listing in
-   * review or paused by its team is hidden from members, and there the answer
+   * review, paused by its team or taken down by a moderator is hidden from
+   * members, and there the answer
    * stays the 404 `LISTING_NOT_FOUND`, so refs (a monotonic sequence) still
    * cannot be enumerated through this route.
    *
@@ -4188,7 +4190,16 @@ export class ListingsService {
       !isOwner &&
       !(await this.coManagers.isActiveCoManager(listing.id, userId))
     ) {
-      if (isListingShownInDirectory(listing)) {
+      // Whether the directory shows this listing to members: live, with its
+      // team's pause off and no moderator takedown (the `photoFramingOutsider`
+      // row of `LISTING_READ_SURFACES`; the takedown is one batched-key read).
+      if (
+        await isListingReadable(
+          this.contentModeration,
+          'photoFramingOutsider',
+          listing,
+        )
+      ) {
         throw new ForbiddenException({
           message:
             'Only the owner or an active co-manager of this listing can reposition its photos.',

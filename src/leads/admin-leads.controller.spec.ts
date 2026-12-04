@@ -15,6 +15,7 @@ import { STAFF_ROLES_KEY } from '../auth/decorators/staff-roles.decorator';
 import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
 import { RolesOrStaffGuard } from '../auth/guards/roles-or-staff.guard';
 import { FEATURE_KEY } from '../common/feature.decorator';
+import { staffWorkspaceForbiddenDescription } from '../staff-workspaces/staff-workspaces';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
 import { UserRole } from '../users/entities/user.entity';
@@ -82,6 +83,9 @@ const pathOf = (handlerName: HandlerName): string =>
 const methodOf = (handlerName: HandlerName): RequestMethod =>
   Reflect.getMetadata(METHOD_METADATA, handlerOf(handlerName)) as RequestMethod;
 
+/** The metadata key `@ApiResponse` writes (`DECORATORS.API_RESPONSE`). */
+const SWAGGER_API_RESPONSE_KEY = 'swagger/apiResponse';
+
 describe('AdminLeadsController access', () => {
   const reflector = new Reflector();
 
@@ -140,6 +144,16 @@ describe('AdminLeadsController access', () => {
       }
     },
   );
+
+  it('documents the 403 with the text rendered from the Leads policy', () => {
+    const responses = Reflect.getMetadata(
+      SWAGGER_API_RESPONSE_KEY,
+      AdminLeadsController,
+    ) as Record<string, { description: string }>;
+    expect(responses['403']?.description).toBe(
+      staffWorkspaceForbiddenDescription('leads'),
+    );
+  });
 
   it('carries no feature tag on the class or any handler', () => {
     expect(Reflect.getMetadata(FEATURE_KEY, AdminLeadsController)).toBe(

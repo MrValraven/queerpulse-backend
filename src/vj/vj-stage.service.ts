@@ -2,9 +2,7 @@ import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { vjAckFailure } from './vj.constants';
 import {
-  canonicalVjStageState,
   createVjStageState,
-  isSameVjStageContent,
   VJ_LIMITS,
   vjSetlistFollowState,
   vjSetlistTimerReadPosition,
@@ -30,17 +28,10 @@ import {
   ruleForVjCommand,
   VJ_SELF_STALE_CHECKED_COMMANDS,
 } from './stage/vj-command-rules';
+import { landVjStageChange } from './stage/vj-landing';
 import { vjLibraryChangeState } from './stage/vj-library-effects';
-import {
-  stampVjChangeTimes,
-  vjApplyAtFor,
-  vjAttachApplyAt,
-} from './stage/vj-quantize';
-import {
-  restoredVjStageState,
-  vjRestoreLookups,
-  vjRestoreSetlistRead,
-} from './stage/vj-restore';
+import { vjAttachApplyAt } from './stage/vj-quantize';
+import { adoptVjRestore, vjRestoreLookups } from './stage/vj-restore';
 import {
   EMPTY_VJ_LOOKUP_RESULTS,
   isRecord,
@@ -451,38 +442,16 @@ function pruneOfflineScreens(stage: VjStage, now: number): void {
   }
 }
 
-/** The state without override entries of screens the stage no longer lists
- *  (plan note 22, contract 7.10 last bullet). */
-function withoutDepartedScreenOverrides(
-  state: VjStageState,
-  screens: ReadonlyMap<string, VjScreenEntry>,
-): VjStageState {
-  const overrideScreenIds = Object.keys(state.screenOverrides);
-  if (overrideScreenIds.every((screenId) => screens.has(screenId))) {
-    return state;
-  }
-  return {
-    ...state,
-    screenOverrides: Object.fromEntries(
-      Object.entries(state.screenOverrides).filter(([screenId]) =>
-        screens.has(screenId),
-      ),
-    ),
-  };
-}
-
 /**
- * Contract 7.4 for one accepted change, in order: screens offline past their
- * retention pruned first (plan note 22, so a screen that left the list since
- * the last `listScreens` or sweep loses its override here), the canonical
- * next state, its applyAt, then the overrides of departed screens dropped
- * (after the grid check, so that drop never puts an unrelated change on the
- * beat; the demo keeps the same order), the time stamps (the set list clock
- * included, sequences 3.5), the noop compare, then the pending
- * applyAt, the revision, the timers and the frame. A noop answers applyAt
- * null and leaves the pending applyAt alone. Only the step timer's landing
- * (cause `setlist`) places itself by its scheduled step end. Every landing,
- * a noop included, refreshes `setlistItemIds` from `setlistReads`.
+ * Contract 7.4 for one accepted change: screens offline past their retention
+ * pruned first (plan note 22, so a screen that left the list since the last
+ * `listScreens` or sweep loses its override here), then the pure landing in
+ * `stage/vj-landing.ts` (the canonical next state, its applyAt, the overrides
+ * of departed screens dropped after the grid check, the time stamps, the noop
+ * compare, the revision and the pending applyAt; the demo lands through the
+ * same file), then the timers and the frame. A noop answers applyAt null and
+ * leaves the pending applyAt alone. Every landing, a noop included,
+ * refreshes `setlistItemIds` from `setlistReads`.
  */
 function landVjChange(
   stage: VjStage,
@@ -494,25 +463,15 @@ function landVjChange(
 ): VjAppliedOutcome {
   pruneOfflineScreens(stage, now);
   const previous = stage.state;
-  const proposed = canonicalVjStageState(accepted.nextState);
-  const applyAt = vjApplyAtFor({
+  const landing = landVjStageChange({
     previous,
-    next: proposed,
-    isLookSwitch: accepted.isLookSwitch,
-    isImmediate: accepted.isImmediate,
+    accepted,
     cause,
-    scheduledAt: cause === 'setlist' ? accepted.scheduledAt : null,
     pendingApplyAt: stage.pendingApplyAt,
+    screens: stage.screens,
     now,
   });
-  const stamped = stampVjChangeTimes(
-    previous,
-    withoutDepartedScreenOverrides(proposed, stage.screens),
-    applyAt ?? now,
-    accepted.overlayHideAfterMs,
-    accepted.setlistClock,
-  );
-  if (isSameVjStageContent(previous, stamped)) {
+  if (landing.isNoop) {
     rememberSetlistItemIds(stage, setlistReads);
     stage.timers.sync(previous);
     return {
@@ -521,12 +480,9 @@ function landVjChange(
       frame: null,
     };
   }
-  const applied = canonicalVjStageState({
-    ...stamped,
-    revision: previous.revision + 1,
-    updatedAt: now,
-  });
-  stage.pendingApplyAt = applyAt;
+  const applied = landing.state;
+  const applyAt = landing.applyAt;
+  stage.pendingApplyAt = landing.pendingApplyAt;
   stage.state = applied;
   rememberSetlistItemIds(stage, setlistReads);
   stage.timers.sync(applied);
@@ -1310,27 +1266,22 @@ export class VjStageService implements OnModuleDestroy {
     ) {
       return false;
     }
-    stage.state = canonicalVjStageState(
-      restoredVjStageState(
-        stage.state,
-        input.restoreState,
-        input.restoreReads,
-        now,
-      ),
+    const adoption = adoptVjRestore(
+      stage.state,
+      input.restoreState,
+      input.restoreReads,
+      now,
     );
+    if (adoption === null) {
+      return false;
+    }
+    const { state, setlistRead } = adoption;
+    stage.state = state;
     stage.pendingApplyAt = null;
-    const restoredRead =
-      stage.state.activeSetlistId === null
-        ? null
-        : vjRestoreSetlistRead(input.restoreState, input.restoreReads, now);
-    if (stage.state.activeSetlistId === null || restoredRead === null) {
+    if (state.activeSetlistId === null || setlistRead === null) {
       forgetSetlistItemIds(stage);
     } else {
-      storeSetlistItemIds(
-        stage,
-        stage.state.activeSetlistId,
-        restoredRead.itemIds,
-      );
+      storeSetlistItemIds(stage, state.activeSetlistId, setlistRead.itemIds);
     }
     stage.timers.clear();
     stage.timers.sync(stage.state);

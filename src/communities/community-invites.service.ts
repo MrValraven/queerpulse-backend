@@ -1,9 +1,4 @@
-import {
-  ConflictException,
-  ForbiddenException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, MoreThan, Repository } from 'typeorm';
 import { MemberLookup, MemberRef } from '../common/member-ref';
@@ -32,7 +27,11 @@ import {
   toCommunityPendingInvite,
   toMyCommunityInvite,
 } from './community-invites-response';
-import { resolveStaffCommunity } from './community-staff-access';
+import { communityRefusal } from './community-refusals';
+import {
+  resolveStaffCommunity,
+  resolveStaffCommunityForRead,
+} from './community-staff-access';
 import { CreateCommunityInvitesDto } from './dto/create-community-invites.dto';
 import { ListInviteCandidatesQuery } from './dto/list-invite-candidates.query';
 import { CommunityBan } from './entities/community-ban.entity';
@@ -167,6 +166,7 @@ export class CommunityInvitesService {
       this.members,
       slug,
       inviterUserId,
+      this.contentModeration,
     );
 
     // Dedupe while keeping the caller's order, so the summary reads back in
@@ -325,11 +325,12 @@ export class CommunityInvitesService {
     viewerUserId: string,
     query: ListInviteCandidatesQuery,
   ): Promise<Paginated<MemberRef>> {
-    const { community } = await resolveStaffCommunity(
+    const { community } = await resolveStaffCommunityForRead(
       this.communities,
       this.members,
       slug,
       viewerUserId,
+      this.contentModeration,
     );
     return listInviteCandidates(
       {
@@ -583,15 +584,15 @@ export class CommunityInvitesService {
   async declineMine(inviteId: string, userId: string): Promise<void> {
     const invite = await this.invites.findOne({ where: { id: inviteId } });
     if (!invite) {
-      throw new NotFoundException('Invitation not found');
+      throw communityRefusal('COMMUNITY_INVITATION_NOT_FOUND');
     }
     if (invite.invitedUserId !== userId) {
       // 403, not 404: the caller reached a real invitation id that simply is
       // not theirs, and this endpoint is scoped to the caller either way.
-      throw new ForbiddenException('This invitation is not addressed to you');
+      throw communityRefusal('COMMUNITY_INVITATION_NOT_YOURS');
     }
     if (invite.status !== CommunityInviteStatus.Pending) {
-      throw new ConflictException('This invitation has already been answered');
+      throw communityRefusal('COMMUNITY_INVITATION_ANSWERED');
     }
     invite.status = CommunityInviteStatus.Declined;
     invite.respondedAt = new Date();
@@ -617,11 +618,12 @@ export class CommunityInvitesService {
     slug: string,
     actorUserId: string,
   ): Promise<{ items: CommunityPendingInviteDTO[] }> {
-    const { community } = await resolveStaffCommunity(
+    const { community } = await resolveStaffCommunityForRead(
       this.communities,
       this.members,
       slug,
       actorUserId,
+      this.contentModeration,
     );
     const invites = await whereInviteIsLive(
       this.invites
@@ -692,12 +694,13 @@ export class CommunityInvitesService {
       this.members,
       slug,
       actorUserId,
+      this.contentModeration,
     );
     const invite = await this.invites.findOne({
       where: { id: inviteId, communityId: community.id },
     });
     if (!invite) {
-      throw new NotFoundException('Invitation not found');
+      throw communityRefusal('COMMUNITY_INVITATION_NOT_FOUND');
     }
     const claim = await this.invites
       .createQueryBuilder()
@@ -713,7 +716,7 @@ export class CommunityInvitesService {
       })
       .execute();
     if (claim.affected === 0) {
-      throw new ConflictException('This invitation has already been answered');
+      throw communityRefusal('COMMUNITY_INVITATION_ANSWERED');
     }
   }
 

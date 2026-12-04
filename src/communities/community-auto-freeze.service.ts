@@ -15,12 +15,10 @@ import {
 import { REPORT_CREATED, ReportCreatedEvent } from '../reports/report.events';
 import { Event as Gathering } from '../events/entities/event.entity';
 import { EventPhoto } from '../events/entities/event-photo.entity';
+import { ROSTER_TIER_ROLES } from './community-act-gate';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
 import { GovernanceLogAction } from './entities/community-governance-log.entity';
-import {
-  CommunityMember,
-  RosterRole,
-} from './entities/community-member.entity';
+import { CommunityMember } from './entities/community-member.entity';
 import { CommunityPostReply } from './entities/community-post-reply.entity';
 import { CommunityPost } from './entities/community-post.entity';
 import { Community, CommunityFrozenReason } from './entities/community.entity';
@@ -232,7 +230,7 @@ export class CommunityAutoFreezeService {
       const staff = await this.members.find({
         where: {
           communityId: community.id,
-          role: In([RosterRole.Owner, RosterRole.Mod]),
+          role: In([...ROSTER_TIER_ROLES.staff]),
         },
         select: { userId: true },
       });

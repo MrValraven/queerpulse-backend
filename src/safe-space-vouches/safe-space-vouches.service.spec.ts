@@ -1,10 +1,12 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Repository } from 'typeorm';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import {
   Listing,
   ListingStatus,
   SafeSpaceStatus,
 } from '../listings/entities/listing.entity';
+import { ADULT_LISTING_CATEGORY_SLUG } from '../listings/listing-categories';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SafeSpaceNomination } from '../safe-space-nominations/entities/safe-space-nomination.entity';
@@ -27,7 +29,7 @@ function makeListing(overrides: Partial<Listing> = {}): Listing {
   } as Listing;
 }
 
-function build(listing: Listing) {
+function build(listing: Listing | null, isTakenDown = false) {
   const memberVouches = {
     findOne: jest.fn().mockResolvedValue(null),
     insert: jest.fn().mockResolvedValue(undefined),
@@ -45,14 +47,69 @@ function build(listing: Listing) {
   const nominations = {
     count: jest.fn().mockResolvedValue(0),
   };
+  const statesForAnyType = jest.fn(
+    (_subjectTypes: readonly string[], subjectIds: readonly string[]) =>
+      Promise.resolve(
+        new Map(
+          subjectIds.map((subjectId) => [
+            subjectId,
+            { hidden: isTakenDown, removed: false },
+          ]),
+        ),
+      ),
+  );
+  const contentModeration = { statesForAnyType, stateFor: jest.fn() };
   const service = new SafeSpaceVouchesService(
     memberVouches as unknown as Repository<SafeSpaceMemberVouch>,
     listings as unknown as Repository<Listing>,
     notifications as unknown as NotificationsService,
     nominations as unknown as Repository<SafeSpaceNomination>,
+    contentModeration as unknown as ContentModerationService,
   );
   return { service, memberVouches, listings, notifications, nominations };
 }
+
+describe('SafeSpaceVouchesService space resolution', () => {
+  it('refuses a vouch on a taken-down space like a missing one, and records nothing', async () => {
+    const takenDown = build(makeListing(), true);
+    const missing = build(null);
+
+    const takenDownError = await takenDown.service
+      .createVouch('voucher-1', 'casa-aberta')
+      .catch((error: unknown) => error);
+    const missingError = await missing.service
+      .createVouch('voucher-1', 'casa-aberta')
+      .catch((error: unknown) => error);
+
+    expect(takenDownError).toBeInstanceOf(NotFoundException);
+    expect(missingError).toBeInstanceOf(NotFoundException);
+    expect((takenDownError as NotFoundException).getResponse()).toEqual(
+      (missingError as NotFoundException).getResponse(),
+    );
+    expect(takenDown.memberVouches.insert).not.toHaveBeenCalled();
+    expect(takenDown.notifications.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses withdrawing a vouch on a taken-down space like a missing one', async () => {
+    const { service, memberVouches } = build(makeListing(), true);
+
+    await expect(
+      service.withdrawVouch('voucher-1', 'casa-aberta'),
+    ).rejects.toThrow(new NotFoundException('Safe space not found'));
+    expect(memberVouches.update).not.toHaveBeenCalled();
+  });
+
+  it('accepts a vouch on an 18+ space, as the safe-space detail page opens it', async () => {
+    const { service, memberVouches } = build(
+      makeListing({ cats: [ADULT_LISTING_CATEGORY_SLUG] }),
+    );
+
+    await expect(
+      service.createVouch('voucher-1', 'casa-aberta'),
+    ).resolves.toEqual({ vouchCount: 1 });
+    expect(memberVouches.insert).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('SafeSpaceVouchesService.createVouch', () => {
   it('notifies the space OWNER with a SafeSpaceVouch, and never the voucher', async () => {

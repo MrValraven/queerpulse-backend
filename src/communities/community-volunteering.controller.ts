@@ -3,7 +3,6 @@ import {
   Controller,
   Get,
   Injectable,
-  NotFoundException,
   Param,
   UseGuards,
 } from '@nestjs/common';
@@ -25,6 +24,7 @@ import { Feature } from '../common/feature.decorator';
 import { isFeatureLaunched } from '../launchedFeatures';
 import { COMMUNITY_OPPORTUNITIES_LIMIT } from '../volunteering/volunteering.service';
 import { CommunityPublicService } from './community-public.service';
+import { communityRefusal } from './community-refusals';
 import { CommunityOpportunitiesResponse } from './community-volunteering-response';
 
 /**
@@ -32,8 +32,9 @@ import { CommunityOpportunitiesResponse } from './community-volunteering-respons
  * `GoTogetherLaunchGuard`. `@Feature('volunteering')` lets the global
  * `LaunchedFeaturesGuard` 404 the route while volunteering is off; that guard
  * reads a single key, so this one adds the `communities` half. With
- * communities switched off the route answers the same 404 the global guard
- * gives, so a community slug stays unconfirmable.
+ * communities switched off the route answers a 404 with the global guard's
+ * message, coded `COMMUNITY_FEATURE_UNAVAILABLE`. Neither answer reads the
+ * slug, so a community slug stays unconfirmable.
  *
  * Bound with `@UseGuards` after `ActiveMemberGuard`, so a signed-out caller
  * sees 401 before 404, which reveals strictly less.
@@ -42,7 +43,7 @@ import { CommunityOpportunitiesResponse } from './community-volunteering-respons
 export class CommunitiesLaunchGuard implements CanActivate {
   canActivate(): boolean {
     if (isFeatureLaunched('communities')) return true;
-    throw new NotFoundException('This feature is not available yet.');
+    throw communityRefusal('COMMUNITY_FEATURE_UNAVAILABLE');
   }
 }
 

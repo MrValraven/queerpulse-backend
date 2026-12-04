@@ -244,6 +244,7 @@ describe('listing photo framing', () => {
     getRepository: jest.Mock;
   };
   let dataSource: { query: jest.Mock; transaction: jest.Mock };
+  let contentModeration: { statesForAnyType: jest.Mock };
   let coManagers: {
     isActiveCoManager: jest.Mock;
     listingIdsCoManagedBy: jest.Mock;
@@ -286,6 +287,9 @@ describe('listing photo framing', () => {
       );
 
   beforeEach(async () => {
+    contentModeration = {
+      statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+    };
     listings = {
       findOne: jest.fn(),
       save: jest.fn((value: Listing) => Promise.resolve(value)),
@@ -387,9 +391,7 @@ describe('listing photo framing', () => {
         },
         {
           provide: ContentModerationService,
-          useValue: {
-            statesForAnyType: jest.fn().mockResolvedValue(new Map()),
-          },
+          useValue: contentModeration,
         },
       ],
     }).compile();
@@ -774,6 +776,26 @@ describe('listing photo framing', () => {
         expect(lockedReads()).toEqual([]);
       },
     );
+
+    it('answers 404 LISTING_NOT_FOUND to a member outside the team when a moderator took the listing down (R3-12)', async () => {
+      storeListing(listingWithGallery());
+      contentModeration.statesForAnyType.mockResolvedValue(
+        new Map([['lux-cafe', { hidden: true, removed: false }]]),
+      );
+
+      const failure = await failureOf(
+        service.updatePhotoFraming(
+          LISTING_REF,
+          STRANGER_ID,
+          framingBody({ image: FRONT_KEY, framing: SAVED_FRAMING }),
+        ),
+      );
+
+      expect(failure).toBeInstanceOf(NotFoundException);
+      expect(reasonCodeOf(failure)).toBe('LISTING_NOT_FOUND');
+      expect(transactionManager.update).not.toHaveBeenCalled();
+      expect(lockedReads()).toEqual([]);
+    });
 
     it('answers 409 LISTING_NOT_LIVE to the owner of a listing in review', async () => {
       storeListing(

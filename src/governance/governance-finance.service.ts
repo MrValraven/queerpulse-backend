@@ -1,9 +1,4 @@
-import {
-  BadRequestException,
-  ConflictException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Not, Repository } from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
@@ -30,6 +25,7 @@ import {
 } from './admin-finance-response';
 import { OpenFinanceQuarterDto } from './dto/open-finance-quarter.dto';
 import { UpdateAdminFinancesDto } from './dto/update-admin-finances.dto';
+import { governanceRefusal } from './governance-refusals';
 import {
   GovernanceFinanceResponseDTO,
   isEnteredByPeople,
@@ -90,7 +86,7 @@ export class GovernanceFinanceService {
         where: { quarter, ...ENTERED_BY_PEOPLE_WHERE },
       });
       if (!report) {
-        throw new NotFoundException('Governance finance report not found');
+        throw governanceRefusal('GOVERNANCE_FINANCE_REPORT_NOT_FOUND');
       }
       return toGovernanceFinanceResponse(report);
     }
@@ -128,9 +124,9 @@ export class GovernanceFinanceService {
       // Two admins opening the same quarter at once: both pass the lookup
       // below and one loses on the unique index. Same answer as the lookup.
       if (isUniqueViolation(error, 'UQ_governance_finance_report_quarter')) {
-        throw new ConflictException(
-          `A finance report for ${dto.quarter} already exists`,
-        );
+        throw governanceRefusal('GOVERNANCE_FINANCE_QUARTER_EXISTS', {
+          quarter: dto.quarter,
+        });
       }
       throw error;
     }
@@ -146,23 +142,23 @@ export class GovernanceFinanceService {
         where: { quarter: dto.quarter },
       });
       if (existing) {
-        throw new ConflictException(
-          `A finance report for ${dto.quarter} already exists`,
-        );
+        throw governanceRefusal('GOVERNANCE_FINANCE_QUARTER_EXISTS', {
+          quarter: dto.quarter,
+        });
       }
       const [newest] = await manager.find(GovernanceFinanceReport, {
         order: { quarter: 'DESC' },
         take: 1,
       });
       if (newest && newest.quarter.localeCompare(dto.quarter) > 0) {
-        throw new BadRequestException(
-          `Open a quarter after ${newest.quarter}, the newest report`,
-        );
+        throw governanceRefusal('GOVERNANCE_FINANCE_QUARTER_OUT_OF_ORDER', {
+          quarter: newest.quarter,
+        });
       }
       if (newest && !isEnteredByPeople(newest)) {
-        throw new ConflictException(
-          `Enter every headline figure for ${newest.quarter} before opening the next quarter`,
-        );
+        throw governanceRefusal('GOVERNANCE_FINANCE_HEADLINES_MISSING', {
+          quarter: newest.quarter,
+        });
       }
 
       const opened = await manager.save(
@@ -237,7 +233,7 @@ export class GovernanceFinanceService {
         take: 1,
       });
       if (!report) {
-        throw new NotFoundException('No governance finance report to edit');
+        throw governanceRefusal('GOVERNANCE_FINANCE_NOTHING_TO_EDIT');
       }
 
       const auditRows: GovernanceFinanceChange[] = [];

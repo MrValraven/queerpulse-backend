@@ -1,4 +1,4 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { ConflictException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { PAGE_SIZE } from '../common/pagination';
@@ -222,11 +222,24 @@ describe('AdminCommunitySpaceRequestsService', () => {
       expect(adminCommunities.updateSettings).not.toHaveBeenCalled();
     });
 
-    it('404s an unknown request', async () => {
+    it('404s an unknown request with COMMUNITY_ADMIN_SPACE_REQUEST_NOT_FOUND', async () => {
       requests.findOne.mockResolvedValue(null);
       await expect(
         service.approve('missing', 'admin-1', UserRole.Admin),
-      ).rejects.toBeInstanceOf(NotFoundException);
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_ADMIN_SPACE_REQUEST_NOT_FOUND' },
+      });
+    });
+
+    it('404s with the COMMUNITY_NOT_FOUND code when the request points at a missing community', async () => {
+      communities.findOne.mockResolvedValue(null);
+      await expect(
+        service.approve('space-request-1', 'admin-1', UserRole.Admin),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
     });
   });
 

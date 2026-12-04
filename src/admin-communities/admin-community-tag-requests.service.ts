@@ -1,6 +1,7 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { communityRefusal } from '../communities/community-refusals';
 import {
   CommunityTagRequest,
   CommunityTagRequestStatus,
@@ -113,7 +114,7 @@ export class AdminCommunityTagRequestsService {
     const isPlatformStaffReader = isPlatformStaffTier(actorRole);
     const request = await this.tagRequests.findOne({ where: { id } });
     if (!request) {
-      throw new NotFoundException('Tag request not found');
+      throw communityRefusal('COMMUNITY_ADMIN_TAG_REQUEST_NOT_FOUND');
     }
 
     request.status = CommunityTagRequestStatus.Resolved;

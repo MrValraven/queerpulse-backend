@@ -17,12 +17,14 @@ interface DroppedTaskAssignmentRow {
  * Cultural Production: what losing access ends. Every task the user was
  * assigned to drops them, in one statement inside the caller's transaction.
  *
- * `AdminMembersService.updateRole` calls it when a member leaves the staff
- * tier, and `revokeStaffRole` when `cultural_producer` or
- * `music_manager_producer` goes below the staff tier. The DELETE re-checks
- * access in the same statement, so a call for someone who still has access
- * (the other grant remains, or the person is still in the staff tier) changes
- * nothing.
+ * The staff workspace dispatcher `endLostStaffWorkspaceAccess`
+ * (`src/staff-workspaces/staff-workspace-access-lost.ts`) calls it when a
+ * change ends access by the Cultural Production policy:
+ * `AdminMembersService.updateRole` when a member leaves the staff tier, and
+ * `revokeStaffRole` when one of its grants goes
+ * below the staff tier. The DELETE re-checks access in the same statement, so
+ * a call for someone who still has access (the other grant remains, or the
+ * person is still in the staff tier) changes nothing.
  *
  * There is no lock read before the DELETE: this hook inserts nothing, so it
  * never needs a key share lock on `cultural_tasks`, and an unassign (task

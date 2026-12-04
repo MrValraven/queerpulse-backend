@@ -50,8 +50,6 @@ import {
 } from '../communities/entities/community-member.entity';
 import { Community } from '../communities/entities/community.entity';
 import { topLevelOnly } from '../communities/subcommunity-rules';
-import { dropLeadAssignmentsOfUser } from '../leads/lead-assignee-access';
-import { dropCulturalTaskAssignmentsOfUser } from '../cultural-production/cultural-task-assignee-access';
 import { Invite, InviteStatus } from '../membership/entities/invite.entity';
 import { ModAuditLog } from '../moderation/entities/mod-audit-log.entity';
 import { promotionTargetRestricted } from '../moderation/enforcement-refusals';
@@ -62,6 +60,7 @@ import {
   ReportSubjectType,
 } from '../reports/entities/report.entity';
 import { foldedHaystack, foldedSearchTerm } from '../search/search-text';
+import { endLostStaffWorkspaceAccess } from '../staff-workspaces/staff-workspace-access-lost';
 import { Profile } from '../users/entities/profile.entity';
 import { User, UserRole, UserStatus } from '../users/entities/user.entity';
 import { UserStaffRole } from '../users/entities/user-staff-role.entity';
@@ -80,6 +79,7 @@ import {
   toAdminMemberDetail,
   toAdminMemberRole,
   toFlaggedMember,
+  AdminMemberCommunityRole,
   AdminMemberDetailDTO,
   AdminMemberInviteAccessDTO,
   AdminMemberListDTO,
@@ -108,6 +108,15 @@ export const INVITE_ACCESS_CHANGED_ACTION = 'invite_access_changed';
 
 /** The `filter: 'new'` window on `list()` — "joined in the last week". */
 const NEW_MEMBER_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Every roster role's label on the admin member detail. A complete map, so a
+ *  new `RosterRole` fails the build here until it gets a label. */
+const ROSTER_ROLE_LABEL: Record<RosterRole, AdminMemberCommunityRole> = {
+  [RosterRole.Owner]: 'owner',
+  [RosterRole.CoOwner]: 'co_owner',
+  [RosterRole.Mod]: 'mod',
+  [RosterRole.Member]: 'member',
+};
 
 /** The audit action the trust-network inspector's Cite writes
  *  (`AdminMemberModerationService.citeMember`). SEC-31 keeps it off the cited
@@ -1049,19 +1058,15 @@ export class AdminMembersService {
         }),
       );
 
-      // Leads: leaving the Admin tier ends Leads access unless the member
-      // holds the music_manager_producer grant (the hook re-checks), and
-      // every lead assignment goes with it in this transaction.
-      if (previousRole === UserRole.Admin && targetRole !== UserRole.Admin) {
-        await dropLeadAssignmentsOfUser(manager, targetUserId);
-      }
-
-      // Cultural Production: leaving the staff tier ends access unless the
-      // member holds one of its two grants (the hook re-checks), and every
-      // task assignment goes with it in this transaction.
-      if (previousRole !== UserRole.Member && targetRole === UserRole.Member) {
-        await dropCulturalTaskAssignmentsOfUser(manager, targetUserId);
-      }
+      // Staff workspaces (Leads, Cultural Production): each workspace whose
+      // access this tier change ended drops the member's assignments in this
+      // transaction. The hooks re-check access, so a grant that still opens
+      // the workspace keeps them.
+      await endLostStaffWorkspaceAccess(manager, targetUserId, {
+        kind: 'tierChanged',
+        fromTier: previousRole,
+        toTier: targetRole,
+      });
 
       // A moderator or admin can't sit as a co-host on a house Music event,
       // so a move up into either tier ends every such seat the member holds.
@@ -1372,25 +1377,15 @@ export class AdminMembersService {
         );
       }
 
-      // Leads: losing the music_manager_producer grant ends Leads access
-      // below the Admin tier, and every lead assignment goes with it in this
-      // transaction. Runs on a no-op revoke too; the hook re-checks access.
-      if (
-        role === 'music_manager_producer' &&
-        targetUser.role !== UserRole.Admin
-      ) {
-        await dropLeadAssignmentsOfUser(manager, targetUserId);
-      }
-
-      // Cultural Production: losing cultural_producer or music_manager_producer
-      // below the staff tier ends access unless the other grant remains (the
-      // hook re-checks), and every task assignment goes with it.
-      if (
-        (role === 'cultural_producer' || role === 'music_manager_producer') &&
-        targetUser.role === UserRole.Member
-      ) {
-        await dropCulturalTaskAssignmentsOfUser(manager, targetUserId);
-      }
+      // Staff workspaces (Leads, Cultural Production): each workspace whose
+      // access this revoke ended drops the member's assignments in this
+      // transaction. Runs on a no-op revoke too; the hooks re-check access,
+      // so another grant that still opens the workspace keeps them.
+      await endLostStaffWorkspaceAccess(manager, targetUserId, {
+        kind: 'grantRevoked',
+        grant: role,
+        holderTier: targetUser.role,
+      });
 
       const holdings = await grants.find({
         where: { userId: targetUserId },
@@ -1835,10 +1830,8 @@ export class AdminMembersService {
     return staffRolesByUserId;
   }
 
-  private toRosterRoleLabel(role: RosterRole): 'owner' | 'mod' | 'member' {
-    if (role === RosterRole.Owner) return 'owner';
-    if (role === RosterRole.Mod) return 'mod';
-    return 'member';
+  private toRosterRoleLabel(role: RosterRole): AdminMemberCommunityRole {
+    return ROSTER_ROLE_LABEL[role];
   }
 
   /** `null` actorId means the acting moderator erased their account (see

@@ -29,11 +29,16 @@ import {
   ListingEditSuggestion,
   ListingEditSuggestionStatus,
 } from './entities/listing-edit-suggestion.entity';
-import { Listing, ListingStatus } from './entities/listing.entity';
+import { Listing } from './entities/listing.entity';
 import {
   ListingModerationAction,
   ListingModerationEvent,
 } from './entities/listing-moderation-event.entity';
+import {
+  isListingReadable,
+  listingReadFindWhere,
+} from './listing-read-surfaces';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { EditSuggestionDTO, toEditSuggestionDTO } from './listing-response';
 import {
   AcceptedSuggestionTarget,
@@ -180,18 +185,19 @@ export class ListingEditSuggestionsService {
     private readonly coManagers: Repository<ListingCoManager>,
     private readonly notifications: NotificationsService,
     private readonly adminQueueNotifications: AdminQueueNotificationsService,
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
-   * Keyed by the listing's public `slug`, NOT `ref` — this is a non-owner
-   * action reached from the public `/local/directory/:slug` detail page,
-   * which only ever has the `slug` (`ref` is exposed solely on the
-   * owner-scoped `ListingDTO`, 403'd for a non-owner). Mirrors
+   * Keyed by the listing's public `slug`, since this is a non-owner action
+   * reached from the `/local/directory/:slug` detail page, which only
+   * ever has the `slug` (`ref` is exposed solely on the owner-scoped
+   * `ListingDTO`, 403'd for a non-owner). Mirrors
    * `DirectoryService.addReview`'s identical slug-keyed, `Live`-only lookup
-   * (`loadLiveOr404` below) — a non-live listing has no public detail page to
-   * suggest an edit from.
+   * (`loadLiveOr404` below): a listing the detail page does not open (not
+   * live, paused or taken down) has no page to suggest an edit from.
    *
-   * Any active member may submit — this is a non-owner correction, so unlike
+   * Any active member may submit. This is a non-owner correction, so unlike
    * every `:ref` mutation on `ListingsController` there is no `assertOwner`
    * gate here. The one exception: the owner themself is blocked (below),
    * since they can already PATCH the listing directly and a self-suggestion
@@ -614,8 +620,9 @@ export class ListingEditSuggestionsService {
    * a `javascript:`/`data:` URL can never be stored, and this path used to
    * bypass it entirely: `message` is 2000 chars of unvalidated free text, so a
    * phishing or scripting URL, or a 2000-char blob in the `address` a map pin
-   * and JSON-LD are built from, reached the CDN-cached public detail page the
-   * moment a moderator clicked accept on a plausible-looking row.
+   * and JSON-LD are built from, reached the members-only detail page (served
+   * `private, no-store`, so no shared cache holds a copy) the moment a
+   * moderator clicked accept on a plausible-looking row.
    *
    * A rejected value skips the column write and is logged; the queue row still
    * resolves and the owner is still notified with the raw message, so the
@@ -797,19 +804,27 @@ export class ListingEditSuggestionsService {
     });
   }
 
-  /** Mirrors `DirectoryService.loadLiveOr404` exactly (slug + `Live` status +
-   * not owner-paused) — kept as a local copy rather than a shared import since
-   * `DirectoryService` doesn't export it, matching how
-   * `ListingsService.loadOr404` (by `ref`) stays private/file-local too.
+  /** The `editSuggestion` row of `LISTING_READ_SURFACES`: it mirrors the live,
+   * shown and takedown facts of `DirectoryService.loadLiveOr404` (the
+   * `listingDetail` row). Live and shown run in the find, the takedown on the
+   * loaded row, and a taken-down listing answers the same 404 as a missing
+   * one. Kept file-local, as `ListingsService.loadOr404` (by `ref`) is.
    *
-   * Suggestions come from the public detail page, so a listing that page 404s
-   * has to 404 here too: a member cannot be suggesting an edit to a listing
-   * they have no way of reading. */
+   * Suggestions come from the detail page, so a listing that page 404s has to
+   * 404 here too: a member cannot be suggesting an edit to a listing they
+   * have no way of reading. */
   private async loadLiveOr404(slug: string): Promise<Listing> {
     const listing = await this.listings.findOne({
-      where: { slug, status: ListingStatus.Live, isHiddenByOwner: false },
+      where: { slug, ...listingReadFindWhere('editSuggestion') },
     });
-    if (!listing) {
+    if (
+      !listing ||
+      !(await isListingReadable(
+        this.contentModeration,
+        'editSuggestion',
+        listing,
+      ))
+    ) {
       throw new NotFoundException('Listing not found');
     }
     return listing;

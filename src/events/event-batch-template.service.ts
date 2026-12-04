@@ -1,6 +1,8 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
+  HttpException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -273,12 +275,18 @@ export class EventBatchTemplateService {
         communityDropped: null,
       };
     } catch (failure) {
+      // An archived community answers 409 and a taken-down one answers its
+      // staff 403 `COMMUNITY_TAKEN_DOWN`: neither can host the event, so both
+      // read as unavailable. Any other 403 means the caller is not staff.
       const reason =
-        failure instanceof ForbiddenException
-          ? 'notModerator'
-          : failure instanceof NotFoundException
-            ? 'unavailable'
-            : null;
+        failure instanceof ConflictException ||
+        refusalCodeOf(failure) === 'COMMUNITY_TAKEN_DOWN'
+          ? 'unavailable'
+          : failure instanceof ForbiddenException
+            ? 'notModerator'
+            : failure instanceof NotFoundException
+              ? 'unavailable'
+              : null;
       if (reason === null) throw failure;
       return {
         community: null,
@@ -368,4 +376,14 @@ export function toEventBatchTemplateView(
     allowWaitlist: template.allowWaitlist,
     showAttendeeCount: template.showAttendeeCount,
   };
+}
+
+/** The reason code a coded refusal carries, or null for any other failure. */
+function refusalCodeOf(failure: unknown): string | null {
+  if (!(failure instanceof HttpException)) return null;
+  const body = failure.getResponse();
+  if (typeof body !== 'object' || body === null || !('code' in body)) {
+    return null;
+  }
+  return typeof body.code === 'string' ? body.code : null;
 }

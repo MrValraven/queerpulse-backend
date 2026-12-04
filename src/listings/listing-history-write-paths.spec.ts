@@ -249,6 +249,13 @@ describe('listing history write paths', () => {
             provide: AdminQueueNotificationsService,
             useValue: { announce: jest.fn().mockResolvedValue(undefined) },
           },
+          // `loadLiveOr404` reads the takedown (R3-07); `resolve` never calls it.
+          {
+            provide: ContentModerationService,
+            useValue: {
+              statesForAnyType: jest.fn().mockResolvedValue(new Map()),
+            },
+          },
         ],
       }).compile();
       service = module.get(ListingEditSuggestionsService);

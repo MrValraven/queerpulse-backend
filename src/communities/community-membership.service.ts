@@ -1,14 +1,17 @@
-import {
-  ForbiddenException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Not, Repository } from 'typeorm';
 import { toImageUrlByReference } from '../common/image-url';
 import { communityAvatarPhotoReference } from '../storage/public-media-reference';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import {
+  ROSTER_TIER_ROLES,
+  enforceCommunityAct,
+  isRoleInTier,
+} from './community-act-gate';
 import { assertCommunityInteriorReadable } from './community-read-gate';
+import { communityRefusal } from './community-refusals';
+import { communityTakedownProbe } from './community-staff-access';
 import {
   CommunityMember,
   RosterRole,
@@ -25,25 +28,6 @@ import { resolveEffectiveRole } from './subcommunity-rules';
 // pattern (report `subjectId` is a varchar carrying anything).
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/**
- * The roster roles that carry standing to speak or act for a community, as
- * opposed to merely belonging to it. `CoOwner` sits here alongside `Owner`
- * because a co-owner holds owner-level powers by design: leaving it out would
- * silently refuse a co-owner in every cross-feature caller of this service
- * (volunteering's `communitySlug` link, the events audience gate, moderation's
- * community-mod dismiss carve-out) while the communities module itself let
- * them through, which is the worst kind of permission drift.
- *
- * The three owner-only powers (transferring ownership, archiving, and changing
- * another owner's or co-owner's role) are enforced in `CommunitiesService` and
- * deliberately do NOT read this list.
- */
-const STANDING_ROLES: readonly RosterRole[] = [
-  RosterRole.Owner,
-  RosterRole.CoOwner,
-  RosterRole.Mod,
-];
 
 /**
  * A community's display fields plus what the private-naming rule and the
@@ -87,22 +71,19 @@ export class CommunityMembershipService {
    * Resolve a community by slug and assert the given user is on its roster.
    * A missing or archived community 404s (existence isn't leaked); a
    * resolved-but-non-member caller gets a 403, except on a `private`
-   * community, where it gets the same 404 (see
-   * `assert404IfPrivateOutsiderOfCommunity`). Returns the community's id for
-   * the caller to scope its own write with.
+   * community, where it gets the same 404 (SEC-41, the act gate's private
+   * outsider check). Returns the community's id for the caller to scope its
+   * own write with.
    */
   async assertMemberBySlug(slug: string, userId: string): Promise<string> {
     const community = await this.communities.findOne({
       where: { slug, archivedAt: IsNull() },
     });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     const role = await this.effectiveRole(community, userId);
-    this.assert404IfPrivateOutsiderOfCommunity(community, role);
-    if (role === null) {
-      throw new ForbiddenException('Only roster members can do that');
-    }
+    await enforceCommunityAct('actAsMember', { community, role });
     return community.id;
   }
 
@@ -112,8 +93,11 @@ export class CommunityMembershipService {
    * filter (PRD-412). READ-ONLY callers only: a member of a community that
    * gets archived keeps reading material that was already theirs (the
    * community pulse's gatherings/threads/opportunities lanes are the first
-   * caller). Every WRITE-side caller keeps `assertMemberBySlug`, which still
-   * 404s an archived community.
+   * caller). Write paths do not use this method. Staff, board and forum
+   * writes go through the act gate (`enforceCommunityAct`), which answers an
+   * archived community 409 `COMMUNITY_ARCHIVED` (D1). `assertMemberBySlug`
+   * stays for the member-tier calls that load the community live (joins,
+   * card programs, creator drafts) and 404s an archived one.
    *
    * ENG-426 follow-up: also runs the takedown closure
    * `assertCommunityInteriorReadable` applies to posts, replies and the
@@ -130,7 +114,7 @@ export class CommunityMembershipService {
   ): Promise<string> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     const role = await this.effectiveRole(community, userId);
     await assertCommunityInteriorReadable({
@@ -139,76 +123,123 @@ export class CommunityMembershipService {
       communities: this.communities,
       contentModeration: this.contentModeration,
     });
-    this.assert404IfPrivateOutsiderOfCommunity(community, role);
-    if (role === null) {
-      throw new ForbiddenException('Only roster members can do that');
-    }
+    await enforceCommunityAct('readAsMember', { community, role });
     return community.id;
   }
 
   /**
-   * Resolve a community by slug and assert the given user owns or moderates
-   * it. Same 404/403 shape as `assertMemberBySlug`, but a resolved-and-member
-   * caller who is only a plain `Member` still gets a 403 — for callers that
-   * let a member attribute something they're posting to a community (e.g.
-   * volunteering's `communitySlug` link), which should require standing to
-   * speak for that community, not just membership in it.
+   * Resolve a community by slug and assert the given user holds a staff role
+   * in it: owner, co-owner or moderator, the act gate's `staff` tier (the
+   * `speakForCommunity` act). For staff WRITES from other features: events,
+   * volunteering's `communitySlug` link, membership card writes, space
+   * creation. Attributing something to a community needs standing to speak
+   * for it, and a co-owner holds that standing by design.
    *
-   * A plain `Member` of a `private` community therefore keeps its 403: the
-   * existence guard below turns on having NO roster row at all, never on the
-   * role, and somebody already on the roster knows the community is there.
+   *  - 404 `COMMUNITY_NOT_FOUND` for an unknown slug, for a non-staff caller
+   *    of a taken-down community (checked first, R3-09), and for a caller off
+   *    the roster of a `private` community (SEC-41).
+   *  - 403 `COMMUNITY_TAKEN_DOWN` for staff of a taken-down community (D3).
+   *  - 403 `COMMUNITY_STAFF_ROLE_REQUIRED` for a plain member and for a
+   *    caller off the roster of any other tier (D4).
+   *  - 409 `COMMUNITY_ARCHIVED` for staff of an archived community (D1).
+   *
+   * A plain `Member` of a `private` community keeps its 403: the act gate's
+   * private 404 fires only for a caller with no role at all, and somebody
+   * already on the roster knows the community is there.
    */
   async assertOwnerOrModBySlug(slug: string, userId: string): Promise<string> {
+    const community = await this.communities.findOne({ where: { slug } });
+    if (!community) {
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
+    }
+    const role = await this.effectiveRole(community, userId);
+    await enforceCommunityAct('speakForCommunity', {
+      community,
+      role,
+      isTakenDown: communityTakedownProbe(this.contentModeration, community),
+    });
+    return community.id;
+  }
+
+  /**
+   * Resolve a live community by slug and assert the given user holds a staff
+   * role in it, for a staff READ from another feature (insights, space
+   * request status, the card holder list, card scan counts): the
+   * `readAsStaff` act.
+   *
+   *  - 404 `COMMUNITY_NOT_FOUND` for an unknown or archived slug, for a
+   *    non-staff caller of a taken-down community (checked first, R3-09), and
+   *    for a caller off the roster of a `private` community (SEC-41).
+   *  - 403 `COMMUNITY_STAFF_ROLE_REQUIRED` for anyone else off the staff
+   *    tier.
+   *
+   * Staff keep reading a taken-down community, the board's rule.
+   */
+  async assertStaffForReadBySlug(
+    slug: string,
+    userId: string,
+  ): Promise<string> {
     const community = await this.communities.findOne({
       where: { slug, archivedAt: IsNull() },
     });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     const role = await this.effectiveRole(community, userId);
-    this.assert404IfPrivateOutsiderOfCommunity(community, role);
-    if (role === null || !STANDING_ROLES.includes(role)) {
-      throw new ForbiddenException(
-        'Only the community owner or a moderator can do that',
-      );
-    }
+    await enforceCommunityAct('readAsStaff', {
+      community,
+      role,
+      isTakenDown: communityTakedownProbe(this.contentModeration, community),
+    });
     return community.id;
   }
 
   /**
-   * The existence-oracle guard both `*BySlug` asserts run between resolving
-   * the roster row and refusing the caller: a `private` community plus NO
-   * roster row answers 404, the same 404 an unknown slug produces, so one
-   * request per guessed slug can no longer confirm that a private community
-   * is there. Without it a real private slug answered 403 where an unknown
-   * slug answered 404, and the difference between those two responses IS the
-   * disclosure a `private` tier exists to prevent.
+   * Resolve a community by slug and assert the given user may open a new
+   * forum thread in it (the `contributeToForum` act). Returns the
+   * community's id.
    *
-   * Mirrors `CommunitiesService.assert404IfPrivateOutsider`, which does the
-   * same job for the `loadOr404` call sites inside the communities module;
-   * this service is the shared door the other feature modules (events, forum,
-   * volunteering, membership cards, community pulse) come through, so the rule
-   * has to be enforced at both.
-   *
-   * Two deliberate limits:
-   *
-   *  - the test is "no effective role at all" and never which role. A plain
-   *    `Member` refused by `assertOwnerOrModBySlug` still gets a 403, because
-   *    a member already knows the community exists and a 404 would only
-   *    confuse them. Parent staff reaching a private space through an
-   *    inherited role count as knowing it exists too.
-   *  - only `private` is gated. A `request`- or `invite`-tier community is
-   *    listed in discover and carries its tier on its card, so its existence
-   *    is not the secret and a 403 there is the correct, more useful answer
-   *    (see `isGatedTier` and `membersOnlyException` in `./community-gate`).
+   *  - 404 `COMMUNITY_NOT_FOUND` for an unknown slug, for a non-staff caller
+   *    of a taken-down community, and for a caller off the roster of a
+   *    `private` community (SEC-41).
+   *  - 403 `COMMUNITY_ROSTER_MEMBERSHIP_REQUIRED` for a caller off the
+   *    roster of any other tier.
+   *  - 409 `COMMUNITY_ARCHIVED` for an archived community (D1).
+   *  - 403 `COMMUNITY_UNDER_REVIEW_FROZEN` for a non-staff member of a
+   *    frozen community (D2); staff pass.
    */
-  private assert404IfPrivateOutsiderOfCommunity(
-    community: Community,
-    role: RosterRole | null,
-  ): void {
-    if (role !== null) return;
-    if (community.accessTier !== AccessTier.Private) return;
-    throw new NotFoundException('Community not found');
+  async assertForumContributorBySlug(
+    slug: string,
+    userId: string,
+  ): Promise<string> {
+    const community = await this.communities.findOne({ where: { slug } });
+    if (!community) {
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
+    }
+    await this.assertForumContributor(community, userId);
+    return community.id;
+  }
+
+  /**
+   * The act check of `assertForumContributorBySlug`, on a community the
+   * caller already loaded. Its only caller is that method (thread create);
+   * the forum reply path (`assertCanReplyInThread` in
+   * `forum-threads.service.ts`) runs its own checks. Returns the caller's
+   * effective role; refuses with the same codes.
+   */
+  async assertForumContributor(
+    community: Pick<
+      Community,
+      'id' | 'parentId' | 'slug' | 'accessTier' | 'archivedAt' | 'frozenAt'
+    >,
+    userId: string,
+  ): Promise<RosterRole> {
+    const role = await this.effectiveRole(community, userId);
+    return enforceCommunityAct('contributeToForum', {
+      community,
+      role,
+      isTakenDown: communityTakedownProbe(this.contentModeration, community),
+    });
   }
 
   /**
@@ -234,7 +265,30 @@ export class CommunityMembershipService {
    */
   async isOwnerOrMod(communityId: string, userId: string): Promise<boolean> {
     const role = await this.effectiveRoleById(communityId, userId);
-    return role !== null && STANDING_ROLES.includes(role);
+    return isRoleInTier(role, 'staff');
+  }
+
+  /**
+   * Whether the caller is on the staff tier of a community that is not taken
+   * down: the boolean form of D3 for staff checks that cannot throw (the
+   * volunteering applicant decisions). Loads the community by id with
+   * archived rows included, and answers false for an unknown id, for a
+   * caller whose effective role is below the staff tier or absent, and for a
+   * community a QueerPulse moderator hid or removed. It does not look at
+   * `archivedAt`: the caller keeps its own archived rule.
+   */
+  async isStaffOfStandingCommunity(
+    communityId: string,
+    userId: string,
+  ): Promise<boolean> {
+    const community = await this.communities.findOne({
+      where: { id: communityId },
+      select: { id: true, parentId: true, slug: true },
+    });
+    if (!community) return false;
+    const role = await this.effectiveRole(community, userId);
+    if (!isRoleInTier(role, 'staff')) return false;
+    return !(await communityTakedownProbe(this.contentModeration, community)());
   }
 
   /**
@@ -492,7 +546,7 @@ export class CommunityMembershipService {
    */
   async ownerOrModCommunityIdsForUser(userId: string): Promise<string[]> {
     const memberships = await this.members.find({
-      where: { userId, role: In([...STANDING_ROLES]) },
+      where: { userId, role: In([...ROSTER_TIER_ROLES.staff]) },
       select: { communityId: true },
     });
     const staffIds = memberships.map((membership) => membership.communityId);

@@ -7,7 +7,11 @@ import {
   RosterRole,
 } from '../communities/entities/community-member.entity';
 import { COMMUNITY_MODERATION_SUBJECT_TYPE } from '../communities/community-read-gate';
-import { Listing, ListingStatus } from '../listings/entities/listing.entity';
+import { Listing } from '../listings/entities/listing.entity';
+import {
+  keepListingReadRows,
+  listingReadFindWhere,
+} from '../listings/listing-read-surfaces';
 import { Event, EventStatus } from '../events/entities/event.entity';
 import { EventCohost } from '../events/entities/event-cohost.entity';
 import { EventAudienceGateService } from '../events/event-audience-gate.service';
@@ -74,8 +78,11 @@ import {
  *    names it. Platform staff pass the whole community gate, as on the
  *    `thread` path below. A closed community reads exactly like an unknown
  *    slug.
- *  - `business`: `live` listings only; `review`/`question` are moderation
- *    states the public directory doesn't serve.
+ *  - `business`: a listing whose detail page opens (the `mention` row of
+ *    `LISTING_READ_SURFACES`): live, not paused by its owner and not taken
+ *    down. `review`/`question` are moderation states the public directory
+ *    does not serve. A paused or taken-down listing reads like an unknown
+ *    slug.
  *  - `event`: only a gathering the viewer could open by its page, under the
  *    gates of `EventsService.assertCanView`, applied here as one batch.
  *    `published` and `cancelled` only: a cancelled gathering's page stays
@@ -180,9 +187,7 @@ export class MentionNameResolveService {
           this.communities.find({ where: { slug: In(slugs) } }),
         ),
         this.findBySlugs(this.kindSlugs(slugsByKind, 'business'), (slugs) =>
-          this.listings.find({
-            where: { slug: In(slugs), status: ListingStatus.Live },
-          }),
+          this.readableListings(slugs),
         ),
         this.findBySlugs(this.kindSlugs(slugsByKind, 'event'), (slugs) =>
           this.viewableEvents(viewerId, slugs),
@@ -372,6 +377,18 @@ export class MentionNameResolveService {
       named.push({ kind: 'thread', slug: thread.slug, name: thread.title });
     }
     return named;
+  }
+
+  /**
+   * The business listings behind `slugs` whose detail page opens: the live,
+   * shown facts in the find (the `mention` row), then one batched takedown
+   * read over the loaded rows, never one per row.
+   */
+  private async readableListings(slugs: string[]): Promise<Listing[]> {
+    const listingRows = await this.listings.find({
+      where: { slug: In(slugs), ...listingReadFindWhere('mention') },
+    });
+    return keepListingReadRows(this.contentModeration, 'mention', listingRows);
   }
 
   /**

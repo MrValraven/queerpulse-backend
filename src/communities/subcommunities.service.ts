@@ -1,10 +1,8 @@
 import {
   BadRequestException,
   ConflictException,
-  ForbiddenException,
   Injectable,
   Logger,
-  NotFoundException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -18,6 +16,7 @@ import { CommunitiesService } from './communities.service';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
 import { bookClubNoSpacesError, isBookClub } from './community-kind';
 import { CommunityMembershipService } from './community-membership.service';
+import { communityRefusal } from './community-refusals';
 import { visibleMemberSql } from './community-visible-member';
 import {
   CommunityDetailDTO,
@@ -95,14 +94,16 @@ export class SubcommunitiesService {
     dto: CreateSubcommunityDto,
   ): Promise<CommunityDetailDTO> {
     // 404 for a private parent the caller is outside of, 403 for a plain
-    // member, archived parents 404 for everyone.
+    // member, 409 `COMMUNITY_ARCHIVED` for an archived parent. A taken-down
+    // parent answers here too: staff 403 `COMMUNITY_TAKEN_DOWN`, everyone
+    // else 404.
     const parentId = await this.membership.assertOwnerOrModBySlug(
       parentSlug,
       actorId,
     );
     const parent = await this.communities.findOne({ where: { id: parentId } });
     if (!parent) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // Names the real cause ahead of the generic "does not host spaces".
     if (isBookClub(parent)) throw bookClubNoSpacesError();
@@ -116,20 +117,7 @@ export class SubcommunitiesService {
     // parent staff a door past a freeze held for review. Same refusal the
     // join path gives a frozen community.
     if (parent.frozenAt) {
-      throw new ForbiddenException(
-        'This community is frozen while moderators review recent reports',
-      );
-    }
-    // A parent under a moderator takedown opens no new spaces. The caller is
-    // always its staff here (who still see it), so this refuses everyone.
-    const parentModeration = await this.contentModeration.stateFor(
-      COMMUNITY_MODERATION_SUBJECT_TYPE,
-      parent.slug,
-    );
-    if (parentModeration.hidden || parentModeration.removed) {
-      throw new ForbiddenException(
-        'This community is under moderator review and cannot open spaces',
-      );
+      throw communityRefusal('COMMUNITY_UNDER_REVIEW_FROZEN');
     }
     if (!isTierAtLeastAsStrict(dto.accessTier, parent.accessTier)) {
       throw new BadRequestException({
@@ -203,7 +191,7 @@ export class SubcommunitiesService {
       select: { id: true },
     });
     if (!parent) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const spaces = await this.communities.find({
@@ -394,13 +382,11 @@ export class SubcommunitiesService {
       } catch (error) {
         if (isUniqueViolation(error)) {
           if (attempt < MAX_CREATE_ATTEMPTS) continue;
-          throw new ConflictException(
-            'Could not allocate a unique community ref',
-          );
+          throw communityRefusal('COMMUNITY_REF_UNAVAILABLE');
         }
         throw error;
       }
     }
-    throw new ConflictException('Could not allocate a unique community ref');
+    throw communityRefusal('COMMUNITY_REF_UNAVAILABLE');
   }
 }

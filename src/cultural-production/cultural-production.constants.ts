@@ -1,4 +1,5 @@
 import { HttpException, HttpStatus } from '@nestjs/common';
+import { STAFF_WORKSPACES } from '../staff-workspaces/staff-workspaces';
 
 /** The event types a cultural idea or guide can carry. The order is the
  *  order of the migration CHECK in 1840600000000-AddCulturalProduction. */
@@ -112,11 +113,10 @@ export const CULTURAL_DATE_MAX = '2100-12-31';
 /** The calendar day of a due date and of the badge is read in this zone. */
 export const CULTURAL_TIME_ZONE = 'Europe/Lisbon';
 
-/** The staff grants that open Cultural Production below the staff tier. */
-export const CULTURAL_ACCESS_STAFF_ROLES = [
-  'cultural_producer',
-  'music_manager_producer',
-] as const;
+/** The staff grants that open Cultural Production below the staff tier,
+ *  read from the Cultural Production policy in `STAFF_WORKSPACES`. */
+export const CULTURAL_ACCESS_STAFF_ROLES =
+  STAFF_WORKSPACES.culturalProduction.grants;
 
 /** One stored step of a guide's checklist. */
 export interface CulturalGuideStepRecord {

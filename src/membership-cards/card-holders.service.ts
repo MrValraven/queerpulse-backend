@@ -59,7 +59,7 @@ export class CardHoldersService {
     slug: string,
     actorId: string,
   ): Promise<IssuerCardDTO[]> {
-    const communityId = await this.membership.assertOwnerOrModBySlug(
+    const communityId = await this.membership.assertStaffForReadBySlug(
       slug,
       actorId,
     );

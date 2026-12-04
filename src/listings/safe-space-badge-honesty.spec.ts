@@ -285,7 +285,7 @@ describe('DirectoryService safe-space badge suspension', () => {
     ];
 
     it('drops a suspended space from `verified` and from `stats.verified`', async () => {
-      listings.find.mockResolvedValue(badgedPair());
+      directoryQueryBuilder['getMany']!.mockResolvedValue(badgedPair());
       openSuspensionsByListing.mockResolvedValue(
         new Map([['listing-2', { id: 'suspension-1' }]]),
       );
@@ -301,7 +301,7 @@ describe('DirectoryService safe-space badge suspension', () => {
     });
 
     it('keeps a suspended space out of the review aggregate', async () => {
-      listings.find.mockResolvedValue(badgedPair());
+      directoryQueryBuilder['getMany']!.mockResolvedValue(badgedPair());
       openSuspensionsByListing.mockResolvedValue(
         new Map([['listing-2', { id: 'suspension-1' }]]),
       );
@@ -322,7 +322,7 @@ describe('DirectoryService safe-space badge suspension', () => {
     });
 
     it('lists every badged space when nothing is suspended', async () => {
-      listings.find.mockResolvedValue(badgedPair());
+      directoryQueryBuilder['getMany']!.mockResolvedValue(badgedPair());
 
       const result = await service.listSafeSpaces();
 
@@ -334,7 +334,7 @@ describe('DirectoryService safe-space badge suspension', () => {
     });
 
     it('resolves the whole page of suspensions in ONE query', async () => {
-      listings.find.mockResolvedValue(badgedPair());
+      directoryQueryBuilder['getMany']!.mockResolvedValue(badgedPair());
 
       await service.listSafeSpaces();
 

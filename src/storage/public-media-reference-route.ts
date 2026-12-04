@@ -2,12 +2,10 @@ import { isGatedTier } from '../communities/community-gate';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import { AccessTier } from '../communities/entities/community.entity';
 import { resolveEffectiveRole } from '../communities/subcommunity-rules';
-import {
-  LISTING_MODERATION_SUBJECT,
-  POST_MODERATION_SUBJECT,
-} from '../content-moderation/moderation-subject';
+import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { EVENT_MODERATION_SUBJECT_TYPE } from '../events/event-read-surfaces';
 import { forumThreadCommunityOpenSql } from '../forum/forum-community-closure';
+import { listingWithdrawnSql } from '../listings/listing-read-surfaces';
 import { normalizeListingShopItems } from '../listings/listing-shop-items';
 import { PublicMediaReference } from './public-media-reference';
 
@@ -350,14 +348,13 @@ export async function findForumPhotoKeyState(
   };
 }
 
-// A listing is public only while it is `live` and carries no takedown on its
-// slug under the listing subject types (`LISTING_MODERATION_SUBJECT`, the
-// source `DirectoryService.excludeModeratedListings` reads). The alias
-// `listing` names the listings row.
-const LISTING_WITHDRAWN_SQL = `(
-    "listing"."status" <> 'live'
-    OR ${LISTING_MODERATION_SUBJECT.takenDownSql('listing', { innerAlias: 'listing_moderation' })}
-  )`;
+// A listing photo is public only while its listing is `live`, its owner has
+// not paused it and it carries no takedown on its slug under the listing
+// subject types: the `publicMedia` row of `LISTING_READ_SURFACES`, read here
+// in its withdrawn form. A paused listing withdraws its photos like one out
+// of review. This SQL is the only place the route decides a listing's
+// withdrawal. The alias `listing` names the listings row.
+const LISTING_WITHDRAWN_SQL = listingWithdrawnSql('publicMedia', 'listing');
 
 // A review is taken down under the `review` subject type, keyed by its id
 // (`DirectoryService.REVIEW_SUBJECT_TYPE`, `excludeModeratedReviews`). The
@@ -405,10 +402,10 @@ export interface RowPhotoState {
    *  URL; the caller accepts only a member storage key. */
   value: string | null;
   /**
-   * The photo's surface is no longer public: a listing out of `live` or
-   * under a takedown, and for a review also the review's own takedown, the
-   * same rules the directory reads apply. An event cover of a taken-down
-   * event, and a community cover or avatar of a taken-down
+   * The photo's surface is no longer public: a listing out of `live`, paused
+   * by its owner or under a takedown, and for a review also the review's own
+   * takedown, the same rules the directory reads apply. An event cover of a
+   * taken-down event, and a community cover or avatar of a taken-down
    * community, are withdrawn too.
    */
   isWithdrawn: boolean;
@@ -898,9 +895,10 @@ export interface RowPhotoKeyState {
   /**
    * A holding surface is withdrawn for this viewer: the verdict
    * `findRowPhotoState` gives the same slot's reference (a listing out of
-   * `live` or under a takedown, a review takedown, an event or community
-   * takedown). A listing's owner and its active co-managers are exempt for
-   * the listing's own slots, since their editor reads the raw keys.
+   * `live`, paused by its owner or under a takedown, a review takedown, an
+   * event or community takedown). A listing's owner and its active
+   * co-managers are exempt for the listing's own slots, since their editor
+   * reads the raw keys.
    */
   isWithdrawn: boolean;
 }

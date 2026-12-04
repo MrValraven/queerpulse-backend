@@ -376,6 +376,8 @@ function build(
     ),
   };
   const contentModeration = {
+    // A business fan-out reads the listing takedown; default none.
+    statesForAnyType: jest.fn().mockResolvedValue(new Map()),
     stateFor: jest.fn((subjectType: string, subjectId: string) => {
       const takedownState =
         subjectType === 'community' ? takenDown[subjectId] : undefined;

@@ -256,6 +256,30 @@ describe('CommunityGiftsService', () => {
         await responseOfRejection(service.allowance('night-swim', 'u2')),
       ).toEqual(expect.objectContaining({ code: 'gift_sender_not_staff' }));
     });
+
+    it('answers a plain member of a taken-down community with 404 COMMUNITY_NOT_FOUND', async () => {
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      expect(
+        await responseOfRejection(service.allowance('night-swim', 'u2')),
+      ).toEqual(expect.objectContaining({ code: 'COMMUNITY_NOT_FOUND' }));
+      expect(dataSource.query).not.toHaveBeenCalled();
+    });
+
+    it('lets a mod read the allowance of a taken-down community', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      await expect(service.allowance('night-swim', 'mod-1')).resolves.toEqual(
+        expect.objectContaining({ limit: 10 }),
+      );
+    });
   });
 
   describe('send', () => {
@@ -429,6 +453,21 @@ describe('CommunityGiftsService', () => {
       );
     });
 
+    it('answers 403 COMMUNITY_TAKEN_DOWN to staff of a taken-down community and sends nothing', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      expect(
+        await responseOfRejection(
+          service.send('night-swim', 'mod-1', giftBody()),
+        ),
+      ).toEqual(expect.objectContaining({ code: 'COMMUNITY_TAKEN_DOWN' }));
+      expect(gifts.save).not.toHaveBeenCalled();
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+
     it('lets a mod gift another mod', async () => {
       // The roster check reads only whether a row exists, so the recipient's
       // own role (mod here) never blocks a gift.
@@ -507,6 +546,27 @@ describe('CommunityGiftsService', () => {
   });
 
   describe('setHidden', () => {
+    it('answers 409 COMMUNITY_ARCHIVED on an archived community and touches no gift', async () => {
+      communities.findOne.mockResolvedValue({
+        id: 'c1',
+        slug: 'night-swim',
+        name: 'Night swim',
+        parentId: null,
+        archivedAt: new Date('2026-10-01T00:00:00.000Z'),
+        accessTier: AccessTier.Public,
+        rosterVisible: true,
+      });
+      membership.effectiveRole.mockResolvedValue(RosterRole.Member);
+
+      expect(
+        await responseOfRejection(
+          service.setHidden('night-swim', 'u2', GIFT_UUID, { isHidden: true }),
+        ),
+      ).toEqual(expect.objectContaining({ code: 'COMMUNITY_ARCHIVED' }));
+      expect(gifts.findOne).not.toHaveBeenCalled();
+      expect(gifts.update).not.toHaveBeenCalled();
+    });
+
     it('hides a gift for its recipient', async () => {
       membership.effectiveRole.mockResolvedValue(RosterRole.Member);
       const response = await service.setHidden('night-swim', 'u2', GIFT_UUID, {

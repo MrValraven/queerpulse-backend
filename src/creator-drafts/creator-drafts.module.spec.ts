@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { CommunitiesModule } from '../communities/communities.module';
+import { ContentModerationModule } from '../content-moderation/content-moderation.module';
 import { EventsModule } from '../events/events.module';
 import { ListingDraftsModule } from '../listing-drafts/listing-drafts.module';
 import { ModerationModule } from '../moderation/moderation.module';
@@ -47,7 +48,11 @@ describe('CreatorDraftsModule wiring', () => {
 
   it('imports the modules that export each injected service', () => {
     expect(Reflect.getMetadata('imports', CreatorDraftsModule)).toEqual(
-      expect.arrayContaining([ModerationModule, StudioModule]),
+      expect.arrayContaining([
+        ContentModerationModule,
+        ModerationModule,
+        StudioModule,
+      ]),
     );
   });
 

@@ -2143,7 +2143,9 @@ export class VolunteeringService {
     if (!userId) return false;
     if (opportunity.posterId === userId) return true;
     if (!opportunity.communityId) return false;
-    return this.communityMembership.isOwnerOrMod(
+    // D3: the staff of a community QueerPulse took down stop acting in its
+    // name, so they stop deciding its applicants too.
+    return this.communityMembership.isStaffOfStandingCommunity(
       opportunity.communityId,
       userId,
     );

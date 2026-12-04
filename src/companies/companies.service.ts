@@ -627,7 +627,7 @@ export class CompaniesService {
 
   // NOT EXISTS predicate dropping any company under a `company` takedown
   // (hidden OR removed) from a company query builder, in-query so the paginated
-  // count stays consistent. Mirrors `DirectoryService.excludeModeratedListings`.
+  // count stays consistent. Mirrors the takedown fact of `LISTING_READ_SURFACES` (`src/listings/listing-read-surfaces.ts`).
   private excludeModeratedCompanies(qb: SelectQueryBuilder<Company>): void {
     qb.andWhere(
       `NOT EXISTS (

@@ -1,12 +1,9 @@
 import {
   eligibleMemberSql,
   eligiblePersonaSql,
-  LISTING_MODERATION_SUBJECT_TYPES,
   MEMBER_MODERATION_SUBJECT_TYPE,
-  notAdultListingSql,
   notBlockedEitherWaySql,
   notHiddenFromViewerSql,
-  publiclyVisibleListingSql,
 } from './listing-team-visibility';
 
 describe('listing team visibility SQL', () => {
@@ -49,21 +46,6 @@ describe('listing team visibility SQL', () => {
     expect(sql).toContain('NOT EXISTS (SELECT 1 FROM "hidden_from_members"');
     expect(sql).toContain(`"owner_id" = "member_profile"."user_id"`);
     expect(sql).toContain(`"hidden_from_user_id" = $2`);
-  });
-
-  it('treats a live, shown, untaken listing as public', () => {
-    const sql = publiclyVisibleListingSql('listing');
-    expect(sql).toContain(`"listing"."status" = 'live'`);
-    expect(sql).toContain(`"listing"."is_hidden_by_owner" = false`);
-    expect(sql).toContain('NOT EXISTS (SELECT 1 FROM "content_moderation"');
-    expect(sql).toContain(`IN ('business', 'listing')`);
-    expect(LISTING_MODERATION_SUBJECT_TYPES).toEqual(['business', 'listing']);
-  });
-
-  it('leaves the 18+ category out', () => {
-    expect(notAdultListingSql('listing')).toBe(
-      `NOT ('intimacy' = ANY("listing"."cats"))`,
-    );
   });
 
   it('uses alias-scoped inner names', () => {

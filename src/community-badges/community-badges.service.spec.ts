@@ -1,4 +1,4 @@
-import { HttpException, NotFoundException } from '@nestjs/common';
+import { HttpException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
@@ -79,8 +79,8 @@ describe('CommunityBadgesService', () => {
   }
 
   /** Make the slug resolve to community c1 with these overrides, and the
-   *  caller to this effective role. A lookup filtered on `archivedAt`
-   *  misses an archived community, as `loadActiveCommunityOr404` does. */
+   *  caller to this effective role. Every load returns the community, archived
+   *  or not: the access code answers an archived write with 409. */
   function stageCommunity(
     overrides: Partial<Community>,
     role: RosterRole | null,
@@ -93,14 +93,7 @@ describe('CommunityBadgesService', () => {
       accessTier: AccessTier.Public,
       ...overrides,
     };
-    communities.findOne.mockImplementation(
-      ({ where }: { where: Record<string, unknown> }) =>
-        Promise.resolve(
-          'archivedAt' in where && community.archivedAt !== null
-            ? null
-            : community,
-        ),
-    );
+    communities.findOne.mockResolvedValue(community);
     membership.effectiveRole.mockResolvedValue(role);
   }
 
@@ -319,6 +312,58 @@ describe('CommunityBadgesService', () => {
       ).toBe('badge_settings_staff_only');
       expect(badges.find).not.toHaveBeenCalled();
     });
+
+    it('answers a plain member of a taken-down community with 404 COMMUNITY_NOT_FOUND, the staff read answer', async () => {
+      stageCommunity({}, RosterRole.Member);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      expect(
+        await rejectionCode(service.listForStaff('night-swim', 'u1')),
+      ).toBe('COMMUNITY_NOT_FOUND');
+      expect(badges.find).not.toHaveBeenCalled();
+    });
+
+    it('answers a caller off the roster of a taken-down community with 404 COMMUNITY_NOT_FOUND', async () => {
+      stageCommunity({}, null);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: false,
+        removed: true,
+      });
+
+      expect(
+        await rejectionCode(service.listForStaff('night-swim', 'u9')),
+      ).toBe('COMMUNITY_NOT_FOUND');
+      expect(badges.find).not.toHaveBeenCalled();
+    });
+
+    it('lets a mod keep reading the badges of a taken-down community and skips the takedown read', async () => {
+      stageCommunity({}, RosterRole.Mod);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      const response = await service.listForStaff('night-swim', 'mod-1');
+
+      expect(response.canManage).toBe(false);
+      expect(badges.find).toHaveBeenCalled();
+      expect(contentModeration.stateFor).not.toHaveBeenCalled();
+    });
+
+    it('still answers a plain member of a live community with badge_settings_staff_only', async () => {
+      stageCommunity({}, RosterRole.Member);
+
+      expect(
+        await rejectionCode(service.listForStaff('night-swim', 'u1')),
+      ).toBe('badge_settings_staff_only');
+      expect(contentModeration.stateFor).toHaveBeenCalledWith(
+        'community',
+        'night-swim',
+      );
+    });
   });
 
   describe('create', () => {
@@ -420,6 +465,36 @@ describe('CommunityBadgesService', () => {
           service.create('night-swim', 'mod-1', { ...createBody }),
         ),
       ).toBe('badge_manage_owner_only');
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('answers 403 COMMUNITY_TAKEN_DOWN to the owner of a taken-down community before any transaction opens', async () => {
+      stageCommunity({}, RosterRole.Owner);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: false,
+        removed: true,
+      });
+
+      expect(
+        await rejectionCode(
+          service.create('night-swim', 'owner-1', { ...createBody }),
+        ),
+      ).toBe('COMMUNITY_TAKEN_DOWN');
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('answers a plain member of a taken-down community with 404 COMMUNITY_NOT_FOUND', async () => {
+      stageCommunity({}, RosterRole.Member);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      expect(
+        await rejectionCode(
+          service.create('night-swim', 'u2', { ...createBody }),
+        ),
+      ).toBe('COMMUNITY_NOT_FOUND');
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
   });
@@ -863,16 +938,21 @@ describe('CommunityBadgesService', () => {
       expect(dataSource.query).not.toHaveBeenCalled();
     });
 
-    it('404s an archived community on a write', async () => {
+    it('answers 409 COMMUNITY_ARCHIVED to a member of an archived community on a write', async () => {
       stageCommunity(
         { archivedAt: new Date('2026-10-01T00:00:00.000Z') },
         RosterRole.Member,
       );
 
-      await expect(
-        service.setFlair('night-swim', 'u1', { badgeId: null }),
-      ).rejects.toBeInstanceOf(NotFoundException);
-      expect(membership.effectiveRole).not.toHaveBeenCalled();
+      const error = await service
+        .setFlair('night-swim', 'u1', { badgeId: null })
+        .catch((caught: unknown) => caught as HttpException);
+
+      expect((error as HttpException).getStatus()).toBe(409);
+      expect((error as HttpException).getResponse()).toMatchObject({
+        code: 'COMMUNITY_ARCHIVED',
+      });
+      expect(membership.effectiveRole).toHaveBeenCalled();
       expect(dataSource.query).not.toHaveBeenCalled();
     });
   });

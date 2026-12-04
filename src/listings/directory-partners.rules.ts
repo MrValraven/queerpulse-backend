@@ -3,12 +3,11 @@ import {
   directoryPartnerError,
   type DirectoryPartnerPublicState,
 } from './directory-partners.constants';
+import type { Listing } from './entities/listing.entity';
 import {
-  type Listing,
-  ListingOperatingState,
-  ListingStatus,
-} from './entities/listing.entity';
-import { isAdultListing } from './listing-categories';
+  type ListingReadRow,
+  listingReadFailingFacts,
+} from './listing-read-surfaces';
 
 /** Trims a partner note and stores a blank one as null. The length is counted
  *  in code points after trimming, which matches Postgres `varchar(140)`.
@@ -43,12 +42,12 @@ export function listsEveryIdOnce(
 }
 
 /**
- * Why a picked listing does or does not show in the public partner row. This
- * mirrors `status = live` plus `DirectoryService.PUBLICLY_LISTED` plus
- * `dropModeratedListings`, the public row's own filter. The first matching
- * reason wins: not live, closed for good, hidden by the owner, moderated,
- * then 18+. A temporarily closed or moved listing still shows, as it does in
- * the grid.
+ * Why a picked listing does or does not show in the partner row. The facts
+ * are the `partnerPublicState` row of `LISTING_READ_SURFACES`, the admin's
+ * view of the `directoryPartners` row the partner read applies. The first
+ * matching reason wins: not live, closed for good, hidden by the owner,
+ * moderated, then 18+. A temporarily closed or moved listing still shows, as
+ * it does in the grid.
  */
 export function partnerPublicStateOf(
   listing: Pick<
@@ -57,19 +56,26 @@ export function partnerPublicStateOf(
   >,
   isModerated: boolean,
 ): DirectoryPartnerPublicState {
-  if (listing.status !== ListingStatus.Live) {
+  // The takedown answer arrives as `isModerated`, so the row's `slug` is
+  // never read.
+  const failingFacts = listingReadFailingFacts(
+    'partnerPublicState',
+    listing as ListingReadRow<'partnerPublicState'>,
+    isModerated,
+  );
+  if (failingFacts.includes('live')) {
     return 'not_live';
   }
-  if (listing.operatingState === ListingOperatingState.PermanentlyClosed) {
+  if (failingFacts.includes('trading')) {
     return 'closed_for_good';
   }
-  if (listing.isHiddenByOwner) {
+  if (failingFacts.includes('shown')) {
     return 'hidden_by_owner';
   }
-  if (isModerated) {
+  if (failingFacts.includes('takedown')) {
     return 'moderated';
   }
-  if (isAdultListing(listing.cats)) {
+  if (failingFacts.includes('adult')) {
     return 'adult_only';
   }
   return 'showing';

@@ -173,7 +173,7 @@ export class JobsService {
 
   // Drops any job under a `job` takedown (hidden OR removed) from a job query
   // builder, in-query so pagination/counts stay consistent — the same reason
-  // `DirectoryService.excludeModeratedListings` and
+  // the takedown fact of `LISTING_READ_SURFACES` (`src/listings/listing-read-surfaces.ts`) and
   // `ContentModerationService.excludeHidden` filter in-query rather than after a
   // fixed-size fetch. A job is NOT rendered as a tombstone the way a forum post
   // is, so BOTH hidden and removed are excluded here; staff read paths skip this

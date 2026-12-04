@@ -1,5 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import type { CreateVjClipDto } from './dto/vj.dto';
+import type { CreateVjClipBody } from './vj-rest.contract';
 import {
   checkVjLoopPoints,
   countCodePoints,
@@ -206,6 +207,24 @@ describe('normalizeClipCreate', () => {
     expect(gif.mediaKind).toBe('gif');
     expect(gif.mimeType).toBe('image/gif');
     expect(gif.packId).toBeNull();
+  });
+
+  it('accepts a CreateVjClipBody for a GIF that leaves durationMs out, as the DTO does', () => {
+    const gifBody: CreateVjClipBody = {
+      title: 'Loop',
+      storageKey: CLIP_KEY_GIF,
+      thumbnailStorageKey: THUMBNAIL_KEY,
+      width: 640,
+      height: 360,
+    };
+    const gif = normalizeClipCreate(gifBody);
+    expect(gif.mediaKind).toBe('gif');
+    expect(gif.durationMs).toBeNull();
+    const nullDurationBody: CreateVjClipBody = {
+      ...gifBody,
+      durationMs: null,
+    };
+    expect(normalizeClipCreate(nullDurationBody).durationMs).toBeNull();
   });
 
   it('keeps a valid pack id and fit mode', () => {

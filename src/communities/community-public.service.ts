@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
 import { visibleMemberUserId } from './community-visible-member';
@@ -45,6 +45,8 @@ import {
 } from './entities/community-member.entity';
 import { AccessTier, Community } from './entities/community.entity';
 import { isGatedTier } from './community-gate';
+import { ROSTER_TIER_ROLES } from './community-act-gate';
+import { communityRefusal } from './community-refusals';
 import { resolveEffectiveRole } from './subcommunity-rules';
 
 /**
@@ -60,17 +62,10 @@ const PUBLICLY_TEASABLE_TIERS: readonly AccessTier[] = [
 ];
 
 /**
- * The roster roles that pass `CommunitiesService`'s moderation/archive
- * carve-out, mirroring its own private `isStaffRole`. Duplicated here rather
- * than imported because `CommunitiesService` is a large service under
- * concurrent edit and this file must not take a dependency on it for a
- * three-value predicate. Keep the two in step.
+ * The roster roles that pass the moderation/archive carve-out: the `staff`
+ * tier of the community act gate (`community-act-gate.ts`).
  */
-const COMMUNITY_STAFF_ROLES: readonly RosterRole[] = [
-  RosterRole.Owner,
-  RosterRole.CoOwner,
-  RosterRole.Mod,
-];
+const COMMUNITY_STAFF_ROLES: readonly RosterRole[] = ROSTER_TIER_ROLES.staff;
 
 /**
  * The `content_moderation.subject_type` a community takedown is recorded
@@ -195,13 +190,13 @@ export class CommunityPublicService {
       },
     });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // The tier gate is applied here rather than inlined above only because
     // TypeORM's `In` on an enum column reads worse than the explicit check;
     // the effect is identical, and the answer is the same 404.
     if (!PUBLICLY_TEASABLE_TIERS.includes(community.accessTier)) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // Moderator takedown gate, the one `CommunitiesService.getBySlug` and
     // `assertCommunityVisible` apply. An anonymous caller is never community
@@ -210,7 +205,7 @@ export class CommunityPublicService {
     // confirms the community exists. Checked by slug OR id, as
     // `community.eligibility.ts` reads it.
     if (await this.isCommunityTakenDown(community)) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const [{ memberCount, nextGathering }, images] = await Promise.all([
@@ -416,7 +411,7 @@ export class CommunityPublicService {
     // `assertCommunityVisible` already resolved so the method still costs
     // three queries flat.
     if (isGatedTier(community.accessTier) && !role) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
 
     const page = Math.min(
@@ -534,7 +529,7 @@ export class CommunityPublicService {
       { allowArchivedForRoster: true },
     );
     if (isGatedTier(community.accessTier) && !role) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     // Loose `!= null`, matching the `archivedAt` check in
     // `assertCommunityVisible`: a top-level community's `parentId` is null.
@@ -584,7 +579,7 @@ export class CommunityPublicService {
   }> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     const membership = await this.members.findOne({
       where: { communityId: community.id, userId: viewerId },
@@ -595,7 +590,7 @@ export class CommunityPublicService {
         options.allowPendingInvite === true &&
         (await hasLivePendingInvite(this.invites, community.id, viewerId));
       if (!hasPendingInvite) {
-        throw new NotFoundException('Community not found');
+        throw communityRefusal('COMMUNITY_NOT_FOUND');
       }
     }
     const isCommunityStaff =
@@ -605,13 +600,13 @@ export class CommunityPublicService {
       community.slug,
     );
     if ((moderation.hidden || moderation.removed) && !isCommunityStaff) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     const isArchiveReader =
       isCommunityStaff ||
       (options.allowArchivedForRoster === true && role !== null);
     if (community.archivedAt != null && !isArchiveReader) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     return { community, role, membership };
   }

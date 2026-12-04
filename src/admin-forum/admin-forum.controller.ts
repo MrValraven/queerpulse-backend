@@ -104,11 +104,8 @@ export class AdminForumController {
   @ApiOkResponse({ description: 'The reviewed thread.' })
   @ApiNotFoundResponse({ description: 'Thread not found.' })
   @ApiConflictResponse({
-    description: 'This thread is not waiting on a review.',
-  })
-  @ApiForbiddenResponse({
     description:
-      'Approving a thread whose community is archived (code FORUM_COMMUNITY_ARCHIVED). Rejecting it stays open.',
+      'This thread is not waiting on a review, or approving it in an archived community (code COMMUNITY_ARCHIVED). Rejecting it stays open.',
   })
   @Post('threads/:slug/review')
   reviewThread(
@@ -125,9 +122,10 @@ export class AdminForumController {
   })
   @ApiOkResponse({ description: 'The updated thread.' })
   @ApiNotFoundResponse({ description: 'Thread not found.' })
-  @ApiForbiddenResponse({
+  @ApiForbiddenResponse({ description: 'Requires the admin role.' })
+  @ApiConflictResponse({
     description:
-      'Requires the admin role, or the thread is in an archived community (code FORUM_COMMUNITY_ARCHIVED).',
+      'The thread is in an archived community (code COMMUNITY_ARCHIVED).',
   })
   // Narrowed back to admins inside a moderator-tier class. Speaking as the
   // platform is not moderation: `ForumThread.isOfficial` says QueerPulse itself

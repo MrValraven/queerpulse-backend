@@ -23,7 +23,8 @@ import { UUID_SEGMENT } from './storage-key';
 // same route a key resolves to. `FilesController` looks the key up from the
 // row server-side and streams the bytes, so the key stays on the server and
 // out of any redirect's `Location` too. A reference is the same for every
-// viewer, which keeps public, CDN-cached reads (the directory) cacheable.
+// viewer: the URL a directory response carries for the photo is the same for
+// everyone (every directory route is members only and sent `private, no-store`).
 //
 // None of these shapes can parse as a storage key or as a message attachment
 // reference (`messages/<uuid>/0`): the segment counts and the literal words

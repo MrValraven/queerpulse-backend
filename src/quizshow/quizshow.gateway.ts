@@ -1,11 +1,12 @@
 /**
- * Pulse Live (`quizshow`) socket namespace `/quizshow`. The handshake copies
- * the magazine desk gateway (origin allowlist, cookie or `auth.token`, pinned
- * JWT verify, a handshake bucket on the verified user, live status, lockdown
- * and a live refresh-token family) and checks feature access itself, since
- * the global feature guards cover HTTP only: every active member is admitted
- * while Pulse Live is launched or in early access, and grants are never read
- * for playing. Hosting stays gated: a screen or host attach and every host
+ * Pulse Live (`quizshow`) socket namespace `/quizshow`. The handshake,
+ * `session:reauth`, the expiry drop and the session-revoked and lockdown
+ * drops run in the gateway lifecycle (`src/realtime-gateway/`) with Pulse
+ * Live's Socket profile, built in the constructor. The origin allowlist is
+ * the decorator's job. Feature access is checked here, since the global
+ * feature guards cover HTTP only: every active member is admitted while
+ * Pulse Live is launched or in early access, and grants are never read for
+ * playing. Hosting stays gated: a screen or host attach and every host
  * command check the early-access grant, and `session:reauth` checks it again
  * for a screen or host socket, so a revoke drops a live host socket at its
  * next reauth. The socket is dropped at the token's `exp` with
@@ -50,26 +51,20 @@ import {
   WebSocketServer,
   WsException,
 } from '@nestjs/websockets';
-import { parseCookie } from 'cookie';
-import type { DefaultEventsMap, Namespace, Socket } from 'socket.io';
-import { IsNull, MoreThan, Repository } from 'typeorm';
+import type { Namespace } from 'socket.io';
+import { Repository } from 'typeorm';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
-import { socketTicketService } from '../auth/socket-ticket.service';
 import {
   USER_SESSION_REVOKED,
   type UserSessionRevokedEvent,
 } from '../chat/session.events';
-import { TokenBucketLimiter } from '../chat/ws-rate-limiter';
 import { WsAllExceptionsFilter } from '../chat/ws-exception.filter';
 import {
   buildChatWsErrorFrame,
   ChatWsException,
   type ChatWsErrorCode,
-  type ChatWsErrorFrame,
 } from '../chat/ws-error';
-import { DEFAULT_LOCKDOWN_MESSAGE } from '../common/lockdown.constants';
 import { toVisibleAvatarUrl } from '../common/member-ref';
-import { reportBackgroundError } from '../common/report-background-error';
 import { VALIDATION_PIPE_OPTIONS } from '../common/validation-pipe.options';
 import {
   resolveAllowedOrigins,
@@ -79,9 +74,18 @@ import { FeatureAccessService } from '../early-access/feature-access.service';
 import { EventsService } from '../events/events.service';
 import { PLATFORM_LOCKDOWN_ENABLED } from '../platform-settings/platform-settings.events';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
+import { GatewayLifecycle } from '../realtime-gateway/gateway-lifecycle';
+import { withServerNow } from '../realtime-gateway/server-now';
+import type {
+  GatewaySocketProfile,
+  LifecycleSocket,
+  LifecycleSocketData,
+  LimiterSpec,
+  ReauthDrop,
+} from '../realtime-gateway/gateway-lifecycle.types';
 import { BlockFilterService } from '../social/block-filter.service';
 import { Profile } from '../users/entities/profile.entity';
-import { User, UserRole, UserStatus } from '../users/entities/user.entity';
+import { User, UserRole } from '../users/entities/user.entity';
 import {
   QuizshowAcceptAnswerPayload,
   QuizshowAddTimePayload,
@@ -140,6 +144,11 @@ import {
   type QuizshowPairedDevice,
   type QuizshowSessionStatus,
 } from './quizshow.contract';
+import type {
+  QuizshowAttachSuccess,
+  QuizshowReauthAck,
+  QuizshowSessionPingAck,
+} from './quizshow-frame-map.contract';
 import { QuizshowDevicePairingService } from './quizshow-device-pairing.service';
 import {
   hostAddTime,
@@ -247,8 +256,32 @@ const REACTION_RATE_LIMIT = {
 /** How often fully refilled buckets are reclaimed. */
 const BUCKET_SWEEP_INTERVAL_MS = 60_000;
 
-/** `setTimeout` clamps a longer delay to 1 ms, so the expiry timer chains legs of at most this length. */
-const MAX_SET_TIMEOUT_DELAY_MS = 2_147_483_647;
+/** Pulse Live's own buckets, by the name the handlers read them under. */
+type QuizshowLimiterName =
+  'attach' | 'playerSettings' | 'submission' | 'host' | 'timePing' | 'reaction';
+
+/** `attach` and `timePing` are keyed by the socket id; the rest by a user or player id. */
+const QUIZSHOW_LIMITERS: Record<QuizshowLimiterName, LimiterSpec> = {
+  attach: { rate: ATTACH_RATE_LIMIT, keyedBy: 'socket' },
+  playerSettings: { rate: PLAYER_SETTINGS_RATE_LIMIT, keyedBy: 'member' },
+  submission: { rate: SUBMISSION_RATE_LIMIT, keyedBy: 'member' },
+  host: { rate: HOST_RATE_LIMIT, keyedBy: 'member' },
+  timePing: { rate: TIME_PING_RATE_LIMIT, keyedBy: 'socket' },
+  reaction: { rate: REACTION_RATE_LIMIT, keyedBy: 'member' },
+};
+
+/** Every refused `session:reauth` sends `TOKEN_EXPIRED` and drops the socket. */
+const QUIZSHOW_REAUTH_DROP: Record<ChatWsErrorCode, ReauthDrop> = {
+  UNAUTHORIZED: 'expiredCredential',
+  TOKEN_EXPIRED: 'expiredCredential',
+  SESSION_REVOKED: 'expiredCredential',
+  PLATFORM_LOCKED: 'expiredCredential',
+  RATE_LIMITED: 'expiredCredential',
+  FORBIDDEN: 'expiredCredential',
+  NOT_FOUND: 'expiredCredential',
+  BAD_REQUEST: 'expiredCredential',
+  SERVER_ERROR: 'expiredCredential',
+};
 
 const FEATURE_HIDDEN_MESSAGE = 'This feature is not available yet.';
 
@@ -268,23 +301,8 @@ const ANONYMOUS_FRAMES: ReadonlySet<string> = new Set<string>([
   'reaction:send',
 ]);
 
-/** Verified access-token claims the handshake reads. */
-interface AccessTokenClaims {
-  sub: string;
-  status: UserStatus;
-  exp: number;
-  sid?: string;
-}
-
-interface QuizshowSocketData {
-  /** Resolves to the admitted user id, or null for a refused handshake. */
-  admission?: Promise<string | null>;
-  userId?: string;
-  /** Epoch seconds the current credential expires at. */
-  exp?: number;
-  /** The refresh-token family of the current credential, so a signed-out device can be found. */
-  familyId?: string;
-  expiryTimer?: NodeJS.Timeout;
+/** The lifecycle's admission, credential and expiry fields, plus Pulse Live's own. */
+interface QuizshowSocketData extends LifecycleSocketData {
   /** Set when an attach starts; cleared again when that attach is refused. */
   sessionId?: string;
   /** Set once an attach succeeds. */
@@ -311,23 +329,7 @@ interface QuizshowSocketData {
   latencyProbeTimer?: NodeJS.Timeout;
 }
 
-type QuizshowSocket = Socket<
-  DefaultEventsMap,
-  DefaultEventsMap,
-  DefaultEventsMap,
-  QuizshowSocketData
->;
-
-/** A paired TV's socket has no member credential to renew, so its reauth acks `quizshow_wrong_role` (contract 4.4). */
-export type QuizshowReauthAck =
-  | { ok: true; exp: number }
-  | { ok: false; code: ChatWsErrorCode }
-  | QuizshowAckFailure;
-
-export interface QuizshowAttachSuccess {
-  role: QuizshowAttachRole;
-  connectionExpiresAt: number;
-}
+type QuizshowSocket = LifecycleSocket<QuizshowSocketData>;
 
 interface QuizshowFrameContext {
   userId: string;
@@ -361,13 +363,6 @@ type QuizshowHostCommand<
   now: number,
   userId: string,
 ) => QuizshowCommandOutcome<Success>;
-
-/** `session:ping` ack (contract 6.6): the server clock and the live phase id, null when unattached. */
-export interface QuizshowSessionPingAck {
-  ok: true;
-  serverNow: number;
-  phaseId: string | null;
-}
 
 type QuizshowPlayerCommand<Success extends object> = (
   state: QuizshowLiveState,
@@ -538,25 +533,12 @@ export class QuizshowGateway
 {
   @WebSocketServer() namespace!: Namespace;
   private readonly logger = new Logger(QuizshowGateway.name);
-  private bucketSweepTimer: NodeJS.Timeout | null = null;
-  private readonly handshakeLimiter = new TokenBucketLimiter(
-    HANDSHAKE_RATE_LIMIT,
-  );
-  private readonly reauthLimiter = new TokenBucketLimiter(REAUTH_RATE_LIMIT);
-  private readonly attachLimiter = new TokenBucketLimiter(ATTACH_RATE_LIMIT);
-  private readonly playerSettingsLimiter = new TokenBucketLimiter(
-    PLAYER_SETTINGS_RATE_LIMIT,
-  );
-  private readonly submissionLimiter = new TokenBucketLimiter(
-    SUBMISSION_RATE_LIMIT,
-  );
-  private readonly hostLimiter = new TokenBucketLimiter(HOST_RATE_LIMIT);
-  private readonly timePingLimiter = new TokenBucketLimiter(
-    TIME_PING_RATE_LIMIT,
-  );
-  private readonly reactionLimiter = new TokenBucketLimiter(
-    REACTION_RATE_LIMIT,
-  );
+  /** The handshake, reauth, expiry, drops and buckets, run with Pulse Live's Socket profile. */
+  private readonly lifecycle: GatewayLifecycle<
+    QuizshowSocketData,
+    QuizshowLimiterName,
+    QuizshowAckFailure
+  >;
 
   constructor(
     private readonly jwt: JwtService,
@@ -575,26 +557,153 @@ export class QuizshowGateway
     private readonly sessionsService: QuizshowSessionsService,
     private readonly pairingService: QuizshowDevicePairingService,
     private readonly blockFilter: BlockFilterService,
-  ) {}
+  ) {
+    const profile: GatewaySocketProfile<
+      QuizshowSocketData,
+      QuizshowLimiterName,
+      QuizshowAckFailure
+    > = {
+      rates: { handshake: HANDSHAKE_RATE_LIMIT, reauth: REAUTH_RATE_LIMIT },
+      limiters: QUIZSHOW_LIMITERS,
+      sweep: { intervalMs: BUCKET_SWEEP_INTERVAL_MS },
+      credentialOf: (client) => {
+        // Closed to everyone, so refused before any token or database work. In
+        // early access every active member is admitted to play; hosting checks
+        // the grant at attach.
+        if (!isQuizshowPlayable()) {
+          return {
+            kind: 'closed',
+            frame: buildChatWsErrorFrame('NOT_FOUND', FEATURE_HIDDEN_MESSAGE),
+          };
+        }
+        // An explicit `auth.token` takes the member path. Otherwise a non-empty
+        // ticket admits a screen before the cookie is read, so a TV browser that also
+        // holds a member cookie still comes in as the paired screen (contract 13).
+        const handshakeAuth = client.handshake.auth as
+          { token?: unknown; deviceTicket?: unknown } | undefined;
+        const hasExplicitToken =
+          typeof handshakeAuth?.token === 'string' &&
+          handshakeAuth.token !== '';
+        const deviceTicket = handshakeAuth?.deviceTicket;
+        if (
+          !hasExplicitToken &&
+          typeof deviceTicket === 'string' &&
+          deviceTicket !== ''
+        ) {
+          return { kind: 'deviceTicket', ticket: deviceTicket };
+        }
+        return { kind: 'memberSession' };
+      },
+      // A paired TV holding a screen ticket (contract 4.4). The handshake
+      // checks the signature, `typ` and `exp`; the attach checks the session
+      // and the revocation (decision A20). No grant check: a granted host
+      // paired this screen. `data.device` is what marks it admitted. The
+      // ticket never reaches a log.
+      verifyDeviceTicket: (ticket) => {
+        const claims = this.pairingService.verifyDeviceTicket(ticket);
+        // A helper ticket rides on a member socket's attach and never admits a socket alone.
+        if (claims === null || claims.kind !== 'screen') {
+          throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
+        }
+        return {
+          limiterKey: `device:${claims.pid}`,
+          // A screen has no member role, so lockdown holds it to the member rule.
+          lockoutRole: UserRole.Member,
+          exp: claims.exp,
+          mark: (data) => {
+            data.device = {
+              pairingId: claims.pid,
+              sessionId: claims.sid,
+              kind: 'screen',
+            };
+          },
+          unmark: (data) => {
+            data.device = undefined;
+          },
+        };
+      },
+      checkMember: async (user, moment, client) => {
+        // Hosting is grant-gated; a player socket is never checked for the
+        // grant, and neither is a helper, whose grant is the owner's pairing.
+        if (
+          moment === 'reauth' &&
+          (client.data.role === 'screen' || client.data.role === 'host') &&
+          client.data.helperPairingId === undefined
+        ) {
+          await this.assertFeatureOpenTo(user.id);
+        }
+        return () => undefined;
+      },
+      lockoutOrder: 'settingsBeforeAdmin',
+      reauthDrop: QUIZSHOW_REAUTH_DROP,
+      // A helper socket lives no longer than its ticket: a fresh member token
+      // cannot carry it past the ticket's `exp`.
+      reauthGate: (client) => {
+        const { helperTicketExp } = client.data;
+        if (
+          helperTicketExp !== undefined &&
+          Date.now() >= helperTicketExp * 1000
+        ) {
+          return this.refusal(
+            'session:reauth',
+            client,
+            'quizshow_device_ticket_expired',
+          );
+        }
+        return null;
+      },
+      connectionCeilingOf: (data) => this.connectionCeilingOf(data),
+      // A helper is dropped at its ticket's `exp` when that comes first, so
+      // the ack reports that limit, and a passed ticket names itself.
+      ceilingPassedRefusal: (client, ceiling) =>
+        client.data.helperTicketExp !== undefined &&
+        ceiling === client.data.helperTicketExp
+          ? this.refusal(
+              'session:reauth',
+              client,
+              'quizshow_device_ticket_expired',
+            )
+          : null,
+      lockdownDrop: {
+        kind: 'everySocket',
+        logLine: 'Lockdown enabled: disconnecting Pulse Live sockets',
+      },
+      logLines: {
+        handshakeRefused: (frame) =>
+          `Pulse Live handshake refused: ${frame.code}`,
+        handshakeFailed: () => 'Pulse Live handshake failed: SERVER_ERROR',
+        reauthRefused: (code) => `Pulse Live session:reauth refused: ${code}`,
+      },
+      errorReportKeys: {
+        sessionRevoked: 'quizshow-gateway-on-session-revoked',
+        lockdownEnabled: 'quizshow-gateway-on-lockdown-enabled',
+      },
+    };
+    this.lifecycle = new GatewayLifecycle<
+      QuizshowSocketData,
+      QuizshowLimiterName,
+      QuizshowAckFailure
+    >(profile, {
+      jwt,
+      config,
+      users,
+      refreshTokens,
+      platformSettings,
+      logger: this.logger,
+      namespace: () => this.namespace,
+    });
+  }
 
   afterInit(namespace: Namespace): void {
     this.runtime.bindNamespace(namespace);
   }
 
   onModuleInit(): void {
-    const timer = setInterval(() => {
-      const now = Date.now();
-      for (const limiter of this.allLimiters()) limiter.sweepIdle(now);
-    }, BUCKET_SWEEP_INTERVAL_MS);
-    timer.unref?.();
-    this.bucketSweepTimer = timer;
+    this.lifecycle.startSweeps();
   }
 
   onModuleDestroy(): void {
-    if (this.bucketSweepTimer) {
-      clearInterval(this.bucketSweepTimer);
-      this.bucketSweepTimer = null;
-    }
+    this.lifecycle.stopSweeps();
   }
 
   /**
@@ -603,18 +712,15 @@ export class QuizshowGateway
    * `connect` waits for the verdict.
    */
   async handleConnection(client: QuizshowSocket): Promise<void> {
-    client.data.admission = this.admit(client);
-    await client.data.admission;
+    await this.lifecycle.connect(client);
   }
 
   handleDisconnect(client: QuizshowSocket): void {
-    if (client.data.expiryTimer) clearTimeout(client.data.expiryTimer);
+    this.lifecycle.release(client);
     if (client.data.latencyProbeTimer) {
       clearInterval(client.data.latencyProbeTimer);
       client.data.latencyProbeTimer = undefined;
     }
-    this.attachLimiter.clear(client.id);
-    this.timePingLimiter.clear(client.id);
     const { sessionId, role, playerId } = client.data;
     if (sessionId !== undefined && role === 'player') {
       this.runtime.noteSocketDetached(sessionId, playerId ?? null);
@@ -634,16 +740,7 @@ export class QuizshowGateway
   /** Lockdown drops every Pulse Live socket; the handshake decides who comes back. */
   @OnEvent(PLATFORM_LOCKDOWN_ENABLED)
   handleLockdownEnabled(): void {
-    try {
-      this.logger.warn('Lockdown enabled: disconnecting Pulse Live sockets');
-      this.namespace?.disconnectSockets(true);
-    } catch (error) {
-      reportBackgroundError(
-        this.logger,
-        'quizshow-gateway-on-lockdown-enabled',
-        error,
-      );
-    }
+    void this.lifecycle.dropForLockdown();
   }
 
   /**
@@ -653,32 +750,10 @@ export class QuizshowGateway
    */
   @OnEvent(USER_SESSION_REVOKED)
   handleSessionRevoked(payload: UserSessionRevokedEvent): void {
-    try {
-      const frame = buildChatWsErrorFrame(
-        'SESSION_REVOKED',
-        'This device was signed out',
-      );
-      for (const socket of [...(this.namespace?.sockets.values() ?? [])]) {
-        const memberSocket = socket as QuizshowSocket;
-        if (memberSocket.data.userId !== payload.userId) continue;
-        if (!payload.sessionId) {
-          memberSocket.disconnect(true);
-        } else if (memberSocket.data.familyId === payload.sessionId) {
-          memberSocket.emit('exception', frame);
-          memberSocket.disconnect(true);
-        } else if (memberSocket.data.familyId === undefined) {
-          memberSocket.disconnect(true);
-        }
-      }
-    } catch (error) {
-      reportBackgroundError(
-        this.logger,
-        'quizshow-gateway-on-session-revoked',
-        error,
-      );
-    }
+    this.lifecycle.dropRevokedSessions(payload);
   }
 
+  /** Every ack carries the server clock, stamped as it leaves (as on VJ). */
   @SubscribeMessage('session:reauth')
   async handleReauth(
     @ConnectedSocket() client: QuizshowSocket,
@@ -688,75 +763,8 @@ export class QuizshowGateway
       client,
       'session:reauth',
     );
-    if (deviceRefusal !== null) return deviceRefusal;
-    const userId = client.data.userId ?? (await client.data.admission) ?? null;
-    if (userId === null) return { ok: false, code: 'UNAUTHORIZED' };
-    if (!this.reauthLimiter.tryConsume(userId)) {
-      return { ok: false, code: 'RATE_LIMITED' };
-    }
-    // A helper socket lives no longer than its ticket: a fresh member token
-    // cannot carry it past the ticket's `exp`.
-    const { helperTicketExp } = client.data;
-    if (helperTicketExp !== undefined && Date.now() >= helperTicketExp * 1000) {
-      const refusal = this.refusal(
-        'session:reauth',
-        client,
-        'quizshow_device_ticket_expired',
-      );
-      this.dropForExpiredCredential(client);
-      return refusal;
-    }
-    let exp: number;
-    let familyId: string | undefined;
-    try {
-      const record = socketTicketService.redeem(payload.ticket, userId);
-      if (record === null || record.userId !== userId) {
-        throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-      }
-      if (record.status !== UserStatus.Active) {
-        throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
-      }
-      const user = await this.loadAdmittableUser(userId);
-      // Hosting is grant-gated; a player socket is never checked for the
-      // grant, and neither is a helper, whose grant is the owner's pairing.
-      if (
-        (client.data.role === 'screen' || client.data.role === 'host') &&
-        client.data.helperPairingId === undefined
-      ) {
-        await this.assertFeatureOpenTo(user.id);
-      }
-      await this.assertNotLockedOut(user.role);
-      await this.assertSessionLive(record.sessionId);
-      exp = record.exp;
-      familyId = record.sessionId;
-    } catch (error: unknown) {
-      const code: ChatWsErrorCode =
-        error instanceof ChatWsException ? error.code : 'SERVER_ERROR';
-      this.logger.debug(`Pulse Live session:reauth refused: ${code}`);
-      this.dropForExpiredCredential(client);
-      return { ok: false, code };
-    }
-    // The socket may have gone while the checks above awaited; a dead socket arms no timer.
-    if (!client.connected) return { ok: false, code: 'TOKEN_EXPIRED' };
-    if (client.data.expiryTimer) clearTimeout(client.data.expiryTimer);
-    client.data.exp = exp;
-    client.data.familyId = familyId;
-    // A helper is dropped at its ticket's `exp` when that comes first, so the
-    // ack reports that limit, and a passed ticket names itself.
-    const connectionCeiling = this.connectionCeilingOf(client);
-    if (!this.scheduleTokenExpiry(client, connectionCeiling)) {
-      const isTicketCeiling =
-        client.data.helperTicketExp !== undefined &&
-        connectionCeiling === client.data.helperTicketExp;
-      return isTicketCeiling
-        ? this.refusal(
-            'session:reauth',
-            client,
-            'quizshow_device_ticket_expired',
-          )
-        : { ok: false, code: 'TOKEN_EXPIRED' };
-    }
-    return { ok: true, exp: connectionCeiling };
+    if (deviceRefusal !== null) return withServerNow(deviceRefusal);
+    return withServerNow(await this.lifecycle.reauth(client, payload.ticket));
   }
 
   @SubscribeMessage('time:ping')
@@ -768,7 +776,7 @@ export class QuizshowGateway
     const userId = client.data.userId ?? (await client.data.admission) ?? null;
     // A paired TV's socket syncs its clock too (contract 4.4).
     if (userId === null && client.data.device === undefined) return;
-    if (!this.timePingLimiter.tryConsume(client.id)) return;
+    if (!this.lifecycle.limiters.timePing.tryConsume(client.id)) return;
     client.emit('time:pong', {
       clientSentAt: payload.clientSentAt,
       serverReceivedAt,
@@ -812,7 +820,7 @@ export class QuizshowGateway
     if (userId === null && client.data.device === undefined) {
       throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
     }
-    if (!this.attachLimiter.tryConsume(client.id)) {
+    if (!this.lifecycle.limiters.attach.tryConsume(client.id)) {
       return this.refusal(frame, client, 'quizshow_rate_limited');
     }
     if (client.data.sessionId !== undefined) {
@@ -842,7 +850,7 @@ export class QuizshowGateway
     const check = await this.playerFrameCheck(client, frame, false);
     if (check.failure !== null) return check.failure;
     const { userId, sessionId } = check.context;
-    if (!this.playerSettingsLimiter.tryConsume(userId)) {
+    if (!this.lifecycle.limiters.playerSettings.tryConsume(userId)) {
       return this.refusal(frame, client, 'quizshow_rate_limited');
     }
     const state = await this.runtime.getOrLoad(sessionId);
@@ -1111,7 +1119,7 @@ export class QuizshowGateway
     if (playerId === null) {
       return this.refusal(frame, client, 'quizshow_not_joined');
     }
-    if (!this.reactionLimiter.tryConsume(playerId)) {
+    if (!this.lifecycle.limiters.reaction.tryConsume(playerId)) {
       return this.refusal(frame, client, 'quizshow_rate_limited');
     }
     const outcome = await this.runtime.execute(sessionId, (state, now) =>
@@ -1641,125 +1649,6 @@ export class QuizshowGateway
     return ack;
   }
 
-  private async admit(client: QuizshowSocket): Promise<string | null> {
-    // Closed to everyone, so refused before any token or database work. In
-    // early access every active member is admitted to play; hosting checks
-    // the grant at attach.
-    if (!isQuizshowPlayable()) {
-      this.refuseHandshake(
-        client,
-        buildChatWsErrorFrame('NOT_FOUND', FEATURE_HIDDEN_MESSAGE),
-      );
-      return null;
-    }
-    // An explicit `auth.token` takes the member path. Otherwise a non-empty
-    // ticket admits a screen before the cookie is read, so a TV browser that also
-    // holds a member cookie still comes in as the paired screen (contract 13).
-    const handshakeAuth = client.handshake.auth as
-      { token?: unknown; deviceTicket?: unknown } | undefined;
-    const hasExplicitToken =
-      typeof handshakeAuth?.token === 'string' && handshakeAuth.token !== '';
-    const deviceTicket = handshakeAuth?.deviceTicket;
-    if (
-      !hasExplicitToken &&
-      typeof deviceTicket === 'string' &&
-      deviceTicket !== ''
-    ) {
-      return this.admitScreenDevice(client, deviceTicket);
-    }
-    try {
-      const claims = await this.verifyHandshakeToken(client);
-      // Metered on the verified user id, before any database read.
-      if (!this.handshakeLimiter.tryConsume(claims.sub)) {
-        throw new ChatWsException(
-          'RATE_LIMITED',
-          'You are reconnecting too quickly',
-        );
-      }
-      const user = await this.loadAdmittableUser(claims.sub);
-      await this.assertNotLockedOut(user.role);
-      await this.assertSessionLive(claims.sid);
-      // The client may have gone while the checks above awaited.
-      if (!client.connected) return null;
-      client.data.userId = user.id;
-      client.data.exp = claims.exp;
-      client.data.familyId = claims.sid;
-      if (!this.scheduleTokenExpiry(client, claims.exp)) {
-        client.data.userId = undefined;
-        return null;
-      }
-      return user.id;
-    } catch (error: unknown) {
-      return this.refuseHandshakeError(client, error);
-    }
-  }
-
-  /**
-   * Admits a paired TV holding a screen ticket (contract 4.4). The handshake
-   * checks the signature, `typ` and `exp`; the attach checks the session and
-   * the revocation (decision A20). No grant check: a granted host paired this
-   * screen. The admission resolves to null, since the socket has no member;
-   * `data.device` is what marks it admitted. The ticket never reaches a log.
-   */
-  private async admitScreenDevice(
-    client: QuizshowSocket,
-    deviceTicket: string,
-  ): Promise<null> {
-    try {
-      const claims = this.pairingService.verifyDeviceTicket(deviceTicket);
-      // A helper ticket rides on a member socket's attach and never admits a socket alone.
-      if (claims === null || claims.kind !== 'screen') {
-        throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-      }
-      if (!this.handshakeLimiter.tryConsume(`device:${claims.pid}`)) {
-        throw new ChatWsException(
-          'RATE_LIMITED',
-          'You are reconnecting too quickly',
-        );
-      }
-      // A screen has no member role, so lockdown holds it to the member rule.
-      await this.assertNotLockedOut(UserRole.Member);
-      // The client may have gone while the check above awaited.
-      if (!client.connected) return null;
-      client.data.device = {
-        pairingId: claims.pid,
-        sessionId: claims.sid,
-        kind: 'screen',
-      };
-      client.data.exp = claims.exp;
-      if (!this.scheduleTokenExpiry(client, claims.exp)) {
-        client.data.device = undefined;
-      }
-      return null;
-    } catch (error: unknown) {
-      return this.refuseHandshakeError(client, error);
-    }
-  }
-
-  /** Sends the transport refusal a failed handshake earned; anything unexpected reads as `SERVER_ERROR`. */
-  private refuseHandshakeError(client: QuizshowSocket, error: unknown): null {
-    if (error instanceof ChatWsException) {
-      const frame = error.getError() as ChatWsErrorFrame;
-      this.logger.debug(`Pulse Live handshake refused: ${frame.code}`);
-      this.refuseHandshake(client, frame);
-      return null;
-    }
-    this.logger.error('Pulse Live handshake failed: SERVER_ERROR');
-    this.refuseHandshake(
-      client,
-      buildChatWsErrorFrame('SERVER_ERROR', 'Internal server error'),
-    );
-    return null;
-  }
-
-  private refuseHandshake(
-    client: QuizshowSocket,
-    frame: ChatWsErrorFrame,
-  ): void {
-    client.emit('exception', frame);
-    client.disconnect(true);
-  }
-
   /** A paired TV attaches with its handshake ticket, a helper with the ticket in the payload, every other socket as today. */
   private routeAttach(
     client: QuizshowSocket,
@@ -1976,8 +1865,7 @@ export class QuizshowGateway
       expected.kind === 'helper' &&
       expected.ticketExp < (client.data.exp ?? Number.POSITIVE_INFINITY)
     ) {
-      if (client.data.expiryTimer) clearTimeout(client.data.expiryTimer);
-      if (!this.scheduleTokenExpiry(client, expected.ticketExp)) {
+      if (!this.lifecycle.armExpiry(client, expected.ticketExp)) {
         await client.leave(room);
         return this.refusal(frame, client, 'quizshow_device_ticket_expired');
       }
@@ -2240,14 +2128,14 @@ export class QuizshowGateway
     return {
       ok: true,
       role,
-      connectionExpiresAt: this.connectionCeilingOf(client) * 1000,
+      connectionExpiresAt: this.connectionCeilingOf(client.data) * 1000,
     };
   }
 
   /** Epoch seconds the socket is dropped at: the credential's `exp`, capped by a helper ticket's `exp`. */
-  private connectionCeilingOf(client: QuizshowSocket): number {
-    const credentialExp = client.data.exp ?? 0;
-    const { helperTicketExp } = client.data;
+  private connectionCeilingOf(data: QuizshowSocketData): number {
+    const credentialExp = data.exp ?? 0;
+    const { helperTicketExp } = data;
     return helperTicketExp === undefined
       ? credentialExp
       : Math.min(credentialExp, helperTicketExp);
@@ -2392,7 +2280,7 @@ export class QuizshowGateway
     const deviceRefusal = await this.deviceSocketRefusal(client, frame);
     if (deviceRefusal !== null)
       return { context: null, failure: deviceRefusal };
-    const userId = await this.admittedUserId(client);
+    const userId = await this.lifecycle.admittedUserId(client);
     const { sessionId, role } = client.data;
     if (sessionId === undefined || role === undefined) {
       return {
@@ -2431,8 +2319,8 @@ export class QuizshowGateway
     }
     const isAllowed =
       bucket === 'settings'
-        ? this.playerSettingsLimiter.tryConsume(userId)
-        : this.submissionLimiter.tryConsume(playerId);
+        ? this.lifecycle.limiters.playerSettings.tryConsume(userId)
+        : this.lifecycle.limiters.submission.tryConsume(playerId);
     if (!isAllowed) return this.refusal(frame, client, 'quizshow_rate_limited');
     const outcome = await this.runtime.execute(
       sessionId,
@@ -2454,7 +2342,7 @@ export class QuizshowGateway
     const deviceRefusal = await this.deviceSocketRefusal(client, frame);
     if (deviceRefusal !== null)
       return { context: null, failure: deviceRefusal };
-    const userId = await this.admittedUserId(client);
+    const userId = await this.lifecycle.admittedUserId(client);
     const { sessionId, role } = client.data;
     const failWith = (code: QuizshowErrorCode): QuizshowHostFrameCheck => ({
       context: null,
@@ -2464,7 +2352,7 @@ export class QuizshowGateway
       return failWith('quizshow_not_attached');
     }
     if (role !== 'host') return failWith('quizshow_wrong_role');
-    if (!this.hostLimiter.tryConsume(userId)) {
+    if (!this.lifecycle.limiters.host.tryConsume(userId)) {
       return failWith('quizshow_rate_limited');
     }
     const state = await this.runtime.getOrLoad(sessionId);
@@ -2572,139 +2460,9 @@ export class QuizshowGateway
     );
   }
 
-  private async admittedUserId(client: QuizshowSocket): Promise<string> {
-    const userId = client.data.userId ?? (await client.data.admission) ?? null;
-    if (userId === null) {
-      throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    }
-    return userId;
-  }
-
-  private allLimiters(): TokenBucketLimiter[] {
-    return [
-      this.handshakeLimiter,
-      this.reauthLimiter,
-      this.attachLimiter,
-      this.playerSettingsLimiter,
-      this.submissionLimiter,
-      this.hostLimiter,
-      this.timePingLimiter,
-      this.reactionLimiter,
-    ];
-  }
-
-  /** Signature, pinned algorithm and the claims-level status. */
-  private async verifyHandshakeToken(
-    client: QuizshowSocket,
-  ): Promise<AccessTokenClaims> {
-    const rawToken = this.handshakeAccessToken(client);
-    if (!rawToken) throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    const secret = this.config.getOrThrow<string>('auth.jwtAccessSecret');
-    let claims: AccessTokenClaims;
-    try {
-      claims = await this.jwt.verifyAsync<AccessTokenClaims>(rawToken, {
-        secret,
-        algorithms: ['HS256'],
-      });
-    } catch {
-      throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    }
-    if (claims.status !== UserStatus.Active) {
-      throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
-    }
-    return claims;
-  }
-
-  /** The member credential of the handshake: `auth.token`, else the access cookie. */
-  private handshakeAccessToken(client: QuizshowSocket): string | undefined {
-    const fromAuth = client.handshake.auth?.token as string | undefined;
-    const fromCookie = parseCookie(client.handshake.headers.cookie ?? '')[
-      'access_token'
-    ];
-    return fromAuth ?? fromCookie;
-  }
-
-  /** The row's status, read live, so a ban lands even while the credential carries the old claim. */
-  private async loadAdmittableUser(
-    userId: string,
-  ): Promise<Pick<User, 'id' | 'role' | 'status'>> {
-    const user = await this.users.findOne({
-      where: { id: userId },
-      select: { id: true, role: true, status: true },
-    });
-    if (!user) throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    if (user.status !== UserStatus.Active) {
-      throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
-    }
-    return user;
-  }
-
   /** Launched, or in early access with a grant held by this member; the hidden-feature refusal otherwise. */
   private async assertFeatureOpenTo(userId: string): Promise<void> {
     if (await this.featureAccess.canUseFeature('quizshow', userId)) return;
     throw new ChatWsException('NOT_FOUND', FEATURE_HIDDEN_MESSAGE);
-  }
-
-  /** The `PlatformLockdownGuard` predicate: admins pass, moderators when allowed. */
-  private async assertNotLockedOut(role: UserRole): Promise<void> {
-    const settings = await this.platformSettings.get();
-    if (!settings.lockdownEnabled) return;
-    if (role === UserRole.Admin) return;
-    if (role === UserRole.Moderator && settings.lockdownAllowsModerators) {
-      return;
-    }
-    throw new ChatWsException(
-      'PLATFORM_LOCKED',
-      settings.lockdownMessage || DEFAULT_LOCKDOWN_MESSAGE,
-    );
-  }
-
-  /** An absent `sid` is a pre-claim token and is admitted; a signed-out device is refused. */
-  private async assertSessionLive(familyId: unknown): Promise<void> {
-    if (familyId === undefined || familyId === '') return;
-    if (typeof familyId !== 'string') {
-      throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    }
-    const isSessionLive = await this.refreshTokens.exists({
-      where: {
-        familyId,
-        revokedAt: IsNull(),
-        expiresAt: MoreThan(new Date()),
-      },
-    });
-    if (!isSessionLive) {
-      throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
-    }
-  }
-
-  private dropForExpiredCredential(client: QuizshowSocket): void {
-    client.emit(
-      'exception',
-      buildChatWsErrorFrame('TOKEN_EXPIRED', 'Token expired'),
-    );
-    client.disconnect(true);
-  }
-
-  /** True when the drop at `exp` is armed; false when `exp` had passed and the socket was dropped now. */
-  private scheduleTokenExpiry(client: QuizshowSocket, exp: number): boolean {
-    const armTimer = (delayMs: number): void => {
-      const timer = setTimeout(() => {
-        const remainingMs = exp * 1000 - Date.now();
-        if (remainingMs <= 0) {
-          this.dropForExpiredCredential(client);
-          return;
-        }
-        armTimer(Math.min(remainingMs, MAX_SET_TIMEOUT_DELAY_MS));
-      }, delayMs);
-      timer.unref?.();
-      client.data.expiryTimer = timer;
-    };
-    const millisecondsLeft = exp * 1000 - Date.now();
-    if (millisecondsLeft <= 0) {
-      this.dropForExpiredCredential(client);
-      return false;
-    }
-    armTimer(Math.min(millisecondsLeft, MAX_SET_TIMEOUT_DELAY_MS));
-    return true;
   }
 }

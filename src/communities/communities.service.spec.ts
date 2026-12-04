@@ -1744,6 +1744,94 @@ describe('CommunitiesService', () => {
       expect(result[0]!.slug).toBe('c');
     });
 
+    // R3-09. The source community is gated like `roster` gates its own read:
+    // the shared interior gate, asked with the viewer's effective role,
+    // 404s a taken-down slug for anyone but staff and an archived slug for
+    // anyone off the roster, before any candidate is read.
+    it('404s a taken-down slug for a non-staff viewer, through the interior gate', async () => {
+      const community = {
+        id: 'c1',
+        slug: 'x',
+        accessTier: AccessTier.Public,
+        archivedAt: null,
+        parentId: null,
+        tags: ['queer-book-club'],
+      };
+      communities.findOne.mockResolvedValue(community);
+      members.findOne.mockResolvedValue(null);
+      assertCommunityInteriorReadableMock.mockRejectedValue(
+        new NotFoundException('Community not found'),
+      );
+
+      await expect(
+        service.relatedCommunities('x', 'stranger'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(assertCommunityInteriorReadableMock).toHaveBeenCalledWith({
+        community,
+        viewerRole: null,
+        communities,
+        contentModeration,
+      });
+      expect(communities.createQueryBuilder).not.toHaveBeenCalled();
+    });
+
+    it('404s an archived slug for a viewer off its roster, through the interior gate', async () => {
+      const community = {
+        id: 'c1',
+        slug: 'x',
+        accessTier: AccessTier.Public,
+        archivedAt: new Date('2026-03-01T00:00:00.000Z'),
+        parentId: null,
+        tags: ['queer-book-club'],
+      };
+      communities.findOne.mockResolvedValue(community);
+      members.findOne.mockResolvedValue(null);
+      assertCommunityInteriorReadableMock.mockRejectedValue(
+        new NotFoundException('Community not found'),
+      );
+
+      await expect(
+        service.relatedCommunities('x', 'stranger'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(assertCommunityInteriorReadableMock).toHaveBeenCalledWith(
+        expect.objectContaining({ community, viewerRole: null }),
+      );
+      expect(communities.createQueryBuilder).not.toHaveBeenCalled();
+    });
+
+    it('still returns the list to staff, asking the interior gate with their role', async () => {
+      const community = {
+        id: 'c1',
+        slug: 'x',
+        accessTier: AccessTier.Public,
+        archivedAt: null,
+        parentId: null,
+        tags: ['queer-book-club'],
+      };
+      communities.findOne.mockResolvedValue(community);
+      members.findOne.mockResolvedValue({ role: RosterRole.Mod });
+      const qb = qbStub();
+      qb.getMany!.mockResolvedValue([
+        {
+          id: 'c2',
+          slug: 'b',
+          name: 'B',
+          type: CommunityType.Social,
+          tagline: 't',
+          accessTier: AccessTier.Public,
+          ref: 'QP-C-0002',
+        },
+      ]);
+      communities.createQueryBuilder.mockReturnValue(qb);
+
+      const result = await service.relatedCommunities('x', 'mod-1');
+
+      expect(assertCommunityInteriorReadableMock).toHaveBeenCalledWith(
+        expect.objectContaining({ community, viewerRole: RosterRole.Mod }),
+      );
+      expect(result).toHaveLength(1);
+    });
+
     it('excludes spaces (parent_id IS NULL) from the candidate pool', async () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
@@ -2061,6 +2149,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
       });
       members.findOne.mockResolvedValue({ role: RosterRole.Member });
@@ -2077,6 +2166,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'p',
+        archivedAt: null,
         ownerId: 'owner-1',
         accessTier: AccessTier.Private,
       });
@@ -2094,6 +2184,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
         accessTier: AccessTier.Public,
       });
@@ -2108,6 +2199,7 @@ describe('CommunitiesService', () => {
       const community = {
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'u1',
         name: 'Old',
         purpose: 'p',
@@ -2141,6 +2233,7 @@ describe('CommunitiesService', () => {
       const listedCommunity = (overrides: Record<string, unknown> = {}) => ({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'u1',
         name: 'Old',
         purpose: 'p',
@@ -2242,6 +2335,7 @@ describe('CommunitiesService', () => {
       const storedKindRow = (kind: CommunityKind) => ({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'u1',
         kind,
         name: 'Old',
@@ -2323,6 +2417,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
         name: 'Old',
         purpose: 'p',
@@ -2462,7 +2557,9 @@ describe('CommunitiesService', () => {
       ).resolves.toMatchObject({ tagline: 'new tagline' });
     });
 
-    it('refuses to edit an archived community', async () => {
+    // D1: the act gate's 409 `COMMUNITY_ARCHIVED`, after the role checks.
+    // One archived answer for every write, update included.
+    it('refuses to edit an archived community with COMMUNITY_ARCHIVED', async () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
@@ -2482,9 +2579,9 @@ describe('CommunitiesService', () => {
       });
       members.findOne.mockResolvedValue({ role: RosterRole.Owner });
 
-      await expect(
-        service.update('x', 'u1', { name: 'New name' }),
-      ).rejects.toBeInstanceOf(ConflictException);
+      expect(
+        await refusalCode(service.update('x', 'u1', { name: 'New name' })),
+      ).toBe('COMMUNITY_ARCHIVED');
       expect(communities.save).not.toHaveBeenCalled();
     });
 
@@ -2500,6 +2597,7 @@ describe('CommunitiesService', () => {
       const baseCommunity = {
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
         name: 'Old',
         purpose: 'p',
@@ -3698,6 +3796,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
         rules: [],
         rulesVersion: 1,
@@ -3752,6 +3851,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
       });
       members.findOne.mockResolvedValue({ role: RosterRole.Mod });
@@ -3776,6 +3876,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'p',
+        archivedAt: null,
         accessTier: AccessTier.Private,
         ownerId: 'owner-1',
       });
@@ -3792,6 +3893,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         accessTier: AccessTier.Public,
         ownerId: 'owner-1',
       });
@@ -3810,6 +3912,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
       });
       const qb = qbStub();
@@ -3829,9 +3932,20 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         accessTier: AccessTier.Public,
         ownerId: 'owner-1',
       });
+      // The actor is the owner, so the role check (now first, R3-01) passes
+      // and the roster answer is the one this case is about.
+      members.findOne.mockImplementation(
+        ({ where }: { where: { userId: string } }) =>
+          Promise.resolve(
+            where.userId === 'owner-1'
+              ? { id: 'm-owner', role: RosterRole.Owner, userId: 'owner-1' }
+              : null,
+          ),
+      );
       profiles.createQueryBuilder.mockReturnValue(qbStub());
       await expect(
         service.removeMember('x', 'owner-1', 'ghost'),
@@ -3845,13 +3959,156 @@ describe('CommunitiesService', () => {
         { slug: 'elsewhere-slug', userId: 'elsewhere-1' },
       ]);
       profiles.createQueryBuilder.mockReturnValue(knownMemberQueryBuilder);
-      members.findOne.mockResolvedValue(null);
       await expect(
         service.removeMember('x', 'owner-1', 'elsewhere-slug'),
       ).rejects.toMatchObject({
         status: 404,
         response: { code: 'COMMUNITY_MEMBER_NOT_ON_ROSTER' },
       });
+      expect(members.delete).not.toHaveBeenCalled();
+    });
+
+    // R3-01. On the staff branch the role check runs before anything reads
+    // the target's roster row, so a caller off the staff tier hears the same
+    // 403 whether or not the slug names somebody on this roster.
+    describe('a caller off the staff tier learns nothing about the roster', () => {
+      const targetRosterRead = {
+        where: { communityId: 'c1', userId: 'target-1' },
+      };
+      const stageGatedCommunity = (accessTier: AccessTier) => {
+        communities.findOne.mockResolvedValue({
+          id: 'c1',
+          slug: 'x',
+          archivedAt: null,
+          accessTier,
+          ownerId: 'owner-1',
+        });
+        const qb = qbStub();
+        qb.getMany!.mockResolvedValue([
+          { slug: 'target-slug', userId: 'target-1' },
+        ]);
+        profiles.createQueryBuilder.mockReturnValue(qb);
+      };
+      // `target-1` is on the roster only when `isTargetOnRoster`; the caller
+      // `outsider-1` holds no row either way.
+      const stageRoster = (isTargetOnRoster: boolean) => {
+        members.findOne.mockImplementation(
+          ({ where }: { where: { userId: string } }) =>
+            Promise.resolve(
+              isTargetOnRoster && where.userId === 'target-1'
+                ? {
+                    id: 'm-target',
+                    role: RosterRole.Member,
+                    userId: 'target-1',
+                  }
+                : null,
+            ),
+        );
+      };
+
+      it.each([AccessTier.Request, AccessTier.Invite])(
+        'answers 403 COMMUNITY_STAFF_ROLE_REQUIRED for a slug that is NOT on the roster of a %s community',
+        async (accessTier) => {
+          stageGatedCommunity(accessTier);
+          stageRoster(false);
+
+          expect(
+            await refusalCode(
+              service.removeMember('x', 'outsider-1', 'target-slug'),
+            ),
+          ).toBe('COMMUNITY_STAFF_ROLE_REQUIRED');
+          expect(members.findOne).not.toHaveBeenCalledWith(targetRosterRead);
+          expect(members.delete).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([AccessTier.Request, AccessTier.Invite])(
+        'answers the same 403 for a slug that IS on the roster of a %s community',
+        async (accessTier) => {
+          stageGatedCommunity(accessTier);
+          stageRoster(true);
+
+          expect(
+            await refusalCode(
+              service.removeMember('x', 'outsider-1', 'target-slug'),
+            ),
+          ).toBe('COMMUNITY_STAFF_ROLE_REQUIRED');
+          expect(members.findOne).not.toHaveBeenCalledWith(targetRosterRead);
+          expect(members.delete).not.toHaveBeenCalled();
+        },
+      );
+
+      it('answers the same 403 for a slug that names no profile at all', async () => {
+        stageGatedCommunity(AccessTier.Request);
+        stageRoster(false);
+        profiles.createQueryBuilder.mockReturnValue(qbStub());
+
+        expect(
+          await refusalCode(service.removeMember('x', 'outsider-1', 'ghost')),
+        ).toBe('COMMUNITY_STAFF_ROLE_REQUIRED');
+      });
+    });
+
+    // R3-11. Removing a co-owner reads the owner of record
+    // (`Community.ownerId`), the owner of record, decides it.
+    it('lets the owner of record remove a co-owner', async () => {
+      communities.findOne.mockResolvedValue({
+        id: 'c1',
+        slug: 'x',
+        archivedAt: null,
+        accessTier: AccessTier.Public,
+        ownerId: 'owner-1',
+      });
+      const qb = qbStub();
+      qb.getMany!.mockResolvedValue([
+        { slug: 'co-owner-slug', userId: 'co-owner-1' },
+      ]);
+      profiles.createQueryBuilder.mockReturnValue(qb);
+      members.findOne
+        // actor first, then target (R3-01)
+        .mockResolvedValueOnce({ role: RosterRole.Owner, userId: 'owner-1' })
+        .mockResolvedValueOnce({
+          id: 'm-co',
+          role: RosterRole.CoOwner,
+          userId: 'co-owner-1',
+        });
+
+      await service.removeMember('x', 'owner-1', 'co-owner-slug', {
+        allowReturn: true,
+      });
+
+      expect(members.delete).toHaveBeenCalledWith({ id: 'm-co' });
+    });
+
+    it('refuses a co-owner removing another co-owner with COMMUNITY_CO_OWNER_REMOVAL_OWNER_ONLY', async () => {
+      communities.findOne.mockResolvedValue({
+        id: 'c1',
+        slug: 'x',
+        archivedAt: null,
+        accessTier: AccessTier.Public,
+        ownerId: 'owner-1',
+      });
+      const qb = qbStub();
+      qb.getMany!.mockResolvedValue([
+        { slug: 'co-owner-slug', userId: 'co-owner-2' },
+      ]);
+      profiles.createQueryBuilder.mockReturnValue(qb);
+      members.findOne
+        .mockResolvedValueOnce({
+          role: RosterRole.CoOwner,
+          userId: 'co-owner-1',
+        })
+        .mockResolvedValueOnce({
+          id: 'm-co',
+          role: RosterRole.CoOwner,
+          userId: 'co-owner-2',
+        });
+
+      expect(
+        await refusalCode(
+          service.removeMember('x', 'co-owner-1', 'co-owner-slug'),
+        ),
+      ).toBe('COMMUNITY_CO_OWNER_REMOVAL_OWNER_ONLY');
       expect(members.delete).not.toHaveBeenCalled();
     });
 
@@ -3863,6 +4120,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'p',
+        archivedAt: null,
         accessTier: AccessTier.Private,
         ownerId: 'owner-1',
       });
@@ -3878,6 +4136,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         accessTier: AccessTier.Public,
         ownerId: 'owner-1',
       });
@@ -3887,14 +4146,14 @@ describe('CommunitiesService', () => {
       ]);
       profiles.createQueryBuilder.mockReturnValue(qb);
       members.findOne
-        // target's roster row
+        // actor's own roster row (none: a stranger), read first (R3-01)
+        .mockResolvedValueOnce(null)
+        // target's roster row, which the call does not reach
         .mockResolvedValueOnce({
           id: 'm2',
           role: RosterRole.Member,
           userId: 'member-1',
-        })
-        // actor's own roster row (none: a stranger)
-        .mockResolvedValueOnce(null);
+        });
 
       await expect(
         service.removeMember('x', 'stranger', 'member-slug'),
@@ -3908,20 +4167,21 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
       });
       const qb = qbStub();
       qb.getMany!.mockResolvedValue([{ slug: 'peer-slug', userId: 'peer-1' }]);
       profiles.createQueryBuilder.mockReturnValue(qb);
       members.findOne
+        // actor's own roster row, read first by `assertOwnerOrMod` (R3-01)
+        .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' })
         // target's roster row
         .mockResolvedValueOnce({
           id: 'm3',
           role: RosterRole.Mod,
           userId: 'peer-1',
-        })
-        // actor's own roster row, read by `assertOwnerOrMod`
-        .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' });
+        });
 
       await expect(
         service.removeMember('x', 'mod-1', 'peer-slug'),
@@ -3933,18 +4193,20 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
       });
       const qb = qbStub();
       qb.getMany!.mockResolvedValue([{ slug: 'peer-slug', userId: 'peer-1' }]);
       profiles.createQueryBuilder.mockReturnValue(qb);
       members.findOne
+        // actor first, then target (R3-01)
+        .mockResolvedValueOnce({ role: RosterRole.Owner, userId: 'owner-1' })
         .mockResolvedValueOnce({
           id: 'm3',
           role: RosterRole.Mod,
           userId: 'peer-1',
-        })
-        .mockResolvedValueOnce({ role: RosterRole.Owner, userId: 'owner-1' });
+        });
 
       await service.removeMember('x', 'owner-1', 'peer-slug');
 
@@ -3966,6 +4228,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
       });
       const qb = qbStub();
@@ -3974,12 +4237,13 @@ describe('CommunitiesService', () => {
       ]);
       profiles.createQueryBuilder.mockReturnValue(qb);
       members.findOne
+        // actor first, then target (R3-01)
+        .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' })
         .mockResolvedValueOnce({
           id: 'm5',
           role: RosterRole.Member,
           userId: 'member-1',
-        })
-        .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' });
+        });
 
       await service.removeMember('x', 'mod-1', 'member-slug', {
         allowReturn: true,
@@ -4011,6 +4275,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         name: 'Queer Hikers',
         ownerId: 'owner-1',
       });
@@ -4020,12 +4285,13 @@ describe('CommunitiesService', () => {
       ]);
       profiles.createQueryBuilder.mockReturnValue(qb);
       members.findOne
+        // actor first, then target (R3-01)
+        .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' })
         .mockResolvedValueOnce({
           id: 'm6',
           role: RosterRole.Member,
           userId: 'member-1',
-        })
-        .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' });
+        });
 
       await service.removeMember('x', 'mod-1', 'member-slug', {
         allowReturn: true,
@@ -4050,6 +4316,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
       });
       const qb = qbStub();
@@ -4088,6 +4355,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         name: 'Trans Joy',
         ownerId: 'owner-1',
       });
@@ -4097,12 +4365,13 @@ describe('CommunitiesService', () => {
       ]);
       profiles.createQueryBuilder.mockReturnValue(qb);
       members.findOne
+        // actor first, then target (R3-01)
+        .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' })
         .mockResolvedValueOnce({
           id: 'm5',
           role: RosterRole.Member,
           userId: 'member-1',
-        })
-        .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' });
+        });
       // The read-back `barReturn` does after the insert: the bar now on file.
       bans.findOne.mockResolvedValue({
         userId: 'member-1',
@@ -4150,6 +4419,7 @@ describe('CommunitiesService', () => {
         communities.findOne.mockResolvedValue({
           id: 'c1',
           slug: 'x',
+          archivedAt: null,
           name: 'Trans Joy',
           ownerId: 'owner-1',
           rules: [],
@@ -4161,12 +4431,13 @@ describe('CommunitiesService', () => {
         ]);
         profiles.createQueryBuilder.mockReturnValue(qb);
         members.findOne
+          // actor first, then target (R3-01)
+          .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' })
           .mockResolvedValueOnce({
             id: 'm5',
             role: RosterRole.Member,
             userId: 'member-1',
-          })
-          .mockResolvedValueOnce({ role: RosterRole.Mod, userId: 'mod-1' });
+          });
         // The read-back: whatever the insert chain was handed is what comes
         // back, so the 30-day term the service computed is observable here.
         bans.findOne.mockImplementation(() =>
@@ -4277,6 +4548,7 @@ describe('CommunitiesService', () => {
         communities.findOne.mockResolvedValue({
           id: 'c1',
           slug: 'x',
+          archivedAt: null,
           ownerId: 'owner-1',
           rules: [],
           rulesVersion: 1,
@@ -4457,7 +4729,12 @@ describe('CommunitiesService', () => {
   });
 
   describe('setMemberRole', () => {
-    const community = { id: 'c1', slug: 'x', ownerId: 'owner-1' };
+    const community = {
+      id: 'c1',
+      slug: 'x',
+      ownerId: 'owner-1',
+      archivedAt: null,
+    };
 
     // Resolves `memberSlug` -> userId through `MemberLookup.userIdForSlug`,
     // which runs on the profiles query builder.
@@ -4496,6 +4773,81 @@ describe('CommunitiesService', () => {
       expect(members.save).toHaveBeenCalledWith(
         expect.objectContaining({ id: 'm2', role: RosterRole.Mod }),
       );
+    });
+
+    // R3-11. Appointing a co-owner is owner-only, read from the owner of
+    // record (`Community.ownerId`) through `isCommunityOwnerOfRecord`.
+    it('lets the owner of record appoint a co-owner', async () => {
+      resolveSlug('target-slug', 'target-1');
+      members.findOne
+        .mockResolvedValueOnce({ role: RosterRole.Owner, userId: 'owner-1' })
+        .mockResolvedValueOnce({
+          id: 'm2',
+          role: RosterRole.Member,
+          userId: 'target-1',
+        });
+
+      await expect(
+        service.setMemberRole(
+          'x',
+          'owner-1',
+          'target-slug',
+          RosterRole.CoOwner,
+        ),
+      ).resolves.toEqual({
+        slug: 'x',
+        memberSlug: 'target-slug',
+        role: RosterRole.CoOwner,
+      });
+    });
+
+    it('refuses a co-owner appointing a co-owner with COMMUNITY_CO_OWNER_APPOINT_OWNER_ONLY', async () => {
+      resolveSlug('target-slug', 'target-1');
+      members.findOne
+        .mockResolvedValueOnce({ role: RosterRole.CoOwner, userId: 'co-1' })
+        .mockResolvedValueOnce({
+          id: 'm2',
+          role: RosterRole.Member,
+          userId: 'target-1',
+        });
+
+      expect(
+        await refusalCode(
+          service.setMemberRole('x', 'co-1', 'target-slug', RosterRole.CoOwner),
+        ),
+      ).toBe('COMMUNITY_CO_OWNER_APPOINT_OWNER_ONLY');
+      expect(members.save).not.toHaveBeenCalled();
+    });
+
+    // R3-11 reads the owner of record from `Community.ownerId`. A roster row
+    // that says Owner is not enough: this actor holds one while the community
+    // names someone else, so the appointment is refused.
+    it('refuses an Owner roster row appointing a co-owner when Community.ownerId names someone else', async () => {
+      communities.findOne.mockResolvedValue({
+        ...community,
+        ownerId: 'someone-else',
+        frozenAt: null,
+      });
+      resolveSlug('target-slug', 'target-1');
+      members.findOne
+        .mockResolvedValueOnce({ role: RosterRole.Owner, userId: 'owner-1' })
+        .mockResolvedValueOnce({
+          id: 'm2',
+          role: RosterRole.Member,
+          userId: 'target-1',
+        });
+
+      expect(
+        await refusalCode(
+          service.setMemberRole(
+            'x',
+            'owner-1',
+            'target-slug',
+            RosterRole.CoOwner,
+          ),
+        ),
+      ).toBe('COMMUNITY_CO_OWNER_APPOINT_OWNER_ONLY');
+      expect(members.save).not.toHaveBeenCalled();
     });
 
     it('lets a mod promote a plain member to mod', async () => {
@@ -4550,6 +4902,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'p',
+        archivedAt: null,
         ownerId: 'owner-1',
         accessTier: AccessTier.Private,
       });
@@ -4565,6 +4918,7 @@ describe('CommunitiesService', () => {
       communities.findOne.mockResolvedValue({
         id: 'c1',
         slug: 'x',
+        archivedAt: null,
         ownerId: 'owner-1',
         accessTier: AccessTier.Public,
       });
@@ -4810,6 +5164,38 @@ describe('CommunitiesService', () => {
       );
     });
 
+    // D11: a taken-down community cannot be archived. The takedown answer
+    // comes before the private-tier 404 and the owner check, so staff hear
+    // 403 and everyone else hears the 404 an unknown slug answers.
+    it('D11: answers the owner of a taken-down community with COMMUNITY_TAKEN_DOWN and archives nothing', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      expect(await refusalCode(service.archive('x', 'owner-1'))).toBe(
+        'COMMUNITY_TAKEN_DOWN',
+      );
+      expect(communities.save).not.toHaveBeenCalled();
+      expect(governanceLog.log).not.toHaveBeenCalled();
+      expect(notifications.createForRecipients).not.toHaveBeenCalled();
+    });
+
+    it('D11: answers an outsider of a taken-down community with COMMUNITY_NOT_FOUND and archives nothing', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: false,
+        removed: true,
+      });
+      members.findOne.mockResolvedValue(null);
+
+      expect(await refusalCode(service.archive('x', 'stranger'))).toBe(
+        'COMMUNITY_NOT_FOUND',
+      );
+      expect(communities.save).not.toHaveBeenCalled();
+    });
+
+    // Also pins D11's idempotent half: the community here is archived and
+    // live (stateFor reports no takedown), so the answer stays a 200.
     it('is idempotent: archiving an already-archived community is a no-op', async () => {
       communities.findOne.mockResolvedValue({
         ...community,
@@ -4829,6 +5215,9 @@ describe('CommunitiesService', () => {
   // standing. `getBySlug` now serves it to everybody on the roster, which is
   // only safe because every write into it is refused — for its staff as much
   // as for its members.
+  // D1. Every staff write answers 409 `COMMUNITY_ARCHIVED` from the act gate,
+  // AFTER the role checks, so a caller off the staff tier still hears the
+  // staff-role 403 and a private outsider still hears the 404.
   describe('an archived community is read-only', () => {
     const archived = {
       id: 'c1',
@@ -4839,53 +5228,103 @@ describe('CommunitiesService', () => {
       rules: [],
       rulesVersion: 1,
     };
-
-    it('refuses a role change', async () => {
-      communities.findOne.mockResolvedValue(archived);
-      members.findOne.mockResolvedValue({ id: 'm1', role: RosterRole.Owner });
-
-      await expect(
-        service.setMemberRole('x', 'owner-1', 'jo', RosterRole.Mod),
-      ).rejects.toBeInstanceOf(ConflictException);
-      expect(members.save).not.toHaveBeenCalled();
-    });
-
-    it('refuses to triage a join request left in the queue', async () => {
-      communities.findOne.mockResolvedValue(archived);
-      members.findOne.mockResolvedValue({ id: 'm1', role: RosterRole.Owner });
-
-      await expect(
-        service.triageJoinRequest('x', 'jr-1', 'owner-1', {
-          action: 'approve',
-        }),
-      ).rejects.toBeInstanceOf(ConflictException);
-      expect(joinRequests.findOne).not.toHaveBeenCalled();
-    });
-
-    it('refuses a tag request', async () => {
-      communities.findOne.mockResolvedValue(archived);
-      members.findOne.mockResolvedValue({ id: 'm1', role: RosterRole.Owner });
-
-      await expect(
-        service.createTagRequest('x', 'owner-1', { label: 'book club' }),
-      ).rejects.toBeInstanceOf(ConflictException);
-      expect(tagRequests.save).not.toHaveBeenCalled();
-    });
-
-    it('refuses a staff removal', async () => {
-      communities.findOne.mockResolvedValue(archived);
+    // Roster rows keyed by user id: the owner, and `u1` as a plain member.
+    const stageArchivedRoster = () => {
+      const rolesByUserId: Record<string, RosterRole> = {
+        'owner-1': RosterRole.Owner,
+        u1: RosterRole.Member,
+      };
+      members.findOne.mockImplementation(
+        ({ where }: { where: { userId: string } }) => {
+          const role = rolesByUserId[where.userId];
+          return Promise.resolve(
+            role
+              ? { id: `m-${where.userId}`, role, userId: where.userId }
+              : null,
+          );
+        },
+      );
+    };
+    const stageMemberSlugJo = () => {
       const profilesQb = qbStub();
       profilesQb.getMany!.mockResolvedValue([{ slug: 'jo', userId: 'u1' }]);
       profiles.createQueryBuilder.mockReturnValue(profilesQb);
-      members.findOne.mockResolvedValue({
-        id: 'm1',
-        role: RosterRole.Member,
-        userId: 'u1',
-      });
+    };
 
-      await expect(
-        service.removeMember('x', 'owner-1', 'jo'),
-      ).rejects.toBeInstanceOf(ConflictException);
+    beforeEach(() => {
+      communities.findOne.mockResolvedValue(archived);
+      stageArchivedRoster();
+    });
+
+    it('refuses a settings edit by staff with COMMUNITY_ARCHIVED', async () => {
+      expect(
+        await refusalCode(service.update('x', 'owner-1', { name: 'New' })),
+      ).toBe('COMMUNITY_ARCHIVED');
+      expect(communities.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses a role change with COMMUNITY_ARCHIVED, before the target is resolved', async () => {
+      stageMemberSlugJo();
+
+      expect(
+        await refusalCode(
+          service.setMemberRole('x', 'owner-1', 'jo', RosterRole.Mod),
+        ),
+      ).toBe('COMMUNITY_ARCHIVED');
+      expect(profiles.createQueryBuilder).not.toHaveBeenCalled();
+      expect(members.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses to triage a join request left in the queue with COMMUNITY_ARCHIVED', async () => {
+      expect(
+        await refusalCode(
+          service.triageJoinRequest('x', 'jr-1', 'owner-1', {
+            action: 'approve',
+          }),
+        ),
+      ).toBe('COMMUNITY_ARCHIVED');
+      expect(joinRequests.findOne).not.toHaveBeenCalled();
+    });
+
+    it('refuses a tag request with COMMUNITY_ARCHIVED', async () => {
+      expect(
+        await refusalCode(
+          service.createTagRequest('x', 'owner-1', { label: 'book club' }),
+        ),
+      ).toBe('COMMUNITY_ARCHIVED');
+      expect(tagRequests.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses a staff removal with COMMUNITY_ARCHIVED', async () => {
+      stageMemberSlugJo();
+
+      expect(
+        await refusalCode(service.removeMember('x', 'owner-1', 'jo')),
+      ).toBe('COMMUNITY_ARCHIVED');
+      expect(members.delete).not.toHaveBeenCalled();
+    });
+
+    // The role check runs first: a plain member learns nothing about the
+    // archive from a write they could never make.
+    it('answers a plain member with the staff-role 403 before the archive', async () => {
+      expect(
+        await refusalCode(service.update('x', 'u1', { name: 'New' })),
+      ).toBe('COMMUNITY_STAFF_ROLE_REQUIRED');
+    });
+
+    it('still 404s a caller off the roster of a private archived community', async () => {
+      communities.findOne.mockResolvedValue({
+        ...archived,
+        accessTier: AccessTier.Private,
+      });
+      stageMemberSlugJo();
+
+      expect(
+        await refusalCode(service.update('x', 'stranger', { name: 'New' })),
+      ).toBe('COMMUNITY_NOT_FOUND');
+      expect(
+        await refusalCode(service.removeMember('x', 'stranger', 'jo')),
+      ).toBe('COMMUNITY_NOT_FOUND');
       expect(members.delete).not.toHaveBeenCalled();
     });
 
@@ -4922,6 +5361,164 @@ describe('CommunitiesService', () => {
         userId: 'applicant-1',
         status: JoinRequestStatus.Pending,
       });
+    });
+  });
+
+  // D3. Nobody acts in the name of a community a QueerPulse moderator took
+  // down: its staff hear 403 `COMMUNITY_TAKEN_DOWN`, and anyone else hears
+  // the 404 an unknown slug answers.
+  describe('a taken-down community takes no staff write', () => {
+    const takenDown = {
+      id: 'c1',
+      slug: 'x',
+      ownerId: 'owner-1',
+      accessTier: AccessTier.Public,
+      archivedAt: null,
+      frozenAt: null,
+      rules: [],
+      rulesVersion: 1,
+    };
+
+    beforeEach(() => {
+      communities.findOne.mockResolvedValue(takenDown);
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+    });
+
+    it('answers staff update, triage and freeze with COMMUNITY_TAKEN_DOWN', async () => {
+      members.findOne.mockResolvedValue({
+        role: RosterRole.Owner,
+        userId: 'owner-1',
+      });
+
+      expect(
+        await refusalCode(service.update('x', 'owner-1', { name: 'New' })),
+      ).toBe('COMMUNITY_TAKEN_DOWN');
+      expect(
+        await refusalCode(
+          service.triageJoinRequest('x', 'jr-1', 'owner-1', {
+            action: 'decline',
+          }),
+        ),
+      ).toBe('COMMUNITY_TAKEN_DOWN');
+      expect(await refusalCode(service.freeze('x', 'owner-1'))).toBe(
+        'COMMUNITY_TAKEN_DOWN',
+      );
+      expect(communities.save).not.toHaveBeenCalled();
+      expect(joinRequests.findOne).not.toHaveBeenCalled();
+      expect(governanceLog.log).not.toHaveBeenCalled();
+    });
+
+    it('answers a plain member with the unknown-slug 404', async () => {
+      members.findOne.mockResolvedValue({
+        role: RosterRole.Member,
+        userId: 'member-1',
+      });
+
+      expect(
+        await refusalCode(service.update('x', 'member-1', { name: 'New' })),
+      ).toBe('COMMUNITY_NOT_FOUND');
+      expect(
+        await refusalCode(
+          service.triageJoinRequest('x', 'jr-1', 'member-1', {
+            action: 'decline',
+          }),
+        ),
+      ).toBe('COMMUNITY_NOT_FOUND');
+      expect(await refusalCode(service.freeze('x', 'member-1'))).toBe(
+        'COMMUNITY_NOT_FOUND',
+      );
+    });
+
+    // Like an archived community, a taken-down one keeps the one write that
+    // is the member's own: walking out.
+    it('still lets a member leave', async () => {
+      const profilesQb = qbStub();
+      profilesQb.getMany!.mockResolvedValue([{ slug: 'jo', userId: 'u1' }]);
+      profiles.createQueryBuilder.mockReturnValue(profilesQb);
+      members.findOne.mockResolvedValue({
+        id: 'm1',
+        role: RosterRole.Member,
+        userId: 'u1',
+      });
+
+      await service.removeMember('x', 'u1', 'jo');
+
+      expect(members.delete).toHaveBeenCalledWith({ id: 'm1' });
+    });
+  });
+
+  // D2. A frozen community admits nobody new, staff included: an approval
+  // waits for the unfreeze and writes nothing. Declining stays open.
+  describe('a frozen community admits nobody new', () => {
+    const frozen = {
+      id: 'c1',
+      slug: 'x',
+      ownerId: 'owner-1',
+      accessTier: AccessTier.Request,
+      archivedAt: null,
+      frozenAt: new Date('2026-03-01T00:00:00.000Z'),
+      frozenReason: CommunityFrozenReason.Manual,
+      rules: [],
+      rulesVersion: 1,
+    };
+    const pendingRequest = () => ({
+      id: 'jr1',
+      communityId: 'c1',
+      userId: 'applicant-1',
+      note: 'hi',
+      status: JoinRequestStatus.Pending,
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    });
+
+    beforeEach(() => {
+      communities.findOne.mockResolvedValue(frozen);
+      members.findOne.mockResolvedValue({
+        role: RosterRole.Owner,
+        userId: 'owner-1',
+      });
+    });
+
+    it('refuses an approval with COMMUNITY_FROZEN_NO_APPROVALS and writes no roster row', async () => {
+      joinRequests.findOne.mockResolvedValue(pendingRequest());
+      const insertQb = insertQbStub();
+      members.createQueryBuilder.mockReturnValue(insertQb);
+
+      expect(
+        await refusalCode(
+          service.triageJoinRequest('x', 'jr1', 'owner-1', {
+            action: 'approve',
+          }),
+        ),
+      ).toBe('COMMUNITY_FROZEN_NO_APPROVALS');
+      expect(joinRequests.findOne).not.toHaveBeenCalled();
+      expect(joinRequests.createQueryBuilder).not.toHaveBeenCalled();
+      expect(insertQb.insert).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('still lets staff decline a request', async () => {
+      joinRequests.findOne.mockResolvedValue(pendingRequest());
+      profiles.find.mockResolvedValue([
+        {
+          userId: 'applicant-1',
+          slug: 'applicant',
+          firstName: 'A',
+          lastName: 'P',
+          avatarUrl: null,
+        },
+      ]);
+      const insertQb = insertQbStub();
+      members.createQueryBuilder.mockReturnValue(insertQb);
+
+      const result = await service.triageJoinRequest('x', 'jr1', 'owner-1', {
+        action: 'decline',
+      });
+
+      expect(result.status).toBe(JoinRequestStatus.Declined);
+      expect(insertQb.insert).not.toHaveBeenCalled();
     });
   });
 
@@ -5121,6 +5718,27 @@ describe('CommunitiesService', () => {
       ...overrides,
     });
 
+    // D11: the hand-over acts stay open in a community a moderator took down
+    // and in an archived one, so someone can still take responsibility for it.
+    const stageTakenDownCommunity = () => {
+      communities.findOne.mockResolvedValue({
+        ...community,
+        archivedAt: null,
+        frozenAt: null,
+      });
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+    };
+    const stageArchivedCommunity = () => {
+      communities.findOne.mockResolvedValue({
+        ...community,
+        archivedAt: new Date('2026-03-01T00:00:00.000Z'),
+        frozenAt: null,
+      });
+    };
+
     // Roster rows by user id, fresh objects on every read.
     const stageRosterRows = (rolesByUserId: Record<string, RosterRole>) => {
       members.findOne.mockImplementation(
@@ -5291,6 +5909,37 @@ describe('CommunitiesService', () => {
         expect(ownershipOffers.save).not.toHaveBeenCalled();
       });
 
+      it.each([
+        ['taken-down', stageTakenDownCommunity],
+        ['archived', stageArchivedCommunity],
+      ])(
+        'D11: still records the offer in a %s community',
+        async (_state, stageCommunity) => {
+          stageCommunity();
+          resolveSlug('target-slug', 'target-1');
+          stageRosterRows({ 'target-1': RosterRole.Member });
+          users.findOne.mockResolvedValue({ id: 'target-1', isSystem: false });
+          ownershipOffers.save.mockImplementation((row: object) =>
+            Promise.resolve({ id: 'offer-new', ...row }),
+          );
+
+          const offer = await service.offerOwnership(
+            'x',
+            'owner-1',
+            'target-slug',
+          );
+
+          expect(ownershipOffers.save).toHaveBeenCalledWith(
+            expect.objectContaining({
+              communityId: 'c1',
+              offereeId: 'target-1',
+              status: CommunityOwnershipOfferStatus.Offered,
+            }),
+          );
+          expect(offer.status).toBe(CommunityOwnershipOfferStatus.Offered);
+        },
+      );
+
       it('closes a lapsed offer still holding the open slot, then records the new one', async () => {
         resolveSlug('target-slug', 'target-1');
         stageRosterRows({ 'target-1': RosterRole.Member });
@@ -5346,6 +5995,27 @@ describe('CommunitiesService', () => {
         expect(offer.status).toBe(CommunityOwnershipOfferStatus.Cancelled);
         expect(notifications.create).not.toHaveBeenCalled();
       });
+
+      it.each([
+        ['taken-down', stageTakenDownCommunity],
+        ['archived', stageArchivedCommunity],
+      ])(
+        'D11: still withdraws the open offer in a %s community',
+        async (_state, stageCommunity) => {
+          stageCommunity();
+          ownershipOffers.findOne.mockResolvedValue(openOfferRow());
+
+          const offer = await service.cancelOwnershipOffer('x', 'owner-1');
+
+          expect(ownershipOffers.update).toHaveBeenCalledWith(
+            { id: 'offer-1', status: CommunityOwnershipOfferStatus.Offered },
+            expect.objectContaining({
+              status: CommunityOwnershipOfferStatus.Cancelled,
+            }),
+          );
+          expect(offer.status).toBe(CommunityOwnershipOfferStatus.Cancelled);
+        },
+      );
 
       it('404s with its own code when there is no open offer', async () => {
         expect(
@@ -5519,6 +6189,38 @@ describe('CommunitiesService', () => {
           'target-1',
         );
       });
+
+      it.each([
+        ['taken-down', stageTakenDownCommunity],
+        ['archived', stageArchivedCommunity],
+      ])(
+        'D11: still hands the community over on accept in a %s community',
+        async (_state, stageCommunity) => {
+          stageCommunity();
+          ownershipOffers.findOne.mockResolvedValue(openOfferRow());
+          stageRosterRows({
+            'owner-1': RosterRole.Owner,
+            'target-1': RosterRole.Member,
+          });
+
+          const offer = await service.respondToOwnershipOffer(
+            'offer-1',
+            'target-1',
+            true,
+          );
+
+          expect(offer.status).toBe(CommunityOwnershipOfferStatus.Accepted);
+          expect(communities.save).toHaveBeenCalledWith(
+            expect.objectContaining({ id: 'c1', ownerId: 'target-1' }),
+          );
+          expect(members.save).toHaveBeenCalledWith(
+            expect.objectContaining({
+              id: 'm-target-1',
+              role: RosterRole.Owner,
+            }),
+          );
+        },
+      );
 
       it('does not demote the outgoing owner a second time if their row already moved', async () => {
         ownershipOffers.findOne.mockResolvedValue(openOfferRow());
@@ -5838,7 +6540,7 @@ describe('CommunitiesService', () => {
   });
 
   describe('createTagRequest', () => {
-    const community = { id: 'c1', slug: 'x' };
+    const community = { id: 'c1', slug: 'x', archivedAt: null };
 
     it('tells the community-tag-request queue that a suggestion landed', async () => {
       communities.findOne.mockResolvedValue(community);
@@ -6019,6 +6721,32 @@ describe('CommunitiesService', () => {
         service.listTagRequests('x', 'member-1'),
       ).rejects.toBeInstanceOf(ForbiddenException);
       expect(tagRequests.find).not.toHaveBeenCalled();
+    });
+
+    // The staff READ resolver: a live community only (an archived slug
+    // 404s), and staff keep reading a taken-down one.
+    it('reads a live community only, through the staff read resolver', async () => {
+      communities.findOne.mockResolvedValue(community);
+      members.findOne.mockResolvedValue({ role: RosterRole.Mod });
+
+      await service.listTagRequests('x', 'mod-1');
+
+      expect(communities.findOne).toHaveBeenCalledWith({
+        where: { slug: 'x', archivedAt: IsNull() },
+      });
+    });
+
+    it('keeps the log readable to staff of a taken-down community', async () => {
+      communities.findOne.mockResolvedValue(community);
+      members.findOne.mockResolvedValue({ role: RosterRole.Mod });
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+
+      await expect(service.listTagRequests('x', 'mod-1')).resolves.toEqual({
+        items: [],
+      });
     });
   });
 

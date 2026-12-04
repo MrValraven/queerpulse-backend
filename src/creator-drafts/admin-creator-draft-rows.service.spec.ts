@@ -2,6 +2,7 @@ import { NotFoundException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Community } from '../communities/entities/community.entity';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { ListingDraft } from '../listing-drafts/entities/listing-draft.entity';
 import { Listing, ListingStatus } from '../listings/entities/listing.entity';
 import {
@@ -133,6 +134,7 @@ const LISTING = {
   slug: 'cafe-arco',
   name: 'Café Arco',
   status: ListingStatus.Live,
+  isHiddenByOwner: false,
 };
 
 const PROFILES = [
@@ -172,6 +174,9 @@ describe('AdminCreatorDraftRowsService', () => {
   };
   const catalog = { getReleaseAsStaffDraftPreview: jest.fn() };
   const madeFor = { resolveEventRefs: jest.fn() };
+  // A listing takedown is filed under either listing subject type, so the
+  // `creatorDraftLink` surface reads `statesForAnyType`.
+  const contentModeration = { statesForAnyType: jest.fn() };
 
   /** Stored rows for every kind; each find answers the rows of the kind it asks for. */
   function givenStoredDrafts(rows: Partial<CreatorDraft>[]): void {
@@ -196,6 +201,7 @@ describe('AdminCreatorDraftRowsService', () => {
     }
     profiles.find.mockResolvedValue(PROFILES);
     publicReads.draftPublishGapsForStaff.mockResolvedValue(new Map());
+    contentModeration.statesForAnyType.mockResolvedValue(new Map());
     const moduleRef = await Test.createTestingModule({
       providers: [
         AdminCreatorDraftRowsService,
@@ -210,6 +216,7 @@ describe('AdminCreatorDraftRowsService', () => {
         { provide: SubprofilePublicReadService, useValue: publicReads },
         { provide: StudioCatalogService, useValue: catalog },
         { provide: CreatorDraftMadeForService, useValue: madeFor },
+        { provide: ContentModerationService, useValue: contentModeration },
       ],
     }).compile();
     service = moduleRef.get(AdminCreatorDraftRowsService);
@@ -658,6 +665,108 @@ describe('AdminCreatorDraftRowsService', () => {
     expect(detail).toEqual(
       expect.objectContaining({
         listing: { ref: 'QPL-2026-0001', slug: null, name: 'Café Arco' },
+      }),
+    );
+  });
+
+  it('gives a listing edit on a paused listing a null slug', async () => {
+    givenStoredDrafts([
+      storedDraft({
+        id: LISTING_EDIT_DRAFT_ID,
+        kind: 'listing_edit',
+        slotKey: LISTING_ID,
+        madeForListingId: LISTING_ID,
+        payload: { draft: { name: '' }, baseline: 'fingerprint-1' },
+      }),
+    ]);
+    listings.find.mockResolvedValue([{ ...LISTING, isHiddenByOwner: true }]);
+    const row = onlyRow(
+      await service.rowsFor([
+        unionRow('listing_edit', LISTING_EDIT_DRAFT_ID, 'author-1'),
+      ]),
+    );
+    expect(row.madeFor).toEqual({
+      kind: 'listing',
+      name: 'Café Arco',
+      slug: null,
+    });
+    const detail = await service.detailFor(row);
+    expect(detail).toEqual(
+      expect.objectContaining({
+        listing: { ref: 'QPL-2026-0001', slug: null, name: 'Café Arco' },
+      }),
+    );
+  });
+
+  it('gives a listing edit on a taken-down listing a null slug, from one takedown read', async () => {
+    givenStoredDrafts([
+      storedDraft({
+        id: LISTING_EDIT_DRAFT_ID,
+        kind: 'listing_edit',
+        slotKey: LISTING_ID,
+        madeForListingId: LISTING_ID,
+        payload: { draft: { name: '' }, baseline: 'fingerprint-1' },
+      }),
+    ]);
+    listings.find.mockResolvedValue([LISTING]);
+    contentModeration.statesForAnyType.mockResolvedValue(
+      new Map([[LISTING.slug, { hidden: true, removed: false }]]),
+    );
+    const row = onlyRow(
+      await service.rowsFor([
+        unionRow('listing_edit', LISTING_EDIT_DRAFT_ID, 'author-1'),
+      ]),
+    );
+    expect(row.madeFor).toEqual({
+      kind: 'listing',
+      name: 'Café Arco',
+      slug: null,
+    });
+    expect(contentModeration.statesForAnyType).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the run-by listing of an event preview a null slug when it is paused or taken down', async () => {
+    const payload = { title: 'Open mic', runByListingId: LISTING_ID };
+    givenStoredDrafts([
+      storedDraft({
+        id: EVENT_DRAFT_ID,
+        kind: 'event',
+        payload,
+        madeForListingId: LISTING_ID,
+      }),
+    ]);
+    madeFor.resolveEventRefs.mockResolvedValue({
+      community: null,
+      runByListing: { id: LISTING_ID, slug: 'cafe-arco', name: 'Café Arco' },
+      venueListing: null,
+      madeForCommunityId: null,
+      madeForListingId: LISTING_ID,
+    });
+    listings.find.mockResolvedValue([{ ...LISTING, isHiddenByOwner: true }]);
+    const pausedRow = onlyRow(
+      await service.rowsFor([unionRow('event', EVENT_DRAFT_ID, 'author-1')]),
+    );
+    expect(pausedRow.madeFor).toEqual({
+      kind: 'listing',
+      name: 'Café Arco',
+      slug: null,
+    });
+    expect((await service.detailFor(pausedRow))?.preview).toEqual(
+      expect.objectContaining({
+        runByListing: { slug: null, name: 'Café Arco' },
+      }),
+    );
+
+    listings.find.mockResolvedValue([LISTING]);
+    contentModeration.statesForAnyType.mockResolvedValue(
+      new Map([[LISTING.slug, { hidden: false, removed: true }]]),
+    );
+    const takenDownRow = onlyRow(
+      await service.rowsFor([unionRow('event', EVENT_DRAFT_ID, 'author-1')]),
+    );
+    expect((await service.detailFor(takenDownRow))?.preview).toEqual(
+      expect.objectContaining({
+        runByListing: { slug: null, name: 'Café Arco' },
       }),
     );
   });

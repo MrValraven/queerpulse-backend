@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { ROSTER_TIER_ROLES } from './community-act-gate';
 import { Community } from './entities/community.entity';
 import { RosterRole } from './entities/community-member.entity';
 
@@ -48,11 +49,10 @@ export interface CommunitySetupChecklistDTO {
   postCount: number;
 }
 
-const SETUP_CHECKLIST_VIEWER_ROLES: ReadonlySet<RosterRole> = new Set([
-  RosterRole.Owner,
-  RosterRole.CoOwner,
-  RosterRole.Mod,
-]);
+/** The `staff` tier of the community act gate (`community-act-gate.ts`). */
+const SETUP_CHECKLIST_VIEWER_ROLES: ReadonlySet<RosterRole> = new Set(
+  ROSTER_TIER_ROLES.staff,
+);
 
 /**
  * Whether this viewer sees the setup checklist: owner, co-owner or mod of a

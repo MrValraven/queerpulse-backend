@@ -1,12 +1,8 @@
-import {
-  BadRequestException,
-  Injectable,
-  Logger,
-  NotFoundException,
-} from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { MemberLookup, MemberRef } from '../common/member-ref';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Profile } from '../users/entities/profile.entity';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
 import {
@@ -14,7 +10,11 @@ import {
   CommunitySupportOfferListDTO,
   toCommunitySupportOfferDTO,
 } from './community-support-offers-response';
-import { resolveStaffCommunity } from './community-staff-access';
+import { communityRefusal } from './community-refusals';
+import {
+  resolveStaffCommunity,
+  resolveStaffCommunityForRead,
+} from './community-staff-access';
 import { GovernanceLogAction } from './entities/community-governance-log.entity';
 import { CommunityMember } from './entities/community-member.entity';
 import {
@@ -39,13 +39,12 @@ export type CommunitySupportOfferResponse =
  * has no create path: a community cannot offer itself support.
  *
  * Gated the way every other staff-only community surface in this module is,
- * through `resolveStaffCommunity` — owner, co-owner or moderator, which is
- * exactly the set of people who were notified.
+ * through `resolveStaffCommunityForRead` (the list) and
+ * `resolveStaffCommunity` (answering): owner, co-owner or moderator, which is
+ * exactly the set of people who were notified. Answering an offer is a staff
+ * write, so an archived community answers it with 409 `COMMUNITY_ARCHIVED`
+ * and a taken-down one with 403 `COMMUNITY_TAKEN_DOWN` for its staff.
  */
-/** One sentence for both the pre-check and the lost-race branch, so a
- *  moderator never learns which of the two answered them. */
-const ALREADY_ANSWERED_MESSAGE = 'This offer has already been answered';
-
 @Injectable()
 export class CommunitySupportOffersService {
   private readonly logger = new Logger(CommunitySupportOffersService.name);
@@ -60,6 +59,8 @@ export class CommunitySupportOffersService {
     @InjectRepository(Profile)
     private readonly profiles: Repository<Profile>,
     private readonly governanceLog: CommunityGovernanceLogService,
+    // The staff resolvers ask whether a moderator took the community down.
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
@@ -74,11 +75,12 @@ export class CommunitySupportOffersService {
     slug: string,
     userId: string,
   ): Promise<CommunitySupportOfferListDTO> {
-    const { community } = await resolveStaffCommunity(
+    const { community } = await resolveStaffCommunityForRead(
       this.communities,
       this.members,
       slug,
       userId,
+      this.contentModeration,
     );
     const rows = await this.offers.find({
       where: { communityId: community.id },
@@ -124,17 +126,18 @@ export class CommunitySupportOffersService {
       this.members,
       slug,
       userId,
+      this.contentModeration,
     );
     const offer = await this.offers.findOne({
       where: { id: offerId, communityId: community.id },
     });
     if (!offer) {
-      throw new NotFoundException('Support offer not found');
+      throw communityRefusal('COMMUNITY_SUPPORT_OFFER_NOT_FOUND');
     }
     // Fast path: the friendly 400 for the ordinary "someone already answered
     // this yesterday" case, without a pointless write.
     if (offer.status !== CommunitySupportOfferStatus.New) {
-      throw new BadRequestException(ALREADY_ANSWERED_MESSAGE);
+      throw communityRefusal('COMMUNITY_SUPPORT_OFFER_ANSWERED');
     }
 
     const respondedAt = new Date();
@@ -148,7 +151,9 @@ export class CommunitySupportOffersService {
       })
       .execute();
     if (claim.affected === 0) {
-      throw new BadRequestException(ALREADY_ANSWERED_MESSAGE);
+      // The pre-check's refusal again, so a moderator never learns which of
+      // the two answered them.
+      throw communityRefusal('COMMUNITY_SUPPORT_OFFER_ANSWERED');
     }
     // The in-memory row only now matches what is stored, and only on the
     // winning path.

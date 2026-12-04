@@ -7,11 +7,13 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
 import { isUniqueViolation } from '../common/db-errors';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { Listing, SafeSpaceStatus } from '../listings/entities/listing.entity';
 import {
-  Listing,
-  ListingStatus,
-  SafeSpaceStatus,
-} from '../listings/entities/listing.entity';
+  isListingReadable,
+  listingReadFindWhere,
+  listingReadSql,
+} from '../listings/listing-read-surfaces';
 import { SafeSpaceVisitsService } from '../safe-space-vouches/safe-space-visits.service';
 import { SafeSpaceBadgeSuspension } from './entities/safe-space-badge-suspension.entity';
 import { SafeSpaceFlag } from './entities/safe-space-flag.entity';
@@ -42,6 +44,12 @@ import {
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000;
 
+/** What a member is told when the space they name is missing, is not a
+ * publicly reachable space, or has been taken down. One message for all three,
+ * the same one `DirectoryService.getSafeSpaceBySlug` answers with, so the
+ * response never says which of them it was. */
+const SAFE_SPACE_NOT_FOUND_MESSAGE = 'Safe space not found';
+
 /**
  * The state of a safe-space badge, and the only writer of a temporary
  * suspension of one.
@@ -70,6 +78,7 @@ export class SafeSpaceBadgeService {
     private readonly visits: SafeSpaceVisitsService,
     private readonly audits: SafeSpaceAuditService,
     private readonly notifier: SafeSpaceNotifierService,
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   // --- Lookups ------------------------------------------------------------
@@ -86,18 +95,26 @@ export class SafeSpaceBadgeService {
     return listing;
   }
 
-  /** Resolve a publicly reachable space by slug. Matches the 404 conditions of
-   * `DirectoryService.getSafeSpaceBySlug`, so a member can never flag or read
-   * the state of something they cannot see. */
+  /** Resolve a publicly reachable space by slug: the `safeSpaceFlag` row of
+   * `LISTING_READ_SURFACES`, which holds the same facts as the
+   * `safeSpaceDetail` row `DirectoryService.getSafeSpaceBySlug` reads: live,
+   * shown and not taken down. An 18+ space resolves, as it does on the detail
+   * page. A taken-down space answers exactly like a missing one, so a member
+   * can never flag or read the state of something they cannot see. */
   async resolvePublicSpaceBySlug(slug: string): Promise<Listing> {
     const listing = await this.listings.findOne({
       where: {
         slug: slug.trim(),
-        status: ListingStatus.Live,
-        isHiddenByOwner: false,
+        ...listingReadFindWhere('safeSpaceFlag'),
       },
     });
-    if (!listing) throw new NotFoundException('Safe space not found');
+    if (!listing) throw new NotFoundException(SAFE_SPACE_NOT_FOUND_MESSAGE);
+    const isReadable = await isListingReadable(
+      this.contentModeration,
+      'safeSpaceFlag',
+      listing,
+    );
+    if (!isReadable) throw new NotFoundException(SAFE_SPACE_NOT_FOUND_MESSAGE);
     return listing;
   }
 
@@ -413,7 +430,7 @@ export class SafeSpaceBadgeService {
       .where('listing.safeSpaceStatus = :verified', {
         verified: SafeSpaceStatus.Verified,
       })
-      .andWhere('listing.status = :live', { live: ListingStatus.Live })
+      .andWhere(listingReadSql('safeSpaceReReview', 'listing'))
       .andWhere(
         '(listing.safeSpaceReVerifiedAt IS NULL OR listing.safeSpaceReVerifiedAt <= :cutoff)',
         { cutoff },
@@ -459,7 +476,7 @@ export class SafeSpaceBadgeService {
       .where('listing.safeSpaceStatus = :verified', {
         verified: SafeSpaceStatus.Verified,
       })
-      .andWhere('listing.status = :live', { live: ListingStatus.Live })
+      .andWhere(listingReadSql('safeSpaceReReview', 'listing'))
       .andWhere(
         '(listing.safeSpaceReVerifiedAt IS NULL OR listing.safeSpaceReVerifiedAt <= :cutoff)',
         { cutoff },

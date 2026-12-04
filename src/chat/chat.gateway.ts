@@ -24,10 +24,20 @@ import {
 import { parseCookie } from 'cookie';
 import * as Sentry from '@sentry/node';
 import { DefaultEventsMap, Namespace, Socket } from 'socket.io';
-import { In, IsNull, MoreThan, Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
 import { socketTicketService } from '../auth/socket-ticket.service';
 import { DEFAULT_LOCKDOWN_MESSAGE } from '../common/lockdown.constants';
+import {
+  admittableUserOf,
+  GatewayLifecycle,
+} from '../realtime-gateway/gateway-lifecycle';
+import type {
+  GatewaySocketProfile,
+  LifecycleSocketData,
+  LimiterSpec,
+  ReauthDrop,
+} from '../realtime-gateway/gateway-lifecycle.types';
 import { reportBackgroundError } from '../common/report-background-error';
 import { VALIDATION_PIPE_OPTIONS } from '../common/validation-pipe.options';
 import {
@@ -137,12 +147,15 @@ import {
   USER_SESSION_REVOKED,
   UserSessionRevokedEvent,
 } from './session.events';
-import { TokenBucketLimiter } from './ws-rate-limiter';
 import { WsAllExceptionsFilter } from './ws-exception.filter';
-import { ChatWsException, buildChatWsErrorFrame } from './ws-error';
+import {
+  ChatWsException,
+  buildChatWsErrorFrame,
+  type ChatWsErrorCode,
+} from './ws-error';
 
 /**
- * How often {@link ChatGateway.sweepIdleRateLimitBuckets} runs. ENG-211:
+ * How often the idle bucket sweep ({@link ChatGateway.onModuleInit}) runs. ENG-211:
  * replaces the old "clear a user's buckets on their last disconnect"
  * behaviour, which was itself the bypass a flooding client needed. A minute
  * is frequent enough to keep the bucket maps from growing unbounded across a
@@ -173,10 +186,11 @@ export const DRAIN_POLL_INTERVAL_MS = 50;
  * the value parses as a positive duration) used to make
  * `scheduleTokenExpiry` arm exactly that ~1ms timer, so every socket got
  * force-dropped with `TOKEN_EXPIRED` moments after connecting.
- * `scheduleTokenExpiry` now chains timers of at most this length instead of
- * trusting one `setTimeout` call to survive all the way to `exp`.
+ * `scheduleTokenExpiry` now chains timers of at most this length through
+ * the gateway lifecycle's `armChainedExpiry`, shared with `/vj` and
+ * `/quizshow`; the constant lives there and is re-exported here.
  */
-export const MAX_SET_TIMEOUT_DELAY_MS = 2_147_483_647;
+export { MAX_SET_TIMEOUT_DELAY_MS } from '../realtime-gateway/chained-expiry';
 
 /**
  * Handshake refusal that carries an admin-authored message, unlike every
@@ -222,10 +236,7 @@ interface AccessTokenClaims {
  * it (rather than leaving socket.io's default `any`) keeps every `client.data`
  * read/write checked instead of unsafe.
  */
-interface ChatSocketData {
-  userId?: string;
-  exp?: number;
-  expiryTimer?: NodeJS.Timeout;
+interface ChatSocketData extends LifecycleSocketData {
   /**
    * The refresh-token FAMILY id (`AccessTokenClaims.sid`) this socket's
    * handshake token was minted for, when the token carries one. ENG-209:
@@ -368,6 +379,108 @@ function allowHandshakeOrigin(
   cb(null, resolveAllowedOrigins().includes(origin));
 }
 
+/** The gateway's own per-user buckets, by name. */
+type ChatLimiterName =
+  | 'message'
+  | 'typing'
+  | 'delivered'
+  | 'join'
+  | 'leave'
+  | 'read'
+  | 'presenceSnapshot';
+
+/**
+ * WS abuse limits: the global HTTP ThrottlerGuard skips WS contexts, so the
+ * gateway owns its own per-user token buckets (keyed on `client.data.userId`).
+ * Every bucket is a `member` bucket: a reconnect never refills it, and only
+ * the idle sweep reclaims it (ENG-211).
+ */
+const CHAT_LIMITERS: Record<ChatLimiterName, LimiterSpec> = {
+  // The send bucket is deliberately ALIGNED with the HTTP ceiling on the
+  // same write: `POST /conversations/:id/messages` is throttled at 60 per
+  // 60s, and both transports land in the identical
+  // `MessagesService.sendMessage` (which fans out to push and to the whole
+  // room). At `refillPerSecond: 5` the socket sustained 300 messages a
+  // minute, five times the number the HTTP limit was tuned for, so a spammer
+  // simply used the socket. `capacity: 10` keeps the burst headroom a real
+  // typing session needs; `refillPerSecond: 1` puts the sustained rate at
+  // the same 60/min.
+  message: { rate: { capacity: 10, refillPerSecond: 1 }, keyedBy: 'member' },
+  typing: { rate: { capacity: 10, refillPerSecond: 10 }, keyedBy: 'member' },
+  // Delivered acks are already client-throttled (one "received up to now"
+  // stamp per burst per conversation), but bound them here too: a
+  // misbehaving client must not turn the receipt into a write amplifier.
+  //
+  // Capacity raised from 10 to 20 for ENG-160: `conversation:message` (the
+  // per-recipient fan-out) schedules a delivered ack from EVERY
+  // conversation a message lands in, so a member reconnecting to a
+  // dozen-plus active threads at once can legitimately fire that many acks
+  // within one `DELIVERED_ACK_DEBOUNCE_MS` window (realtime.ts), one per
+  // conversation, all against this single per-user bucket. The sustained
+  // `refillPerSecond` stays unchanged.
+  delivered: { rate: { capacity: 20, refillPerSecond: 5 }, keyedBy: 'member' },
+  // ENG-163: `conversation:join`, `read` and `presence:snapshot` used to
+  // carry NO bucket at all, even though each one costs a DB round-trip
+  // (`canJoinConversationLive`, `markRead`'s UPDATE and room broadcast,
+  // `getAcceptedConnectionUserIds`) that the HTTP `ThrottlerGuard` never
+  // sees. A thread-open is roughly as rare per user as a send, so `join`
+  // mirrors `message`'s numbers exactly.
+  join: { rate: { capacity: 10, refillPerSecond: 1 }, keyedBy: 'member' },
+  // `conversation:leave` (ENG-217) does no DB work at all (`client.leave` is
+  // a local socket.io room membership change), but a client flipping
+  // through threads still fires one join and leave pair per thread visited,
+  // so it stays bounded with the same numbers as `join`.
+  leave: { rate: { capacity: 10, refillPerSecond: 1 }, keyedBy: 'member' },
+  // A read watermark is legitimately far more frequent than a join (every
+  // thread the member scrolls through can advance it), so this bucket is
+  // sized well above `join` while still bounding a flood.
+  read: { rate: { capacity: 20, refillPerSecond: 5 }, keyedBy: 'member' },
+  // `presence:snapshot` is legitimately bursty right after a reconnect (a
+  // fresh handshake already primes one via `emitPresenceSnapshot` outside
+  // this bucket), but a client re-requesting it in a loop buys nothing and
+  // costs a `getAcceptedConnectionUserIds` query each time.
+  presenceSnapshot: {
+    rate: { capacity: 5, refillPerSecond: 1 },
+    keyedBy: 'member',
+  },
+};
+
+/**
+ * ENG-211: the handshake bucket. The handshake used to be unmetered, so a
+ * client could disconnect and reconnect indefinitely, paying only a JWT
+ * verify, a lockdown settings read, a refresh-token existence check and a
+ * presence fan-out each time. Keyed on the VERIFIED user id
+ * (`AccessTokenClaims.sub`) and consumed inside `authenticate` right after
+ * the token verifies, before the lockdown and session DB checks. 15-minute
+ * access-token rotation plus a normal run of network flaps reconnects a
+ * handful of times an hour; ten bursts with a sustained six a minute is far
+ * above that and still well short of nuisance-load territory.
+ */
+const CHAT_HANDSHAKE_RATE_LIMIT = { capacity: 10, refillPerSecond: 0.1 };
+
+/**
+ * ENG-219: the `session:reauth` bucket, expected roughly once per
+ * access-token TTL (~15 minutes) per open socket. Mirrors the handshake
+ * bucket's numbers for the same reason: headroom for a client that retries
+ * a few times after a transient failure, nowhere near enough for a flooding
+ * client to turn reauth into a free JWT-verification amplifier.
+ */
+const CHAT_REAUTH_RATE_LIMIT = { capacity: 10, refillPerSecond: 0.1 };
+
+/** Every refused `session:reauth` drops the socket with `TOKEN_EXPIRED`
+ *  (`dropSocketForExpiredOrInvalidCredential`). */
+const CHAT_REAUTH_DROP: Record<ChatWsErrorCode, ReauthDrop> = {
+  UNAUTHORIZED: 'expiredCredential',
+  TOKEN_EXPIRED: 'expiredCredential',
+  SESSION_REVOKED: 'expiredCredential',
+  PLATFORM_LOCKED: 'expiredCredential',
+  RATE_LIMITED: 'expiredCredential',
+  FORBIDDEN: 'expiredCredential',
+  NOT_FOUND: 'expiredCredential',
+  BAD_REQUEST: 'expiredCredential',
+  SERVER_ERROR: 'expiredCredential',
+};
+
 @WebSocketGateway({
   namespace: '/chat',
   allowRequest: allowHandshakeOrigin,
@@ -450,109 +563,11 @@ export class ChatGateway
   // mid-persist.
   private inFlightSendCount = 0;
 
-  // WS abuse limits — the global HTTP ThrottlerGuard skips WS contexts, so the
-  // gateway owns its own per-user token buckets (keyed on client.data.userId).
-  //
-  // The send bucket is deliberately ALIGNED with the HTTP ceiling on the same
-  // write: `POST /conversations/:id/messages` is throttled at 60 per 60s, and
-  // both transports land in the identical `MessagesService.sendMessage` (which
-  // fans out to push and to the whole room). At `refillPerSecond: 5` the socket
-  // sustained 300 messages a minute — five times the number the HTTP limit was
-  // tuned for — so a spammer simply used the socket. `capacity: 10` keeps the
-  // burst headroom a real typing session needs; `refillPerSecond: 1` puts the
-  // sustained rate at the same 60/min.
-  private readonly messageLimiter = new TokenBucketLimiter({
-    capacity: 10,
-    refillPerSecond: 1,
-  });
-  private readonly typingLimiter = new TokenBucketLimiter({
-    capacity: 10,
-    refillPerSecond: 10,
-  });
-  // Delivered acks are already client-throttled (one "received up to now" stamp
-  // per burst per conversation), but bound them here too — a misbehaving client
-  // must not turn the receipt into a write amplifier.
-  //
-  // Capacity raised 10 → 20 for ENG-160: `conversation:message` (the
-  // per-recipient fan-out) now schedules a delivered ack from EVERY
-  // conversation a message lands in, not only the one open thread —  a
-  // member reconnecting to a dozen-plus active threads at once can
-  // legitimately fire that many acks within one `DELIVERED_ACK_DEBOUNCE_MS`
-  // window (realtime.ts), one per conversation, all against this single
-  // per-user bucket. 10 rejected a realistic dozen-thread catch-up outright;
-  // 20 clears it with headroom while the sustained `refillPerSecond` (this
-  // is a burst allowance, not the steady-state rate) stays unchanged.
-  private readonly deliveredLimiter = new TokenBucketLimiter({
-    capacity: 20,
-    refillPerSecond: 5,
-  });
-  // ENG-163: `conversation:join`, `read` and `presence:snapshot` used to carry
-  // NO bucket at all, even though each one costs a DB round-trip
-  // (`canJoinConversationLive`, `markRead`'s UPDATE + room broadcast,
-  // `getAcceptedConnectionUserIds`) that the HTTP `ThrottlerGuard` never sees —
-  // the one transport a hostile or misbehaving client could hammer for
-  // unbounded writes/broadcasts on this single-replica, ten-connection pool.
-  //
-  // A thread-open is roughly as rare per user as a send, so `joinLimiter`
-  // mirrors `messageLimiter`'s numbers exactly.
-  private readonly joinLimiter = new TokenBucketLimiter({
-    capacity: 10,
-    refillPerSecond: 1,
-  });
-  // `conversation:leave` (ENG-217) does no DB work at all (`client.leave` is
-  // a local socket.io room membership change), but a client flipping through
-  // threads still fires one join+leave pair per thread visited, so it stays
-  // bounded with the same numbers as `joinLimiter`.
-  private readonly leaveLimiter = new TokenBucketLimiter({
-    capacity: 10,
-    refillPerSecond: 1,
-  });
-  // A read watermark is legitimately far more frequent than a join — every
-  // thread the member scrolls through can advance it — so this bucket is
-  // sized well above `joinLimiter` while still bounding a flood.
-  private readonly readLimiter = new TokenBucketLimiter({
-    capacity: 20,
-    refillPerSecond: 5,
-  });
-  // `presence:snapshot` is legitimately bursty right after a reconnect (a
-  // fresh handshake already primes one via `emitPresenceSnapshot` outside this
-  // bucket), but a client re-requesting it in a loop buys nothing and costs a
-  // `getAcceptedConnectionUserIds` query each time.
-  private readonly presenceSnapshotLimiter = new TokenBucketLimiter({
-    capacity: 5,
-    refillPerSecond: 1,
-  });
-  // ENG-211: the handshake itself used to be unmetered, so a client could
-  // disconnect and reconnect indefinitely, paying only a JWT verify, a
-  // lockdown settings read, a refresh-token existence check and a presence
-  // fan-out each time, none of which any of the per-event buckets above ever
-  // see (they are keyed on `client.data.userId`, which does not exist until
-  // AFTER the handshake succeeds). Keyed on the VERIFIED user id
-  // (`AccessTokenClaims.sub`, always this token's own signed-and-checked
-  // subject) and consumed inside `authenticate` right after the token
-  // verifies (see that method for why it runs before the lockdown/session
-  // DB checks). 15-minute access-token
-  // rotation plus a normal run of network flaps reconnects a handful of times
-  // an hour; ten bursts with a sustained six a minute is far above that and
-  // still well short of nuisance-load territory.
-  private readonly handshakeLimiter = new TokenBucketLimiter({
-    capacity: 10,
-    refillPerSecond: 0.1,
-  });
-  // ENG-219: `session:reauth` is expected roughly once per access-token TTL
-  // (~15 minutes) per open socket, even rarer than a reconnect, since it
-  // replaces the reconnect the token's own expiry used to force. Mirrors
-  // `handshakeLimiter`'s numbers exactly for the same reason: generous
-  // headroom for a client that retries a few times after a transient
-  // failure, nowhere near enough for a flooding client to turn this into a
-  // free JWT-verification amplifier (each attempt costs a `jwt.verifyAsync`
-  // plus, on a claim that verifies, the same lockdown/session-liveness DB
-  // round-trips the handshake pays).
-  private readonly reauthLimiter = new TokenBucketLimiter({
-    capacity: 10,
-    refillPerSecond: 0.1,
-  });
-  private idleBucketSweepTimer?: NodeJS.Timeout;
+  /** The handshake and reauth buckets, the per-user buckets above, their
+   *  idle sweep, the chained expiry drop and the session-revoked drop. Chat
+   *  keeps its own handshake, reauth and lockdown handler (see
+   *  `chatSocketProfile`). */
+  private readonly lifecycle: GatewayLifecycle<ChatSocketData, ChatLimiterName>;
   // Task 13e: the business is typing while any of its staff is, see
   // `MailboxTypingAggregator`.
   private readonly mailboxTyping = new MailboxTypingAggregator();
@@ -606,28 +621,95 @@ export class ChatGateway
     // viewer through `toMessageResponses`, the renderer the REST read uses,
     // so each live payload is exactly what that viewer's REST read returns.
     private readonly messagingCore: MessagingCoreService,
-  ) {}
+  ) {
+    this.lifecycle = new GatewayLifecycle<ChatSocketData, ChatLimiterName>(
+      this.chatSocketProfile(),
+      {
+        jwt,
+        config,
+        refreshTokens,
+        platformSettings,
+        logger: this.logger,
+        namespace: () => this.namespace,
+      },
+    );
+  }
+
+  /**
+   * What chat tells the gateway lifecycle about itself. Chat runs its own
+   * handshake (the handshake bucket before the claims checks, metrics, the
+   * `user:<id>` room, presence and the snapshot between admission and the
+   * expiry), its own `session:reauth` (a token or a ticket, `BAD_REQUEST`
+   * for neither) and its own lockdown handler (its log line names the
+   * actor). Both read the live user row through `UsersService` and judge it
+   * with the lifecycle's `admittableUserOf`. The lifecycle's handshake and
+   * reauth paths never run for chat, so the credential, member check,
+   * lockout order, reauth drop and ceiling fields below describe chat's own
+   * rules for them; the users port is left out.
+   */
+  private chatSocketProfile(): GatewaySocketProfile<
+    ChatSocketData,
+    ChatLimiterName,
+    never
+  > {
+    return {
+      rates: {
+        handshake: CHAT_HANDSHAKE_RATE_LIMIT,
+        reauth: CHAT_REAUTH_RATE_LIMIT,
+      },
+      limiters: CHAT_LIMITERS,
+      // Task 13e: the business typing aggregator is swept with the buckets.
+      sweep: {
+        intervalMs: IDLE_BUCKET_SWEEP_INTERVAL_MS,
+        afterSweep: (now) => this.mailboxTyping.sweep(now),
+      },
+      credentialOf: () => ({ kind: 'memberSession' }),
+      checkMember: () => Promise.resolve(() => undefined),
+      lockoutOrder: 'settingsBeforeAdmin',
+      reauthDrop: CHAT_REAUTH_DROP,
+      connectionCeilingOf: (data) => data.exp ?? 0,
+      lockdownDrop: {
+        kind: 'everySocket',
+        logLine: 'Lockdown enabled: disconnecting all live sockets',
+      },
+      // ENG-219: the planned drop at the token's `exp` (and a refused
+      // reauth) is marked, so `handleDisconnect` grants the presence grace.
+      beforeExpiredCredentialDrop: (data) => {
+        data.isExpiring = true;
+      },
+      // ENG-209: revoke through the member room; the family is `sessionId`.
+      memberRoomRevoke: {
+        roomOf: (userId) => `user:${userId}`,
+        familyIdOf: (data) => data.sessionId,
+      },
+      logLines: {
+        handshakeRefused: (frame) =>
+          `WS handshake auth rejected: ${frame.code}`,
+        handshakeFailed: () => 'WS handshake failed: SERVER_ERROR',
+        reauthRefused: (code, userId) =>
+          `WS reauth rejected for ${userId}: ${code}`,
+      },
+      errorReportKeys: {
+        sessionRevoked: 'chat-on-session-revoked',
+        lockdownEnabled: 'chat-on-lockdown-enabled',
+      },
+    };
+  }
 
   /**
    * ENG-211: starts the periodic sweep that keeps every token-bucket map
    * bounded WITHOUT resetting a bucket that is still mid-drain (see
-   * `sweepIdleRateLimitBuckets` and `TokenBucketLimiter.sweepIdle` for why
-   * that distinction is the whole point). `.unref()`'d so a pending sweep
-   * never keeps the process alive on shutdown.
+   * `TokenBucketLimiter.sweepIdle` for why that distinction is the whole
+   * point): the handshake and reauth buckets, every bucket in
+   * `CHAT_LIMITERS`, then the mailbox typing aggregator. The interval is
+   * unref'd so a pending sweep never keeps the process alive on shutdown.
    */
   onModuleInit(): void {
-    const timer = setInterval(
-      () => this.sweepIdleRateLimitBuckets(),
-      IDLE_BUCKET_SWEEP_INTERVAL_MS,
-    );
-    timer.unref?.();
-    this.idleBucketSweepTimer = timer;
+    this.lifecycle.startSweeps();
   }
 
   onModuleDestroy(): void {
-    if (this.idleBucketSweepTimer) {
-      clearInterval(this.idleBucketSweepTimer);
-    }
+    this.lifecycle.stopSweeps();
   }
 
   /**
@@ -681,24 +763,11 @@ export class ChatGateway
     }
   }
 
-  private sweepIdleRateLimitBuckets(): void {
-    const now = Date.now();
-    this.messageLimiter.sweepIdle(now);
-    this.typingLimiter.sweepIdle(now);
-    this.deliveredLimiter.sweepIdle(now);
-    this.joinLimiter.sweepIdle(now);
-    this.leaveLimiter.sweepIdle(now);
-    this.readLimiter.sweepIdle(now);
-    this.presenceSnapshotLimiter.sweepIdle(now);
-    this.handshakeLimiter.sweepIdle(now);
-    this.reauthLimiter.sweepIdle(now);
-    this.mailboxTyping.sweep(now);
-  }
-
   async handleConnection(client: ChatSocket): Promise<void> {
     try {
       const { userId, exp, sessionId } = await this.authenticate(client);
-      // `authenticate` awaits a JWT verify and up to two DB queries, and the
+      // `authenticate` awaits a JWT verify, the live user row, the platform
+      // settings read and the refresh-token family lookup, and the
       // client may have already disconnected somewhere in that window (a
       // closed tab, a flaky network). Bail out here, BEFORE any side effect
       // runs: `handleDisconnect` only cleans up a socket whose `userId` is
@@ -745,7 +814,8 @@ export class ChatGateway
         client.emit('exception', err.getError());
       } else {
         // ENG-221: anything else is an INFRASTRUCTURE failure mid-handshake
-        // (a DB error in `assertSessionLive`/`assertNotLockedOut`, a presence
+        // (a DB error reading the live user row or in
+        // `assertSessionLive`/`assertNotLockedOut`, a presence
         // snapshot or broadcast failure). Before this branch existed every
         // one of these was flattened into the same generic `Unauthorized` a
         // bad credential gets, so the client spent a refresh-token rotation
@@ -768,10 +838,8 @@ export class ChatGateway
   }
 
   async handleDisconnect(client: ChatSocket): Promise<void> {
-    const timer = client.data.expiryTimer;
-    if (timer) {
-      clearTimeout(timer);
-    }
+    // Clears the pending expiry leg (chat keeps no per-socket bucket).
+    this.lifecycle.release(client);
     const userId = client.data.userId;
     if (!userId) {
       return;
@@ -810,8 +878,8 @@ export class ChatGateway
     // the instant their last socket dropped meant a flooding client could
     // exhaust its bucket, disconnect, reconnect, and start over on a fresh
     // one: the rate limit only ever held for as long as a single socket
-    // stayed open. `sweepIdleRateLimitBuckets` reclaims memory for buckets
-    // that have fully refilled instead, which bounds the map without
+    // stayed open. The idle sweep (`onModuleInit`) reclaims memory for
+    // buckets that have fully refilled, which bounds the map without
     // reopening that hole.
   }
 
@@ -827,7 +895,7 @@ export class ChatGateway
     // outside its room until the socket happens to reconnect. A validation
     // failure never reaches here at all, since the gateway's
     // `ValidationPipe` throws before this handler runs.
-    if (!this.joinLimiter.tryConsume(userId)) {
+    if (!this.lifecycle.limiters.join.tryConsume(userId)) {
       return { ok: false, code: 'RATE_LIMITED' };
     }
     // Stricter than plain participation (P0 hardening): also refuses a
@@ -859,7 +927,7 @@ export class ChatGateway
     // room it had no business joining in the first place (e.g. another
     // member's `user:<id>` room), so there is no separate authorisation check
     // to make here the way `handleJoin` has to.
-    if (!this.leaveLimiter.tryConsume(userId)) {
+    if (!this.lifecycle.limiters.leave.tryConsume(userId)) {
       return { ok: false, code: 'RATE_LIMITED' };
     }
     void client.leave(data.conversationId);
@@ -888,7 +956,7 @@ export class ChatGateway
     this.inFlightSendCount += 1;
     try {
       const userId = this.requireUserId(client);
-      if (!this.messageLimiter.tryConsume(userId)) {
+      if (!this.lifecycle.limiters.message.tryConsume(userId)) {
         throw new ChatWsException(
           'RATE_LIMITED',
           'You are sending messages too quickly',
@@ -952,7 +1020,7 @@ export class ChatGateway
     if (!client.rooms.has(data.conversationId)) {
       return;
     }
-    if (!this.typingLimiter.tryConsume(userId)) {
+    if (!this.lifecycle.limiters.typing.tryConsume(userId)) {
       // Silently drop — typing is advisory; no need to error the client.
       return;
     }
@@ -1133,7 +1201,7 @@ export class ChatGateway
     @MessageBody() data: ReadPayload,
   ): Promise<void> {
     const userId = this.requireUserId(client);
-    if (!this.readLimiter.tryConsume(userId)) {
+    if (!this.lifecycle.limiters.read.tryConsume(userId)) {
       throw new ChatWsException(
         'RATE_LIMITED',
         'You are marking messages read too quickly',
@@ -1161,7 +1229,7 @@ export class ChatGateway
     const userId = this.requireUserId(client);
     // Advisory like typing: over the limit we silently drop rather than error —
     // the watermark is monotonic, so a skipped ack is corrected by the next one.
-    if (!this.deliveredLimiter.tryConsume(userId)) {
+    if (!this.lifecycle.limiters.delivered.tryConsume(userId)) {
       return;
     }
     // Persist the delivered watermark + emit MESSAGE_DELIVERED (relayed below).
@@ -1174,7 +1242,7 @@ export class ChatGateway
     @ConnectedSocket() client: ChatSocket,
   ): Promise<void> {
     const userId = this.requireUserId(client);
-    if (!this.presenceSnapshotLimiter.tryConsume(userId)) {
+    if (!this.lifecycle.limiters.presenceSnapshot.tryConsume(userId)) {
       throw new ChatWsException(
         'RATE_LIMITED',
         'You are requesting presence too quickly',
@@ -1193,7 +1261,7 @@ export class ChatGateway
    * Exactly one of `data.token`/`data.ticket` is expected (see
    * `ReauthPayload`'s own doc). A payload carrying neither is a malformed
    * request rather than a credential rejection, answered `BAD_REQUEST`
-   * WITHOUT dropping the socket or spending the `reauthLimiter` bucket,
+   * WITHOUT dropping the socket or spending the reauth bucket,
    * ahead of every other check below.
    *
    * SECURITY: whichever proof is presented, it is turned into the SAME
@@ -1225,13 +1293,14 @@ export class ChatGateway
    *      (For the ticket path this is redundant with `redeem`'s own
    *      same-user check, and kept anyway for parity between the two
    *      branches.)
-   *   3. `assertClaimsAdmitted`: the SAME status-active, platform-lockdown,
-   *      and refresh-token-family-still-live checks `authenticate` runs, so
-   *      a member who was suspended, whose device was signed out, or who is
-   *      caught by a lockdown enacted since the handshake (or since the
-   *      ticket was minted), is refused here exactly as a fresh reconnect
-   *      would refuse them. This is the check that keeps re-auth from
-   *      becoming a way to outlive a revocation, on EITHER path.
+   *   3. `assertClaimsAdmitted`: the SAME status-active claim, live user row
+   *      (gone or no longer Active), platform-lockdown, and
+   *      refresh-token-family-still-live checks `authenticate` runs, so a
+   *      member who was banned, suspended or removed, whose device was
+   *      signed out, or who is caught by a lockdown enacted since the
+   *      handshake (or since the ticket was minted), is refused here exactly
+   *      as a fresh reconnect would refuse them. This is the check that keeps
+   *      re-auth from becoming a way to outlive a revocation, on EITHER path.
    *
    * ANY failure (a bad/expired/malformed/unknown-or-already-used credential
    * (1), a different user's credential (2), or a claim `authenticate` would
@@ -1245,7 +1314,7 @@ export class ChatGateway
    * the only new capability this frame grants is "extend", never "escalate",
    * and any rejection collapses to the one drop path already proven to
    * leave no session live. `RATE_LIMITED` is the one exception:
-   * `reauthLimiter` guards call VOLUME alone, so it is refused without
+   * the reauth bucket guards call VOLUME alone, so it is refused without
    * dropping the socket. The original handshake credential's own expiry
    * timer (never cleared until a reauth actually SUCCEEDS) remains the
    * fallback either way.
@@ -1259,7 +1328,7 @@ export class ChatGateway
     if (!data.token && !data.ticket) {
       return { ok: false, code: 'BAD_REQUEST' };
     }
-    if (!this.reauthLimiter.tryConsume(userId)) {
+    if (!this.lifecycle.tryConsumeReauth(userId)) {
       return { ok: false, code: 'RATE_LIMITED' };
     }
     let payload: AccessTokenClaims;
@@ -2288,38 +2357,20 @@ export class ChatGateway
    */
   @OnEvent(USER_SESSION_REVOKED)
   async handleSessionRevoked(payload: UserSessionRevokedEvent): Promise<void> {
-    try {
-      const room = `user:${payload.userId}`;
-      if (!payload.sessionId) {
-        this.namespace?.in(room).disconnectSockets(true);
-        return;
-      }
-      const frame = buildChatWsErrorFrame(
-        'SESSION_REVOKED',
-        'This device was signed out',
-      );
-      const sockets = await this.namespace?.in(room).fetchSockets();
-      for (const socket of sockets ?? []) {
-        const socketSessionId = (socket.data as ChatSocketData).sessionId;
-        if (socketSessionId === payload.sessionId) {
-          socket.emit('exception', frame);
-          socket.disconnect(true);
-        } else if (socketSessionId === undefined) {
-          socket.disconnect(true);
-        }
-      }
-    } catch (error) {
-      reportBackgroundError(this.logger, 'chat-on-session-revoked', error);
-    }
+    // The gateway lifecycle's member-room drop, read through the `user:<id>`
+    // room and each socket's `sessionId` (`chatSocketProfile`). Never rejects:
+    // a failure is reported as `chat-on-session-revoked`.
+    await this.lifecycle.dropRevokedSessionsInMemberRoom(payload);
   }
 
   /**
    * Drop every live socket the moment an admin turns the lockdown on.
    *
-   * `assertNotLockedOut` only runs at the handshake, so without this a socket
-   * opened before the flip keeps sending and receiving for the remaining life
-   * of its 15-minute access token: HTTP would go dark within one request while
-   * chat stayed live for a quarter of an hour.
+   * `assertNotLockedOut` only runs at the handshake and on `session:reauth`,
+   * so without this a socket opened before the flip keeps sending and
+   * receiving until its next reauth or the end of its 15-minute access token:
+   * HTTP would go dark within one request while chat stayed live for up to a
+   * quarter of an hour.
    *
    * A BLANKET disconnect that emits NO `exception` frame first, in contrast
    * to `handleSessionRevoked` above: staff are meant to reconnect anyway (the
@@ -2370,7 +2421,7 @@ export class ChatGateway
    * secret, same pinned algorithm, same "any failure is UNAUTHORIZED"
    * collapse. Does nothing else, no rate limiting, no lockdown/session
    * checks, so both call sites below can layer their OWN policy (the
-   * handshake bucket for `authenticate`, `reauthLimiter` for
+   * handshake bucket for `authenticate`, the reauth bucket for
    * `handleReauth`) around an identical credential check. ENG-219 pulled
    * this out of `authenticate` so `session:reauth` verifies a token exactly
    * as strictly as a fresh handshake would, by construction, rather than by
@@ -2438,8 +2489,9 @@ export class ChatGateway
 
   /**
    * The claims-level checks a verified token still has to clear: active
-   * membership, platform lockdown, and the refresh-token family behind it
-   * still being live. Shared between `authenticate` (the handshake) and
+   * membership (the claim, then the live user row), platform lockdown, and
+   * the refresh-token family behind it still being live. Shared between
+   * `authenticate` (the handshake) and
    * `handleReauth` (`session:reauth`, ENG-219) so re-authenticating a live
    * socket can never admit a credential a fresh handshake would refuse.
    */
@@ -2454,11 +2506,17 @@ export class ChatGateway
     if (payload.status !== UserStatus.Active) {
       throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
     }
+    // The live user row, read on every handshake and reauth, so a ban,
+    // a suspension or a removal lands while the token still claims Active.
+    // The rule is the gateway lifecycle's, shared with `/vj` and
+    // `/quizshow`: no row is `UNAUTHORIZED`, a row that is not Active is
+    // `SESSION_REVOKED`.
+    const user = admittableUserOf(await this.users.findById(payload.sub));
     // Platform lockdown, repeated here because PlatformLockdownGuard governs
     // HTTP only, so without this, websockets stay wide open during a
-    // lockdown. The role has to come from the database: the access token
-    // carries `sub`, `status` and `exp`, but no role claim.
-    await this.assertNotLockedOut(payload.sub);
+    // lockdown. The access token carries no role claim, so the role comes
+    // from the row read above.
+    await this.assertNotLockedOut(user.role);
     // Ordered AFTER the lockdown check on purpose: `platformSettings.get()` is
     // served from an in-process cache, so an unlocked platform pays nothing for
     // it, and a LOCKED one refuses here without ever spending the query below,
@@ -2486,8 +2544,8 @@ export class ChatGateway
     // `sub` in an unsigned/garbage token, and this runs BEFORE the
     // lockdown/session checks below, which are the DB round-trips this
     // exists to bound. See
-    // `handshakeLimiter`'s own doc for the numbers.
-    if (!this.handshakeLimiter.tryConsume(payload.sub)) {
+    // `CHAT_HANDSHAKE_RATE_LIMIT`'s own doc for the numbers.
+    if (!this.lifecycle.tryConsumeHandshake(payload.sub)) {
       throw new ChatWsException(
         'RATE_LIMITED',
         'You are reconnecting too quickly',
@@ -2542,28 +2600,10 @@ export class ChatGateway
    * window the check exists to close.
    */
   private async assertSessionLive(sessionId: unknown): Promise<void> {
-    if (sessionId === undefined) {
-      return;
-    }
-    if (typeof sessionId !== 'string') {
-      throw new ChatWsException('UNAUTHORIZED', 'Unauthorized');
-    }
-    // An empty string names no session, and `JwtStrategy.isSessionLive` reads
-    // it the same way (its falsy guard covers both). No minted token carries
-    // one, since a family id is always a uuid.
-    if (sessionId === '') {
-      return;
-    }
-    const isSessionLive = await this.refreshTokens.exists({
-      where: {
-        familyId: sessionId,
-        revokedAt: IsNull(),
-        expiresAt: MoreThan(new Date()),
-      },
-    });
-    if (!isSessionLive) {
-      throw new ChatWsException('SESSION_REVOKED', 'Unauthorized');
-    }
+    // The gateway lifecycle's check, shared with `/vj` and `/quizshow`. An
+    // empty string names no session either, as `JwtStrategy.isSessionLive`
+    // reads it (its falsy guard covers both); no minted token carries one.
+    await this.lifecycle.assertSessionLive(sessionId);
   }
 
   /**
@@ -2578,13 +2618,14 @@ export class ChatGateway
    *
    * NOT shared, and deliberately so:
    * - **Scope.** The guard reads `req.user.role`, already populated by
-   *   `JwtStrategy`. There is no request here, so the role has to be fetched
-   *   from the database — the access token carries `sub`, `status` and `exp`,
-   *   but no role claim. A deleted user therefore fails closed here.
+   *   `JwtStrategy`. There is no request here, so the role comes from the
+   *   live user row `assertClaimsAdmitted` reads (the access token carries
+   *   `sub`, `status` and `exp`, but no role claim). A deleted user is
+   *   refused there, before this runs.
    * - **Timing.** The guard runs per request, so HTTP goes dark immediately.
-   *   This runs once, at the handshake. Sockets already open when lockdown is
-   *   enabled are dropped by the {@link PLATFORM_LOCKDOWN_ENABLED} listener
-   *   instead, not by this method.
+   *   This runs at the handshake and on each `session:reauth`. Sockets
+   *   already open when lockdown is enabled are dropped by the
+   *   {@link PLATFORM_LOCKDOWN_ENABLED} listener the moment it fires.
    * - **Error shape.** The guard throws an HTTP 503; this throws a
    *   {@link PlatformLockedWsException}, which `handleConnection` emits to the
    *   client as a socket `exception` frame. There is no status code on a
@@ -2592,13 +2633,11 @@ export class ChatGateway
    * - **Exemptions.** `@LockdownExempt()` has no meaning here; there is no
    *   handler metadata on a handshake.
    */
-  private async assertNotLockedOut(userId: string): Promise<void> {
+  private async assertNotLockedOut(role: UserRole): Promise<void> {
     const settings = await this.platformSettings.get();
     if (!settings.lockdownEnabled) {
       return;
     }
-    const user = await this.users.findById(userId);
-    const role = user?.role;
     if (role === UserRole.Admin) {
       return;
     }
@@ -2632,12 +2671,10 @@ export class ChatGateway
    * reports it offline.
    */
   private dropSocketForExpiredOrInvalidCredential(client: ChatSocket): void {
-    client.data.isExpiring = true;
-    client.emit(
-      'exception',
-      buildChatWsErrorFrame('TOKEN_EXPIRED', 'Token expired'),
-    );
-    client.disconnect(true);
+    // The lifecycle's drop: `chatSocketProfile`'s
+    // `beforeExpiredCredentialDrop` marks `isExpiring`, then the
+    // `TOKEN_EXPIRED` frame and the disconnect.
+    this.lifecycle.dropForExpiredCredential(client);
   }
 
   /**
@@ -2652,37 +2689,14 @@ export class ChatGateway
    * clear has to happen first.
    */
   private scheduleTokenExpiry(client: ChatSocket, exp: number): boolean {
-    // ENG-260: arms a timer for at most `MAX_SET_TIMEOUT_DELAY_MS` and, if
-    // that fires before the real `exp`, re-arms against the REMAINING time
-    // rather than trusting a single `setTimeout` call to survive all the way
-    // there. Recomputing the remainder from `exp` and `Date.now()` on every
-    // re-arm (instead of subtracting `MAX_SET_TIMEOUT_DELAY_MS` from the
-    // previous delay) also keeps this correct under event-loop lag: a
-    // callback that fires late still measures against the wall clock, not
-    // against how long the PREVIOUS leg was scheduled for. Every re-arm
-    // overwrites `client.data.expiryTimer` with the CURRENT pending timer, so
-    // `handleDisconnect`'s `clearTimeout` always clears the right one no
-    // matter how many legs this has chained through.
-    const armTimer = (delayMs: number) => {
-      const timer = setTimeout(() => {
-        const remainingMs = exp * 1000 - Date.now();
-        if (remainingMs <= 0) {
-          this.dropSocketForExpiredOrInvalidCredential(client);
-          return;
-        }
-        armTimer(Math.min(remainingMs, MAX_SET_TIMEOUT_DELAY_MS));
-      }, delayMs);
-      // Don't let a pending expiry timer keep the event loop alive on shutdown.
-      timer.unref?.();
-      client.data.expiryTimer = timer;
-    };
-    const msUntilExpiry = exp * 1000 - Date.now();
-    if (msUntilExpiry <= 0) {
-      this.dropSocketForExpiredOrInvalidCredential(client);
-      return false;
-    }
-    armTimer(Math.min(msUntilExpiry, MAX_SET_TIMEOUT_DELAY_MS));
-    return true;
+    // ENG-260: the lifecycle's `armExpiry` chains legs of at most
+    // `MAX_SET_TIMEOUT_DELAY_MS`, each measuring the time left against the
+    // wall clock, and stores the CURRENT pending leg on
+    // `client.data.expiryTimer`, so `handleDisconnect`'s release always
+    // clears the right one. Every leg is unref'd. Its drop is
+    // `dropSocketForExpiredOrInvalidCredential`'s, which marks `isExpiring`
+    // for the presence grace.
+    return this.lifecycle.armExpiry(client, exp);
   }
 
   /**

@@ -1,6 +1,7 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { FindManyOptions, FindOperator } from 'typeorm';
 import {
   CommunityMember,
   CommunityNotificationLevel,
@@ -99,12 +100,71 @@ describe('AdminCommunityModeratorsService', () => {
     service = moduleRef.get(AdminCommunityModeratorsService);
   });
 
+  describe('listModerators', () => {
+    it('lists a co-owner among the moderation staff', async () => {
+      communities.findOne.mockResolvedValue(makeCommunity());
+      const fullRoster = [
+        makeMember({
+          userId: 'user-co-owner',
+          role: RosterRole.CoOwner,
+        }),
+        makeMember({ userId: 'user-plain', role: RosterRole.Member }),
+      ];
+      communityMembers.find.mockImplementation(
+        (options: FindManyOptions<CommunityMember>) => {
+          const roleFilter = (
+            options.where as unknown as { role: FindOperator<RosterRole[]> }
+          ).role;
+          return Promise.resolve(
+            fullRoster.filter((member) =>
+              roleFilter.value.includes(member.role),
+            ),
+          );
+        },
+      );
+      profiles.find.mockResolvedValue([
+        makeProfile({ userId: 'user-co-owner', slug: 'co-owner-casey' }),
+      ]);
+
+      const result = await service.listModerators('circle-of-care');
+
+      expect(result.map((moderator) => moderator.userId)).toEqual([
+        'user-co-owner',
+      ]);
+      expect(result[0]?.role).toBe('co_owner');
+    });
+  });
+
   describe('addModerator', () => {
     it('404s when the community does not exist', async () => {
       communities.findOne.mockResolvedValue(null);
       await expect(
         service.addModerator('missing', 'user-plain', 'admin-1'),
       ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('404s with the COMMUNITY_NOT_FOUND code when the community does not exist', async () => {
+      communities.findOne.mockResolvedValue(null);
+      await expect(
+        service.addModerator('missing', 'user-plain', 'admin-1'),
+      ).rejects.toMatchObject({
+        status: 404,
+        response: { code: 'COMMUNITY_NOT_FOUND' },
+      });
+    });
+
+    it('rejects changing a co-owner to moderator and writes nothing', async () => {
+      communities.findOne.mockResolvedValue(makeCommunity());
+      communityMembers.findOne.mockResolvedValue(
+        makeMember({ userId: 'user-co-owner', role: RosterRole.CoOwner }),
+      );
+      await expect(
+        service.addModerator('circle-of-care', 'user-co-owner', 'admin-1'),
+      ).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'COMMUNITY_CO_OWNER_ALREADY_STAFF' },
+      });
+      expect(communityMembers.save).not.toHaveBeenCalled();
     });
 
     it('404s when the target is not on the roster', async () => {
@@ -125,7 +185,22 @@ describe('AdminCommunityModeratorsService', () => {
       );
       await expect(
         service.addModerator('circle-of-care', 'user-owner', 'admin-1'),
-      ).rejects.toBeInstanceOf(BadRequestException);
+      ).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'COMMUNITY_ADMIN_FOUNDER_ALREADY_MODERATOR' },
+      });
+      expect(communityMembers.save).not.toHaveBeenCalled();
+    });
+
+    it('refuses a self-appointment with COMMUNITY_ADMIN_MODERATOR_SELF_APPOINT and reads no roster', async () => {
+      communities.findOne.mockResolvedValue(makeCommunity());
+      await expect(
+        service.addModerator('circle-of-care', 'admin-1', 'admin-1'),
+      ).rejects.toMatchObject({
+        status: 403,
+        response: { code: 'COMMUNITY_ADMIN_MODERATOR_SELF_APPOINT' },
+      });
+      expect(communityMembers.findOne).not.toHaveBeenCalled();
       expect(communityMembers.save).not.toHaveBeenCalled();
     });
 
@@ -194,7 +269,26 @@ describe('AdminCommunityModeratorsService', () => {
       );
       await expect(
         service.removeModerator('circle-of-care', 'user-owner', 'admin-1'),
-      ).rejects.toBeInstanceOf(BadRequestException);
+      ).rejects.toMatchObject({
+        status: 400,
+        response: {
+          code: 'COMMUNITY_ADMIN_FOUNDER_NOT_REMOVABLE_AS_MODERATOR',
+        },
+      });
+      expect(communityMembers.save).not.toHaveBeenCalled();
+    });
+
+    it('rejects removing a co-owner with the COMMUNITY_CO_OWNER_NOT_MODERATOR code and writes nothing', async () => {
+      communities.findOne.mockResolvedValue(makeCommunity());
+      communityMembers.findOne.mockResolvedValue(
+        makeMember({ userId: 'user-co-owner', role: RosterRole.CoOwner }),
+      );
+      await expect(
+        service.removeModerator('circle-of-care', 'user-co-owner', 'admin-1'),
+      ).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'COMMUNITY_CO_OWNER_NOT_MODERATOR' },
+      });
       expect(communityMembers.save).not.toHaveBeenCalled();
     });
 
@@ -203,7 +297,10 @@ describe('AdminCommunityModeratorsService', () => {
       communityMembers.findOne.mockResolvedValue(makeMember());
       await expect(
         service.removeModerator('circle-of-care', 'user-plain', 'admin-1'),
-      ).rejects.toBeInstanceOf(BadRequestException);
+      ).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'COMMUNITY_ADMIN_MEMBER_NOT_MODERATOR' },
+      });
       expect(communityMembers.save).not.toHaveBeenCalled();
     });
 

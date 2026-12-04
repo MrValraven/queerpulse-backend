@@ -13,6 +13,7 @@ import {
   CommunityKind,
   CommunityType,
 } from '../communities/entities/community.entity';
+import { RosterRole } from '../communities/entities/community-member.entity';
 import { ReportSeverity } from '../reports/entities/report.entity';
 
 export type BadgeTone = 'plum' | 'coral' | 'jade' | 'violet' | 'amber';
@@ -94,6 +95,35 @@ export interface AdminCommunitySpaceDTO {
   memberCount: number;
 }
 
+/**
+ * The staff seat a row of the moderator list holds, named after its roster
+ * role: the founder is `owner`, a co-owner is `co_owner`, a promoted
+ * moderator is `mod`. Only `mod` rows can be removed from the list.
+ */
+export type AdminCommunityModeratorRole = 'owner' | 'co_owner' | 'mod';
+
+/**
+ * The moderator-list label for a staff roster role. Only staff rows (owner,
+ * co-owner, mod) reach this: a plain member is not moderation staff and has no
+ * label, so passing one is a caller bug and throws.
+ */
+export function adminModeratorRoleFor(
+  rosterRole: RosterRole,
+): AdminCommunityModeratorRole {
+  switch (rosterRole) {
+    case RosterRole.Owner:
+      return 'owner';
+    case RosterRole.CoOwner:
+      return 'co_owner';
+    case RosterRole.Mod:
+      return 'mod';
+    case RosterRole.Member:
+      throw new Error(
+        'adminModeratorRoleFor was given a plain member, which is not moderation staff and has no moderator-list label',
+      );
+  }
+}
+
 export interface AdminCommunityModeratorDTO {
   /** The moderator's user id — the roster identity add/remove act on. */
   userId: string;
@@ -101,7 +131,7 @@ export interface AdminCommunityModeratorDTO {
   name: string;
   initials: string;
   avatarUrl: string | null;
-  role: 'owner' | 'mod';
+  role: AdminCommunityModeratorRole;
   joinedAt: string;
 }
 
@@ -409,7 +439,7 @@ export function toAdminCommunityDetail(
 export function toAdminModerator(
   userId: string,
   memberRef: MemberRef,
-  role: 'owner' | 'mod',
+  role: AdminCommunityModeratorRole,
   joinedAt: Date,
 ): AdminCommunityModeratorDTO {
   return {

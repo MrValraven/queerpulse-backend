@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
@@ -10,6 +10,7 @@ import { diffGiving, normalizeGivingInput } from './community-giving-rules';
 import { CommunityGovernanceLogService } from './community-governance-log.service';
 import { CommunityMembershipService } from './community-membership.service';
 import { assertCommunityBoardReadable } from './community-read-gate';
+import { communityRefusal } from './community-refusals';
 import { resolveOwnerLevelCommunity } from './community-staff-access';
 import { UpdateCommunityGivingDto } from './dto/update-community-giving.dto';
 import { CommunityGivingMethod } from './entities/community-giving-method.entity';
@@ -73,7 +74,7 @@ export class CommunityGivingService {
   async getBySlug(slug: string, viewerId: string): Promise<CommunityGivingDTO> {
     const community = await this.communities.findOne({ where: { slug } });
     if (!community) {
-      throw new NotFoundException('Community not found');
+      throw communityRefusal('COMMUNITY_NOT_FOUND');
     }
     const viewerRole = await this.membership.effectiveRole(community, viewerId);
     await assertCommunityBoardReadable({
@@ -105,6 +106,7 @@ export class CommunityGivingService {
       this.members,
       slug,
       actorId,
+      this.contentModeration,
     );
     const nextGiving = normalizeGivingInput(dto);
 
@@ -120,10 +122,14 @@ export class CommunityGivingService {
         where: { id: community.id },
         lock: { mode: 'for_no_key_update' },
       });
-      // Archived between the owner check and the lock: same 404 as a
-      // community that is gone.
-      if (!lockedCommunity || lockedCommunity.archivedAt != null) {
-        throw new NotFoundException('Community not found');
+      // A row gone since the owner check is a 404. A community archived
+      // between the owner check and the lock answers like one archived before
+      // it: 409 `COMMUNITY_ARCHIVED` (D1).
+      if (!lockedCommunity) {
+        throw communityRefusal('COMMUNITY_NOT_FOUND');
+      }
+      if (lockedCommunity.archivedAt != null) {
+        throw communityRefusal('COMMUNITY_ARCHIVED');
       }
 
       const currentRows = await methodRepository.find({

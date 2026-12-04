@@ -1,8 +1,9 @@
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, HttpException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { MoreThanOrEqual } from 'typeorm';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Profile } from '../users/entities/profile.entity';
 import { User, UserRole } from '../users/entities/user.entity';
@@ -42,6 +43,8 @@ interface BansSpecState {
   ratifiedHoldCount: number;
   /** Platform role per user id; a missing entry means no `users` row. */
   platformRolesByUserId: Map<string, UserRole>;
+  /** Whether a QueerPulse moderator has hidden or removed the community. */
+  isTakenDown: boolean;
 }
 
 const ACTOR_ID = 'actor-1';
@@ -68,7 +71,12 @@ const makeBan = (overrides: Partial<CommunityBan> = {}): CommunityBan => ({
 describe('CommunityBansService (SEC-40)', () => {
   let service: CommunityBansService;
   let state: BansSpecState;
-  let bans: { findOne: jest.Mock; delete: jest.Mock; update: jest.Mock };
+  let bans: {
+    findOne: jest.Mock;
+    find: jest.Mock;
+    delete: jest.Mock;
+    update: jest.Mock;
+  };
   let ratifications: { count: jest.Mock };
 
   beforeEach(async () => {
@@ -98,10 +106,19 @@ describe('CommunityBansService (SEC-40)', () => {
         [CO_OWNER_ID, UserRole.Member],
         [MOD_PEER_ID, UserRole.Member],
       ]),
+      isTakenDown: false,
     };
 
+    // A lookup filtered on `archivedAt` misses an archived community, as the
+    // repository does.
     const communities = {
-      findOne: jest.fn(() => Promise.resolve(state.community)),
+      findOne: jest.fn(({ where }: { where: Record<string, unknown> }) =>
+        Promise.resolve(
+          'archivedAt' in where && state.community.archivedAt !== null
+            ? null
+            : state.community,
+        ),
+      ),
     };
     const members = {
       findOne: jest.fn(
@@ -117,6 +134,7 @@ describe('CommunityBansService (SEC-40)', () => {
     };
     bans = {
       findOne: jest.fn(() => Promise.resolve(state.ban)),
+      find: jest.fn().mockResolvedValue([]),
       delete: jest.fn().mockResolvedValue({ affected: 1 }),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
@@ -160,6 +178,7 @@ describe('CommunityBansService (SEC-40)', () => {
         {
           provide: CommunityBanRatificationService,
           useValue: {
+            expireDueHolds: jest.fn().mockResolvedValue(undefined),
             withdrawPendingHold: jest.fn().mockResolvedValue(undefined),
             pendingHoldIdsByTargetUser: jest.fn().mockResolvedValue(new Map()),
             hasSecondEligibleSignatory: jest.fn().mockResolvedValue(true),
@@ -167,6 +186,14 @@ describe('CommunityBansService (SEC-40)', () => {
           },
         },
         { provide: EventEmitter2, useValue: { emit: jest.fn() } },
+        {
+          provide: ContentModerationService,
+          useValue: {
+            stateFor: jest.fn(() =>
+              Promise.resolve({ hidden: state.isTakenDown, removed: false }),
+            ),
+          },
+        },
       ],
     }).compile();
     service = module.get(CommunityBansService);
@@ -387,6 +414,74 @@ describe('CommunityBansService (SEC-40)', () => {
       });
 
       expect(bans.update).toHaveBeenCalled();
+    });
+  });
+
+  describe('archived and taken-down communities', () => {
+    /** The status and code a rejected call carries. */
+    async function refusalOf(
+      promise: Promise<unknown>,
+    ): Promise<{ status: number; code: unknown }> {
+      try {
+        await promise;
+      } catch (error) {
+        const httpError = error as HttpException;
+        return {
+          status: httpError.getStatus(),
+          code: (httpError.getResponse() as { code?: string }).code,
+        };
+      }
+      throw new Error('Expected the call to reject');
+    }
+
+    it('answers updateBan on an archived community with 409 COMMUNITY_ARCHIVED for staff', async () => {
+      state.community.archivedAt = new Date();
+
+      expect(
+        await refusalOf(
+          service.updateBan('queer-devs', ACTOR_ID, 'target', { banDays: 7 }),
+        ),
+      ).toEqual({ status: 409, code: 'COMMUNITY_ARCHIVED' });
+      expect(bans.update).not.toHaveBeenCalled();
+    });
+
+    it('answers liftBan on a taken-down community with 403 COMMUNITY_TAKEN_DOWN for staff and 404 for a plain member', async () => {
+      state.isTakenDown = true;
+      expect(
+        await refusalOf(service.liftBan('queer-devs', ACTOR_ID, 'target')),
+      ).toEqual({ status: 403, code: 'COMMUNITY_TAKEN_DOWN' });
+
+      state.rolesByUserId.set(ACTOR_ID, RosterRole.Member);
+      expect(
+        (await refusalOf(service.liftBan('queer-devs', ACTOR_ID, 'target')))
+          .status,
+      ).toBe(404);
+      expect(bans.delete).not.toHaveBeenCalled();
+    });
+
+    it('lets staff keep reading listBySlug on a taken-down community', async () => {
+      state.isTakenDown = true;
+
+      await expect(
+        service.listBySlug('queer-devs', ACTOR_ID),
+      ).resolves.toMatchObject({ bans: [], total: 0 });
+    });
+
+    it('answers listBySlug on a taken-down community with 404 for a plain member (R3-09)', async () => {
+      state.isTakenDown = true;
+      state.rolesByUserId.set(ACTOR_ID, RosterRole.Member);
+
+      expect(
+        (await refusalOf(service.listBySlug('queer-devs', ACTOR_ID))).status,
+      ).toBe(404);
+    });
+
+    it('keeps the 404 on listBySlug for an archived community', async () => {
+      state.community.archivedAt = new Date();
+
+      expect(
+        (await refusalOf(service.listBySlug('queer-devs', ACTOR_ID))).status,
+      ).toBe(404);
     });
   });
 });

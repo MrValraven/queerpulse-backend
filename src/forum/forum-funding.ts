@@ -158,6 +158,11 @@ const FUNDING_ERRORS: Record<
   },
 };
 
+/** Every funding refusal code, for the refusal catalog's emitted union. */
+export const FUNDING_ERROR_CODES = Object.keys(
+  FUNDING_ERRORS,
+) as FundingErrorCode[];
+
 /**
  * THE way a funding rule refuses a request: the affirming-pledge body
  * `{ statusCode, error, message, code }`, so the composer maps `code` to its

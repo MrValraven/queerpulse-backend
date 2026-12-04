@@ -37,6 +37,7 @@ import {
   isSetupChecklistViewer,
   toCommunitySetupChecklist,
 } from './community-setup-checklist';
+import { isRoleInTier } from './community-act-gate';
 
 /** The viewer, as the post/reply mappers need them: their user id plus their
  *  roster role in *this* community (null when they aren't a member — e.g. a
@@ -47,16 +48,12 @@ export interface CommunityPostViewer {
   role: RosterRole | null;
 }
 
-// The post/reply "can I moderate this" test. A co-owner holds owner-level
-// powers inside the community (see the permission model at
-// `CommunitiesService.isOwnerLevelRole`), so it sits on this side of the line
-// with the owner and mods.
+// The post/reply "can I moderate this" test: the `staff` tier of the
+// community act gate (`community-act-gate.ts`). A co-owner holds owner-level
+// powers inside the community, so it sits on this side of the line with the
+// owner and mods.
 function isOwnerOrMod(role: RosterRole | null): boolean {
-  return (
-    role === RosterRole.Owner ||
-    role === RosterRole.CoOwner ||
-    role === RosterRole.Mod
-  );
+  return isRoleInTier(role, 'staff');
 }
 
 // Author identity hidden on a tombstoned post/reply. The frontend branches on

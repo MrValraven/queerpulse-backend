@@ -634,3 +634,124 @@ describe('MentionNameResolveService, event mentions', () => {
     expect(cohosts.find).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('MentionNameResolveService, business mentions', () => {
+  // Rows the `mention` row of `LISTING_READ_SURFACES` lets the find return:
+  // live and shown. A paused listing is left out by the find itself, which
+  // the fake honours by reading the `where` the service sends.
+  const LISTING_ROWS = [
+    {
+      slug: 'open-cafe',
+      name: 'Open Cafe',
+      status: 'live',
+      isHiddenByOwner: false,
+    },
+    {
+      slug: 'paused-cafe',
+      name: 'Paused Cafe',
+      status: 'live',
+      isHiddenByOwner: true,
+    },
+    {
+      slug: 'withheld-cafe',
+      name: 'Withheld Cafe',
+      status: 'live',
+      isHiddenByOwner: false,
+    },
+  ];
+
+  function buildBusinessService() {
+    const listings = {
+      find: jest.fn(
+        ({
+          where,
+        }: {
+          where: {
+            slug: FindOperator<string[]>;
+            isHiddenByOwner?: boolean;
+          };
+        }) =>
+          Promise.resolve(
+            LISTING_ROWS.filter(
+              (row) =>
+                where.slug.value.includes(row.slug) &&
+                (where.isHiddenByOwner === undefined ||
+                  row.isHiddenByOwner === where.isHiddenByOwner),
+            ),
+          ),
+      ),
+    };
+    // A listing takedown is filed under either listing subject type, so it
+    // reads `statesForAnyType`.
+    const contentModeration = {
+      statesForAnyType: jest.fn((_types: string[], subjectIds: string[]) =>
+        Promise.resolve(
+          new Map(
+            subjectIds
+              .filter((subjectId) => subjectId === 'withheld-cafe')
+              .map((subjectId) => [
+                subjectId,
+                { hidden: true, removed: false },
+              ]),
+          ),
+        ),
+      ),
+    };
+    const empty = { find: jest.fn().mockResolvedValue([]) };
+    const service = new MentionNameResolveService(
+      empty as unknown as Repository<Profile>,
+      empty as unknown as Repository<Community>,
+      empty as unknown as Repository<CommunityMember>,
+      listings as unknown as Repository<Listing>,
+      empty as unknown as Repository<Event>,
+      empty as unknown as Repository<ForumThread>,
+      empty as unknown as Repository<Conversation>,
+      empty as unknown as Repository<ConversationParticipant>,
+      {} as BlockFilterService,
+      {} as HiddenFromService,
+      contentModeration as unknown as ContentModerationService,
+      empty as unknown as Repository<EventCohost>,
+      {} as unknown as EventAudienceGateService,
+    );
+    return { service, listings, contentModeration };
+  }
+
+  it('names an open listing', async () => {
+    const { service } = buildBusinessService();
+
+    const resolved = await service.resolve(VIEWER_ID, ['business:open-cafe']);
+
+    expect(nameBySlug(resolved)).toEqual({ 'open-cafe': 'Open Cafe' });
+  });
+
+  it('leaves a listing its owner paused as a raw slug', async () => {
+    const { service } = buildBusinessService();
+
+    const resolved = await service.resolve(VIEWER_ID, ['business:paused-cafe']);
+
+    expect(resolved).toEqual([]);
+  });
+
+  it('leaves a taken-down listing as a raw slug', async () => {
+    const { service } = buildBusinessService();
+
+    const resolved = await service.resolve(VIEWER_ID, [
+      'business:withheld-cafe',
+    ]);
+
+    expect(resolved).toEqual([]);
+  });
+
+  it('reads the takedown once for a whole batch of business tags', async () => {
+    const { service, contentModeration } = buildBusinessService();
+
+    const resolved = await service.resolve(VIEWER_ID, [
+      'business:open-cafe',
+      'business:paused-cafe',
+      'business:withheld-cafe',
+    ]);
+
+    expect(nameBySlug(resolved)).toEqual({ 'open-cafe': 'Open Cafe' });
+    expect(contentModeration.statesForAnyType).toHaveBeenCalledTimes(1);
+  });
+});

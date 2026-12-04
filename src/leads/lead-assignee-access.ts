@@ -36,11 +36,14 @@ interface DroppedAssignmentRow {
  * drops them, and each of those leads gains one `assignee_access_ended` entry
  * naming them, with a null author.
  *
- * `AdminMembersService.updateRole` calls it when a member leaves the Admin
- * tier, and `revokeStaffRole` when the `music_manager_producer` grant goes,
- * each inside its own transaction. The DELETE re-checks access in the same
- * statement, so a call for someone who still has access (a demoted admin
- * holding the grant, a revoke on an admin) changes nothing.
+ * The staff workspace dispatcher `endLostStaffWorkspaceAccess`
+ * (`src/staff-workspaces/staff-workspace-access-lost.ts`) calls it when a
+ * change ends Leads access by the Leads policy:
+ * `AdminMembersService.updateRole` when a member leaves the Admin tier, and
+ * `revokeStaffRole` when a Leads grant goes below the
+ * Admin tier, each inside its own transaction. The DELETE re-checks access in
+ * the same statement, so a call for someone who still has access (a demoted
+ * admin holding the grant, a revoke on an admin) changes nothing.
  *
  * It sends no notification and writes no audit row, and every statement is
  * raw SQL so `@UpdateDateColumn` never fires: `leads.updated_at` stays as it

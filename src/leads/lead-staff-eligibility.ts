@@ -1,16 +1,20 @@
 import type { EntityManager } from 'typeorm';
-import { UserRole, UserStatus } from '../users/entities/user.entity';
 import {
-  LEAD_ACCESS_STAFF_ROLE,
-  type LeadAssigneeRefusalReason,
-} from './leads.constants';
+  staffWorkspaceAccessSql,
+  staffWorkspaceGrantLockSql,
+  tierOpensStaffWorkspace,
+} from '../staff-workspaces/staff-workspaces';
+import { UserRole, UserStatus } from '../users/entities/user.entity';
+import type { LeadAssigneeRefusalReason } from './leads.constants';
 
 /**
  * Leads: who may be put in charge of a lead. One rule shared by the staff
  * picker (`LEAD_STAFF_ELIGIBLE_SQL` in its query), the assign route
  * (`leadStaffEligibility`, which reads the same columns one by one to name a
  * reason) and the access-loss hook (`LEAD_STAFF_HAS_ACCESS_SQL` inside its
- * DELETE). In every statement `"staff"` is the `users` alias.
+ * DELETE). In every statement `"staff"` is the `users` alias. The tiers and
+ * grants that open Leads come from its policy in `STAFF_WORKSPACES`
+ * (`src/staff-workspaces/staff-workspaces.ts`).
  *
  * A suspension that lapsed stays `suspended` on the row until the member's
  * next request writes it back (`JwtStrategy.validate`), so that member reads
@@ -18,11 +22,11 @@ import {
  */
 
 /**
- * Has Leads access: the `users` row ("staff") is in the Admin tier or holds
- * the `LEAD_ACCESS_STAFF_ROLE` grant. The access-loss hook keeps assignments
- * while this holds.
+ * Has Leads access: the `users` row ("staff") is in a Leads tier (Admin) or
+ * holds a Leads grant (`music_manager_producer`), read from the Leads
+ * workspace policy. The access-loss hook keeps assignments while this holds.
  */
-export const LEAD_STAFF_HAS_ACCESS_SQL = `("staff"."role" = 'admin' OR EXISTS (SELECT 1 FROM "user_staff_roles" "staff_grant" WHERE "staff_grant"."user_id" = "staff"."id" AND "staff_grant"."role" = '${LEAD_ACCESS_STAFF_ROLE}'))`;
+export const LEAD_STAFF_HAS_ACCESS_SQL = staffWorkspaceAccessSql('leads');
 
 /**
  * Eligible to be newly assigned: Leads access on an active, human account.
@@ -38,11 +42,12 @@ export const LEAD_STAFF_ELIGIBLE_SQL = `("staff"."status" = 'active' AND "staff"
 export const LEAD_STAFF_ROW_SQL = `SELECT "staff"."status", "staff"."role", "staff"."is_system" FROM "users" "staff" INNER JOIN "profiles" "profile" ON "profile"."user_id" = "staff"."id" WHERE "staff"."id" = $1 FOR SHARE OF "staff"`;
 
 /**
- * `$1` the user id. One row when the person holds the Leads grant. The share
- * lock makes a concurrent grant revoke wait for the assignment to commit, so
- * the access-loss hook always sees a committed assignment.
+ * `$1` the user id. One row per Leads grant the person holds, read from the
+ * Leads workspace policy. The share lock makes a concurrent grant revoke wait
+ * for the assignment to commit, so the access-loss hook always sees a
+ * committed assignment.
  */
-export const LEAD_STAFF_GRANT_SQL = `SELECT 1 FROM "user_staff_roles" WHERE "user_id" = $1 AND "role" = '${LEAD_ACCESS_STAFF_ROLE}' FOR SHARE`;
+export const LEAD_STAFF_GRANT_SQL = staffWorkspaceGrantLockSql('leads');
 
 /** What the assign route learns about one person. */
 export type LeadStaffEligibility =
@@ -76,7 +81,8 @@ export async function leadStaffEligibility(
   const person = personRows[0];
   if (!person) return { kind: 'not_found' };
   if (person.is_system) return { kind: 'ineligible', reason: 'no_access' };
-  const hasLeadsAccess = person.role === UserRole.Admin || grantRows.length > 0;
+  const hasLeadsAccess =
+    tierOpensStaffWorkspace('leads', person.role) || grantRows.length > 0;
   if (!hasLeadsAccess) return { kind: 'ineligible', reason: 'no_access' };
   if (person.status === UserStatus.Suspended) {
     return { kind: 'ineligible', reason: 'suspended' };

@@ -88,7 +88,7 @@ export class CompanyOpenRolesService {
     });
     // Drop any job carrying a `job` takedown so a removed role never renders on
     // the public company page (post-filter mirrors
-    // `DirectoryService.dropModeratedListings`, keyed by slug).
+    // the takedown fact of `LISTING_READ_SURFACES` (`src/listings/listing-read-surfaces.ts`), keyed by slug).
     const visible = await this.dropModeratedJobs(rows);
     return visible.map((job) => toJobCard(job, companyRef));
   }

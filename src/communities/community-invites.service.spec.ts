@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, HttpException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { PAGE_SIZE } from '../common/pagination';
 import { ConnectionsService } from '../connections/connections.service';
@@ -194,7 +194,14 @@ describe('CommunityInvitesService.invite on a space', () => {
           useValue: { find: jest.fn().mockResolvedValue([]) },
         },
         { provide: NotificationsService, useValue: notifications },
-        { provide: ContentModerationService, useValue: {} },
+        {
+          provide: ContentModerationService,
+          useValue: {
+            stateFor: jest
+              .fn()
+              .mockResolvedValue({ hidden: false, removed: false }),
+          },
+        },
         { provide: CommunitiesService, useValue: {} },
         {
           provide: BlockFilterService,
@@ -337,7 +344,7 @@ describe('CommunityInvitesService liveness, expiry and blocks', () => {
   let blockFilter: { blockedUserIds: jest.Mock };
   let notifications: { createForRecipients: jest.Mock };
   let communities: { findOne: jest.Mock; find: jest.Mock };
-  let contentModeration: { statesFor: jest.Mock };
+  let contentModeration: { statesFor: jest.Mock; stateFor: jest.Mock };
   let communitiesService: { cardsByCommunityId: jest.Mock };
   let members: { findOne: jest.Mock; find: jest.Mock };
   let profiles: { createQueryBuilder: jest.Mock; find: jest.Mock };
@@ -384,7 +391,10 @@ describe('CommunityInvitesService liveness, expiry and blocks', () => {
       findOne: jest.fn().mockResolvedValue(TOP_LEVEL_COMMUNITY),
       find: jest.fn().mockResolvedValue([TOP_LEVEL_COMMUNITY]),
     };
-    contentModeration = { statesFor: jest.fn().mockResolvedValue(new Map()) };
+    contentModeration = {
+      statesFor: jest.fn().mockResolvedValue(new Map()),
+      stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
+    };
     communitiesService = {
       cardsByCommunityId: jest
         .fn()
@@ -742,5 +752,120 @@ describe('CommunityInvitesService liveness, expiry and blocks', () => {
 
     expect(isHonouringBlocks).toBe(true);
     expect(result.items.map((item) => item.id)).toEqual(['invite-pending']);
+  });
+
+  describe('archived and taken-down communities', () => {
+    /** The status and code a rejected call carries. */
+    async function refusalOf(
+      promise: Promise<unknown>,
+    ): Promise<{ status: number; code: unknown }> {
+      try {
+        await promise;
+      } catch (error) {
+        const httpError = error as HttpException;
+        return {
+          status: httpError.getStatus(),
+          code: (httpError.getResponse() as { code?: string }).code,
+        };
+      }
+      throw new Error('Expected the call to reject');
+    }
+
+    /** Resolve the slug to this community, as the repository does: a lookup
+     *  filtered on `archivedAt` misses an archived one. */
+    function stageCommunity(overrides: { archivedAt?: Date | null }): void {
+      const community = { ...TOP_LEVEL_COMMUNITY, ...overrides };
+      communities.findOne.mockImplementation(
+        ({ where }: { where: Record<string, unknown> }) =>
+          Promise.resolve(
+            'archivedAt' in where && community.archivedAt != null
+              ? null
+              : community,
+          ),
+      );
+    }
+
+    function takeDown(): void {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+    }
+
+    function stageRole(role: RosterRole): void {
+      members.findOne.mockResolvedValue({
+        communityId: TOP_LEVEL_COMMUNITY.id,
+        userId: INVITER_ID,
+        role,
+      });
+    }
+
+    it('answers invite on an archived community with 409 COMMUNITY_ARCHIVED for staff', async () => {
+      stageCommunity({ archivedAt: new Date() });
+      expect(
+        await refusalOf(
+          service.invite(TOP_LEVEL_COMMUNITY.slug, INVITER_ID, {
+            memberSlugs: ['friend'],
+          }),
+        ),
+      ).toEqual({ status: 409, code: 'COMMUNITY_ARCHIVED' });
+      expect(inviteChain.insert).not.toHaveBeenCalled();
+    });
+
+    it('answers invite on a taken-down community with 403 COMMUNITY_TAKEN_DOWN for staff and 404 for a plain member', async () => {
+      stageCommunity({});
+      takeDown();
+      expect(
+        await refusalOf(
+          service.invite(TOP_LEVEL_COMMUNITY.slug, INVITER_ID, {
+            memberSlugs: ['friend'],
+          }),
+        ),
+      ).toEqual({ status: 403, code: 'COMMUNITY_TAKEN_DOWN' });
+      stageRole(RosterRole.Member);
+      expect(
+        (
+          await refusalOf(
+            service.invite(TOP_LEVEL_COMMUNITY.slug, INVITER_ID, {
+              memberSlugs: ['friend'],
+            }),
+          )
+        ).status,
+      ).toBe(404);
+      expect(inviteChain.insert).not.toHaveBeenCalled();
+    });
+
+    it('lets staff keep reading listPending on a taken-down community', async () => {
+      stageCommunity({});
+      takeDown();
+      inviteChain.getMany.mockResolvedValue([]);
+      await expect(
+        service.listPending(TOP_LEVEL_COMMUNITY.slug, INVITER_ID),
+      ).resolves.toEqual({ items: [] });
+    });
+
+    it('answers listPending on a taken-down community with 404 for a plain member (R3-09)', async () => {
+      stageCommunity({});
+      takeDown();
+      stageRole(RosterRole.Member);
+      expect(
+        (
+          await refusalOf(
+            service.listPending(TOP_LEVEL_COMMUNITY.slug, INVITER_ID),
+          )
+        ).status,
+      ).toBe(404);
+    });
+
+    it('keeps the 404 on listPending for an archived community', async () => {
+      stageCommunity({ archivedAt: new Date() });
+      expect(
+        (
+          await refusalOf(
+            service.listPending(TOP_LEVEL_COMMUNITY.slug, INVITER_ID),
+          )
+        ).status,
+      ).toBe(404);
+    });
   });
 });

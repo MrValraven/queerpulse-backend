@@ -1,4 +1,4 @@
-import { vjAckFailure } from '../vj.constants';
+import { vjAckFailure } from '../vj-refusals.contract';
 import {
   VJ_LIMITS,
   VJ_SHUFFLE_BEAT_COUNTS,

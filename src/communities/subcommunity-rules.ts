@@ -2,6 +2,7 @@ import { IsNull, ObjectLiteral, SelectQueryBuilder } from 'typeorm';
 import { AccessTier, CommunityKind } from './entities/community.entity';
 import { RosterRole } from './entities/community-member.entity';
 import type { CommunityKindFilter } from './community-kind';
+import { ROSTER_TIER_ROLES } from './community-act-gate';
 
 /**
  * Subcommunities ("spaces" in the UI) are one level deep: a `Community` row
@@ -118,14 +119,11 @@ export function ofKind<Entity extends ObjectLiteral>(
 }
 
 /**
- * The staff roles (owner, co-owner, mod). In a parent they carry mod powers
- * into every space of that parent; in a space they see it past a takedown.
+ * The staff roles (owner, co-owner, mod), the `staff` tier of the community
+ * act gate (`community-act-gate.ts`). In a parent they carry mod powers into
+ * every space of that parent; in a space they see it past a takedown.
  */
-const STAFF_ROLES: readonly RosterRole[] = [
-  RosterRole.Owner,
-  RosterRole.CoOwner,
-  RosterRole.Mod,
-];
+const STAFF_ROLES: readonly RosterRole[] = ROSTER_TIER_ROLES.staff;
 
 /**
  * Whether a space shows up for a viewer on its parent's page: in the

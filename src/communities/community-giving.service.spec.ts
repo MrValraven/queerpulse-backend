@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
@@ -305,11 +306,35 @@ describe('CommunityGivingService', () => {
       });
     });
 
-    it('replaceBySlug 404s when the community was archived before the lock', async () => {
+    it('replaceBySlug answers 409 COMMUNITY_ARCHIVED when the community was archived before the lock', async () => {
       callerHoldsRole(RosterRole.Owner);
       communityRepository.findOne.mockResolvedValue(
         makeCommunity({ archivedAt: LATER }),
       );
+
+      const failure: unknown = await service
+        .replaceBySlug(
+          SLUG,
+          OWNER_ID,
+          makeDto({
+            methods: [{ kind: CommunityGivingKind.Link, value: VALID_LINK }],
+          }),
+        )
+        .catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(ConflictException);
+      expect((failure as ConflictException).getResponse()).toMatchObject({
+        code: 'COMMUNITY_ARCHIVED',
+      });
+      expect(methodRepository.find).not.toHaveBeenCalled();
+      expect(methodRepository.delete).not.toHaveBeenCalled();
+      expect(manager.query).not.toHaveBeenCalled();
+      expect(governanceLog.log).not.toHaveBeenCalled();
+    });
+
+    it('replaceBySlug 404s when the community row is gone at the lock', async () => {
+      callerHoldsRole(RosterRole.Owner);
+      communityRepository.findOne.mockResolvedValue(null);
 
       await expect(
         service.replaceBySlug(
@@ -324,6 +349,60 @@ describe('CommunityGivingService', () => {
       expect(methodRepository.delete).not.toHaveBeenCalled();
       expect(manager.query).not.toHaveBeenCalled();
       expect(governanceLog.log).not.toHaveBeenCalled();
+    });
+
+    it('replaceBySlug answers 409 COMMUNITY_ARCHIVED to an owner of an archived community before any transaction opens', async () => {
+      callerHoldsRole(RosterRole.Owner);
+      communities.findOne.mockResolvedValue(
+        makeCommunity({ archivedAt: LATER }),
+      );
+
+      const failure: unknown = await service
+        .replaceBySlug(
+          SLUG,
+          OWNER_ID,
+          makeDto({
+            methods: [{ kind: CommunityGivingKind.Link, value: VALID_LINK }],
+          }),
+        )
+        .catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(ConflictException);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    });
+
+    it('replaceBySlug answers 403 COMMUNITY_TAKEN_DOWN to an owner of a taken-down community and 404 to a plain member', async () => {
+      contentModeration.stateFor.mockResolvedValue({
+        hidden: true,
+        removed: false,
+      });
+      callerHoldsRole(RosterRole.Owner);
+
+      const ownerFailure: unknown = await service
+        .replaceBySlug(
+          SLUG,
+          OWNER_ID,
+          makeDto({
+            methods: [{ kind: CommunityGivingKind.Link, value: VALID_LINK }],
+          }),
+        )
+        .catch((error: unknown) => error);
+      expect(ownerFailure).toBeInstanceOf(ForbiddenException);
+      expect((ownerFailure as ForbiddenException).getResponse()).toMatchObject({
+        code: 'COMMUNITY_TAKEN_DOWN',
+      });
+
+      callerHoldsRole(RosterRole.Member);
+      await expect(
+        service.replaceBySlug(
+          SLUG,
+          OWNER_ID,
+          makeDto({
+            methods: [{ kind: CommunityGivingKind.Link, value: VALID_LINK }],
+          }),
+        ),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
     it('replaceBySlug rewrites the set with positions 0..n-1 and canonical values', async () => {

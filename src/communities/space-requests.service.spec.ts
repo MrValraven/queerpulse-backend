@@ -7,9 +7,9 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
 import { AdminQueueNotificationsService } from '../admin-queue-notifications/admin-queue-notifications.service';
-import { ContentModerationService } from '../content-moderation/content-moderation.service';
 import { Profile } from '../users/entities/profile.entity';
 import { CommunityMembershipService } from './community-membership.service';
+import { communityRefusal } from './community-refusals';
 import { Community, CommunityKind } from './entities/community.entity';
 import { RosterRole } from './entities/community-member.entity';
 import {
@@ -61,9 +61,9 @@ describe('SpaceRequestsService', () => {
   };
   let membership: {
     assertOwnerOrModBySlug: jest.Mock;
+    assertStaffForReadBySlug: jest.Mock;
     effectiveRole: jest.Mock;
   };
-  let contentModeration: { stateFor: jest.Mock };
   let adminQueueNotifications: { announce: jest.Mock };
 
   beforeEach(async () => {
@@ -78,10 +78,8 @@ describe('SpaceRequestsService', () => {
     };
     membership = {
       assertOwnerOrModBySlug: jest.fn().mockResolvedValue(COMMUNITY.id),
+      assertStaffForReadBySlug: jest.fn().mockResolvedValue(COMMUNITY.id),
       effectiveRole: jest.fn().mockResolvedValue(RosterRole.Owner),
-    };
-    contentModeration = {
-      stateFor: jest.fn().mockResolvedValue({ hidden: false, removed: false }),
     };
     adminQueueNotifications = {
       announce: jest.fn().mockResolvedValue(undefined),
@@ -99,7 +97,6 @@ describe('SpaceRequestsService', () => {
           useValue: { find: jest.fn().mockResolvedValue([]) },
         },
         { provide: CommunityMembershipService, useValue: membership },
-        { provide: ContentModerationService, useValue: contentModeration },
         {
           provide: AdminQueueNotificationsService,
           useValue: adminQueueNotifications,
@@ -218,14 +215,17 @@ describe('SpaceRequestsService', () => {
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
-    it('refuses a community under takedown with 403', async () => {
-      contentModeration.stateFor.mockResolvedValue({
-        hidden: true,
-        removed: false,
-      });
+    it('lets the takedown refusal of the staff gate through for a community under takedown', async () => {
+      membership.assertOwnerOrModBySlug.mockRejectedValue(
+        communityRefusal('COMMUNITY_TAKEN_DOWN'),
+      );
       await expect(
         service.create(COMMUNITY.slug, ACTOR_ID, {}),
-      ).rejects.toBeInstanceOf(ForbiddenException);
+      ).rejects.toMatchObject({
+        status: 403,
+        response: { code: 'COMMUNITY_TAKEN_DOWN' },
+      });
+      expect(requests.save).not.toHaveBeenCalled();
     });
   });
 
@@ -265,6 +265,19 @@ describe('SpaceRequestsService', () => {
         service.withdraw(COMMUNITY.slug, ACTOR_ID),
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
+
+    it('resolves through the staff WRITE gate and propagates its archived refusal', async () => {
+      const gateError = new ConflictException('archived');
+      membership.assertOwnerOrModBySlug.mockRejectedValue(gateError);
+      await expect(service.withdraw(COMMUNITY.slug, ACTOR_ID)).rejects.toBe(
+        gateError,
+      );
+      expect(membership.assertOwnerOrModBySlug).toHaveBeenCalledWith(
+        COMMUNITY.slug,
+        ACTOR_ID,
+      );
+      expect(membership.assertStaffForReadBySlug).not.toHaveBeenCalled();
+    });
   });
 
   describe('latest', () => {
@@ -272,6 +285,24 @@ describe('SpaceRequestsService', () => {
       await expect(service.latest(COMMUNITY.slug, ACTOR_ID)).resolves.toEqual({
         request: null,
       });
+    });
+
+    it('reads through the staff READ gate and never the write gate', async () => {
+      await service.latest(COMMUNITY.slug, ACTOR_ID);
+      expect(membership.assertStaffForReadBySlug).toHaveBeenCalledWith(
+        COMMUNITY.slug,
+        ACTOR_ID,
+      );
+      expect(membership.assertOwnerOrModBySlug).not.toHaveBeenCalled();
+    });
+
+    it('propagates the read gate refusal for a taken-down community (R3-09)', async () => {
+      const gateError = new NotFoundException('gate refused');
+      membership.assertStaffForReadBySlug.mockRejectedValue(gateError);
+      await expect(service.latest(COMMUNITY.slug, ACTOR_ID)).rejects.toBe(
+        gateError,
+      );
+      expect(requests.findOne).not.toHaveBeenCalled();
     });
 
     it('lets a mod read the latest request', async () => {

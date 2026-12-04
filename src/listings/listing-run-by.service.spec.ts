@@ -1,10 +1,11 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import { In, Not } from 'typeorm';
+import { ArrayContains, In, Not } from 'typeorm';
 import { ListingCoManagerStatus } from './entities/listing-co-manager.entity';
 import {
   ListingOperatingState,
   ListingStatus,
 } from './entities/listing.entity';
+import { ADULT_LISTING_CATEGORY_SLUG } from './listing-categories';
 import {
   ListingRunByService,
   RUN_BY_NOT_MANAGER_CODE,
@@ -112,8 +113,23 @@ describe('ListingRunByService', () => {
           status: ListingStatus.Live,
           isHiddenByOwner: false,
           operatingState: Not(ListingOperatingState.PermanentlyClosed),
+          cats: Not(ArrayContains([ADULT_LISTING_CATEGORY_SLUG])),
         },
       });
+    });
+
+    it('answers the same 400 as the venue link for an 18+ business, by leaving it out of the query (D6)', async () => {
+      listings.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.assertCanRunGatherings(WALK.id, ['owner-1']),
+      ).rejects.toThrow(new BadRequestException('Run by listing not found'));
+      const [options] = listings.findOne.mock.calls.at(-1) as [
+        { where: { cats: unknown } },
+      ];
+      expect(options.where.cats).toEqual(
+        Not(ArrayContains([ADULT_LISTING_CATEGORY_SLUG])),
+      );
     });
 
     it('answers 400 for a listing a moderator hid or removed', async () => {

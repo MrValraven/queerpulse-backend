@@ -9,7 +9,6 @@ import {
   Patch,
   Post,
   Query,
-  UseGuards,
 } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
@@ -27,11 +26,8 @@ import {
   CurrentUser,
   CurrentUserData,
 } from '../auth/decorators/current-user.decorator';
-import { Roles } from '../auth/decorators/roles.decorator';
-import { StaffRoles } from '../auth/decorators/staff-roles.decorator';
-import { ActiveMemberGuard } from '../auth/guards/active-member.guard';
-import { RolesOrStaffGuard } from '../auth/guards/roles-or-staff.guard';
-import { UserRole } from '../users/entities/user.entity';
+import { StaffWorkspaceGuard } from '../staff-workspaces/staff-workspace.decorator';
+import { staffWorkspaceForbiddenDescription } from '../staff-workspaces/staff-workspaces';
 import {
   AssignLeadStaffDto,
   CreateLeadDto,
@@ -55,10 +51,12 @@ const LEAD_FIELD_CODES =
  * onto the platform, with their links, a dated entry log, stages, follow-ups
  * and a link to a listed persona.
  *
- * Admin tier or the `music_manager_producer` staff grant. The class carries
- * `@Roles(UserRole.Admin)` and `@StaffRoles('music_manager_producer')`, so
- * `RolesOrStaffGuard` lets an Admin through on the tier and a grant holder
- * through on the grant, and refuses a Moderator who holds no grant. No handler
+ * Admin tier or the `music_manager_producer` staff grant, as the Leads policy
+ * in `STAFF_WORKSPACES` declares. The class carries
+ * `@StaffWorkspaceGuard('leads')`, which puts `@Roles(UserRole.Admin)` and
+ * `@StaffRoles('music_manager_producer')` on it, so `RolesOrStaffGuard` lets
+ * an Admin through on the tier and a grant holder through on the grant, and
+ * refuses a Moderator who holds no grant. No handler
  * adds a role or a grant. The class carries no feature tag and no analytics or
  * cache interceptor, and leads paths are kept out of the request log, metrics
  * and Sentry (`leads-request-log.ts`).
@@ -133,13 +131,10 @@ const LEAD_FIELD_CODES =
 @ApiCookieAuth()
 @ApiUnauthorizedResponse({ description: 'Not authenticated.' })
 @ApiForbiddenResponse({
-  description:
-    'Requires the admin tier or the music_manager_producer staff grant.',
+  description: staffWorkspaceForbiddenDescription('leads'),
 })
 @Controller('admin/leads')
-@UseGuards(ActiveMemberGuard, RolesOrStaffGuard)
-@Roles(UserRole.Admin)
-@StaffRoles('music_manager_producer')
+@StaffWorkspaceGuard('leads')
 export class AdminLeadsController {
   constructor(
     private readonly leads: LeadsService,

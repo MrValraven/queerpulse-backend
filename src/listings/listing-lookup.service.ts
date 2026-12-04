@@ -1,14 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { ArrayContains, Not, Repository } from 'typeorm';
+import { Repository } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
-import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
+import { Listing } from './entities/listing.entity';
 import {
-  Listing,
-  ListingOperatingState,
-  ListingStatus,
-} from './entities/listing.entity';
-import { ADULT_LISTING_CATEGORY_SLUG } from './listing-categories';
+  isListingReadable,
+  listingReadFindWhere,
+} from './listing-read-surfaces';
 
 export interface ListingRef {
   slug: string;
@@ -47,9 +45,9 @@ export interface ListingRef {
  * every member.
  *
  * Kept OFF `ListingRef` on purpose. `findLinkable` and `findAttachable` share
- * that ref for the create/update path, which never draws a map and skips the
- * takedown check above, so a pin or an address there would be an ungated copy
- * waiting for a caller to publish it.
+ * that ref for the create/update path, which never draws a map and refuses a
+ * taken-down venue outright, so a pin or an address there would be an ungated
+ * copy waiting for a caller to publish it.
  */
 export interface VenueListingRef extends ListingRef {
   latitude: number | null;
@@ -89,8 +87,8 @@ export interface AttachableListingRef extends ListingRef {
 export class ListingLookupService {
   // A directory business is reported (and taken down) under either the
   // `business` or the `listing` code, both keyed by the listing slug: the
-  // `LISTING_MODERATION_SUBJECT` the directory checks before it renders the
-  // page.
+  // takedown the `venuePinAndAddress` row of `LISTING_READ_SURFACES` reads,
+  // the same one the directory checks before it renders the page.
 
   constructor(
     @InjectRepository(Listing) private readonly listings: Repository<Listing>,
@@ -112,10 +110,12 @@ export class ListingLookupService {
    *
    * The cheap column checks run first, so the moderation read happens at most
    * once, and only for a listing that has a pin or an address to withhold.
+   * The `venueOnEvent` row of `LISTING_READ_SURFACES` decides which listing
+   * resolves; `venuePinAndAddress` decides the pin and the address.
    */
   async findLive(listingId: string): Promise<VenueListingRef | null> {
     const listing = await this.listings.findOne({
-      where: { id: listingId, status: ListingStatus.Live },
+      where: { id: listingId, ...listingReadFindWhere('venueOnEvent') },
     });
     if (!listing) return null;
     // An online-only listing has no premises, so its page shows neither.
@@ -141,16 +141,17 @@ export class ListingLookupService {
 
   /**
    * Whether the listing's own public directory page renders at all, by the
-   * rule `VenueListingRef` spells out: its owner has not paused it, and no
+   * rule `VenueListingRef` spells out and the `venuePinAndAddress` row of
+   * `LISTING_READ_SURFACES` records: its owner has not paused it, and no
    * moderator has hidden or removed it. The owner check runs first, so the
    * moderation read is skipped for a paused listing.
    */
   private async isPublicPageRendered(listing: Listing): Promise<boolean> {
-    if (listing.isHiddenByOwner) return false;
-    return !(await LISTING_MODERATION_SUBJECT.isTakenDown(
+    return isListingReadable(
       this.contentModeration,
+      'venuePinAndAddress',
       listing,
-    ));
+    );
   }
 
   /**
@@ -161,10 +162,10 @@ export class ListingLookupService {
    * closed venue reopens, and a moved one is still the same business at a new
    * address.
    *
-   * A listing its owner has PAUSED is likewise unlinkable, for a different
-   * reason: its public page 404s, so a new link pointing at it would be broken
-   * the moment it was made. Existing links are unaffected, because they resolve
-   * through `findLive` above.
+   * A listing its owner has PAUSED or a moderator has taken down is likewise
+   * unlinkable, for a different reason: its public page 404s, so a new link
+   * pointing at it would be broken the moment it was made. Existing links are
+   * unaffected, because they resolve through `findLive` above.
    *
    * The link target is a gathering's VENUE, so it must also be a place people
    * can walk into. An online-only listing has no premises, an out-and-about
@@ -189,6 +190,11 @@ export class ListingLookupService {
    * disagreeing about what is linkable, which is the one way this pair could
    * go wrong: an event attaching through a laxer predicate than the one that
    * decides whether the venue page will ever show it.
+   *
+   * The `venueAttach` row of `LISTING_READ_SURFACES` holds the live, shown,
+   * trading and 18+ facts in the find and the moderator takedown on the
+   * loaded row; online and mobile listings are left out here. A taken-down
+   * venue answers `null`, exactly as a missing one does.
    */
   async findAttachable(
     listingId: string,
@@ -196,22 +202,22 @@ export class ListingLookupService {
     const listing = await this.listings.findOne({
       where: {
         id: listingId,
-        status: ListingStatus.Live,
-        operatingState: Not(ListingOperatingState.PermanentlyClosed),
-        isHiddenByOwner: false,
+        ...listingReadFindWhere('venueAttach'),
         online: false,
         mobile: false,
-        // Same in-query 18+ exclusion as `DirectoryService.PUBLICLY_LISTED`.
-        cats: Not(ArrayContains([ADULT_LISTING_CATEGORY_SLUG])),
       },
     });
-    return listing
-      ? {
-          id: listing.id,
-          slug: listing.slug,
-          name: listing.name,
-          ownerId: listing.ownerId,
-        }
-      : null;
+    if (
+      !listing ||
+      !(await isListingReadable(this.contentModeration, 'venueAttach', listing))
+    ) {
+      return null;
+    }
+    return {
+      id: listing.id,
+      slug: listing.slug,
+      name: listing.name,
+      ownerId: listing.ownerId,
+    };
   }
 }

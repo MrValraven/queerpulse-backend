@@ -5,7 +5,6 @@ import { CINEMA_ACCESS } from '../cinema/cinema-access.feature';
 import { titleVisibleThroughBlocksSql } from '../cinema/cinema-block-sql';
 import { visibleCinemaTitleSql } from '../cinema/cinema-visibility';
 import { CinemaTitle } from '../cinema/entities/cinema-title.entity';
-import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { GATED_ACCESS_TIERS } from '../communities/community-gate';
 import { RosterRole } from '../communities/entities/community-member.entity';
 import {
@@ -39,7 +38,8 @@ import {
   Landlord,
   LandlordStatus,
 } from '../landlords/entities/landlord.entity';
-import { Listing, ListingStatus } from '../listings/entities/listing.entity';
+import { Listing } from '../listings/entities/listing.entity';
+import { listingReadSql } from '../listings/listing-read-surfaces';
 import { MagazineArticle } from '../magazine/entities/magazine-article.entity';
 import { FeatureKey, isFeatureLaunched } from '../launchedFeatures';
 import { BlockFilterService } from '../social/block-filter.service';
@@ -707,8 +707,9 @@ export class SavedAvailabilityService {
   }
 
   /**
-   * `DirectoryService.loadLiveOr404`: live, not hidden by its owner, and no
-   * takedown under either subject type a business is reported under. A
+   * The `savedAvailability` row of `LISTING_READ_SURFACES`, the facts
+   * `DirectoryService.loadLiveOr404` applies: live, not hidden by its owner,
+   * and no takedown under either subject type a business is reported under. A
    * PERMANENTLY CLOSED business stays available, as that route intends: every
    * link, bookmark and review ever pointed at it still resolves, and the page
    * renders the closure notice rather than erasing the record.
@@ -719,16 +720,7 @@ export class SavedAvailabilityService {
   private async resolveListings(slugs: string[]): Promise<string[]> {
     const queryBuilder = this.queryBuilderFor(Listing, 'listing')
       .where('listing.slug IN (:...slugs)', { slugs })
-      .andWhere('listing.status = :liveStatus', {
-        liveStatus: ListingStatus.Live,
-      })
-      .andWhere('listing.isHiddenByOwner = false');
-    this.excludeModerated(
-      queryBuilder,
-      [...LISTING_MODERATION_SUBJECT.subjectTypes],
-      '"listing"."slug"',
-      { exemptWhen: null, viewerId: null },
-    );
+      .andWhere(listingReadSql('savedAvailability', 'listing'));
     return this.subjectKeys(queryBuilder, 'listing.slug');
   }
 

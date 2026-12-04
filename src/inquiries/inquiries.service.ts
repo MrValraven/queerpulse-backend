@@ -5,7 +5,10 @@ import { AdminQueueNotificationsService } from '../admin-queue-notifications/adm
 import { AdminQueueKey } from '../admin-queue-notifications/admin-queue.registry';
 import { MemberLookup, MemberRef } from '../common/member-ref';
 import { normalizePage, paginate } from '../common/pagination';
-import { Listing, ListingStatus } from '../listings/entities/listing.entity';
+import { ContentModerationService } from '../content-moderation/content-moderation.service';
+import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
+import { Listing } from '../listings/entities/listing.entity';
+import { listingReadFailingFacts } from '../listings/listing-read-surfaces';
 import { Profile } from '../users/entities/profile.entity';
 import { CreateInquiryDto } from './dto/create-inquiry.dto';
 import { ListInquiriesQuery } from './dto/list-inquiries.query';
@@ -54,6 +57,8 @@ export class InquiriesService {
     @InjectRepository(Listing)
     private readonly listings: Repository<Listing>,
     private readonly adminQueueNotifications: AdminQueueNotificationsService,
+    // Read-only: the takedown behind a correction row's `isPublic` flag.
+    private readonly contentModeration: ContentModerationService,
   ) {}
 
   /**
@@ -119,7 +124,8 @@ export class InquiriesService {
   /**
    * Batch-resolve the listing refs on a page of corrections (PRD-434). ONE
    * query for the whole page, and none when the page carries no ref. A ref
-   * that no listing has any more simply does not resolve.
+   * that no listing has any more simply does not resolve. The takedown of the
+   * page's listings is one more batched read, never one per row.
    */
   private async resolveListings(
     listingRefs: (string | null)[],
@@ -138,6 +144,10 @@ export class InquiriesService {
         isHiddenByOwner: true,
       },
     });
+    const takenDownRows = await LISTING_MODERATION_SUBJECT.takenDownAmong(
+      this.contentModeration,
+      rows,
+    );
     return new Map(
       rows.map((row) => [
         row.ref,
@@ -145,7 +155,14 @@ export class InquiriesService {
           ref: row.ref,
           name: row.name,
           slug: row.slug,
-          isPublic: row.status === ListingStatus.Live && !row.isHiddenByOwner,
+          // The `inquiryStatus` row: live, shown and not taken down, so true
+          // only while the listing's detail page opens.
+          isPublic:
+            listingReadFailingFacts(
+              'inquiryStatus',
+              row,
+              takenDownRows.has(row),
+            ).length === 0,
         },
       ]),
     );

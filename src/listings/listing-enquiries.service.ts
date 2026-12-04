@@ -8,7 +8,6 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { MoreThan, Repository } from 'typeorm';
 import { ContentModerationService } from '../content-moderation/content-moderation.service';
-import { LISTING_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import { IdentityKind } from '../identities/entities/identity.entity';
 import { IdentitiesService } from '../identities/identities.service';
 import {
@@ -25,13 +24,17 @@ import { MessagingService } from '../messaging/messaging.service';
 import { User } from '../users/entities/user.entity';
 import { CreateListingEnquiryDto } from './dto/create-listing-enquiry.dto';
 import { ListingEnquiry } from './entities/listing-enquiry.entity';
-import { Listing, ListingStatus } from './entities/listing.entity';
+import { Listing } from './entities/listing.entity';
 import {
   ListingContactDTO,
   ListingContactUnavailableReason,
   ListingEnquiryLimitReason,
   ListingEnquirySentDTO,
 } from './listing-enquiry-response';
+import {
+  isListingReadable,
+  listingReadFindWhere,
+} from './listing-read-surfaces';
 
 /**
  * Either somebody who manages the listing can receive an enquiry from this
@@ -143,9 +146,9 @@ type EnquiryQuotaState =
 @Injectable()
 export class ListingEnquiriesService {
   // A directory business is taken down under either the `business` or the
-  // `listing` code, both keyed by the listing slug: `LISTING_MODERATION_SUBJECT`,
-  // the subject `DirectoryService` checks on every public read. A listing
-  // that is not readable must not be contactable either.
+  // `listing` code, both keyed by the listing slug: the takedown the
+  // `enquiryContact` row of `LISTING_READ_SURFACES` reads, as the detail page
+  // does. A listing that is not readable must not be contactable either.
 
   /**
    * Counted caps, on top of the HTTP throttle on the route. The throttle tracks
@@ -656,19 +659,22 @@ export class ListingEnquiriesService {
    * must not depend on that class's shape. A listing that is not live, is
    * paused by its owner, or is under a moderator takedown is 404 here just as
    * it is on the public detail page, so the contact route can never be used to
-   * confirm that a withheld listing exists.
+   * confirm that a withheld listing exists. The `enquiryContact` row of
+   * `LISTING_READ_SURFACES` holds these facts.
    */
   private async loadLiveOr404(slug: string): Promise<Listing> {
     const listing = await this.listings.findOne({
-      where: { slug, status: ListingStatus.Live, isHiddenByOwner: false },
+      where: { slug, ...listingReadFindWhere('enquiryContact') },
     });
     if (!listing) {
       throw new NotFoundException('Listing not found');
     }
     if (
-      await LISTING_MODERATION_SUBJECT.isTakenDown(this.contentModeration, {
-        slug,
-      })
+      !(await isListingReadable(
+        this.contentModeration,
+        'enquiryContact',
+        listing,
+      ))
     ) {
       throw new NotFoundException('Listing not found');
     }

@@ -1,14 +1,13 @@
 import { UserStatus } from '../users/entities/user.entity';
 import { ProfileVisibility } from '../users/entities/profile.entity';
 import {
-  LISTING_MODERATION_SUBJECT,
   LISTING_MODERATION_SUBJECT_TYPES as LISTING_SUBJECT_TYPES,
   MEMBER_MODERATION_SUBJECT,
   MEMBER_MODERATION_SUBJECT_TYPE as MEMBER_SUBJECT_TYPE,
 } from '../content-moderation/moderation-subject';
 import { personaPublicVisibilitySql } from '../subprofiles/persona-public-visibility';
-import { ListingStatus } from './entities/listing.entity';
 import { ADULT_LISTING_CATEGORY_SLUG } from './listing-categories';
+import { listingReadSqlClauses } from './listing-read-surfaces';
 
 /**
  * SQL boolean fragments for the "Meet the team" reads. Each one restates a
@@ -38,8 +37,8 @@ import { ADULT_LISTING_CATEGORY_SLUG } from './listing-categories';
 
 /**
  * The moderation subject types a listing takedown can be filed under, the
- * ones `LISTING_MODERATION_SUBJECT` reads. Mirrors the private
- * `DirectoryService.SUBJECT_TYPES`.
+ * ones `LISTING_MODERATION_SUBJECT` reads, the same types every takedown
+ * fact in `LISTING_READ_SURFACES` reads.
  */
 export const LISTING_MODERATION_SUBJECT_TYPES = LISTING_SUBJECT_TYPES;
 
@@ -105,13 +104,13 @@ export function notBlockedEitherWaySql(
   return `NOT EXISTS (SELECT 1 FROM "blocks" "team_block" WHERE ("team_block"."blocker_id" = ${viewerParameter} AND "team_block"."blocked_id" = ${memberColumn}) OR ("team_block"."blocker_id" = ${memberColumn} AND "team_block"."blocked_id" = ${viewerParameter}))`;
 }
 
-/** A live listing its owner shows and no moderator has taken down. */
+/**
+ * A live listing its owner shows and no moderator has taken down: the
+ * `teamPublic` row of `LISTING_READ_SURFACES`, its clauses joined without
+ * outer parentheses as the team reads have always spliced it.
+ */
 export function publiclyVisibleListingSql(listingAlias: string): string {
-  return [
-    `"${listingAlias}"."status" = '${ListingStatus.Live}'`,
-    `"${listingAlias}"."is_hidden_by_owner" = false`,
-    LISTING_MODERATION_SUBJECT.notTakenDownSql(listingAlias),
-  ].join(' AND ');
+  return listingReadSqlClauses('teamPublic', listingAlias).join(' AND ');
 }
 
 /** Leaves out the 18+ category, which public reads never list. */

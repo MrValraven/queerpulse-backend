@@ -25,16 +25,13 @@ import { ListingEnquiriesService } from './listing-enquiries.service';
 /**
  * "Message this business" on a directory listing, for signed-in members.
  *
- * Its own controller rather than two more routes on `DirectoryController`, and
- * the reason is that controller's central invariant: every route on it is
- * `@Public()`, carries a positive `Cache-Control`, and returns a response that
- * is identical for every caller, precisely so a CDN can answer repeat anonymous
- * requests without touching Postgres. Both routes here are the opposite of all
- * three. They require a session, they vary per caller in the strongest possible
- * sense (whether YOU can write to this business, and whether YOU already have),
- * and a cached answer would hand one member another member's conversation id.
- * Keeping them apart makes that impossible by construction instead of by
- * remembering to leave a header off.
+ * Its own controller, kept off `DirectoryController`, whose routes are
+ * member-only, slug-keyed reads that send `private, no-store`. Both routes
+ * here are per-caller writes: they require a session, they vary per caller in
+ * the strongest possible sense (whether YOU can write to this business, and
+ * whether YOU already have), and a stored answer would hand one member another
+ * member's conversation id. Keeping them apart gives each controller one
+ * header rule by construction, with no header to remember on a single route.
  *
  * Both hang off `/directory/:slug` because that is how the public detail page
  * addresses a listing. `ListingsController`'s routes are keyed by `ref` and are

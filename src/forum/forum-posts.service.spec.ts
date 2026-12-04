@@ -1,4 +1,9 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
+import { communityRefusal } from '../communities/community-refusals';
 import { AccessTier } from '../communities/entities/community.entity';
 import { MemberLookup } from '../common/member-ref';
 import { ForumThread } from './entities/forum-thread.entity';
@@ -10,7 +15,6 @@ import {
 import { forumThreadNotHeldByArchiveSql } from './forum-community-closure';
 import { POST_MODERATION_SUBJECT } from '../content-moderation/moderation-subject';
 import {
-  FORUM_COMMUNITY_ARCHIVED_CODE,
   forumThreadLiveSql,
   forumThreadVisibleSql,
 } from './forum-threads.service';
@@ -163,7 +167,7 @@ describe('ForumPostsService authorization', () => {
     );
   });
 
-  it('updatePostBody: refuses the author in an archived community (ENG-751)', async () => {
+  it('updatePostBody: answers the author in an archived community with 409 COMMUNITY_ARCHIVED (ENG-751)', async () => {
     const { service, posts, managerSave } = build();
     posts.manager.findOne
       .mockResolvedValueOnce({
@@ -178,9 +182,9 @@ describe('ForumPostsService authorization', () => {
 
     const attempt = service.updatePostBody('p1', author, 'new body');
 
-    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toBeInstanceOf(ConflictException);
     await expect(attempt).rejects.toMatchObject({
-      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      response: { code: 'COMMUNITY_ARCHIVED' },
     });
     expect(managerSave).not.toHaveBeenCalled();
   });
@@ -241,9 +245,9 @@ describe('ForumPostsService authorization', () => {
 
     const attempt = service.tombstonePost('p1', author);
 
-    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toBeInstanceOf(ConflictException);
     await expect(attempt).rejects.toMatchObject({
-      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      response: { code: 'COMMUNITY_ARCHIVED' },
     });
     expect(managerSave).not.toHaveBeenCalled();
     expect(managerUpdate).not.toHaveBeenCalled();
@@ -256,7 +260,7 @@ describe('ForumPostsService authorization', () => {
     deleteInCommunity(posts, new Date('2026-11-01'));
 
     await expect(service.tombstonePost('p1', mod)).rejects.toMatchObject({
-      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      response: { code: 'COMMUNITY_ARCHIVED' },
     });
     expect(managerSave).not.toHaveBeenCalled();
     expect(post.deletedAt).toBeNull();
@@ -352,9 +356,9 @@ describe('ForumPostsService authorization', () => {
 
     const attempt = service.restorePost('p1', author);
 
-    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toBeInstanceOf(ConflictException);
     await expect(attempt).rejects.toMatchObject({
-      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      response: { code: 'COMMUNITY_ARCHIVED' },
     });
     expect(managerSave).not.toHaveBeenCalled();
     expect(managerUpdate).not.toHaveBeenCalled();
@@ -368,7 +372,7 @@ describe('ForumPostsService authorization', () => {
     restoreInCommunity(posts, new Date('2026-11-01'));
 
     await expect(service.restorePost('p1', mod)).rejects.toMatchObject({
-      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      response: { code: 'COMMUNITY_ARCHIVED' },
     });
     expect(managerSave).not.toHaveBeenCalled();
   });
@@ -710,9 +714,9 @@ describe('ForumPostsService.vote authorization', () => {
 
     const attempt = service.vote('p1', 'voter-1', 1);
 
-    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toBeInstanceOf(ConflictException);
     await expect(attempt).rejects.toMatchObject({
-      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      response: { code: 'COMMUNITY_ARCHIVED' },
     });
     expect(posts.manager.transaction).not.toHaveBeenCalled();
   });
@@ -726,7 +730,7 @@ describe('ForumPostsService.vote authorization', () => {
     });
 
     await expect(service.vote('p1', 'voter-1', 0)).rejects.toMatchObject({
-      response: { code: FORUM_COMMUNITY_ARCHIVED_CODE },
+      response: { code: 'COMMUNITY_ARCHIVED' },
     });
   });
 
@@ -1576,8 +1580,49 @@ function buildReply(
     status: 'active',
     role: 'member',
   };
-  return { service, mentions, subscriptions, replier };
+  return { service, mentions, subscriptions, replier, threadsService, posts };
 }
+
+// D1 and D2: the reply gate (`ForumThreadsService.assertCanReplyInThread`,
+// pinned in its own spec) answers an archived community with 409
+// `COMMUNITY_ARCHIVED` and a frozen one with 403
+// `COMMUNITY_UNDER_REVIEW_FROZEN`; `reply` passes either through and writes
+// nothing.
+describe('ForumPostsService.reply in an archived or frozen community', () => {
+  it('answers a reply in an archived community with 409 COMMUNITY_ARCHIVED and writes nothing', async () => {
+    const { service, replier, threadsService, posts } = buildReply('author-1');
+    threadsService.assertCanReplyInThread.mockRejectedValue(
+      communityRefusal('COMMUNITY_ARCHIVED'),
+    );
+
+    const attempt = service.reply('hello', replier, 'still here');
+
+    await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+    await expect(attempt).rejects.toMatchObject({
+      response: { code: 'COMMUNITY_ARCHIVED' },
+    });
+    expect(posts.manager.transaction).not.toHaveBeenCalled();
+  });
+
+  it('refuses a member replying in a frozen community with 403 COMMUNITY_UNDER_REVIEW_FROZEN and writes nothing', async () => {
+    const { service, replier, threadsService, posts } = buildReply('author-1');
+    threadsService.assertCanReplyInThread.mockRejectedValue(
+      communityRefusal('COMMUNITY_UNDER_REVIEW_FROZEN'),
+    );
+
+    const attempt = service.reply('hello', replier, 'still here');
+
+    await expect(attempt).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(attempt).rejects.toMatchObject({
+      response: { code: 'COMMUNITY_UNDER_REVIEW_FROZEN' },
+    });
+    expect(threadsService.assertCanReplyInThread).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 't1' }),
+      'replier-1',
+    );
+    expect(posts.manager.transaction).not.toHaveBeenCalled();
+  });
+});
 
 describe('ForumPostsService.reply under an erased thread author', () => {
   it('replying to a thread with no author sends no thread-author notification', async () => {
